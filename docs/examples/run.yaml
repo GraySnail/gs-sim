@@ -1,0 +1,14 @@
+# v1.0 无 GPU 联调示例。内置场景及模拟输出只用于时序验证。
+schema_version: 1
+run:
+  engine_config: engine.yaml
+  rig_config: rig.yaml
+  use_case: sil
+  scene: builtin/straight_road
+  map_package: builtin/straight_road_v1
+  time:
+    mode: synchronous
+    step_period: {num: 1, den: 30}
+    completion: CallbackCompleted
+    step_timeout_ms: 5000
+  seed: 42

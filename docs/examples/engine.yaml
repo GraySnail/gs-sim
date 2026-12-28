@@ -1,0 +1,14 @@
+# v1.0 无 GPU 联调示例。使用解析轨迹，禁止跨步等待未来状态。
+schema_version: 1
+engine:
+  scheduler:
+    time_representation: rational
+    logical_tick: auto
+  simulation:
+    collision: true
+    state_sampling:
+      default_mode: interpolate
+      on_unavailable: report_invalid
+  sensor_backend: mock
+  monitoring:
+    enabled: true

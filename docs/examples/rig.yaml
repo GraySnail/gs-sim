@@ -1,0 +1,9 @@
+# v1.0 无 GPU 联调示例。主车支持无副作用的连续状态查询。
+schema_version: 1
+rig:
+  ego:
+    id: ego
+    model: builtin/constant_velocity
+    speed_mps: 10
+    dynamics_hz: 100
+  sensor_config: sensors.yaml

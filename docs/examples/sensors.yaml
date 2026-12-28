@@ -1,0 +1,38 @@
+# v1.0 无 GPU 联调示例。频率和相位仅在本文件配置。
+schema_version: 1
+sensors:
+  chassis:
+    type: chassis
+    frequency_hz: 100
+    phase_s: 0
+    measurement: ideal
+    fields: all
+  front:
+    type: camera
+    calibration: builtin/front_pinhole
+    frequency_hz: 30
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  rear:
+    type: camera
+    calibration: builtin/rear_fisheye
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: fisheye
+    width: 1280
+    height: 1080
+    pixel_format: NV12
+  lidar:
+    type: lidar
+    calibration: builtin/roof_lidar
+    measurement: ideal
+    frequency_hz: 10
+    phase_s: 0
+    rotation_hz: 10
+    horizontal_fov_deg: 360
+    output: full_scan
