@@ -19,6 +19,8 @@ constexpr uint8_t kOpSchema = 0x03;
 constexpr uint8_t kOpChannel = 0x04;
 constexpr uint8_t kOpMessage = 0x05;
 constexpr uint8_t kOpChunk = 0x06;
+constexpr uint8_t kOpMessageIndex = 0x07;
+constexpr uint8_t kOpChunkIndex = 0x08;
 constexpr uint8_t kOpStatistics = 0x0B;
 constexpr uint8_t kOpSummaryOffset = 0x0E;
 constexpr uint8_t kOpDataEnd = 0x0F;
@@ -60,17 +62,28 @@ inline void AppendU64(std::vector<uint8_t>& buf, uint64_t v) {
     }
 }
 
-inline void AppendString(std::vector<uint8_t>& buf, const std::string& s) {
+inline bool AppendString(std::vector<uint8_t>& buf, const std::string& s) {
+    if (s.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
     AppendU32(buf, static_cast<uint32_t>(s.size()));
     buf.insert(buf.end(), s.begin(), s.end());
+    return true;
 }
 
-inline void AppendBytes(std::vector<uint8_t>& buf, const void* data, size_t len) {
+inline bool AppendBytes(std::vector<uint8_t>& buf, const void* data, size_t len) {
+    if (len > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+    if (len > 0 && data == nullptr) {
+        return false;
+    }
     AppendU32(buf, static_cast<uint32_t>(len));
-    if (len > 0 && data != nullptr) {
+    if (len > 0) {
         const auto* p = static_cast<const uint8_t*>(data);
         buf.insert(buf.end(), p, p + len);
     }
+    return true;
 }
 
 struct SliceReader {
@@ -133,9 +146,11 @@ struct SliceReader {
 };
 
 inline nlohmann::json MakeTimestampJson(uint64_t timestamp_ns) {
+    const uint64_t sec = timestamp_ns / 1000000000ULL;
+    const uint32_t nsec = static_cast<uint32_t>(timestamp_ns % 1000000000ULL);
     return nlohmann::json{
-        {"sec", static_cast<uint32_t>(timestamp_ns / 1000000000ULL)},
-        {"nsec", static_cast<uint32_t>(timestamp_ns % 1000000000ULL)},
+        {"sec", sec},
+        {"nsec", nsec},
     };
 }
 
@@ -329,9 +344,122 @@ const std::string& FoxgloveSceneUpdateSchemaJson() {
               "properties": {"key": {"type": "string"}, "value": {"type": "string"}}
             }
           },
-          "cubes": {"type": "array"},
-          "lines": {"type": "array"},
-          "texts": {"type": "array"}
+          "cubes": {
+            "type": "array",
+            "items": {
+              "title": "foxglove.CubePrimitive",
+              "type": "object",
+              "properties": {
+                "pose": {
+                  "title": "foxglove.Pose",
+                  "type": "object",
+                  "properties": {
+                    "position": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+                    },
+                    "orientation": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "w": {"type": "number"}}
+                    }
+                  }
+                },
+                "size": {
+                  "title": "foxglove.Vector3",
+                  "type": "object",
+                  "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+                },
+                "color": {
+                  "title": "foxglove.Color",
+                  "type": "object",
+                  "properties": {"r": {"type": "number"}, "g": {"type": "number"}, "b": {"type": "number"}, "a": {"type": "number"}}
+                }
+              }
+            }
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "title": "foxglove.LinePrimitive",
+              "type": "object",
+              "properties": {
+                "type": {"type": "integer"},
+                "pose": {
+                  "title": "foxglove.Pose",
+                  "type": "object",
+                  "properties": {
+                    "position": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+                    },
+                    "orientation": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "w": {"type": "number"}}
+                    }
+                  }
+                },
+                "thickness": {"type": "number"},
+                "scale_invariant": {"type": "boolean"},
+                "points": {
+                  "type": "array",
+                  "items": {
+                    "title": "foxglove.Point3",
+                    "type": "object",
+                    "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+                  }
+                },
+                "color": {
+                  "title": "foxglove.Color",
+                  "type": "object",
+                  "properties": {"r": {"type": "number"}, "g": {"type": "number"}, "b": {"type": "number"}, "a": {"type": "number"}}
+                },
+                "colors": {
+                  "type": "array",
+                  "items": {
+                    "title": "foxglove.Color",
+                    "type": "object",
+                    "properties": {"r": {"type": "number"}, "g": {"type": "number"}, "b": {"type": "number"}, "a": {"type": "number"}}
+                  }
+                },
+                "indices": {
+                  "type": "array",
+                  "items": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
+          },
+          "texts": {
+            "type": "array",
+            "items": {
+              "title": "foxglove.TextPrimitive",
+              "type": "object",
+              "properties": {
+                "pose": {
+                  "title": "foxglove.Pose",
+                  "type": "object",
+                  "properties": {
+                    "position": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+                    },
+                    "orientation": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "w": {"type": "number"}}
+                    }
+                  }
+                },
+                "billboard": {"type": "boolean"},
+                "font_size": {"type": "number"},
+                "scale_invariant": {"type": "boolean"},
+                "color": {
+                  "title": "foxglove.Color",
+                  "type": "object",
+                  "properties": {"r": {"type": "number"}, "g": {"type": "number"}, "b": {"type": "number"}, "a": {"type": "number"}}
+                },
+                "text": {"type": "string"}
+              }
+            }
+          }
         }
       }
     }
@@ -654,8 +782,20 @@ McapWriter::~McapWriter() {
 bool McapWriter::Open(const std::string& file_path,
                       const std::string& profile,
                       const std::string& library) {
+    return Open(file_path, McapWriterOptions{}, profile, library);
+}
+
+bool McapWriter::Open(const std::string& file_path,
+                      const McapWriterOptions& options,
+                      const std::string& profile,
+                      const std::string& library) {
     std::lock_guard<std::mutex> lk(mu_);
     if (open_) {
+        return false;
+    }
+
+    std::vector<uint8_t> hdr_body;
+    if (!AppendString(hdr_body, profile) || !AppendString(hdr_body, library)) {
         return false;
     }
 
@@ -665,12 +805,21 @@ bool McapWriter::Open(const std::string& file_path,
     }
 
     file_path_ = file_path;
+    options_ = options;
     bytes_written_ = 0;
     data_crc_.Reset();
     next_schema_id_ = 1;
     next_channel_id_ = 1;
     schemas_.clear();
     channels_.clear();
+    registered_schema_ids_.clear();
+    registered_channel_ids_.clear();
+    chunk_buf_.clear();
+    chunk_msg_count_ = 0;
+    chunk_start_time_ns_ = 0;
+    chunk_end_time_ns_ = 0;
+    chunk_msg_indices_.clear();
+    chunk_indexes_.clear();
     message_count_ = 0;
     message_start_time_ns_ = 0;
     message_end_time_ns_ = 0;
@@ -685,9 +834,6 @@ bool McapWriter::Open(const std::string& file_path,
     }
 
     // 2. Header record (op 0x01)
-    std::vector<uint8_t> hdr_body;
-    AppendString(hdr_body, profile);
-    AppendString(hdr_body, library);
     if (!WriteRecordLocked(kOpHeader, hdr_body, /*update_data_crc=*/true)) {
         out_.close();
         open_ = false;
@@ -695,6 +841,105 @@ bool McapWriter::Open(const std::string& file_path,
     }
 
     return true;
+}
+
+bool McapWriter::Flush() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_) {
+        return false;
+    }
+    if (!FlushChunkLocked()) {
+        return false;
+    }
+    out_.flush();
+    return out_.good();
+}
+
+bool McapWriter::FlushChunkLocked() {
+    if (chunk_buf_.empty()) {
+        return true;
+    }
+
+    const uint64_t uncomp_size = static_cast<uint64_t>(chunk_buf_.size());
+    const uint32_t uncomp_crc = Crc32::Compute(chunk_buf_.data(), chunk_buf_.size());
+    const std::string compression;  // "" == uncompressed per MCAP v1.0 specification
+
+    // Chunk record body:
+    //   uint64 message_start_time + uint64 message_end_time + uint64 uncompressed_size +
+    //   uint32 uncompressed_crc + string compression (uint32 len + bytes) +
+    //   uint64 records_len + records bytes
+    std::vector<uint8_t> chunk_prefix;
+    chunk_prefix.reserve(9u + 8u + 8u + 8u + 4u + 4u + compression.size() + 8u);
+    const uint64_t chunk_body_len =
+        8ULL + 8ULL + 8ULL + 4ULL + 4ULL + static_cast<uint64_t>(compression.size()) +
+        8ULL + uncomp_size;
+
+    const uint64_t chunk_start_offset = bytes_written_;
+    AppendU8(chunk_prefix, kOpChunk);
+    AppendU64(chunk_prefix, chunk_body_len);
+    AppendU64(chunk_prefix, chunk_start_time_ns_);
+    AppendU64(chunk_prefix, chunk_end_time_ns_);
+    AppendU64(chunk_prefix, uncomp_size);
+    AppendU32(chunk_prefix, uncomp_crc);
+    if (!AppendString(chunk_prefix, compression)) {
+        return false;
+    }
+    AppendU64(chunk_prefix, uncomp_size);
+
+    if (!WriteRawBytesLocked(chunk_prefix.data(), chunk_prefix.size(), /*update_data_crc=*/true)) {
+        return false;
+    }
+    if (!WriteRawBytesLocked(chunk_buf_.data(), chunk_buf_.size(), /*update_data_crc=*/true)) {
+        return false;
+    }
+    const uint64_t chunk_length = bytes_written_ - chunk_start_offset;
+
+    // Emit one MessageIndex (op 0x07) per channel present in this Chunk immediately after it.
+    const uint64_t msg_idx_start = bytes_written_;
+    std::map<uint16_t, uint64_t> msg_idx_offsets;
+    for (const auto& kv : chunk_msg_indices_) {
+        const uint16_t ch_id = kv.first;
+        const auto& entries = kv.second;
+        if (entries.size() >
+            static_cast<size_t>(std::numeric_limits<uint32_t>::max()) / 16u) {
+            return false;
+        }
+        msg_idx_offsets[ch_id] = bytes_written_;
+
+        std::vector<uint8_t> mi_body;
+        mi_body.reserve(2u + 4u + entries.size() * 16u);
+        AppendU16(mi_body, ch_id);
+        AppendU32(mi_body, static_cast<uint32_t>(entries.size() * 16u));
+        for (const auto& e : entries) {
+            AppendU64(mi_body, e.log_time_ns);
+            AppendU64(mi_body, e.offset);
+        }
+        if (!WriteRecordLocked(kOpMessageIndex, mi_body, /*update_data_crc=*/true)) {
+            return false;
+        }
+    }
+    const uint64_t msg_idx_length = bytes_written_ - msg_idx_start;
+
+    McapChunkIndexRecord ci{};
+    ci.message_start_time_ns = chunk_start_time_ns_;
+    ci.message_end_time_ns = chunk_end_time_ns_;
+    ci.chunk_start_offset = chunk_start_offset;
+    ci.chunk_length = chunk_length;
+    ci.message_index_offsets = std::move(msg_idx_offsets);
+    ci.message_index_length = msg_idx_length;
+    ci.compression = compression;
+    ci.compressed_size = uncomp_size;
+    ci.uncompressed_size = uncomp_size;
+    chunk_indexes_.push_back(std::move(ci));
+
+    chunk_buf_.clear();
+    chunk_msg_count_ = 0;
+    chunk_start_time_ns_ = 0;
+    chunk_end_time_ns_ = 0;
+    chunk_msg_indices_.clear();
+
+    out_.flush();
+    return out_.good();
 }
 
 bool McapWriter::Close() {
@@ -705,13 +950,16 @@ bool McapWriter::Close() {
 
     bool ok = true;
 
+    // 0. Flush any buffered chunk + MessageIndex records into the Data section
+    ok = ok && FlushChunkLocked();
+
     // 1. DataEnd record (op 0x0F): CRC32 of all bytes from byte 0 up to DataEnd opcode
     const uint32_t data_crc = data_crc_.Finalize();
     std::vector<uint8_t> data_end_body;
     AppendU32(data_end_body, data_crc);
     ok = ok && WriteRecordLocked(kOpDataEnd, data_end_body, /*update_data_crc=*/false);
 
-    // 2. Summary Section (grouped by opcode: Schema -> Channel -> Statistics)
+    // 2. Summary Section (grouped by opcode: Schema -> Channel -> ChunkIndex -> Statistics)
     const uint64_t summary_start = bytes_written_;
     Crc32 summary_crc;
 
@@ -725,7 +973,9 @@ bool McapWriter::Close() {
     if (!schemas_.empty()) {
         const uint64_t g_start = bytes_written_;
         for (const auto& s : schemas_) {
-            ok = ok && WriteRecordLocked(kOpSchema, SerializeSchemaBody(s), false, &summary_crc);
+            std::vector<uint8_t> body;
+            ok = ok && SerializeSchemaBody(s, &body) &&
+                 WriteRecordLocked(kOpSchema, body, false, &summary_crc);
         }
         groups.push_back({kOpSchema, g_start, bytes_written_ - g_start});
     }
@@ -733,9 +983,21 @@ bool McapWriter::Close() {
     if (!channels_.empty()) {
         const uint64_t g_start = bytes_written_;
         for (const auto& c : channels_) {
-            ok = ok && WriteRecordLocked(kOpChannel, SerializeChannelBody(c), false, &summary_crc);
+            std::vector<uint8_t> body;
+            ok = ok && SerializeChannelBody(c, &body) &&
+                 WriteRecordLocked(kOpChannel, body, false, &summary_crc);
         }
         groups.push_back({kOpChannel, g_start, bytes_written_ - g_start});
+    }
+
+    if (!chunk_indexes_.empty()) {
+        const uint64_t g_start = bytes_written_;
+        for (const auto& ci : chunk_indexes_) {
+            std::vector<uint8_t> body;
+            ok = ok && SerializeChunkIndexBody(ci, &body) &&
+                 WriteRecordLocked(kOpChunkIndex, body, false, &summary_crc);
+        }
+        groups.push_back({kOpChunkIndex, g_start, bytes_written_ - g_start});
     }
 
     {
@@ -744,7 +1006,7 @@ bool McapWriter::Close() {
             message_count_,
             static_cast<uint16_t>(schemas_.size()),
             static_cast<uint32_t>(channels_.size()),
-            /*chunk_count=*/0u,
+            static_cast<uint32_t>(chunk_indexes_.size()),
             message_start_time_ns_,
             message_end_time_ns_,
             channel_message_counts_);
@@ -806,6 +1068,11 @@ uint64_t McapWriter::BytesWritten() const {
     return bytes_written_;
 }
 
+uint32_t McapWriter::ChunkCount() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return static_cast<uint32_t>(chunk_indexes_.size());
+}
+
 uint16_t McapWriter::RegisterSchema(const std::string& name,
                                     const std::string& encoding,
                                     const std::string& data) {
@@ -815,14 +1082,24 @@ uint16_t McapWriter::RegisterSchema(const std::string& name,
     }
 
     McapSchemaRecord rec{};
-    rec.id = next_schema_id_++;
+    rec.id = next_schema_id_;
     rec.name = name;
     rec.encoding = encoding;
     rec.data = data;
 
-    if (!WriteRecordLocked(kOpSchema, SerializeSchemaBody(rec), /*update_data_crc=*/true)) {
+    std::vector<uint8_t> body;
+    if (!SerializeSchemaBody(rec, &body)) {
         return 0;
     }
+    if (!FlushChunkLocked()) {
+        return 0;
+    }
+    if (!WriteRecordLocked(kOpSchema, body, /*update_data_crc=*/true)) {
+        return 0;
+    }
+
+    ++next_schema_id_;
+    registered_schema_ids_.insert(rec.id);
     schemas_.push_back(std::move(rec));
     return schemas_.back().id;
 }
@@ -835,17 +1112,31 @@ uint16_t McapWriter::RegisterChannel(uint16_t schema_id,
     if (!open_ || next_channel_id_ == std::numeric_limits<uint16_t>::max()) {
         return 0;
     }
+    if (schema_id != 0 &&
+        registered_schema_ids_.find(schema_id) == registered_schema_ids_.end()) {
+        return 0;
+    }
 
     McapChannelRecord rec{};
-    rec.id = next_channel_id_++;
+    rec.id = next_channel_id_;
     rec.schema_id = schema_id;
     rec.topic = topic;
     rec.message_encoding = message_encoding;
     rec.metadata = metadata;
 
-    if (!WriteRecordLocked(kOpChannel, SerializeChannelBody(rec), /*update_data_crc=*/true)) {
+    std::vector<uint8_t> body;
+    if (!SerializeChannelBody(rec, &body)) {
         return 0;
     }
+    if (!FlushChunkLocked()) {
+        return 0;
+    }
+    if (!WriteRecordLocked(kOpChannel, body, /*update_data_crc=*/true)) {
+        return 0;
+    }
+
+    ++next_channel_id_;
+    registered_channel_ids_.insert(rec.id);
     channels_.push_back(std::move(rec));
     return channels_.back().id;
 }
@@ -881,10 +1172,71 @@ bool McapWriter::WriteMessage(uint16_t channel_id,
     if (!open_ || channel_id == 0) {
         return false;
     }
+    if (size > 0 && data == nullptr) {
+        return false;
+    }
+    if (registered_channel_ids_.find(channel_id) == registered_channel_ids_.end()) {
+        return false;
+    }
+    if (size > std::numeric_limits<uint64_t>::max() - 31ULL) {
+        return false;
+    }
 
-    // MCAP Message record (op 0x05):
-    //   uint16 channel_id + uint32 sequence + uint64 log_time + uint64 publish_time + raw data bytes
-    //   (data is NOT length-prefixed; its length is record_length - 22)
+    if (options_.use_chunks) {
+        const size_t msg_record_size = 9u + 22u + size;
+        if (!chunk_buf_.empty() && options_.chunk_max_bytes > 0 &&
+            chunk_buf_.size() > options_.chunk_max_bytes - std::min(options_.chunk_max_bytes, msg_record_size)) {
+            if (!FlushChunkLocked()) {
+                return false;
+            }
+        }
+
+        const uint64_t offset_in_chunk = static_cast<uint64_t>(chunk_buf_.size());
+        chunk_buf_.reserve(chunk_buf_.size() + msg_record_size);
+        AppendU8(chunk_buf_, kOpMessage);
+        AppendU64(chunk_buf_, 22ULL + static_cast<uint64_t>(size));
+        AppendU16(chunk_buf_, channel_id);
+        AppendU32(chunk_buf_, sequence);
+        AppendU64(chunk_buf_, log_time_ns);
+        AppendU64(chunk_buf_, publish_time_ns);
+        if (size > 0) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            chunk_buf_.insert(chunk_buf_.end(), p, p + size);
+        }
+
+        if (chunk_msg_count_ == 0) {
+            chunk_start_time_ns_ = log_time_ns;
+            chunk_end_time_ns_ = log_time_ns;
+        } else {
+            chunk_start_time_ns_ = std::min(chunk_start_time_ns_, log_time_ns);
+            chunk_end_time_ns_ = std::max(chunk_end_time_ns_, log_time_ns);
+        }
+        ++chunk_msg_count_;
+        chunk_msg_indices_[channel_id].push_back({log_time_ns, offset_in_chunk});
+
+        if (message_count_ == 0) {
+            message_start_time_ns_ = log_time_ns;
+            message_end_time_ns_ = log_time_ns;
+        } else {
+            message_start_time_ns_ = std::min(message_start_time_ns_, log_time_ns);
+            message_end_time_ns_ = std::max(message_end_time_ns_, log_time_ns);
+        }
+        ++message_count_;
+        channel_message_counts_[channel_id] += 1;
+
+        const bool hit_count =
+            (options_.chunk_max_messages > 0 && chunk_msg_count_ >= options_.chunk_max_messages);
+        const bool hit_bytes =
+            (options_.chunk_max_bytes > 0 && chunk_buf_.size() >= options_.chunk_max_bytes);
+        if (hit_count || hit_bytes) {
+            if (!FlushChunkLocked()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Unchunked mode: write Message record (op 0x05) directly to Data section.
     std::vector<uint8_t> header_and_fields;
     header_and_fields.reserve(1 + 8 + 22);
     AppendU8(header_and_fields, kOpMessage);
@@ -897,7 +1249,7 @@ bool McapWriter::WriteMessage(uint16_t channel_id,
     if (!WriteRawBytesLocked(header_and_fields.data(), header_and_fields.size(), true)) {
         return false;
     }
-    if (size > 0 && data != nullptr) {
+    if (size > 0) {
         if (!WriteRawBytesLocked(data, size, true)) {
             return false;
         }
@@ -912,6 +1264,14 @@ bool McapWriter::WriteMessage(uint16_t channel_id,
     }
     ++message_count_;
     channel_message_counts_[channel_id] += 1;
+
+    if (options_.flush_every_n_messages > 0 &&
+        (message_count_ % options_.flush_every_n_messages) == 0) {
+        out_.flush();
+        if (!out_.good()) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -986,31 +1346,62 @@ bool McapWriter::WriteRecordLocked(uint8_t opcode,
     return true;
 }
 
-std::vector<uint8_t> McapWriter::SerializeSchemaBody(const McapSchemaRecord& s) {
-    std::vector<uint8_t> body;
-    AppendU16(body, s.id);
-    AppendString(body, s.name);
-    AppendString(body, s.encoding);
-    AppendBytes(body, s.data.data(), s.data.size());
-    return body;
+bool McapWriter::SerializeSchemaBody(const McapSchemaRecord& s, std::vector<uint8_t>* out) {
+    out->clear();
+    AppendU16(*out, s.id);
+    if (!AppendString(*out, s.name) || !AppendString(*out, s.encoding) ||
+        !AppendBytes(*out, s.data.data(), s.data.size())) {
+        return false;
+    }
+    return true;
 }
 
-std::vector<uint8_t> McapWriter::SerializeChannelBody(const McapChannelRecord& c) {
-    std::vector<uint8_t> body;
-    AppendU16(body, c.id);
-    AppendU16(body, c.schema_id);
-    AppendString(body, c.topic);
-    AppendString(body, c.message_encoding);
+bool McapWriter::SerializeChannelBody(const McapChannelRecord& c, std::vector<uint8_t>* out) {
+    out->clear();
+    AppendU16(*out, c.id);
+    AppendU16(*out, c.schema_id);
+    if (!AppendString(*out, c.topic) || !AppendString(*out, c.message_encoding)) {
+        return false;
+    }
 
     // Map<string, string>: uint32 byte_length followed by (string key, string value) pairs
     std::vector<uint8_t> map_bytes;
     for (const auto& kv : c.metadata) {
-        AppendString(map_bytes, kv.first);
-        AppendString(map_bytes, kv.second);
+        if (!AppendString(map_bytes, kv.first) || !AppendString(map_bytes, kv.second)) {
+            return false;
+        }
+        if (map_bytes.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+            return false;
+        }
     }
-    AppendU32(body, static_cast<uint32_t>(map_bytes.size()));
-    body.insert(body.end(), map_bytes.begin(), map_bytes.end());
-    return body;
+    AppendU32(*out, static_cast<uint32_t>(map_bytes.size()));
+    out->insert(out->end(), map_bytes.begin(), map_bytes.end());
+    return true;
+}
+
+bool McapWriter::SerializeChunkIndexBody(const McapChunkIndexRecord& ci,
+                                         std::vector<uint8_t>* out) {
+    out->clear();
+    if (ci.message_index_offsets.size() >
+        static_cast<size_t>(std::numeric_limits<uint32_t>::max()) / 10u) {
+        return false;
+    }
+    AppendU64(*out, ci.message_start_time_ns);
+    AppendU64(*out, ci.message_end_time_ns);
+    AppendU64(*out, ci.chunk_start_offset);
+    AppendU64(*out, ci.chunk_length);
+    AppendU32(*out, static_cast<uint32_t>(ci.message_index_offsets.size() * 10u));
+    for (const auto& kv : ci.message_index_offsets) {
+        AppendU16(*out, kv.first);
+        AppendU64(*out, kv.second);
+    }
+    AppendU64(*out, ci.message_index_length);
+    if (!AppendString(*out, ci.compression)) {
+        return false;
+    }
+    AppendU64(*out, ci.compressed_size);
+    AppendU64(*out, ci.uncompressed_size);
+    return true;
 }
 
 std::vector<uint8_t> McapWriter::SerializeStatisticsBody(
@@ -1041,8 +1432,78 @@ std::vector<uint8_t> McapWriter::SerializeStatisticsBody(
 }
 
 // ============================================================================
-// MCAP v1.0 Binary Verifier
+// MCAP v1.0 Streaming Binary Verifier
 // ============================================================================
+
+namespace {
+
+constexpr size_t kVerifyIoBufferBytes = 64u * 1024u;
+constexpr uint64_t kMaxMetadataRecordBytes = 64ULL * 1024ULL * 1024ULL;
+
+bool StreamSeekAbs(std::ifstream& in, uint64_t offset) {
+    if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        return false;
+    }
+    in.clear();
+    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    return in.good();
+}
+
+bool StreamReadExact(std::ifstream& in,
+                     void* dst,
+                     size_t len,
+                     Crc32* crc1 = nullptr,
+                     Crc32* crc2 = nullptr) {
+    if (len == 0) return true;
+    in.read(static_cast<char*>(dst), static_cast<std::streamsize>(len));
+    if (!in.good() || static_cast<size_t>(in.gcount()) != len) {
+        return false;
+    }
+    if (crc1 != nullptr) crc1->Update(dst, len);
+    if (crc2 != nullptr) crc2->Update(dst, len);
+    return true;
+}
+
+bool StreamSkipBytes(std::ifstream& in,
+                     uint64_t len,
+                     Crc32* crc1 = nullptr,
+                     Crc32* crc2 = nullptr) {
+    if (len == 0) return true;
+    if (crc1 == nullptr && crc2 == nullptr) {
+        uint64_t remaining = len;
+        const uint64_t max_step =
+            static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
+        while (remaining > 0) {
+            const uint64_t step = std::min(remaining, max_step);
+            in.seekg(static_cast<std::streamoff>(step), std::ios::cur);
+            if (!in.good()) return false;
+            remaining -= step;
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> scratch(
+        static_cast<size_t>(std::min<uint64_t>(len, kVerifyIoBufferBytes)));
+    uint64_t remaining = len;
+    while (remaining > 0) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(remaining, scratch.size()));
+        if (!StreamReadExact(in, scratch.data(), want, crc1, crc2)) {
+            return false;
+        }
+        remaining -= want;
+    }
+    return true;
+}
+
+bool StreamCrcRange(std::ifstream& in, uint64_t start, uint64_t length, uint32_t* out_crc) {
+    if (!StreamSeekAbs(in, start)) return false;
+    Crc32 crc;
+    if (!StreamSkipBytes(in, length, &crc, nullptr)) return false;
+    *out_crc = crc.Finalize();
+    return true;
+}
+
+}  // namespace
 
 bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
     out = McapVerifySummary{};
@@ -1063,31 +1524,39 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
         return false;
     }
 
-    std::vector<uint8_t> buf(static_cast<size_t>(out.file_size_bytes));
-    in.seekg(0, std::ios::beg);
-    in.read(reinterpret_cast<char*>(buf.data()), sz);
-    if (!in.good()) {
-        out.error = "failed to read file bytes";
+    // 1. Check leading and trailing 8-byte Magic (streaming, zero full-file allocation)
+    uint8_t magic_buf[8] = {};
+    if (!StreamSeekAbs(in, 0) || !StreamReadExact(in, magic_buf, sizeof(magic_buf))) {
+        out.error = "failed to read leading MCAP magic";
         return false;
     }
-
-    // 1. Check leading and trailing 8-byte Magic
-    out.leading_magic_ok = (std::memcmp(buf.data(), kMcapMagic, sizeof(kMcapMagic)) == 0);
-    out.trailing_magic_ok =
-        (std::memcmp(buf.data() + buf.size() - sizeof(kMcapMagic), kMcapMagic, sizeof(kMcapMagic)) == 0);
+    out.leading_magic_ok = (std::memcmp(magic_buf, kMcapMagic, sizeof(kMcapMagic)) == 0);
     if (!out.leading_magic_ok) {
         out.error = "invalid leading MCAP magic";
         return false;
     }
+
+    if (!StreamSeekAbs(in, out.file_size_bytes - sizeof(kMcapMagic)) ||
+        !StreamReadExact(in, magic_buf, sizeof(magic_buf))) {
+        out.error = "failed to read trailing MCAP magic";
+        return false;
+    }
+    out.trailing_magic_ok = (std::memcmp(magic_buf, kMcapMagic, sizeof(kMcapMagic)) == 0);
     if (!out.trailing_magic_ok) {
         out.error = "invalid trailing MCAP magic";
         return false;
     }
 
     // 2. Parse Footer record (exact 37 bytes from end: 1 op + 8 len + 20 body + 8 magic)
-    const size_t footer_offset = buf.size() - 37u;
+    const uint64_t footer_offset = out.file_size_bytes - 37ULL;
     {
-        SliceReader fr(buf.data() + footer_offset, 29u);
+        uint8_t footer_raw[29] = {};
+        if (!StreamSeekAbs(in, footer_offset) ||
+            !StreamReadExact(in, footer_raw, sizeof(footer_raw))) {
+            out.error = "failed to read Footer record";
+            return false;
+        }
+        SliceReader fr(footer_raw, sizeof(footer_raw));
         uint8_t op = 0;
         uint64_t len = 0;
         uint32_t summary_crc = 0;
@@ -1109,9 +1578,13 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
 
         if (out.summary_start > 0 && summary_crc != 0) {
             // CRC covers [summary_start .. end of summary_offset_start in Footer]
-            const size_t crc_end = footer_offset + 1u + 8u + 8u + 8u;
-            const uint32_t actual_summary_crc =
-                Crc32::Compute(buf.data() + out.summary_start, crc_end - out.summary_start);
+            const uint64_t crc_end = footer_offset + 1ULL + 8ULL + 8ULL + 8ULL;
+            uint32_t actual_summary_crc = 0;
+            if (!StreamCrcRange(in, out.summary_start, crc_end - out.summary_start,
+                                &actual_summary_crc)) {
+                out.error = "failed to stream Summary section for CRC32";
+                return false;
+            }
             out.summary_crc_valid = (actual_summary_crc == summary_crc);
             if (!out.summary_crc_valid) {
                 out.error = "Footer summary_crc mismatch";
@@ -1122,7 +1595,7 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
         }
     }
 
-    // Helper to parse a single Schema/Channel/Message record in Data section (or inside uncompressed Chunk)
+    // State tracked while streaming Data section
     std::set<uint16_t> seen_schemas;
     std::set<uint16_t> seen_channels;
     uint64_t observed_messages = 0;
@@ -1130,108 +1603,148 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
     uint64_t observed_end_ns = 0;
     std::map<uint16_t, uint64_t> observed_ch_counts;
 
-    auto handle_data_record = [&](uint8_t op, const uint8_t* body, size_t body_len) -> bool {
-        SliceReader r(body, body_len);
-        if (op == kOpSchema) {
-            uint16_t id = 0;
-            std::string name, enc;
-            uint32_t data_len = 0;
-            if (!r.ReadU16(&id) || !r.ReadString(&name) || !r.ReadString(&enc) ||
-                !r.ReadU32(&data_len) || r.Remaining() < data_len) {
-                out.error = "malformed Schema record";
-                return false;
-            }
-            if (id != 0) {
-                seen_schemas.insert(id);
-                out.schema_names[id] = name;
-            }
-        } else if (op == kOpChannel) {
-            uint16_t id = 0, schema_id = 0;
-            std::string topic, msg_enc;
-            uint32_t meta_len = 0;
-            if (!r.ReadU16(&id) || !r.ReadU16(&schema_id) || !r.ReadString(&topic) ||
-                !r.ReadString(&msg_enc) || !r.ReadU32(&meta_len) || r.Remaining() < meta_len) {
-                out.error = "malformed Channel record";
-                return false;
-            }
-            seen_channels.insert(id);
-            out.channel_topics[id] = topic;
-        } else if (op == kOpMessage) {
-            uint16_t ch_id = 0;
-            uint32_t seq = 0;
-            uint64_t log_time = 0, pub_time = 0;
-            if (!r.ReadU16(&ch_id) || !r.ReadU32(&seq) || !r.ReadU64(&log_time) ||
-                !r.ReadU64(&pub_time)) {
-                out.error = "malformed Message record";
-                return false;
-            }
-            if (seen_channels.find(ch_id) == seen_channels.end()) {
-                out.error = "Message references undeclared channel_id";
-                return false;
-            }
-            if (observed_messages == 0) {
-                observed_start_ns = log_time;
-                observed_end_ns = log_time;
-            } else {
-                observed_start_ns = std::min(observed_start_ns, log_time);
-                observed_end_ns = std::max(observed_end_ns, log_time);
-            }
-            ++observed_messages;
-            observed_ch_counts[ch_id] += 1;
+    struct ObservedChunkInfo {
+        uint64_t chunk_length = 0;
+        uint64_t uncompressed_size = 0;
+        uint64_t msg_start = 0;
+        uint64_t msg_end = 0;
+        std::string compression;
+    };
+    std::map<uint64_t, ObservedChunkInfo> observed_chunks;
+
+    struct ObservedMessageIndexInfo {
+        uint16_t channel_id = 0;
+        uint64_t entry_count = 0;
+    };
+    std::map<uint64_t, ObservedMessageIndexInfo> observed_msg_indexes;
+
+    auto parse_schema_body = [&](const std::vector<uint8_t>& body) -> bool {
+        SliceReader r(body.data(), body.size());
+        uint16_t id = 0;
+        std::string name, enc;
+        uint32_t data_len = 0;
+        if (!r.ReadU16(&id) || !r.ReadString(&name) || !r.ReadString(&enc) ||
+            !r.ReadU32(&data_len) || r.Remaining() < data_len) {
+            out.error = "malformed Schema record";
+            return false;
+        }
+        if (id != 0) {
+            seen_schemas.insert(id);
+            out.schema_names[id] = name;
         }
         return true;
     };
 
-    // 3. Parse Header + Data section until DataEnd
-    size_t pos = sizeof(kMcapMagic);
-    const size_t data_limit = out.summary_start > 0 ? static_cast<size_t>(out.summary_start) : footer_offset;
+    auto parse_channel_body = [&](const std::vector<uint8_t>& body) -> bool {
+        SliceReader r(body.data(), body.size());
+        uint16_t id = 0, schema_id = 0;
+        std::string topic, msg_enc;
+        uint32_t meta_len = 0;
+        if (!r.ReadU16(&id) || !r.ReadU16(&schema_id) || !r.ReadString(&topic) ||
+            !r.ReadString(&msg_enc) || !r.ReadU32(&meta_len) || r.Remaining() < meta_len) {
+            out.error = "malformed Channel record";
+            return false;
+        }
+        seen_channels.insert(id);
+        out.channel_topics[id] = topic;
+        return true;
+    };
+
+    auto stream_message_body = [&](uint64_t body_len,
+                                   Crc32* crc1,
+                                   Crc32* crc2,
+                                   uint64_t* out_log_time) -> bool {
+        if (body_len < 22ULL) {
+            out.error = "malformed Message record (body < 22 bytes)";
+            return false;
+        }
+        uint8_t msg_hdr[22] = {};
+        if (!StreamReadExact(in, msg_hdr, sizeof(msg_hdr), crc1, crc2)) {
+            out.error = "failed to read Message header";
+            return false;
+        }
+        SliceReader r(msg_hdr, sizeof(msg_hdr));
+        uint16_t ch_id = 0;
+        uint32_t seq = 0;
+        uint64_t log_time = 0, pub_time = 0;
+        r.ReadU16(&ch_id);
+        r.ReadU32(&seq);
+        r.ReadU64(&log_time);
+        r.ReadU64(&pub_time);
+        if (seen_channels.find(ch_id) == seen_channels.end()) {
+            out.error = "Message references undeclared channel_id";
+            return false;
+        }
+        if (!StreamSkipBytes(in, body_len - 22ULL, crc1, crc2)) {
+            out.error = "failed to stream Message payload";
+            return false;
+        }
+        if (observed_messages == 0) {
+            observed_start_ns = log_time;
+            observed_end_ns = log_time;
+        } else {
+            observed_start_ns = std::min(observed_start_ns, log_time);
+            observed_end_ns = std::max(observed_end_ns, log_time);
+        }
+        ++observed_messages;
+        observed_ch_counts[ch_id] += 1;
+        if (out_log_time != nullptr) {
+            *out_log_time = log_time;
+        }
+        return true;
+    };
+
+    // 3. Stream Header + Data section until DataEnd
+    if (!StreamSeekAbs(in, sizeof(kMcapMagic))) {
+        out.error = "failed to seek to Data section";
+        return false;
+    }
+
+    Crc32 running_data_crc;
+    running_data_crc.Update(kMcapMagic, sizeof(kMcapMagic));
+
+    uint64_t pos = sizeof(kMcapMagic);
+    const uint64_t data_limit = (out.summary_start > 0) ? out.summary_start : footer_offset;
     bool first_record = true;
 
     while (pos < data_limit) {
-        if (pos + 9u > data_limit) {
+        if (data_limit - pos < 9ULL) {
             out.error = "truncated record header in Data section";
             return false;
         }
-        const size_t rec_start = pos;
-        SliceReader rh(buf.data() + pos, 9u);
+        const uint64_t rec_start = pos;
+        uint8_t rec_hdr[9] = {};
+        if (!StreamReadExact(in, rec_hdr, sizeof(rec_hdr))) {
+            out.error = "failed to read record header in Data section";
+            return false;
+        }
+        SliceReader rh(rec_hdr, sizeof(rec_hdr));
         uint8_t op = 0;
         uint64_t body_len = 0;
         rh.ReadU8(&op);
         rh.ReadU64(&body_len);
-        pos += 9u;
+        pos += 9ULL;
         if (body_len > data_limit - pos) {
             out.error = "record body exceeds Data section bounds";
             return false;
         }
-        const uint8_t* body = buf.data() + pos;
-        pos += static_cast<size_t>(body_len);
-
-        if (first_record) {
-            first_record = false;
-            if (op != kOpHeader) {
-                out.error = "first record after magic must be Header (0x01)";
-                return false;
-            }
-            SliceReader hr(body, static_cast<size_t>(body_len));
-            if (!hr.ReadString(&out.profile) || !hr.ReadString(&out.library)) {
-                out.error = "malformed Header record";
-                return false;
-            }
-            out.header_ok = true;
-            continue;
-        }
 
         if (op == kOpDataEnd) {
-            if (body_len != 4u) {
+            if (body_len != 4ULL) {
                 out.error = "DataEnd record length must be 4";
                 return false;
             }
-            SliceReader dr(body, 4u);
+            uint8_t crc_raw[4] = {};
+            if (!StreamReadExact(in, crc_raw, sizeof(crc_raw))) {
+                out.error = "failed to read DataEnd body";
+                return false;
+            }
+            SliceReader dr(crc_raw, sizeof(crc_raw));
             uint32_t expected_crc = 0;
             dr.ReadU32(&expected_crc);
             out.data_end_ok = true;
             if (expected_crc != 0) {
-                const uint32_t actual_crc = Crc32::Compute(buf.data(), rec_start);
+                const uint32_t actual_crc = running_data_crc.Finalize();
                 out.data_crc_valid = (actual_crc == expected_crc);
                 if (!out.data_crc_valid) {
                     out.error = "DataEnd data_section_crc mismatch";
@@ -1241,54 +1754,243 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
                 out.data_crc_valid = true;
             }
             break;
-        } else if (op == kOpChunk) {
-            ++out.chunk_count;
-            SliceReader cr(body, static_cast<size_t>(body_len));
-            uint64_t msg_start = 0, msg_end = 0, uncomp_size = 0, records_len = 0;
-            uint32_t uncomp_crc = 0;
-            std::string compression;
-            if (!cr.ReadU64(&msg_start) || !cr.ReadU64(&msg_end) || !cr.ReadU64(&uncomp_size) ||
-                !cr.ReadU32(&uncomp_crc) || !cr.ReadString(&compression) ||
-                !cr.ReadU64(&records_len) || cr.Remaining() < records_len) {
-                out.error = "malformed Chunk record";
+        }
+
+        // Non-DataEnd record header contributes to data_section_crc
+        running_data_crc.Update(rec_hdr, sizeof(rec_hdr));
+
+        if (first_record) {
+            first_record = false;
+            if (op != kOpHeader) {
+                out.error = "first record after magic must be Header (0x01)";
                 return false;
             }
-            if (compression.empty()) {
-                const uint8_t* inner = body + cr.pos;
-                if (uncomp_crc != 0) {
-                    const uint32_t actual = Crc32::Compute(inner, static_cast<size_t>(records_len));
-                    if (actual != uncomp_crc) {
-                        out.error = "Chunk uncompressed_crc mismatch";
-                        return false;
-                    }
+            if (body_len > kMaxMetadataRecordBytes) {
+                out.error = "Header record exceeds maximum size";
+                return false;
+            }
+            std::vector<uint8_t> body(static_cast<size_t>(body_len));
+            if (!StreamReadExact(in, body.data(), body.size(), &running_data_crc)) {
+                out.error = "failed to read Header record";
+                return false;
+            }
+            SliceReader hr(body.data(), body.size());
+            if (!hr.ReadString(&out.profile) || !hr.ReadString(&out.library)) {
+                out.error = "malformed Header record";
+                return false;
+            }
+            out.header_ok = true;
+            pos += body_len;
+            continue;
+        }
+
+        if (op == kOpSchema) {
+            if (body_len > kMaxMetadataRecordBytes) {
+                out.error = "Schema record exceeds maximum size";
+                return false;
+            }
+            std::vector<uint8_t> body(static_cast<size_t>(body_len));
+            if (!StreamReadExact(in, body.data(), body.size(), &running_data_crc) ||
+                !parse_schema_body(body)) {
+                if (out.error.empty()) out.error = "failed to read Schema record";
+                return false;
+            }
+        } else if (op == kOpChannel) {
+            if (body_len > kMaxMetadataRecordBytes) {
+                out.error = "Channel record exceeds maximum size";
+                return false;
+            }
+            std::vector<uint8_t> body(static_cast<size_t>(body_len));
+            if (!StreamReadExact(in, body.data(), body.size(), &running_data_crc) ||
+                !parse_channel_body(body)) {
+                if (out.error.empty()) out.error = "failed to read Channel record";
+                return false;
+            }
+        } else if (op == kOpMessage) {
+            if (!stream_message_body(body_len, &running_data_crc, nullptr, nullptr)) {
+                return false;
+            }
+        } else if (op == kOpChunk) {
+            ++out.chunk_count;
+            // Fixed fields before compression string: 8+8+8+4+4 = 32 bytes
+            if (body_len < 32ULL + 8ULL) {
+                out.error = "malformed Chunk record (header truncated)";
+                return false;
+            }
+            uint8_t ch_fixed[32] = {};
+            if (!StreamReadExact(in, ch_fixed, sizeof(ch_fixed), &running_data_crc)) {
+                out.error = "failed to read Chunk header";
+                return false;
+            }
+            SliceReader cr(ch_fixed, sizeof(ch_fixed));
+            uint64_t msg_start = 0, msg_end = 0, uncomp_size = 0;
+            uint32_t uncomp_crc = 0, comp_len = 0;
+            cr.ReadU64(&msg_start);
+            cr.ReadU64(&msg_end);
+            cr.ReadU64(&uncomp_size);
+            cr.ReadU32(&uncomp_crc);
+            cr.ReadU32(&comp_len);
+
+            if (comp_len > 256u || 32ULL + static_cast<uint64_t>(comp_len) + 8ULL > body_len) {
+                out.error = "malformed Chunk compression header";
+                return false;
+            }
+            std::string compression(comp_len, '\0');
+            if (comp_len > 0 &&
+                !StreamReadExact(in, &compression[0], comp_len, &running_data_crc)) {
+                out.error = "failed to read Chunk compression string";
+                return false;
+            }
+            uint8_t rec_len_raw[8] = {};
+            if (!StreamReadExact(in, rec_len_raw, sizeof(rec_len_raw), &running_data_crc)) {
+                out.error = "failed to read Chunk records length";
+                return false;
+            }
+            uint64_t records_len = 0;
+            SliceReader rlr(rec_len_raw, sizeof(rec_len_raw));
+            rlr.ReadU64(&records_len);
+
+            const uint64_t chunk_hdr_bytes = 32ULL + static_cast<uint64_t>(comp_len) + 8ULL;
+            if (records_len > body_len - chunk_hdr_bytes) {
+                out.error = "Chunk records length exceeds Chunk record bounds";
+                return false;
+            }
+
+            observed_chunks[rec_start] =
+                ObservedChunkInfo{9ULL + body_len, uncomp_size, msg_start, msg_end, compression};
+
+            if (compression.empty() || compression == "none") {
+                if (uncomp_size != records_len) {
+                    out.error = "uncompressed Chunk size mismatch";
+                    return false;
                 }
-                size_t ipos = 0;
-                while (ipos < static_cast<size_t>(records_len)) {
-                    if (ipos + 9u > records_len) {
+                Crc32 chunk_crc;
+                uint64_t ipos = 0;
+                uint64_t chunk_msgs = 0;
+                uint64_t chunk_min_ts = 0;
+                uint64_t chunk_max_ts = 0;
+                while (ipos < records_len) {
+                    if (records_len - ipos < 9ULL) {
                         out.error = "truncated record inside Chunk";
                         return false;
                     }
-                    SliceReader irh(inner + ipos, 9u);
+                    uint8_t irec_hdr[9] = {};
+                    if (!StreamReadExact(in, irec_hdr, sizeof(irec_hdr), &running_data_crc,
+                                         &chunk_crc)) {
+                        out.error = "failed to read record header inside Chunk";
+                        return false;
+                    }
+                    SliceReader irh(irec_hdr, sizeof(irec_hdr));
                     uint8_t iop = 0;
                     uint64_t ilen = 0;
                     irh.ReadU8(&iop);
                     irh.ReadU64(&ilen);
-                    ipos += 9u;
+                    ipos += 9ULL;
                     if (ilen > records_len - ipos) {
                         out.error = "record body exceeds Chunk bounds";
                         return false;
                     }
-                    if (!handle_data_record(iop, inner + ipos, static_cast<size_t>(ilen))) {
-                        return false;
+                    if (iop == kOpMessage) {
+                        uint64_t msg_ts = 0;
+                        if (!stream_message_body(ilen, &running_data_crc, &chunk_crc, &msg_ts)) {
+                            return false;
+                        }
+                        if (chunk_msgs == 0) {
+                            chunk_min_ts = msg_ts;
+                            chunk_max_ts = msg_ts;
+                        } else {
+                            chunk_min_ts = std::min(chunk_min_ts, msg_ts);
+                            chunk_max_ts = std::max(chunk_max_ts, msg_ts);
+                        }
+                        ++chunk_msgs;
+                    } else if (iop == kOpSchema) {
+                        if (ilen > kMaxMetadataRecordBytes) {
+                            out.error = "Chunk Schema record exceeds maximum size";
+                            return false;
+                        }
+                        std::vector<uint8_t> ibody(static_cast<size_t>(ilen));
+                        if (!StreamReadExact(in, ibody.data(), ibody.size(), &running_data_crc,
+                                             &chunk_crc) ||
+                            !parse_schema_body(ibody)) {
+                            if (out.error.empty()) out.error = "failed to read Chunk Schema";
+                            return false;
+                        }
+                    } else if (iop == kOpChannel) {
+                        if (ilen > kMaxMetadataRecordBytes) {
+                            out.error = "Chunk Channel record exceeds maximum size";
+                            return false;
+                        }
+                        std::vector<uint8_t> ibody(static_cast<size_t>(ilen));
+                        if (!StreamReadExact(in, ibody.data(), ibody.size(), &running_data_crc,
+                                             &chunk_crc) ||
+                            !parse_channel_body(ibody)) {
+                            if (out.error.empty()) out.error = "failed to read Chunk Channel";
+                            return false;
+                        }
+                    } else {
+                        if (!StreamSkipBytes(in, ilen, &running_data_crc, &chunk_crc)) {
+                            out.error = "failed to skip inner Chunk record";
+                            return false;
+                        }
                     }
-                    ipos += static_cast<size_t>(ilen);
+                    ipos += ilen;
+                }
+                if (uncomp_crc != 0 && chunk_crc.Finalize() != uncomp_crc) {
+                    out.error = "Chunk uncompressed_crc mismatch";
+                    return false;
+                }
+                if (chunk_msgs > 0 && (msg_start != chunk_min_ts || msg_end != chunk_max_ts)) {
+                    out.error = "Chunk message_start_time/message_end_time mismatch";
+                    return false;
+                }
+            } else {
+                if (!StreamSkipBytes(in, records_len, &running_data_crc)) {
+                    out.error = "failed to skip compressed Chunk bytes";
+                    return false;
                 }
             }
+
+            const uint64_t consumed = chunk_hdr_bytes + records_len;
+            if (consumed < body_len) {
+                if (!StreamSkipBytes(in, body_len - consumed, &running_data_crc)) {
+                    out.error = "failed to skip trailing Chunk bytes";
+                    return false;
+                }
+            }
+        } else if (op == kOpMessageIndex) {
+            if (body_len < 6ULL) {
+                out.error = "malformed MessageIndex record";
+                return false;
+            }
+            uint8_t mi_hdr[6] = {};
+            if (!StreamReadExact(in, mi_hdr, sizeof(mi_hdr), &running_data_crc)) {
+                out.error = "failed to read MessageIndex header";
+                return false;
+            }
+            SliceReader mir(mi_hdr, sizeof(mi_hdr));
+            uint16_t ch_id = 0;
+            uint32_t entries_bytes = 0;
+            mir.ReadU16(&ch_id);
+            mir.ReadU32(&entries_bytes);
+            if (entries_bytes != body_len - 6ULL || (entries_bytes % 16u) != 0) {
+                out.error = "malformed MessageIndex records length";
+                return false;
+            }
+            if (!StreamSkipBytes(in, entries_bytes, &running_data_crc)) {
+                out.error = "failed to stream MessageIndex records";
+                return false;
+            }
+            observed_msg_indexes[rec_start] =
+                ObservedMessageIndexInfo{ch_id, static_cast<uint64_t>(entries_bytes / 16u)};
+            ++out.message_index_count;
         } else {
-            if (!handle_data_record(op, body, static_cast<size_t>(body_len))) {
+            if (!StreamSkipBytes(in, body_len, &running_data_crc)) {
+                out.error = "failed to stream Data section record";
                 return false;
             }
         }
+
+        pos += body_len;
     }
 
     if (!out.header_ok) {
@@ -1307,33 +2009,103 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
     out.message_end_time_ns = observed_end_ns;
     out.channel_message_counts = observed_ch_counts;
 
-    // 4. Parse Summary section (if present) and verify Statistics record matches Data section
+    // 4. Stream Summary section (if present) and verify ChunkIndex + Statistics records
     if (out.summary_start > 0) {
-        const size_t sum_end = out.summary_offset_start > 0
-                                   ? static_cast<size_t>(out.summary_offset_start)
-                                   : footer_offset;
-        size_t spos = static_cast<size_t>(out.summary_start);
+        const uint64_t sum_end =
+            (out.summary_offset_start > 0) ? out.summary_offset_start : footer_offset;
+        uint64_t spos = out.summary_start;
+        if (!StreamSeekAbs(in, spos)) {
+            out.error = "failed to seek to Summary section";
+            return false;
+        }
         while (spos < sum_end) {
-            if (spos + 9u > sum_end) {
+            if (sum_end - spos < 9ULL) {
                 out.error = "truncated record header in Summary section";
                 return false;
             }
-            SliceReader rh(buf.data() + spos, 9u);
+            uint8_t rh_raw[9] = {};
+            if (!StreamReadExact(in, rh_raw, sizeof(rh_raw))) {
+                out.error = "failed to read Summary record header";
+                return false;
+            }
+            SliceReader rh(rh_raw, sizeof(rh_raw));
             uint8_t op = 0;
             uint64_t body_len = 0;
             rh.ReadU8(&op);
             rh.ReadU64(&body_len);
-            spos += 9u;
+            spos += 9ULL;
             if (body_len > sum_end - spos) {
                 out.error = "record exceeds Summary section bounds";
                 return false;
             }
-            const uint8_t* body = buf.data() + spos;
-            spos += static_cast<size_t>(body_len);
 
-            if (op == kOpStatistics) {
+            if (op == kOpChunkIndex) {
+                if (body_len > kMaxMetadataRecordBytes) {
+                    out.error = "ChunkIndex record exceeds maximum size";
+                    return false;
+                }
+                std::vector<uint8_t> body(static_cast<size_t>(body_len));
+                if (!StreamReadExact(in, body.data(), body.size())) {
+                    out.error = "failed to read ChunkIndex record";
+                    return false;
+                }
+                SliceReader cir(body.data(), body.size());
+                uint64_t ci_start = 0, ci_end = 0, ci_offset = 0, ci_len = 0;
+                uint32_t mi_map_bytes = 0;
+                if (!cir.ReadU64(&ci_start) || !cir.ReadU64(&ci_end) ||
+                    !cir.ReadU64(&ci_offset) || !cir.ReadU64(&ci_len) ||
+                    !cir.ReadU32(&mi_map_bytes) || cir.Remaining() < mi_map_bytes ||
+                    (mi_map_bytes % 10u) != 0) {
+                    out.error = "malformed ChunkIndex record";
+                    return false;
+                }
+                std::map<uint16_t, uint64_t> ci_mi_offsets;
+                const uint32_t mi_entries = mi_map_bytes / 10u;
+                for (uint32_t i = 0; i < mi_entries; ++i) {
+                    uint16_t cid = 0;
+                    uint64_t moff = 0;
+                    cir.ReadU16(&cid);
+                    cir.ReadU64(&moff);
+                    ci_mi_offsets[cid] = moff;
+                }
+                uint64_t ci_mi_len = 0, ci_comp_size = 0, ci_uncomp_size = 0;
+                std::string ci_comp;
+                if (!cir.ReadU64(&ci_mi_len) || !cir.ReadString(&ci_comp) ||
+                    !cir.ReadU64(&ci_comp_size) || !cir.ReadU64(&ci_uncomp_size)) {
+                    out.error = "malformed ChunkIndex trailing fields";
+                    return false;
+                }
+
+                const auto cit = observed_chunks.find(ci_offset);
+                if (cit == observed_chunks.end() ||
+                    cit->second.chunk_length != ci_len ||
+                    cit->second.uncompressed_size != ci_uncomp_size ||
+                    cit->second.msg_start != ci_start ||
+                    cit->second.msg_end != ci_end ||
+                    cit->second.compression != ci_comp) {
+                    out.error = "ChunkIndex does not match Chunk in Data section";
+                    return false;
+                }
+                for (const auto& kv : ci_mi_offsets) {
+                    const auto mit = observed_msg_indexes.find(kv.second);
+                    if (mit == observed_msg_indexes.end() || mit->second.channel_id != kv.first) {
+                        out.error = "ChunkIndex references invalid MessageIndex offset";
+                        return false;
+                    }
+                }
+                ++out.chunk_index_count;
+            } else if (op == kOpStatistics) {
                 out.statistics_present = true;
-                SliceReader sr(body, static_cast<size_t>(body_len));
+                if (body_len > kMaxMetadataRecordBytes) {
+                    out.error = "Statistics record exceeds maximum size";
+                    return false;
+                }
+                std::vector<uint8_t> body(static_cast<size_t>(body_len));
+                if (!StreamReadExact(in, body.data(), body.size())) {
+                    out.error = "failed to read Statistics record";
+                    return false;
+                }
+                SliceReader sr(body.data(), body.size());
                 uint64_t st_msgs = 0, st_start = 0, st_end = 0;
                 uint16_t st_schemas = 0;
                 uint32_t st_channels = 0, st_attach = 0, st_meta = 0, st_chunks = 0, map_bytes = 0;
@@ -1368,36 +2140,62 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
                     out.error = "Statistics record values do not match Data section";
                     return false;
                 }
+            } else {
+                if (!StreamSkipBytes(in, body_len)) {
+                    out.error = "failed to skip Summary record";
+                    return false;
+                }
             }
+
+            spos += body_len;
+        }
+        if (out.chunk_index_count > 0 && out.chunk_index_count != out.chunk_count) {
+            out.error = "ChunkIndex count does not match Chunk count";
+            return false;
         }
     }
 
-    // 5. Parse Summary Offset section (if present)
+    // 5. Stream Summary Offset section (if present)
     if (out.summary_offset_start > 0) {
-        size_t opos = static_cast<size_t>(out.summary_offset_start);
+        uint64_t opos = out.summary_offset_start;
+        if (!StreamSeekAbs(in, opos)) {
+            out.error = "failed to seek to Summary Offset section";
+            return false;
+        }
         while (opos < footer_offset) {
-            if (opos + 9u > footer_offset) {
+            if (footer_offset - opos < 9ULL) {
                 out.error = "truncated record in Summary Offset section";
                 return false;
             }
-            SliceReader rh(buf.data() + opos, 9u);
+            uint8_t rh_raw[9] = {};
+            if (!StreamReadExact(in, rh_raw, sizeof(rh_raw))) {
+                out.error = "failed to read SummaryOffset header";
+                return false;
+            }
+            SliceReader rh(rh_raw, sizeof(rh_raw));
             uint8_t op = 0;
             uint64_t body_len = 0;
             rh.ReadU8(&op);
             rh.ReadU64(&body_len);
-            opos += 9u;
-            if (op != kOpSummaryOffset || body_len != 17u || opos + body_len > footer_offset) {
+            opos += 9ULL;
+            if (op != kOpSummaryOffset || body_len != 17ULL || body_len > footer_offset - opos) {
                 out.error = "malformed SummaryOffset record";
                 return false;
             }
-            SliceReader orr(buf.data() + opos, 17u);
+            uint8_t off_raw[17] = {};
+            if (!StreamReadExact(in, off_raw, sizeof(off_raw))) {
+                out.error = "failed to read SummaryOffset body";
+                return false;
+            }
+            SliceReader orr(off_raw, sizeof(off_raw));
             uint8_t gop = 0;
             uint64_t gstart = 0, glen = 0;
             orr.ReadU8(&gop);
             orr.ReadU64(&gstart);
             orr.ReadU64(&glen);
-            opos += 17u;
-            if (gstart < out.summary_start || gstart + glen > out.summary_offset_start) {
+            opos += 17ULL;
+            if (gstart < out.summary_start || gstart > out.summary_offset_start ||
+                glen > out.summary_offset_start - gstart) {
                 out.error = "SummaryOffset group range out of Summary bounds";
                 return false;
             }

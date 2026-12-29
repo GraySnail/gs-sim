@@ -5,6 +5,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -215,6 +216,18 @@ struct McapChannelRecord {
     std::map<std::string, std::string> metadata;
 };
 
+struct McapWriterOptions {
+    // Emit MCAP v1.0 uncompressed Chunk (0x06) + MessageIndex (0x07) + ChunkIndex (0x08)
+    // records for O(log N) timeline seeking and per-chunk CRC32 verification.
+    bool use_chunks = true;
+    // Flush active chunk once uncompressed records reach this size (0 = message-count only).
+    size_t chunk_max_bytes = 1024u * 1024u;
+    // Flush active chunk every N messages (0 = byte-size only).
+    size_t chunk_max_messages = 256u;
+    // Periodic file flush interval when chunking is disabled (0 = flush only on Close/Flush).
+    size_t flush_every_n_messages = 64u;
+};
+
 struct StandardChannelIds {
     uint16_t raw_image = 0;
     uint16_t point_cloud = 0;
@@ -236,14 +249,25 @@ public:
               const std::string& profile = "",
               const std::string& library = "gs-sim-mcap-1.0");
 
-    // Finalize DataEnd (with data_section_crc), Summary (Schemas, Channels, Statistics),
-    // Summary Offset section, Footer (with summary_crc), and trailing 8-byte Magic.
+    // Open output .mcap file with explicit chunking/flushing options.
+    bool Open(const std::string& file_path,
+              const McapWriterOptions& options,
+              const std::string& profile = "",
+              const std::string& library = "gs-sim-mcap-1.0");
+
+    // Flush any buffered chunk and underlying file stream.
+    bool Flush();
+
+    // Finalize pending chunk, DataEnd (with data_section_crc), Summary (Schemas, Channels,
+    // ChunkIndexes, Statistics), Summary Offset section, Footer (with summary_crc),
+    // and trailing 8-byte Magic.
     bool Close();
 
     bool IsOpen() const;
     std::string FilePath() const;
     uint64_t MessageCount() const;
     uint64_t BytesWritten() const;
+    uint32_t ChunkCount() const;
 
     // Register a schema (returns 1-based schema_id; 0 on failure).
     uint16_t RegisterSchema(const std::string& name,
@@ -259,7 +283,7 @@ public:
     // Pre-register the 5 standard Foxglove + GS-Sim JSON schemas and default topics.
     StandardChannelIds RegisterStandardFoxgloveChannels();
 
-    // Write a raw Message record (op 0x05) to the Data section.
+    // Write a raw Message record (op 0x05) to the Data section (or active Chunk).
     bool WriteMessage(uint16_t channel_id,
                       uint32_t sequence,
                       uint64_t log_time_ns,
@@ -280,14 +304,33 @@ public:
     bool WriteTelemetry(uint16_t channel_id, uint32_t sequence, const TelemetryFrame& telem);
 
 private:
+    struct MessageIndexEntry {
+        uint64_t log_time_ns = 0;
+        uint64_t offset = 0;
+    };
+
+    struct McapChunkIndexRecord {
+        uint64_t message_start_time_ns = 0;
+        uint64_t message_end_time_ns = 0;
+        uint64_t chunk_start_offset = 0;
+        uint64_t chunk_length = 0;
+        std::map<uint16_t, uint64_t> message_index_offsets;
+        uint64_t message_index_length = 0;
+        std::string compression;
+        uint64_t compressed_size = 0;
+        uint64_t uncompressed_size = 0;
+    };
+
+    bool FlushChunkLocked();
     bool WriteRawBytesLocked(const void* data, size_t len, bool update_data_crc, Crc32* extra_crc = nullptr);
     bool WriteRecordLocked(uint8_t opcode,
                            const std::vector<uint8_t>& body,
                            bool update_data_crc,
                            Crc32* extra_crc = nullptr);
 
-    static std::vector<uint8_t> SerializeSchemaBody(const McapSchemaRecord& s);
-    static std::vector<uint8_t> SerializeChannelBody(const McapChannelRecord& c);
+    static bool SerializeSchemaBody(const McapSchemaRecord& s, std::vector<uint8_t>* out);
+    static bool SerializeChannelBody(const McapChannelRecord& c, std::vector<uint8_t>* out);
+    static bool SerializeChunkIndexBody(const McapChunkIndexRecord& ci, std::vector<uint8_t>* out);
     static std::vector<uint8_t> SerializeStatisticsBody(
         uint64_t message_count,
         uint16_t schema_count,
@@ -300,6 +343,7 @@ private:
     mutable std::mutex mu_;
     std::ofstream out_;
     std::string file_path_;
+    McapWriterOptions options_{};
     bool open_ = false;
     uint64_t bytes_written_ = 0;
     Crc32 data_crc_;
@@ -308,6 +352,16 @@ private:
     uint16_t next_channel_id_ = 1;
     std::vector<McapSchemaRecord> schemas_;
     std::vector<McapChannelRecord> channels_;
+    std::set<uint16_t> registered_schema_ids_;
+    std::set<uint16_t> registered_channel_ids_;
+
+    // Active chunk buffer + per-channel MessageIndex entries
+    std::vector<uint8_t> chunk_buf_;
+    size_t chunk_msg_count_ = 0;
+    uint64_t chunk_start_time_ns_ = 0;
+    uint64_t chunk_end_time_ns_ = 0;
+    std::map<uint16_t, std::vector<MessageIndexEntry>> chunk_msg_indices_;
+    std::vector<McapChunkIndexRecord> chunk_indexes_;
 
     uint64_t message_count_ = 0;
     uint64_t message_start_time_ns_ = 0;
@@ -316,7 +370,7 @@ private:
 };
 
 // ============================================================================
-// MCAP v1.0 Binary Verifier
+// MCAP v1.0 Streaming Binary Verifier
 // ============================================================================
 
 struct McapVerifySummary {
@@ -343,6 +397,8 @@ struct McapVerifySummary {
     uint32_t channel_count = 0;
     uint64_t message_count = 0;
     uint32_t chunk_count = 0;
+    uint32_t chunk_index_count = 0;
+    uint32_t message_index_count = 0;
     uint64_t message_start_time_ns = 0;
     uint64_t message_end_time_ns = 0;
 
@@ -351,7 +407,9 @@ struct McapVerifySummary {
     std::map<uint16_t, std::string> schema_names;
 };
 
-// Parse binary .mcap file, verify magic, Footer offsets, CRC32 checksums, record/channel counts.
+// Stream-parse binary .mcap file, verify magic, Footer offsets, Chunk/DataEnd/Summary CRC32
+// checksums, ChunkIndex/MessageIndex integrity, and record/channel counts without loading
+// the entire file into RAM.
 bool McapReaderVerify(const std::string& path, McapVerifySummary& out);
 
 }  // namespace viz

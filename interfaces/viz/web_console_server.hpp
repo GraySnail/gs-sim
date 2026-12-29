@@ -1,11 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -72,8 +76,26 @@ struct ConsoleControlResponse {
     nlohmann::json extra = nlohmann::json::object();
 };
 
+struct WebConsoleConfig {
+    // Optional shared secret. When non-empty, /api/* endpoints require either
+    // "Authorization: Bearer <token>" or "X-GS-Sim-Token: <token>".
+    std::string auth_token;
+    // Optional directory restriction for mcap_path provided to POST /api/control.
+    std::string allowed_mcap_dir;
+    // Optional explicit CORS origin to echo (no wildcard '*' by default).
+    std::string allowed_origin;
+    // Maximum concurrent HTTP worker threads (clamped to [1, 32]).
+    size_t max_workers = 8;
+};
+
 using ConsoleControlCallback =
     std::function<ConsoleControlResponse(const ConsoleControlRequest&)>;
+
+// Optional callback invoked before streaming GET /api/mcap (e.g. to flush or snapshot
+// an active MCAP recording). Return true and set *path_out to serve, or return false
+// with *error_out to respond with 409 Conflict.
+using McapDownloadPrepareCallback =
+    std::function<bool(std::string* path_out, std::string* error_out)>;
 
 // Lightweight built-in POSIX HTTP/1.1 Web Control Console (zero external CDN or JS build step).
 class WebConsoleServer {
@@ -85,27 +107,42 @@ public:
     WebConsoleServer& operator=(const WebConsoleServer&) = delete;
 
     // Start listening on TCP port (pass port = 0 to bind an ephemeral port).
-    bool Start(uint16_t port = 8080, const std::string& bind_address = "0.0.0.0");
+    bool Start(uint16_t port = 8080, const std::string& bind_address = "127.0.0.1");
 
-    // Stop HTTP server thread cleanly.
+    // Stop HTTP server thread and worker pool cleanly.
     void Stop();
 
     bool IsRunning() const { return running_.load(); }
     uint16_t BoundPort() const { return bound_port_.load(); }
+    std::string BoundAddress() const;
+
+    void SetConfig(const WebConsoleConfig& config);
+    WebConsoleConfig GetConfig() const;
+    void SetAuthToken(const std::string& token);
+    void SetAllowedMcapDir(const std::string& dir);
+    void SetAllowedOrigin(const std::string& origin);
 
     void UpdateStatus(const ConsoleStatusSnapshot& snapshot);
     ConsoleStatusSnapshot GetStatus() const;
 
     void SetControlCallback(ConsoleControlCallback cb);
     void SetMcapDownloadPath(const std::string& path);
+    void SetMcapDownloadPrepareCallback(McapDownloadPrepareCallback cb);
 
     static nlohmann::json StatusToJson(const ConsoleStatusSnapshot& s);
     static const std::string& ConsoleHtmlPage();
+    static std::string SanitizeDownloadFilename(const std::string& path);
 
 private:
     void ServerLoop();
+    void WorkerLoop();
     void WakeupLoop();
     void HandleConnection(int client_fd);
+    std::string BuildCorsHeader(const std::string& request_origin) const;
+    bool IsAuthorized(const std::string& auth_header, const std::string& token_header) const;
+    bool ValidateAndResolveMcapPath(const std::string& raw_path,
+                                    std::string* resolved_out,
+                                    std::string* error_out) const;
     void SendHttpResponse(int fd,
                           int status_code,
                           const std::string& status_text,
@@ -119,7 +156,7 @@ private:
                         const std::string& content_type,
                         const std::string& body,
                         const std::string& extra_headers = "");
-    void HandleGetMcap(int fd);
+    void HandleGetMcap(int fd, const std::string& cors_header);
 
     int listen_fd_ = -1;
     int wakeup_pipe_[2] = {-1, -1};
@@ -128,9 +165,18 @@ private:
     std::atomic<uint16_t> bound_port_{0};
     std::thread server_thread_;
 
+    std::mutex pool_mu_;
+    std::condition_variable pool_cv_;
+    std::deque<int> conn_queue_;
+    std::set<int> active_client_fds_;
+    std::vector<std::thread> worker_threads_;
+
     mutable std::mutex mu_;
+    std::string bound_address_;
+    WebConsoleConfig config_{};
     ConsoleStatusSnapshot status_{};
     ConsoleControlCallback control_cb_;
+    McapDownloadPrepareCallback mcap_prepare_cb_;
     std::string mcap_download_path_;
 };
 

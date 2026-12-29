@@ -4,9 +4,11 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -530,4 +532,666 @@ TEST(WebConsoleServerTest, ServesHtmlStatusControlCallbackAndMcapDownload) {
 
     console.Stop();
     std::remove(mcap_path.c_str());
+}
+
+// ============================================================================
+// 4. Regression Tests: MCAP Chunking, Streaming Verify, Guards & Schemas
+// ============================================================================
+
+TEST(McapWriterTest, ChunkedRecordingProducesChunkIndexMessageIndexAndDetectsChunkCorruption) {
+    const std::string path =
+        "/tmp/gs_sim_test_chunked_" + std::to_string(::getpid()) + ".mcap";
+    std::remove(path.c_str());
+
+    gs::viz::McapWriterOptions opts{};
+    opts.use_chunks = true;
+    opts.chunk_max_messages = 3u;
+    opts.chunk_max_bytes = 1024u * 1024u;
+
+    gs::viz::McapWriter writer;
+    ASSERT_TRUE(writer.Open(path, opts, "", "gs-sim-mcap-1.0"));
+    const auto ch = writer.RegisterStandardFoxgloveChannels();
+    ASSERT_NE(ch.telemetry, 0u);
+    ASSERT_NE(ch.frame_transforms, 0u);
+
+    constexpr int kMsgs = 10;
+    for (int i = 0; i < kMsgs; ++i) {
+        const uint64_t ts = 2000000000ULL + static_cast<uint64_t>(i) * 10000000ULL;
+        const std::string payload = R"({"i":)" + std::to_string(i) + "}";
+        const uint16_t target_ch = (i % 2 == 0) ? ch.telemetry : ch.frame_transforms;
+        ASSERT_TRUE(writer.WriteJsonMessage(target_ch, static_cast<uint32_t>(i + 1), ts, payload));
+    }
+
+    ASSERT_TRUE(writer.Close());
+    EXPECT_EQ(writer.ChunkCount(), 4u);  // 3 + 3 + 3 + 1
+
+    gs::viz::McapVerifySummary summary{};
+    ASSERT_TRUE(gs::viz::McapReaderVerify(path, summary)) << "Verify error: " << summary.error;
+    EXPECT_TRUE(summary.valid);
+    EXPECT_TRUE(summary.data_crc_valid);
+    EXPECT_TRUE(summary.summary_crc_valid);
+    EXPECT_TRUE(summary.statistics_match);
+    EXPECT_EQ(summary.chunk_count, 4u);
+    EXPECT_EQ(summary.chunk_index_count, 4u);
+    EXPECT_GE(summary.message_index_count, 4u);
+    EXPECT_EQ(summary.message_count, static_cast<uint64_t>(kMsgs));
+    EXPECT_EQ(summary.channel_message_counts[ch.telemetry], 5u);
+    EXPECT_EQ(summary.channel_message_counts[ch.frame_transforms], 5u);
+
+    // Corrupt a byte inside the Chunk data area (near summary_start - 80) and ensure
+    // streaming verifier catches the CRC mismatch.
+    ASSERT_GT(summary.summary_start, 100ULL);
+    {
+        std::fstream corrupt(path, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(corrupt.is_open());
+        const std::streamoff offset = static_cast<std::streamoff>(summary.summary_start - 80ULL);
+        corrupt.seekg(offset);
+        char b = 0;
+        corrupt.read(&b, 1);
+        b ^= 0x3C;
+        corrupt.seekp(offset);
+        corrupt.write(&b, 1);
+    }
+
+    gs::viz::McapVerifySummary bad{};
+    EXPECT_FALSE(gs::viz::McapReaderVerify(path, bad));
+    EXPECT_FALSE(bad.valid);
+
+    std::remove(path.c_str());
+}
+
+TEST(McapWriterTest, GuardsNullDataUnregisteredChannelLargeTimestampsAndSchemas) {
+    const std::string path =
+        "/tmp/gs_sim_test_guards_" + std::to_string(::getpid()) + ".mcap";
+    std::remove(path.c_str());
+
+    gs::viz::McapWriter writer;
+    ASSERT_TRUE(writer.Open(path));
+    const auto ch = writer.RegisterStandardFoxgloveChannels();
+
+    // Reject unregistered channel_id
+    const char kDummy[] = "{}";
+    EXPECT_FALSE(writer.WriteMessage(999u, 1, 1000ULL, 1000ULL, kDummy, 2));
+
+    // Reject null data pointer with non-zero size
+    EXPECT_FALSE(writer.WriteMessage(ch.telemetry, 1, 1000ULL, 1000ULL, nullptr, 16));
+    EXPECT_EQ(writer.MessageCount(), 0u);
+
+    // Zero-length message with null data pointer is valid
+    EXPECT_TRUE(writer.WriteMessage(ch.telemetry, 1, 1000ULL, 1000ULL, nullptr, 0));
+    EXPECT_EQ(writer.MessageCount(), 1u);
+
+    ASSERT_TRUE(writer.Close());
+
+    gs::viz::McapVerifySummary summary{};
+    ASSERT_TRUE(gs::viz::McapReaderVerify(path, summary)) << "Verify error: " << summary.error;
+    EXPECT_EQ(summary.message_count, 1u);
+
+    // Verify timestamps beyond uint32_t seconds (> 2^32 s) do not truncate
+    gs::viz::TelemetryFrame tf{};
+    tf.timestamp_ns = 5000000000ULL * 1000000000ULL + 123456789ULL;
+    const auto tj = gs::viz::BuildTelemetryJson(tf);
+    EXPECT_EQ(tj["timestamp"]["sec"].get<uint64_t>(), 5000000000ULL);
+    EXPECT_EQ(tj["timestamp"]["nsec"].get<uint32_t>(), 123456789u);
+
+    // Verify FoxgloveSceneUpdateSchemaJson is valid JSON with complete items sub-schemas
+    const auto schema = nlohmann::json::parse(gs::viz::FoxgloveSceneUpdateSchemaJson());
+    const auto& entity_props = schema["properties"]["entities"]["items"]["properties"];
+    EXPECT_TRUE(entity_props["cubes"].contains("items"));
+    EXPECT_TRUE(entity_props["cubes"]["items"]["properties"].contains("size"));
+    EXPECT_TRUE(entity_props["lines"].contains("items"));
+    EXPECT_TRUE(entity_props["lines"]["items"]["properties"].contains("points"));
+    EXPECT_TRUE(entity_props["texts"].contains("items"));
+    EXPECT_TRUE(entity_props["texts"]["items"]["properties"].contains("text"));
+
+    std::remove(path.c_str());
+}
+
+// ============================================================================
+// 5. Regression Tests: Foxglove WebSocket Security & Non-Blocking Queue
+// ============================================================================
+
+namespace {
+
+bool DoValidWsHandshake(int fd, uint16_t port, std::vector<uint8_t>& extra_ws_bytes) {
+    const std::string req =
+        "GET / HTTP/1.1\r\n"
+        "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Protocol: foxglove.websocket.v1\r\n\r\n";
+    if (!SendAll(fd, req.data(), req.size())) return false;
+
+    std::string hdr_buf;
+    char tmp[2048];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return false;
+        hdr_buf.append(tmp, static_cast<size_t>(n));
+        hdr_end = hdr_buf.find("\r\n\r\n");
+    }
+    if (hdr_buf.find("HTTP/1.1 101 Switching Protocols") == std::string::npos) {
+        return false;
+    }
+    if (hdr_end + 4u < hdr_buf.size()) {
+        extra_ws_bytes.assign(hdr_buf.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4u),
+                              hdr_buf.end());
+    }
+    return true;
+}
+
+}  // namespace
+
+TEST(FoxgloveWsServerTest, DefaultBindLoopbackAndUpgradeValidation) {
+    gs::viz::FoxgloveWsServer server("gs-sim");
+    ASSERT_TRUE(server.Start(/*port=*/0));
+    EXPECT_EQ(server.BoundAddress(), "127.0.0.1");
+    const uint16_t port = server.BoundPort();
+
+    // Missing Upgrade/Connection headers -> 400 Bad Request
+    {
+        const std::string resp = DoHttpRequest(
+            port,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n");
+        EXPECT_NE(resp.find("HTTP/1.1 400 Bad Request"), std::string::npos);
+    }
+
+    // Wrong Sec-WebSocket-Version -> 426 Upgrade Required
+    {
+        const std::string resp = DoHttpRequest(
+            port,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n");
+        EXPECT_NE(resp.find("HTTP/1.1 426 Upgrade Required"), std::string::npos);
+    }
+
+    server.Stop();
+}
+
+TEST(FoxgloveWsServerTest, MalformedSubscribeJsonDoesNotCrashAndValidatesChannel) {
+    gs::viz::FoxgloveWsServer server("gs-sim");
+    server.RegisterStandardFoxgloveChannels();
+    ASSERT_TRUE(server.Start(/*port=*/0, "127.0.0.1"));
+    const uint16_t port = server.BoundPort();
+
+    int cfd = ConnectLocalTcp(port);
+    ASSERT_GE(cfd, 0);
+    std::vector<uint8_t> extra;
+    ASSERT_TRUE(DoValidWsHandshake(cfd, port, extra));
+
+    // Drain serverInfo + advertise
+    uint8_t op = 0;
+    std::vector<uint8_t> payload;
+    ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+    ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+
+    // Send malformed subscribe/unsubscribe messages that previously threw uncaught json exceptions
+    ASSERT_TRUE(SendMaskedWsClientFrame(
+        cfd, 0x01u, R"({"op":"subscribe","subscriptions":[{"id":"bad","channelId":1}]})"));
+    ASSERT_TRUE(SendMaskedWsClientFrame(
+        cfd, 0x01u, R"({"op":"subscribe","subscriptions":[{"id":-7,"channelId":1}]})"));
+    ASSERT_TRUE(SendMaskedWsClientFrame(
+        cfd, 0x01u, R"({"op":"subscribe","subscriptions":[{"id":1,"channelId":null}]})"));
+    ASSERT_TRUE(SendMaskedWsClientFrame(
+        cfd, 0x01u, R"({"op":"subscribe","subscriptions":[{"id":1,"channelId":99999}]})"));
+    ASSERT_TRUE(SendMaskedWsClientFrame(
+        cfd, 0x01u, R"({"op":"unsubscribe","subscriptionIds":["nope",-1,null]})"));
+    ASSERT_TRUE(SendMaskedWsClientFrame(cfd, 0x01u, "{not-valid-json"));
+
+    // Confirm server is still alive and responsive via Ping -> Pong, with 0 invalid subscriptions
+    ASSERT_TRUE(SendMaskedWsClientFrame(cfd, 0x09u, "alive"));
+    ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+    EXPECT_EQ(op, 0x0Au);
+    EXPECT_EQ(std::string(payload.begin(), payload.end()), "alive");
+    EXPECT_EQ(server.SubscriptionCount(), 0u);
+
+    ::close(cfd);
+    server.Stop();
+}
+
+TEST(FoxgloveWsServerTest, RejectsUnmaskedClientFrame) {
+    gs::viz::FoxgloveWsServer server("gs-sim");
+    server.RegisterStandardFoxgloveChannels();
+    ASSERT_TRUE(server.Start(/*port=*/0, "127.0.0.1"));
+    const uint16_t port = server.BoundPort();
+
+    int cfd = ConnectLocalTcp(port);
+    ASSERT_GE(cfd, 0);
+    std::vector<uint8_t> extra;
+    ASSERT_TRUE(DoValidWsHandshake(cfd, port, extra));
+
+    // Drain serverInfo + advertise
+    uint8_t op = 0;
+    std::vector<uint8_t> payload;
+    ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+    ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+
+    // Send an UNMASKED client frame (violates RFC 6455 §5.1)
+    const uint8_t unmasked_frame[] = {0x81, 0x02, '{', '}'};
+    ASSERT_TRUE(SendAll(cfd, unmasked_frame, sizeof(unmasked_frame)));
+
+    // Expect Close frame (0x08) with 1002 Protocol Error and client disconnect
+    ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+    EXPECT_EQ(op, 0x08u);
+    ASSERT_GE(payload.size(), 2u);
+    const uint16_t close_code =
+        static_cast<uint16_t>((static_cast<uint16_t>(payload[0]) << 8) | payload[1]);
+    EXPECT_EQ(close_code, 1002u);
+
+    for (int i = 0; i < 50 && server.ClientCount() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(server.ClientCount(), 0u);
+
+    ::close(cfd);
+    server.Stop();
+}
+
+TEST(FoxgloveWsServerTest, SlowClientNonBlockingDropAndConcurrentCloseSafety) {
+    gs::viz::FoxgloveWsServer server("gs-sim");
+    const auto ch = server.RegisterStandardFoxgloveChannels();
+    ASSERT_TRUE(server.Start(/*port=*/0, "127.0.0.1"));
+    const uint16_t port = server.BoundPort();
+
+    // Part A: Slow client never reads -> outbound queue drops oldest without blocking BroadcastMessage
+    int slow_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(slow_fd, 0);
+    int small_rcv = 4096;
+    ::setsockopt(slow_fd, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+    {
+        timeval tv{};
+        tv.tv_sec = 3;
+        tv.tv_usec = 0;
+        ::setsockopt(slow_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(slow_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        ASSERT_EQ(::connect(slow_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    }
+
+    std::vector<uint8_t> extra;
+    ASSERT_TRUE(DoValidWsHandshake(slow_fd, port, extra));
+    uint8_t op = 0;
+    std::vector<uint8_t> payload;
+    ASSERT_TRUE(RecvWsServerFrame(slow_fd, extra, &op, &payload));
+    ASSERT_TRUE(RecvWsServerFrame(slow_fd, extra, &op, &payload));
+
+    const nlohmann::json sub_msg = {
+        {"op", "subscribe"},
+        {"subscriptions", {{{"id", 1u}, {"channelId", ch.telemetry}}}},
+    };
+    ASSERT_TRUE(SendMaskedWsClientFrame(slow_fd, 0x01u, sub_msg.dump()));
+    for (int i = 0; i < 50 && server.SubscriptionCount() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(server.SubscriptionCount(), 1u);
+
+    // Flood 256 x 64 KB payloads while slow_fd never reads
+    const std::string big_payload(64u * 1024u, 'x');
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 256; ++i) {
+        server.BroadcastJson(ch.telemetry, static_cast<uint64_t>(i + 1) * 1000ULL, big_payload);
+    }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    EXPECT_LT(elapsed_ms, 1000);
+    EXPECT_GT(server.TotalMessagesDropped(), 0u);
+    ::close(slow_fd);
+
+    // Part B: Concurrent broadcast + abrupt client connect/close stress test (FD race safety)
+    std::atomic<bool> stop_bcast{false};
+    std::thread bcast_thread([&]() {
+        uint64_t seq = 1;
+        while (!stop_bcast.load()) {
+            server.BroadcastTime(seq * 1000ULL);
+            server.BroadcastJson(ch.telemetry, seq * 1000ULL, R"({"ok":true})");
+            ++seq;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+
+    for (int iter = 0; iter < 8; ++iter) {
+        int fd = ConnectLocalTcp(port);
+        if (fd < 0) continue;
+        std::vector<uint8_t> ex;
+        if (DoValidWsHandshake(fd, port, ex)) {
+            SendMaskedWsClientFrame(fd, 0x01u, sub_msg.dump());
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ::close(fd);
+    }
+
+    stop_bcast.store(true);
+    bcast_thread.join();
+    server.Stop();
+}
+
+// ============================================================================
+// 6. Regression Tests: Web Console Security, 413, CORS, Auth & Concurrency
+// ============================================================================
+
+TEST(WebConsoleServerTest, LoopbackDefaultNoWildcardCors413AndAuth) {
+    gs::viz::WebConsoleServer console;
+    console.SetControlCallback([](const gs::viz::ConsoleControlRequest& req) {
+        return gs::viz::ConsoleControlResponse{true, "ok " + req.action, {}};
+    });
+    ASSERT_TRUE(console.Start(/*port=*/0));
+    EXPECT_EQ(console.BoundAddress(), "127.0.0.1");
+    const uint16_t port = console.BoundPort();
+
+    // 1. No wildcard Access-Control-Allow-Origin header by default
+    {
+        const std::string resp = DoHttpRequest(
+            port,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n"
+            "Connection: close\r\n\r\n");
+        EXPECT_NE(resp.find("HTTP/1.1 200 OK"), std::string::npos);
+        EXPECT_EQ(resp.find("Access-Control-Allow-Origin"), std::string::npos);
+    }
+
+    // 2. Explicit allowed origin is echoed only on exact match
+    console.SetAllowedOrigin("http://localhost:3000");
+    {
+        const std::string resp_bad = DoHttpRequest(
+            port,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n"
+            "Connection: close\r\n\r\n");
+        EXPECT_EQ(resp_bad.find("Access-Control-Allow-Origin"), std::string::npos);
+
+        const std::string resp_ok = DoHttpRequest(
+            port,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\n"
+            "Connection: close\r\n\r\n");
+        EXPECT_NE(resp_ok.find("Access-Control-Allow-Origin: http://localhost:3000\r\n"),
+                  std::string::npos);
+    }
+
+    // 3. Oversized Content-Length (> 256 KB) returns 413 Payload Too Large
+    {
+        const std::string req =
+            "POST /api/control HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 300000\r\n"
+            "Connection: close\r\n\r\n";
+        const std::string resp = DoHttpRequest(port, req);
+        EXPECT_NE(resp.find("HTTP/1.1 413 Payload Too Large"), std::string::npos);
+    }
+
+    // 4. Optional auth token enforcement (Bearer and X-GS-Sim-Token)
+    console.SetAuthToken("top-secret-token");
+    {
+        const std::string r_none = DoHttpRequest(
+            port, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_NE(r_none.find("HTTP/1.1 401 Unauthorized"), std::string::npos);
+
+        const std::string r_bearer = DoHttpRequest(
+            port,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Authorization: Bearer top-secret-token\r\nConnection: close\r\n\r\n");
+        EXPECT_NE(r_bearer.find("HTTP/1.1 200 OK"), std::string::npos);
+
+        const std::string r_hdr = DoHttpRequest(
+            port,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "X-GS-Sim-Token: top-secret-token\r\nConnection: close\r\n\r\n");
+        EXPECT_NE(r_hdr.find("HTTP/1.1 200 OK"), std::string::npos);
+    }
+
+    console.Stop();
+}
+
+TEST(WebConsoleServerTest, PathTraversalHeaderInjectionActiveMcapGuardAndNonBlockingWorkers) {
+    // Verify Content-Disposition filename sanitization strips quotes and CR/LF
+    const std::string sanitized =
+        gs::viz::WebConsoleServer::SanitizeDownloadFilename("/tmp/rec\"\r\nX-Injected: 1.mcap");
+    EXPECT_EQ(sanitized.find('"'), std::string::npos);
+    EXPECT_EQ(sanitized.find('\r'), std::string::npos);
+    EXPECT_EQ(sanitized.find('\n'), std::string::npos);
+
+    gs::viz::WebConsoleServer console;
+    std::vector<std::string> accepted_paths;
+    console.SetControlCallback([&](const gs::viz::ConsoleControlRequest& req) {
+        accepted_paths.push_back(req.mcap_path);
+        return gs::viz::ConsoleControlResponse{true, "ok", {}};
+    });
+    ASSERT_TRUE(console.Start(/*port=*/0, "127.0.0.1"));
+    const uint16_t port = console.BoundPort();
+
+    auto post_control = [&](const std::string& body) {
+        const std::string req =
+            "POST /api/control HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        return DoHttpRequest(port, req);
+    };
+
+    // Without allowed_mcap_dir, reject traversal, slashes, backslashes, quotes, CR/LF
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"../evil.mcap"})")
+                  .find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"/etc/passwd"})")
+                  .find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"sub/file.mcap"})")
+                  .find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"bad\\file.mcap"})")
+                  .find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"bad\"quote.mcap"})")
+                  .find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_control("{\"action\":\"start_record\",\"mcap_path\":\"bad\\r\\nX: 1.mcap\"}")
+                  .find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_TRUE(accepted_paths.empty());
+
+    // Clean basename is accepted
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"safe_run_1.mcap"})")
+                  .find("HTTP/1.1 200 OK"),
+              std::string::npos);
+    ASSERT_EQ(accepted_paths.size(), 1u);
+    EXPECT_EQ(accepted_paths[0], "safe_run_1.mcap");
+
+    // With allowed_mcap_dir set, reject paths outside the dir (including prefix trick)
+    console.SetAllowedMcapDir("/tmp/gs_sim_mcap_dir");
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"/etc/passwd"})")
+                  .find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"/tmp/gs_sim_mcap_dir_evil/a.mcap"})")
+                  .find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_control(R"({"action":"start_record","mcap_path":"/tmp/gs_sim_mcap_dir/ok.mcap"})")
+                  .find("HTTP/1.1 200 OK"),
+              std::string::npos);
+
+    // Active recording download guard returns 409 Conflict
+    gs::viz::ConsoleStatusSnapshot snap{};
+    snap.recording_mcap = true;
+    snap.mcap_path = "/tmp/active.mcap";
+    console.UpdateStatus(snap);
+    {
+        const std::string resp = DoHttpRequest(
+            port, "GET /api/mcap HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_NE(resp.find("HTTP/1.1 409 Conflict"), std::string::npos);
+    }
+
+    // Slow client holding a connection open must NOT stall /api/status (bounded worker pool)
+    int slow_fd = ConnectLocalTcp(port);
+    ASSERT_GE(slow_fd, 0);
+    const std::string partial = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n";  // no terminator
+    ASSERT_TRUE(SendAll(slow_fd, partial.data(), partial.size()));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string fast_resp = DoHttpRequest(
+        port, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    EXPECT_NE(fast_resp.find("HTTP/1.1 200 OK"), std::string::npos);
+    EXPECT_LT(elapsed_ms, 500);
+
+    ::close(slow_fd);
+    console.Stop();
+}
+
+TEST(WebConsoleServerTest, RejectsSymlinkEscapesAndExercisesPrepareCallback) {
+    namespace fs = std::filesystem;
+    const std::string pid_str = std::to_string(::getpid());
+    const fs::path allowed_dir = fs::path("/tmp") / ("gs_sim_symlink_allowed_" + pid_str);
+    const fs::path outside_existing = fs::path("/tmp") / ("gs_sim_symlink_outside_" + pid_str + ".mcap");
+    const fs::path outside_dangling = fs::path("/tmp") / ("gs_sim_symlink_dangling_" + pid_str + ".mcap");
+
+    std::error_code ec;
+    fs::remove_all(allowed_dir, ec);
+    fs::remove(outside_existing, ec);
+    fs::remove(outside_dangling, ec);
+    ASSERT_TRUE(fs::create_directories(allowed_dir, ec));
+
+    // Create a valid outside MCAP file (also used to exercise SetMcapDownloadPrepareCallback)
+    {
+        gs::viz::McapWriter w;
+        ASSERT_TRUE(w.Open(outside_existing.string()));
+        const auto ch = w.RegisterStandardFoxgloveChannels();
+        gs::viz::TelemetryFrame tf{};
+        tf.timestamp_ns = 1000000ULL;
+        tf.step_index = 1;
+        ASSERT_TRUE(w.WriteTelemetry(ch.telemetry, 1, tf));
+        ASSERT_TRUE(w.Close());
+    }
+
+    // Create both an existing-target symlink and a dangling symlink inside allowed_mcap_dir
+    // pointing outside allowed_mcap_dir.
+    const fs::path existing_link = allowed_dir / "existing_escape.mcap";
+    const fs::path dangling_link = allowed_dir / "dangling_escape.mcap";
+    fs::create_symlink(outside_existing, existing_link, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    fs::create_symlink(outside_dangling, dangling_link, ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    gs::viz::WebConsoleServer console;
+    console.SetAllowedMcapDir(allowed_dir.string());
+    std::vector<std::string> accepted_paths;
+    console.SetControlCallback([&](const gs::viz::ConsoleControlRequest& req) {
+        accepted_paths.push_back(req.mcap_path);
+        return gs::viz::ConsoleControlResponse{true, "ok", {}};
+    });
+
+    std::atomic<bool> prepare_ready{false};
+    console.SetMcapDownloadPrepareCallback(
+        [&](std::string* path_out, std::string* err_out) -> bool {
+            if (!prepare_ready.load()) {
+                if (err_out) *err_out = "snapshot in progress";
+                return false;
+            }
+            if (path_out) *path_out = outside_existing.string();
+            return true;
+        });
+
+    ASSERT_TRUE(console.Start(/*port=*/0, "127.0.0.1"));
+    const uint16_t port = console.BoundPort();
+
+    auto post_mcap_path = [&](const std::string& p) {
+        const std::string body =
+            nlohmann::json{{"action", "start_record"}, {"mcap_path", p}}.dump();
+        const std::string req =
+            "POST /api/control HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        return DoHttpRequest(port, req);
+    };
+
+    // 1. Existing-target symlink escape (both basename and absolute path) -> 400 Bad Request
+    EXPECT_NE(post_mcap_path("existing_escape.mcap").find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_mcap_path(existing_link.string()).find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+
+    // 2. Dangling symlink escape (both basename and absolute path) -> 400 Bad Request
+    EXPECT_NE(post_mcap_path("dangling_escape.mcap").find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_NE(post_mcap_path(dangling_link.string()).find("HTTP/1.1 400 Bad Request"),
+              std::string::npos);
+    EXPECT_TRUE(accepted_paths.empty());
+
+    // 3. Normal non-symlink file inside allowed_mcap_dir -> 200 OK
+    EXPECT_NE(post_mcap_path("clean_recording.mcap").find("HTTP/1.1 200 OK"),
+              std::string::npos);
+    ASSERT_EQ(accepted_paths.size(), 1u);
+
+    // 4. SetMcapDownloadPrepareCallback returning false -> 409 Conflict
+    {
+        const std::string resp = DoHttpRequest(
+            port, "GET /api/mcap HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_NE(resp.find("HTTP/1.1 409 Conflict"), std::string::npos);
+        EXPECT_NE(resp.find("snapshot in progress"), std::string::npos);
+    }
+
+    // 5. SetMcapDownloadPrepareCallback returning true -> 200 OK with MCAP magic
+    prepare_ready.store(true);
+    {
+        const std::string resp = DoHttpRequest(
+            port, "GET /api/mcap HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_NE(resp.find("HTTP/1.1 200 OK"), std::string::npos);
+        EXPECT_NE(resp.find("application/vnd.mcap"), std::string::npos);
+        const size_t body_pos = resp.find("\r\n\r\n");
+        ASSERT_NE(body_pos, std::string::npos);
+        const std::string mcap_bytes = resp.substr(body_pos + 4);
+        ASSERT_GE(mcap_bytes.size(), 8u);
+        EXPECT_EQ(mcap_bytes.substr(0, 8), std::string("\x89MCAP0\r\n", 8));
+    }
+
+    console.Stop();
+    fs::remove_all(allowed_dir, ec);
+    fs::remove(outside_existing, ec);
+    fs::remove(outside_dangling, ec);
+}
+
+TEST(FoxgloveWsServerTest, RejectsNonZeroRsvAndReservedOpcodes) {
+    gs::viz::FoxgloveWsServer server("gs-sim");
+    server.RegisterStandardFoxgloveChannels();
+    ASSERT_TRUE(server.Start(/*port=*/0, "127.0.0.1"));
+    const uint16_t port = server.BoundPort();
+
+    auto expect_protocol_error = [&](const uint8_t* raw_frame, size_t len) {
+        int cfd = ConnectLocalTcp(port);
+        ASSERT_GE(cfd, 0);
+        std::vector<uint8_t> extra;
+        ASSERT_TRUE(DoValidWsHandshake(cfd, port, extra));
+        uint8_t op = 0;
+        std::vector<uint8_t> payload;
+        ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+        ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+
+        ASSERT_TRUE(SendAll(cfd, raw_frame, len));
+        ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+        EXPECT_EQ(op, 0x08u);
+        ASSERT_GE(payload.size(), 2u);
+        const uint16_t code =
+            static_cast<uint16_t>((static_cast<uint16_t>(payload[0]) << 8) | payload[1]);
+        EXPECT_EQ(code, 1002u);
+        ::close(cfd);
+    };
+
+    // RSV1 bit set (0x80 | 0x40 | 0x01 = 0xC1), masked, 0-byte payload
+    const uint8_t rsv_frame[] = {0xC1, 0x80, 0x11, 0x22, 0x33, 0x44};
+    expect_protocol_error(rsv_frame, sizeof(rsv_frame));
+
+    // Reserved non-control opcode 0x03 (0x83), masked, 0-byte payload
+    const uint8_t reserved_op_frame[] = {0x83, 0x80, 0x11, 0x22, 0x33, 0x44};
+    expect_protocol_error(reserved_op_frame, sizeof(reserved_op_frame));
+
+    server.Stop();
 }

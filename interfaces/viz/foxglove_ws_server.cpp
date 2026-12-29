@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <limits>
 #include <sstream>
 
 #include <nlohmann/json.hpp>
@@ -35,6 +36,8 @@ constexpr uint8_t kFoxgloveBinOpTime = 0x02;
 
 constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
 constexpr size_t kMaxClientFrameBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaxRxBufBytes = kMaxClientFrameBytes + 64u * 1024u;
+constexpr size_t kMaxSubscriptionsPerClient = 1024u;
 
 inline uint32_t Rotl32(uint32_t v, unsigned int bits) {
     return (v << bits) | (v >> (32u - bits));
@@ -140,6 +143,29 @@ std::string ToLowerAscii(std::string s) {
     return s;
 }
 
+bool HeaderContainsToken(const std::string& header_value, const std::string& expected_lower) {
+    size_t pos = 0;
+    while (pos <= header_value.size()) {
+        size_t comma = header_value.find(',', pos);
+        if (comma == std::string::npos) comma = header_value.size();
+        const std::string tok = ToLowerAscii(TrimAscii(header_value.substr(pos, comma - pos)));
+        if (tok == expected_lower) {
+            return true;
+        }
+        if (comma == header_value.size()) break;
+        pos = comma + 1;
+    }
+    return false;
+}
+
+bool IsValidWebSocketKey(const std::string& key) {
+    if (key.empty() || key.size() > 128u) return false;
+    for (unsigned char c : key) {
+        if (c <= 0x20u || c >= 0x7Fu) return false;
+    }
+    return true;
+}
+
 bool SetNonBlocking(int fd) {
     int flags = ::fcntl(fd, F_GETFL, 0);
     if (flags < 0) return false;
@@ -229,12 +255,14 @@ bool FoxgloveWsServer::Start(uint16_t port, const std::string& bind_address) {
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     SetNonBlocking(fd);
 
+    const std::string effective_bind = bind_address.empty() ? "127.0.0.1" : bind_address;
+
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    if (bind_address.empty() || bind_address == "0.0.0.0") {
+    if (effective_bind == "0.0.0.0") {
         addr.sin_addr.s_addr = INADDR_ANY;
-    } else if (::inet_pton(AF_INET, bind_address.c_str(), &addr.sin_addr) != 1) {
+    } else if (::inet_pton(AF_INET, effective_bind.c_str(), &addr.sin_addr) != 1) {
         ::close(fd);
         return false;
     }
@@ -244,7 +272,7 @@ bool FoxgloveWsServer::Start(uint16_t port, const std::string& bind_address) {
         return false;
     }
 
-    if (::listen(fd, 16) != 0) {
+    if (::listen(fd, 32) != 0) {
         ::close(fd);
         return false;
     }
@@ -256,12 +284,26 @@ bool FoxgloveWsServer::Start(uint16_t port, const std::string& bind_address) {
         return false;
     }
 
-    if (::pipe(wakeup_pipe_) != 0) {
+    char ip_buf[INET_ADDRSTRLEN] = {};
+    const char* ip_str = ::inet_ntop(AF_INET, &bound.sin_addr, ip_buf, sizeof(ip_buf));
+
+    int pipe_fds[2] = {-1, -1};
+    if (::pipe(pipe_fds) != 0) {
         ::close(fd);
         return false;
     }
-    SetNonBlocking(wakeup_pipe_[0]);
-    SetNonBlocking(wakeup_pipe_[1]);
+    SetNonBlocking(pipe_fds[0]);
+    SetNonBlocking(pipe_fds[1]);
+    {
+        std::lock_guard<std::mutex> wlk(wakeup_mu_);
+        wakeup_pipe_[0] = pipe_fds[0];
+        wakeup_pipe_[1] = pipe_fds[1];
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        bound_address_ = ip_str ? std::string(ip_str) : effective_bind;
+    }
 
     listen_fd_ = fd;
     bound_port_.store(ntohs(bound.sin_port));
@@ -283,30 +325,38 @@ void FoxgloveWsServer::Stop() {
         server_thread_.join();
     }
 
+    std::vector<std::shared_ptr<ClientSession>> to_close;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        for (auto& c : clients_) {
-            if (c->fd >= 0) {
-                ::close(c->fd);
-                c->fd = -1;
-            }
-            c->closed = true;
-        }
-        clients_.clear();
+        to_close.swap(clients_);
+        bound_address_.clear();
+    }
+    for (const auto& c : to_close) {
+        CloseClient(c);
     }
 
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
-    for (int i = 0; i < 2; ++i) {
-        if (wakeup_pipe_[i] >= 0) {
-            ::close(wakeup_pipe_[i]);
-            wakeup_pipe_[i] = -1;
+    {
+        std::lock_guard<std::mutex> wlk(wakeup_mu_);
+        if (wakeup_pipe_[1] >= 0) {
+            ::close(wakeup_pipe_[1]);
+            wakeup_pipe_[1] = -1;
         }
+    }
+    if (wakeup_pipe_[0] >= 0) {
+        ::close(wakeup_pipe_[0]);
+        wakeup_pipe_[0] = -1;
     }
     bound_port_.store(0);
     running_.store(false);
+}
+
+std::string FoxgloveWsServer::BoundAddress() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return bound_address_;
 }
 
 uint32_t FoxgloveWsServer::AddChannel(const std::string& topic,
@@ -330,14 +380,15 @@ uint32_t FoxgloveWsServer::AddChannel(const std::string& topic,
 
         adv_json = BuildAdvertiseJsonLocked({ch});
         for (const auto& c : clients_) {
-            if (c->handshake_done && !c->closed) {
+            if (c->handshake_done.load(std::memory_order_acquire) &&
+                !c->closed.load(std::memory_order_acquire)) {
                 active_clients.push_back(c);
             }
         }
     }
 
     for (const auto& c : active_clients) {
-        SendTextFrame(c, adv_json);
+        SendTextFrame(c, adv_json, /*droppable=*/false, /*wake_loop=*/true);
     }
     return ch.id;
 }
@@ -370,7 +421,10 @@ size_t FoxgloveWsServer::BroadcastMessage(uint32_t channel_id,
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         for (const auto& c : clients_) {
-            if (!c->handshake_done || c->closed) continue;
+            if (!c->handshake_done.load(std::memory_order_acquire) ||
+                c->closed.load(std::memory_order_acquire)) {
+                continue;
+            }
             std::vector<uint32_t> matched;
             for (const auto& kv : c->subscriptions) {
                 if (kv.second == channel_id) {
@@ -383,7 +437,7 @@ size_t FoxgloveWsServer::BroadcastMessage(uint32_t channel_id,
         }
     }
 
-    size_t sent_count = 0;
+    size_t queued_count = 0;
     std::vector<uint8_t> msg_body;
     msg_body.reserve(13u + size);
 
@@ -397,17 +451,19 @@ size_t FoxgloveWsServer::BroadcastMessage(uint32_t channel_id,
                 const auto* p = static_cast<const uint8_t*>(payload);
                 msg_body.insert(msg_body.end(), p, p + size);
             }
-            const std::vector<uint8_t> ws_frame =
+            std::vector<uint8_t> ws_frame =
                 EncodeWsServerFrame(kWsOpBinary, msg_body.data(), msg_body.size());
-            if (SendRawBytes(t.client, ws_frame.data(), ws_frame.size())) {
-                ++sent_count;
+            if (EnqueueFrame(t.client, std::move(ws_frame), /*droppable=*/true,
+                             /*wake_loop=*/false)) {
+                ++queued_count;
             }
         }
     }
-    if (sent_count > 0) {
-        total_messages_sent_.fetch_add(sent_count);
+    if (queued_count > 0) {
+        total_messages_sent_.fetch_add(queued_count, std::memory_order_relaxed);
+        WakeupLoop();
     }
-    return sent_count;
+    return queued_count;
 }
 
 void FoxgloveWsServer::BroadcastTime(uint64_t timestamp_ns) {
@@ -415,7 +471,8 @@ void FoxgloveWsServer::BroadcastTime(uint64_t timestamp_ns) {
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         for (const auto& c : clients_) {
-            if (c->handshake_done && !c->closed) {
+            if (c->handshake_done.load(std::memory_order_acquire) &&
+                !c->closed.load(std::memory_order_acquire)) {
                 targets.push_back(c);
             }
         }
@@ -426,10 +483,17 @@ void FoxgloveWsServer::BroadcastTime(uint64_t timestamp_ns) {
     body.reserve(9u);
     body.push_back(kFoxgloveBinOpTime);
     AppendU64LE(body, timestamp_ns);
-    const std::vector<uint8_t> ws_frame = EncodeWsServerFrame(kWsOpBinary, body.data(), body.size());
+    const std::vector<uint8_t> ws_frame =
+        EncodeWsServerFrame(kWsOpBinary, body.data(), body.size());
 
+    bool any_queued = false;
     for (const auto& c : targets) {
-        SendRawBytes(c, ws_frame.data(), ws_frame.size());
+        if (EnqueueFrame(c, ws_frame, /*droppable=*/true, /*wake_loop=*/false)) {
+            any_queued = true;
+        }
+    }
+    if (any_queued) {
+        WakeupLoop();
     }
 }
 
@@ -437,7 +501,8 @@ size_t FoxgloveWsServer::ClientCount() const {
     std::lock_guard<std::mutex> lk(state_mu_);
     size_t count = 0;
     for (const auto& c : clients_) {
-        if (c->handshake_done && !c->closed) {
+        if (c->handshake_done.load(std::memory_order_acquire) &&
+            !c->closed.load(std::memory_order_acquire)) {
             ++count;
         }
     }
@@ -448,7 +513,8 @@ size_t FoxgloveWsServer::SubscriptionCount() const {
     std::lock_guard<std::mutex> lk(state_mu_);
     size_t count = 0;
     for (const auto& c : clients_) {
-        if (c->handshake_done && !c->closed) {
+        if (c->handshake_done.load(std::memory_order_acquire) &&
+            !c->closed.load(std::memory_order_acquire)) {
             count += c->subscriptions.size();
         }
     }
@@ -456,11 +522,25 @@ size_t FoxgloveWsServer::SubscriptionCount() const {
 }
 
 void FoxgloveWsServer::WakeupLoop() {
+    std::lock_guard<std::mutex> wlk(wakeup_mu_);
     if (wakeup_pipe_[1] >= 0) {
         uint8_t byte = 1;
         ssize_t ignored = ::write(wakeup_pipe_[1], &byte, 1);
         (void)ignored;
     }
+}
+
+void FoxgloveWsServer::CloseClient(const std::shared_ptr<ClientSession>& client) {
+    if (!client) return;
+    client->closed.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> slk(client->send_mu);
+    if (client->fd >= 0) {
+        ::close(client->fd);
+        client->fd = -1;
+    }
+    client->outbound_queue.clear();
+    client->outbound_offset = 0;
+    client->has_pending_tx.store(false, std::memory_order_release);
 }
 
 void FoxgloveWsServer::ServerLoop() {
@@ -474,8 +554,12 @@ void FoxgloveWsServer::ServerLoop() {
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             for (const auto& c : clients_) {
-                if (!c->closed && c->fd >= 0) {
-                    pfds.push_back({c->fd, POLLIN, 0});
+                if (!c->closed.load(std::memory_order_acquire) && c->fd >= 0) {
+                    short events = POLLIN;
+                    if (c->has_pending_tx.load(std::memory_order_acquire)) {
+                        events |= POLLOUT;
+                    }
+                    pfds.push_back({c->fd, events, 0});
                     polled_clients.push_back(c);
                 }
             }
@@ -486,43 +570,52 @@ void FoxgloveWsServer::ServerLoop() {
             if (errno == EINTR) continue;
             break;
         }
-        if (ready == 0) {
-            continue;
-        }
 
-        if (pfds[1].revents & POLLIN) {
-            uint8_t drain[32];
-            while (::read(wakeup_pipe_[0], drain, sizeof(drain)) > 0) {
+        if (ready > 0) {
+            if (pfds[1].revents & POLLIN) {
+                uint8_t drain[64];
+                while (::read(wakeup_pipe_[0], drain, sizeof(drain)) > 0) {
+                }
+            }
+
+            if (pfds[0].revents & POLLIN) {
+                AcceptPendingClients();
+            }
+
+            for (size_t i = 0; i < polled_clients.size(); ++i) {
+                const auto& c = polled_clients[i];
+                const short rev = pfds[i + 2].revents;
+                if (rev & (POLLERR | POLLNVAL)) {
+                    c->closed.store(true, std::memory_order_release);
+                    continue;
+                }
+                if (rev & (POLLIN | POLLHUP)) {
+                    HandleClientReadable(c);
+                }
+                if (!c->closed.load(std::memory_order_acquire) &&
+                    ((rev & POLLOUT) || c->has_pending_tx.load(std::memory_order_acquire))) {
+                    FlushClientOutbound(c);
+                }
             }
         }
 
-        if (pfds[0].revents & POLLIN) {
-            AcceptPendingClients();
-        }
-
-        for (size_t i = 0; i < polled_clients.size(); ++i) {
-            const short rev = pfds[i + 2].revents;
-            if (rev & (POLLIN | POLLHUP | POLLERR)) {
-                HandleClientReadable(polled_clients[i]);
-            }
-        }
-
-        // Prune closed clients
+        // Prune closed clients: detach from clients_ under state_mu_, then close fd under send_mu.
+        std::vector<std::shared_ptr<ClientSession>> to_close;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             clients_.erase(
                 std::remove_if(clients_.begin(), clients_.end(),
-                               [](const std::shared_ptr<ClientSession>& c) {
-                                   if (c->closed) {
-                                       if (c->fd >= 0) {
-                                           ::close(c->fd);
-                                           c->fd = -1;
-                                       }
+                               [&](const std::shared_ptr<ClientSession>& c) {
+                                   if (c->closed.load(std::memory_order_acquire)) {
+                                       to_close.push_back(c);
                                        return true;
                                    }
                                    return false;
                                }),
                 clients_.end());
+        }
+        for (const auto& c : to_close) {
+            CloseClient(c);
         }
     }
 }
@@ -542,40 +635,54 @@ void FoxgloveWsServer::AcceptPendingClients() {
         int nodelay = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-        auto session = std::make_shared<ClientSession>();
-        session->fd = cfd;
+        bool accepted = false;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
-            clients_.push_back(std::move(session));
+            if (clients_.size() < kDefaultMaxClients) {
+                auto session = std::make_shared<ClientSession>();
+                session->fd = cfd;
+                clients_.push_back(std::move(session));
+                accepted = true;
+            }
+        }
+        if (!accepted) {
+            const char kResp[] =
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            ssize_t ignored = ::send(cfd, kResp, sizeof(kResp) - 1, MSG_NOSIGNAL);
+            (void)ignored;
+            ::close(cfd);
         }
     }
 }
 
 void FoxgloveWsServer::HandleClientReadable(const std::shared_ptr<ClientSession>& client) {
     uint8_t tmp[4096];
-    while (true) {
+    while (!client->closed.load(std::memory_order_acquire)) {
         const ssize_t n = ::recv(client->fd, tmp, sizeof(tmp), 0);
         if (n > 0) {
-            if (!client->handshake_done) {
-                client->http_buf.append(reinterpret_cast<const char*>(tmp), static_cast<size_t>(n));
-                if (client->http_buf.size() > kMaxHttpHeaderBytes) {
-                    client->closed = true;
+            if (!client->handshake_done.load(std::memory_order_acquire)) {
+                if (client->http_buf.size() + static_cast<size_t>(n) > kMaxHttpHeaderBytes) {
+                    client->closed.store(true, std::memory_order_release);
                     return;
                 }
+                client->http_buf.append(reinterpret_cast<const char*>(tmp), static_cast<size_t>(n));
                 if (ProcessHttpHandshake(client)) {
-                    SendServerInfoAndAdvertise(client);
-                    if (!client->rx_buf.empty()) {
+                    if (!client->rx_buf.empty() && !client->closed.load(std::memory_order_acquire)) {
                         ProcessWsFrames(client);
                     }
                 }
-                if (client->closed) return;
+                if (client->closed.load(std::memory_order_acquire)) return;
             } else {
+                if (client->rx_buf.size() + static_cast<size_t>(n) > kMaxRxBufBytes) {
+                    SendCloseFrameAndMarkClosed(client, 1009u);
+                    return;
+                }
                 client->rx_buf.insert(client->rx_buf.end(), tmp, tmp + n);
                 ProcessWsFrames(client);
-                if (client->closed) return;
+                if (client->closed.load(std::memory_order_acquire)) return;
             }
         } else if (n == 0) {
-            client->closed = true;
+            client->closed.store(true, std::memory_order_release);
             return;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -584,7 +691,7 @@ void FoxgloveWsServer::HandleClientReadable(const std::shared_ptr<ClientSession>
             if (errno == EINTR) {
                 continue;
             }
-            client->closed = true;
+            client->closed.store(true, std::memory_order_release);
             return;
         }
     }
@@ -599,6 +706,11 @@ bool FoxgloveWsServer::ProcessHttpHandshake(const std::shared_ptr<ClientSession>
     const std::string header_block = client->http_buf.substr(0, hdr_end);
     const size_t body_start = hdr_end + 4u;
     if (body_start < client->http_buf.size()) {
+        const size_t extra_len = client->http_buf.size() - body_start;
+        if (extra_len > kMaxRxBufBytes) {
+            client->closed.store(true, std::memory_order_release);
+            return false;
+        }
         client->rx_buf.insert(client->rx_buf.end(),
                               client->http_buf.begin() + static_cast<std::ptrdiff_t>(body_start),
                               client->http_buf.end());
@@ -608,10 +720,18 @@ bool FoxgloveWsServer::ProcessHttpHandshake(const std::shared_ptr<ClientSession>
     std::istringstream iss(header_block);
     std::string request_line;
     if (!std::getline(iss, request_line)) {
-        client->closed = true;
+        client->closed.store(true, std::memory_order_release);
         return false;
     }
+    if (!request_line.empty() && request_line.back() == '\r') request_line.pop_back();
 
+    std::istringstream rl(request_line);
+    std::string method, target, http_version;
+    rl >> method >> target >> http_version;
+
+    std::string upgrade_hdr;
+    std::string connection_hdr;
+    std::string ws_version;
     std::string ws_key;
     std::string ws_protocols;
     std::string line;
@@ -621,26 +741,42 @@ bool FoxgloveWsServer::ProcessHttpHandshake(const std::shared_ptr<ClientSession>
         if (colon == std::string::npos) continue;
         const std::string name = ToLowerAscii(TrimAscii(line.substr(0, colon)));
         const std::string val = TrimAscii(line.substr(colon + 1));
-        if (name == "sec-websocket-key") {
+        if (name == "upgrade") {
+            upgrade_hdr = val;
+        } else if (name == "connection") {
+            connection_hdr = val;
+        } else if (name == "sec-websocket-version") {
+            ws_version = val;
+        } else if (name == "sec-websocket-key") {
             ws_key = val;
         } else if (name == "sec-websocket-protocol") {
             ws_protocols = val;
         }
     }
 
-    if (ws_key.empty()) {
+    const bool valid_method_ver =
+        (method == "GET" && !target.empty() && http_version == "HTTP/1.1");
+    const bool valid_upgrade = HeaderContainsToken(upgrade_hdr, "websocket");
+    const bool valid_connection = HeaderContainsToken(connection_hdr, "upgrade");
+    const bool valid_version = (ws_version == "13");
+    const bool valid_key = IsValidWebSocketKey(ws_key);
+
+    if (!valid_method_ver || !valid_upgrade || !valid_connection || !valid_version || !valid_key) {
         const std::string resp =
-            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        SendRawBytes(client, resp.data(), resp.size());
-        client->closed = true;
+            (!ws_version.empty() && !valid_version)
+                ? "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                : "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        std::vector<uint8_t> bytes(resp.begin(), resp.end());
+        EnqueueFrame(client, std::move(bytes), /*droppable=*/false, /*wake_loop=*/false);
+        FlushClientOutbound(client);
+        client->closed.store(true, std::memory_order_release);
         return false;
     }
 
     const std::string accept_key = ComputeWebSocketAcceptKey(ws_key);
     bool negotiate_foxglove = false;
     if (!ws_protocols.empty()) {
-        const std::string lower_proto = ToLowerAscii(ws_protocols);
-        if (lower_proto.find("foxglove.websocket.v1") != std::string::npos) {
+        if (HeaderContainsToken(ws_protocols, "foxglove.websocket.v1")) {
             negotiate_foxglove = true;
         }
     }
@@ -656,24 +792,63 @@ bool FoxgloveWsServer::ProcessHttpHandshake(const std::shared_ptr<ClientSession>
     oss << "\r\n";
     const std::string resp = oss.str();
 
-    if (!SendRawBytes(client, resp.data(), resp.size())) {
-        client->closed = true;
+    std::vector<uint8_t> resp_bytes(resp.begin(), resp.end());
+    if (!EnqueueFrame(client, std::move(resp_bytes), /*droppable=*/false, /*wake_loop=*/false)) {
+        client->closed.store(true, std::memory_order_release);
         return false;
     }
-    client->handshake_done = true;
+
+    // Enqueue serverInfo and initial advertise BEFORE marking handshake_done=true so
+    // concurrent AddChannel()/BroadcastTime() calls cannot overtake serverInfo.
+    SendServerInfoAndAdvertise(client);
+    client->handshake_done.store(true, std::memory_order_release);
+
+    FlushClientOutbound(client);
+    if (client->closed.load(std::memory_order_acquire)) {
+        return false;
+    }
     return true;
 }
 
 void FoxgloveWsServer::ProcessWsFrames(const std::shared_ptr<ClientSession>& client) {
-    while (true) {
+    while (!client->closed.load(std::memory_order_acquire)) {
         const auto& buf = client->rx_buf;
         if (buf.size() < 2u) return;
 
         const bool fin = (buf[0] & 0x80u) != 0;
+        const uint8_t rsv = buf[0] & 0x70u;
         const uint8_t opcode = buf[0] & 0x0Fu;
         const bool masked = (buf[1] & 0x80u) != 0;
         uint64_t payload_len = buf[1] & 0x7Fu;
         size_t offset = 2u;
+
+        // RFC 6455 §5.2: RSV1-3 MUST be 0 when no WebSocket extensions are negotiated.
+        if (rsv != 0u) {
+            SendCloseFrameAndMarkClosed(client, 1002u);
+            return;
+        }
+
+        // RFC 6455 §5.2: Reject reserved non-control (0x03..0x07) and control (0x0B..0x0F) opcodes.
+        const bool valid_opcode =
+            (opcode == kWsOpContinuation || opcode == kWsOpText || opcode == kWsOpBinary ||
+             opcode == kWsOpClose || opcode == kWsOpPing || opcode == kWsOpPong);
+        if (!valid_opcode) {
+            SendCloseFrameAndMarkClosed(client, 1002u);
+            return;
+        }
+
+        // RFC 6455 §5.1: All frames sent from client to server MUST be masked.
+        if (!masked) {
+            SendCloseFrameAndMarkClosed(client, 1002u);
+            return;
+        }
+
+        // RFC 6455 §5.5: Control frames MUST NOT be fragmented and MUST have payload <= 125.
+        const bool is_control = (opcode >= 0x08u);
+        if (is_control && (!fin || payload_len > 125u)) {
+            SendCloseFrameAndMarkClosed(client, 1002u);
+            return;
+        }
 
         if (payload_len == 126u) {
             if (buf.size() < offset + 2u) return;
@@ -690,16 +865,14 @@ void FoxgloveWsServer::ProcessWsFrames(const std::shared_ptr<ClientSession>& cli
         }
 
         if (payload_len > kMaxClientFrameBytes) {
-            client->closed = true;
+            SendCloseFrameAndMarkClosed(client, 1009u);
             return;
         }
 
         uint8_t mask_key[4] = {0, 0, 0, 0};
-        if (masked) {
-            if (buf.size() < offset + 4u) return;
-            std::memcpy(mask_key, buf.data() + offset, 4u);
-            offset += 4u;
-        }
+        if (buf.size() < offset + 4u) return;
+        std::memcpy(mask_key, buf.data() + offset, 4u);
+        offset += 4u;
 
         if (buf.size() < offset + static_cast<size_t>(payload_len)) {
             return;  // Wait for rest of frame
@@ -708,10 +881,8 @@ void FoxgloveWsServer::ProcessWsFrames(const std::shared_ptr<ClientSession>& cli
         std::vector<uint8_t> payload(static_cast<size_t>(payload_len));
         if (payload_len > 0) {
             std::memcpy(payload.data(), buf.data() + offset, static_cast<size_t>(payload_len));
-            if (masked) {
-                for (size_t i = 0; i < payload.size(); ++i) {
-                    payload[i] ^= mask_key[i & 3u];
-                }
+            for (size_t i = 0; i < payload.size(); ++i) {
+                payload[i] ^= mask_key[i & 3u];
             }
         }
 
@@ -721,21 +892,30 @@ void FoxgloveWsServer::ProcessWsFrames(const std::shared_ptr<ClientSession>& cli
 
         // Handle control frames immediately (RFC 6455 allows them interleaved with fragments)
         if (opcode == kWsOpClose) {
-            const auto close_frame = EncodeWsServerFrame(kWsOpClose, nullptr, 0);
-            SendRawBytes(client, close_frame.data(), close_frame.size());
-            client->closed = true;
+            SendCloseFrameAndMarkClosed(client, 1000u);
             return;
         } else if (opcode == kWsOpPing) {
-            const auto pong = EncodeWsServerFrame(kWsOpPong, payload.data(), payload.size());
-            SendRawBytes(client, pong.data(), pong.size());
+            auto pong = EncodeWsServerFrame(kWsOpPong, payload.data(), payload.size());
+            EnqueueFrame(client, std::move(pong), /*droppable=*/false, /*wake_loop=*/false);
+            FlushClientOutbound(client);
             continue;
         } else if (opcode == kWsOpPong) {
             continue;
         }
 
-        // Handle data frames (with fragmentation reassembly)
+        // Handle data frames (with bounded fragmentation reassembly)
         uint8_t effective_op = opcode;
         if (opcode == kWsOpContinuation) {
+            if (client->frag_opcode == 0) {
+                SendCloseFrameAndMarkClosed(client, 1002u);
+                return;
+            }
+            if (payload.size() > kMaxClientFrameBytes - client->frag_payload.size()) {
+                client->frag_payload.clear();
+                client->frag_opcode = 0;
+                SendCloseFrameAndMarkClosed(client, 1009u);
+                return;
+            }
             client->frag_payload.insert(client->frag_payload.end(), payload.begin(), payload.end());
             if (!fin) continue;
             effective_op = client->frag_opcode;
@@ -743,9 +923,18 @@ void FoxgloveWsServer::ProcessWsFrames(const std::shared_ptr<ClientSession>& cli
             client->frag_payload.clear();
             client->frag_opcode = 0;
         } else if (!fin) {
+            if (client->frag_opcode != 0) {
+                SendCloseFrameAndMarkClosed(client, 1002u);
+                return;
+            }
             client->frag_opcode = opcode;
             client->frag_payload = std::move(payload);
             continue;
+        } else {
+            if (client->frag_opcode != 0) {
+                SendCloseFrameAndMarkClosed(client, 1002u);
+                return;
+            }
         }
 
         if (effective_op == kWsOpText) {
@@ -757,74 +946,162 @@ void FoxgloveWsServer::ProcessWsFrames(const std::shared_ptr<ClientSession>& cli
 
 void FoxgloveWsServer::HandleClientTextMessage(const std::shared_ptr<ClientSession>& client,
                                                const std::string& text) {
-    nlohmann::json msg;
     try {
-        msg = nlohmann::json::parse(text);
-    } catch (...) {
-        return;
-    }
-    if (!msg.is_object() || !msg.contains("op") || !msg["op"].is_string()) {
-        return;
-    }
-    const std::string op = msg["op"].get<std::string>();
-
-    if (op == "subscribe" && msg.contains("subscriptions") && msg["subscriptions"].is_array()) {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        for (const auto& sub : msg["subscriptions"]) {
-            if (!sub.is_object()) continue;
-            if (!sub.contains("id") || !sub.contains("channelId")) continue;
-            const uint32_t sub_id = sub["id"].get<uint32_t>();
-            const uint32_t ch_id = sub["channelId"].get<uint32_t>();
-            client->subscriptions[sub_id] = ch_id;
+        const nlohmann::json msg = nlohmann::json::parse(text);
+        if (!msg.is_object() || !msg.contains("op") || !msg["op"].is_string()) {
+            return;
         }
-    } else if (op == "unsubscribe" && msg.contains("subscriptionIds") &&
-               msg["subscriptionIds"].is_array()) {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        for (const auto& sid : msg["subscriptionIds"]) {
-            if (sid.is_number_unsigned() || sid.is_number_integer()) {
-                client->subscriptions.erase(sid.get<uint32_t>());
+        const std::string op = msg["op"].get<std::string>();
+
+        if (op == "subscribe" && msg.contains("subscriptions") && msg["subscriptions"].is_array()) {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            for (const auto& sub : msg["subscriptions"]) {
+                if (!sub.is_object()) continue;
+                if (!sub.contains("id") || !sub.contains("channelId")) continue;
+                if (!sub["id"].is_number_unsigned() || !sub["channelId"].is_number_unsigned()) {
+                    continue;
+                }
+                const uint64_t sub_id_64 = sub["id"].get<uint64_t>();
+                const uint64_t ch_id_64 = sub["channelId"].get<uint64_t>();
+                if (sub_id_64 > std::numeric_limits<uint32_t>::max() ||
+                    ch_id_64 > std::numeric_limits<uint32_t>::max()) {
+                    continue;
+                }
+                const uint32_t sub_id = static_cast<uint32_t>(sub_id_64);
+                const uint32_t ch_id = static_cast<uint32_t>(ch_id_64);
+
+                // Verify channelId exists in registered channels.
+                const bool channel_exists = std::any_of(
+                    channels_.begin(), channels_.end(),
+                    [ch_id](const FoxgloveChannel& c) { return c.id == ch_id; });
+                if (!channel_exists) {
+                    continue;
+                }
+                if (client->subscriptions.find(sub_id) == client->subscriptions.end() &&
+                    client->subscriptions.size() >= kMaxSubscriptionsPerClient) {
+                    continue;
+                }
+                client->subscriptions[sub_id] = ch_id;
+            }
+        } else if (op == "unsubscribe" && msg.contains("subscriptionIds") &&
+                   msg["subscriptionIds"].is_array()) {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            for (const auto& sid : msg["subscriptionIds"]) {
+                if (!sid.is_number_unsigned()) continue;
+                const uint64_t sid_64 = sid.get<uint64_t>();
+                if (sid_64 <= std::numeric_limits<uint32_t>::max()) {
+                    client->subscriptions.erase(static_cast<uint32_t>(sid_64));
+                }
             }
         }
+    } catch (...) {
+        // Never allow malformed remote client JSON to terminate the server.
+        return;
     }
 }
 
-bool FoxgloveWsServer::SendRawBytes(const std::shared_ptr<ClientSession>& client,
-                                    const void* data,
-                                    size_t len) {
-    if (!client || client->closed || client->fd < 0 || len == 0) {
+bool FoxgloveWsServer::EnqueueFrame(const std::shared_ptr<ClientSession>& client,
+                                    std::vector<uint8_t> frame,
+                                    bool droppable,
+                                    bool wake_loop) {
+    if (!client || frame.empty() || client->closed.load(std::memory_order_acquire)) {
         return false;
     }
-    std::lock_guard<std::mutex> slk(client->send_mu);
-    if (client->closed || client->fd < 0) return false;
+    {
+        std::lock_guard<std::mutex> slk(client->send_mu);
+        if (client->closed.load(std::memory_order_acquire) || client->fd < 0) {
+            return false;
+        }
+        if (client->outbound_queue.size() >= kDefaultMaxOutboundQueue) {
+            // Preserve index 0 if it has already been partially written to the TCP socket
+            // so RFC 6455 framing on the wire is never corrupted.
+            const size_t start_idx = (client->outbound_offset > 0) ? 1u : 0u;
+            bool evicted = false;
+            for (size_t i = start_idx; i < client->outbound_queue.size(); ++i) {
+                if (client->outbound_queue[i].droppable) {
+                    client->outbound_queue.erase(
+                        client->outbound_queue.begin() + static_cast<std::ptrdiff_t>(i));
+                    total_messages_dropped_.fetch_add(1u, std::memory_order_relaxed);
+                    evicted = true;
+                    break;
+                }
+            }
+            if (!evicted) {
+                if (droppable) {
+                    total_messages_dropped_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                if (client->outbound_queue.size() >= kDefaultMaxOutboundQueue * 2u) {
+                    client->closed.store(true, std::memory_order_release);
+                    return false;
+                }
+            }
+        }
+        client->outbound_queue.push_back(OutboundFrame{std::move(frame), droppable});
+        client->has_pending_tx.store(true, std::memory_order_release);
+    }
+    if (wake_loop) {
+        WakeupLoop();
+    }
+    return true;
+}
 
-    const auto* ptr = static_cast<const uint8_t*>(data);
-    size_t sent = 0;
-    while (sent < len) {
-        const ssize_t n = ::send(client->fd, ptr + sent, len - sent, MSG_NOSIGNAL);
+void FoxgloveWsServer::FlushClientOutbound(const std::shared_ptr<ClientSession>& client) {
+    if (!client || client->closed.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> slk(client->send_mu);
+    if (client->closed.load(std::memory_order_acquire) || client->fd < 0) {
+        return;
+    }
+    while (!client->outbound_queue.empty()) {
+        const auto& front = client->outbound_queue.front();
+        const size_t remaining = front.bytes.size() - client->outbound_offset;
+        const ssize_t n = ::send(client->fd,
+                                 front.bytes.data() + client->outbound_offset,
+                                 remaining,
+                                 MSG_NOSIGNAL);
         if (n > 0) {
-            sent += static_cast<size_t>(n);
+            client->outbound_offset += static_cast<size_t>(n);
+            if (client->outbound_offset >= front.bytes.size()) {
+                client->outbound_queue.pop_front();
+                client->outbound_offset = 0;
+            }
             continue;
         }
         if (n < 0 && errno == EINTR) {
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            pollfd pfd{client->fd, POLLOUT, 0};
-            const int pr = ::poll(&pfd, 1, 200);
-            if (pr > 0 && (pfd.revents & POLLOUT)) {
-                continue;
-            }
+            break;
         }
-        client->closed = true;
-        return false;
+        // Hard socket error (EPIPE, ECONNRESET, etc.)
+        client->closed.store(true, std::memory_order_release);
+        client->outbound_queue.clear();
+        client->outbound_offset = 0;
+        break;
     }
-    return true;
+    client->has_pending_tx.store(!client->outbound_queue.empty(), std::memory_order_release);
 }
 
 void FoxgloveWsServer::SendTextFrame(const std::shared_ptr<ClientSession>& client,
-                                     const std::string& text) {
-    const auto frame = EncodeWsServerFrame(kWsOpText, text.data(), text.size());
-    SendRawBytes(client, frame.data(), frame.size());
+                                     const std::string& text,
+                                     bool droppable,
+                                     bool wake_loop) {
+    auto frame = EncodeWsServerFrame(kWsOpText, text.data(), text.size());
+    EnqueueFrame(client, std::move(frame), droppable, wake_loop);
+}
+
+void FoxgloveWsServer::SendCloseFrameAndMarkClosed(const std::shared_ptr<ClientSession>& client,
+                                                   uint16_t status_code) {
+    uint8_t code_be[2] = {
+        static_cast<uint8_t>((status_code >> 8) & 0xFFu),
+        static_cast<uint8_t>(status_code & 0xFFu),
+    };
+    auto close_frame = EncodeWsServerFrame(kWsOpClose, code_be, sizeof(code_be));
+    EnqueueFrame(client, std::move(close_frame), /*droppable=*/false, /*wake_loop=*/false);
+    FlushClientOutbound(client);
+    client->closed.store(true, std::memory_order_release);
 }
 
 void FoxgloveWsServer::SendServerInfoAndAdvertise(const std::shared_ptr<ClientSession>& client) {
@@ -836,7 +1113,7 @@ void FoxgloveWsServer::SendServerInfoAndAdvertise(const std::shared_ptr<ClientSe
         {"metadata", {{"engine", "gs-sim"}, {"version", "1.0.0"}}},
         {"sessionId", session_id_},
     };
-    SendTextFrame(client, info.dump());
+    SendTextFrame(client, info.dump(), /*droppable=*/false, /*wake_loop=*/false);
 
     std::string adv_json;
     {
@@ -846,7 +1123,7 @@ void FoxgloveWsServer::SendServerInfoAndAdvertise(const std::shared_ptr<ClientSe
         }
     }
     if (!adv_json.empty()) {
-        SendTextFrame(client, adv_json);
+        SendTextFrame(client, adv_json, /*droppable=*/false, /*wake_loop=*/false);
     }
 }
 
