@@ -151,6 +151,7 @@ struct XodrRoad {
     std::string name;
     double length = 0.0;
     int64_t junction_id = -1;  // -1 if not a connecting road
+    int32_t elevation_level = 0;  // OpenDRIVE <road elevationLevel="..."> (default 0)
     XodrRoadLink predecessor;
     XodrRoadLink successor;
     std::vector<PlanViewGeometry> plan_view;

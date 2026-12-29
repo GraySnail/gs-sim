@@ -43,6 +43,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools.agent_refiner.refiner import (
     AgentProposerBackend,
     EvaluationScore,
+    RefinementGuardrailError,
     TransientServiceError,
     replay_frozen_decisions,
     run_refinement_loop,
@@ -53,6 +54,36 @@ from tools.map_generator.surface_variation import (
     apply_surface_variation_to_map,
 )
 from tools.map_validator.validator import validate_map_directory
+
+
+# Category lookup aliases aligning Level 2 slots with gs-sim-assets/index.json categories
+ASSET_CATEGORY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "asphalt": ("asphalt",),
+    "repair": ("repair", "concrete"),
+    "street_lamp": ("street_lamp", "street_furniture"),
+    "tree": ("tree", "vegetation"),
+    "building": ("building", "buildings", "concrete"),
+}
+
+# Preferred asset_id / tag keywords per Level 2 slot when falling back to broader categories
+ASSET_SLOT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "street_lamp": ("lamp", "light", "pole"),
+    "repair": ("repair", "patch", "concrete"),
+    "tree": ("tree", "foliage", "vegetation"),
+    "building": ("building", "facade", "wall", "concrete"),
+}
+
+
+def _clean_blender_env() -> Dict[str, str]:
+    """Sanitize environment for Ubuntu system Blender (avoid pyenv _ctypes ABI conflicts)."""
+    env = dict(os.environ)
+    for k in list(env.keys()):
+        if k.startswith("PYTHON") or k.startswith("PYENV") or k == "VIRTUAL_ENV":
+            env.pop(k, None)
+    if "PATH" in env:
+        parts = [p for p in env["PATH"].split(os.pathsep) if ".pyenv" not in p]
+        env["PATH"] = os.pathsep.join(parts)
+    return env
 
 
 class BuildStageError(RuntimeError):
@@ -246,6 +277,9 @@ class Level2BuildConfig:
     agent_proposer_backend: Optional[AgentProposerBackend] = None
     agent_task_input: Optional[Dict[str, Any]] = None
     agent_evaluator_fn: Optional[Callable[[Path], EvaluationScore]] = None
+    run_blender_stage: bool = False
+    blender_bin: Optional[str] = None
+    blender_dry_run: bool = False
     stage_hook: Optional[Callable[[str, int, Path], None]] = None
     required_checks: Tuple[str, ...] = (
         "validation_passed",
@@ -263,8 +297,14 @@ class Level2Orchestrator:
         self.map_converter = find_cpp_tool("map_converter", tools_bin_dir)
         self.asset_compiler = find_cpp_tool("asset_compiler", tools_bin_dir)
 
-    def _run_subprocess(self, cmd: List[str], stage: str, category: str) -> str:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+    def _run_subprocess(
+        self,
+        cmd: List[str],
+        stage: str,
+        category: str,
+        env: Optional[Dict[str, str]] = None,
+    ) -> str:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if proc.returncode != 0:
             raise BuildStageError(
                 category=category,
@@ -291,19 +331,50 @@ class Level2Orchestrator:
         assets_out = work_dir / "assets"
         assets_out.mkdir(parents=True, exist_ok=True)
         categories = ("asphalt", "repair", "street_lamp", "tree", "building")
+        used_asset_ids: set[str] = set()
 
         for cat_idx, cat in enumerate(categories):
-            matched, _notes = query_assets(
-                asset_library_dir,
-                category=cat,
-                required_rights=("bundle_with_map",),
-                seed=map_seed + cat_idx * 101,
-                limit=1,
-                verify_sha256=True,
-            )
-            if not matched:
+            aliases = ASSET_CATEGORY_ALIASES.get(cat, (cat,))
+            keywords = ASSET_SLOT_KEYWORDS.get(cat, ())
+            chosen = None
+            for alias_idx, candidate_cat in enumerate(aliases):
+                matched, _notes = query_assets(
+                    asset_library_dir,
+                    category=candidate_cat,
+                    required_rights=("bundle_with_map",),
+                    seed=map_seed + cat_idx * 101 + alias_idx * 17,
+                    verify_sha256=True,
+                )
+                if not matched:
+                    continue
+                # Prefer unused asset matching slot keywords (e.g. street_lamp_01 inside street_furniture)
+                if keywords:
+                    kw_unused = [
+                        a
+                        for a in matched
+                        if a.asset_id not in used_asset_ids
+                        and (
+                            any(kw in a.asset_id.lower() for kw in keywords)
+                            or any(
+                                kw in str(t).lower()
+                                for t in a.metadata.get("identity", {}).get("tags", [])
+                                for kw in keywords
+                            )
+                        )
+                    ]
+                    if kw_unused:
+                        chosen = kw_unused[0]
+                        break
+                unused = [a for a in matched if a.asset_id not in used_asset_ids]
+                if unused:
+                    chosen = unused[0]
+                    break
+                if chosen is None:
+                    chosen = matched[0]
+            if chosen is None:
                 continue
-            chosen = matched[0]
+
+            used_asset_ids.add(chosen.asset_id)
             selected_map[cat] = f"{chosen.asset_id}@{chosen.revision}"
             template_versions[chosen.asset_id] = chosen.revision
 
@@ -323,6 +394,7 @@ class Level2Orchestrator:
             bundled_records.append(
                 {
                     "category": cat,
+                    "source_category": chosen.metadata["identity"]["category"],
                     "asset_id": chosen.asset_id,
                     "revision": chosen.revision,
                     "license": chosen.metadata["rights"]["license_name"],
@@ -336,6 +408,131 @@ class Level2Orchestrator:
                 {"schema_version": 1, "bundled_assets": bundled_records},
             )
         return selected_map, template_versions, bundled_records
+
+    def _run_blender_stage(
+        self,
+        work_dir: Path,
+        cfg: Level2BuildConfig,
+    ) -> Dict[str, Any]:
+        """Optional Blender M3 shading/export stage with sidecar primitive_mappings propagation."""
+        scene_json = work_dir / "editor" / "scene.json"
+        whitebox_glb = work_dir / "editor" / "whitebox.glb"
+        if not scene_json.is_file() or not whitebox_glb.is_file():
+            raise BuildStageError(
+                category="blender_stage_error",
+                stage="blender_stage",
+                message=f"Missing editor/scene.json or editor/whitebox.glb in {work_dir}",
+            )
+
+        blender_out = work_dir / "editor" / "blender_stage"
+        blender_out.mkdir(parents=True, exist_ok=True)
+        gen_script = REPO_ROOT / "tools" / "blender" / "generate_map.py"
+
+        if cfg.blender_dry_run:
+            stdout = self._run_subprocess(
+                [
+                    sys.executable,
+                    str(gen_script),
+                    "--scene-json",
+                    str(scene_json),
+                    "--whitebox-glb",
+                    str(whitebox_glb),
+                    "--output-dir",
+                    str(blender_out),
+                    "--map-seed",
+                    str(cfg.map_seed),
+                    "--surface-variant",
+                    str(cfg.surface_variant),
+                    "--dry-run-no-blender",
+                ],
+                stage="blender_stage",
+                category="blender_stage_error",
+            )
+            report = json.loads(stdout)
+        else:
+            blender_exe = cfg.blender_bin or shutil.which("blender")
+            if not blender_exe or not Path(blender_exe).exists():
+                raise BuildStageError(
+                    category="blender_unavailable",
+                    stage="blender_stage",
+                    message=(
+                        "Blender stage requested but blender executable was not found; "
+                        "install blender, pass --blender-bin, or use --blender-dry-run"
+                    ),
+                )
+            out_glb = blender_out / "whitebox_blender.glb"
+            cmd = [
+                str(blender_exe),
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python",
+                str(gen_script),
+                "--",
+                "--scene-json",
+                str(scene_json),
+                "--whitebox-glb",
+                str(whitebox_glb),
+                "--output-dir",
+                str(blender_out),
+                "--output-glb",
+                str(out_glb),
+                "--map-seed",
+                str(cfg.map_seed),
+                "--surface-variant",
+                str(cfg.surface_variant),
+            ]
+            self._run_subprocess(
+                cmd,
+                stage="blender_stage",
+                category="blender_stage_error",
+                env=_clean_blender_env(),
+            )
+            rep_path = blender_out / "blender_job_report.json"
+            if not rep_path.is_file():
+                raise BuildStageError(
+                    category="blender_stage_error",
+                    stage="blender_stage",
+                    message=f"Missing Blender job report: {rep_path}",
+                )
+            try:
+                report = json.loads(rep_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise BuildStageError(
+                    category="blender_stage_error",
+                    stage="blender_stage",
+                    message=f"Failed to parse Blender job report {rep_path}: {exc}",
+                ) from exc
+
+        if not isinstance(report, dict) or report.get("status") != "ok":
+            status_val = report.get("status") if isinstance(report, dict) else type(report).__name__
+            raise BuildStageError(
+                category="blender_stage_error",
+                stage="blender_stage",
+                message=f"Blender stage reported non-ok status: {status_val!r}",
+                details={"report": report} if isinstance(report, dict) else {},
+            )
+
+        # Propagate primitive_mappings sidecar alongside whitebox.glb & any matching runtime tiles
+        sidecar_str = report.get("primitive_mappings_sidecar")
+        propagated_sidecars: List[str] = []
+        if sidecar_str and Path(sidecar_str).is_file():
+            src_sc = Path(sidecar_str)
+            wb_sc = whitebox_glb.with_suffix(".primitive_mappings.json")
+            if src_sc.resolve() != wb_sc.resolve():
+                shutil.copy2(src_sc, wb_sc)
+            propagated_sidecars.append(str(wb_sc))
+            # If Blender produced a replacement whitebox GLB without overwriting mappings, copy it cleanly
+            exported_glb = blender_out / "whitebox_blender.glb"
+            if exported_glb.is_file():
+                exported_sc = exported_glb.with_suffix(".primitive_mappings.json")
+                if not exported_sc.is_file():
+                    shutil.copy2(src_sc, exported_sc)
+                    propagated_sidecars.append(str(exported_sc))
+
+        report["propagated_sidecars"] = propagated_sidecars
+        return report
 
     def build_map(self, cfg: Level2BuildConfig) -> Dict[str, Any]:
         """Run the full unattended Level 2 pipeline for a single map."""
@@ -563,6 +760,17 @@ class Level2Orchestrator:
             _exec_with_retry("surface_variation", _stage_surface)
 
             # ------------------------------------------------------------------
+            # Stage 3b: Optional Blender M3 Stage & Sidecar Propagation
+            # ------------------------------------------------------------------
+            blender_stage_result: Optional[Dict[str, Any]] = None
+            if cfg.run_blender_stage:
+                def _stage_blender(_attempt: int) -> None:
+                    nonlocal blender_stage_result
+                    blender_stage_result = self._run_blender_stage(work_dir, cfg)
+
+                _exec_with_retry("blender_stage", _stage_blender)
+
+            # ------------------------------------------------------------------
             # Stage 4: Optional AI Agent Refinement or Frozen Decision Replay
             # ------------------------------------------------------------------
             refinement_result: Optional[Dict[str, Any]] = None
@@ -570,9 +778,20 @@ class Level2Orchestrator:
             def _stage_refinement(_attempt: int) -> None:
                 nonlocal refinement_result, auto_repairs, model_calls
                 if cfg.frozen_decisions_path and Path(cfg.frozen_decisions_path).is_file():
-                    refinement_result = replay_frozen_decisions(
-                        work_dir, cfg.frozen_decisions_path
-                    )
+                    try:
+                        refinement_result = replay_frozen_decisions(
+                            work_dir,
+                            cfg.frozen_decisions_path,
+                            task_input=cfg.agent_task_input,
+                        )
+                    except RefinementGuardrailError as exc:
+                        checks["agent_guardrail_ok"] = False
+                        raise BuildStageError(
+                            category="agent_guardrail_l2_05",
+                            stage="agent_refiner",
+                            message=f"Frozen decision replay rejected by L2-05 guardrail: {exc}",
+                            details={"violations": exc.violations},
+                        ) from exc
                     auto_repairs += int(refinement_result.get("replayed_op_count", 0))
                     return
 
@@ -792,6 +1011,7 @@ class Level2Orchestrator:
                 "bundled_asset_count": len(bundled_assets),
                 "surface_summary": surface_layer_summary,
                 "validation_measured": validation_report.get("measured", {}),
+                "blender_stage_result": blender_stage_result,
                 "refinement_result": refinement_result,
                 "full_package_size_bytes": full_size,
                 "slim_package_size_bytes": slim_size,
@@ -956,6 +1176,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--profile-preset", default="benchmark_3seg", choices=("benchmark_3seg", "m3_6seg"))
     parser.add_argument("--manual-delta", default=None)
     parser.add_argument("--frozen-decisions", default=None)
+    parser.add_argument("--run-blender-stage", action="store_true")
+    parser.add_argument("--blender-bin", default=None)
+    parser.add_argument("--blender-dry-run", action="store_true")
     parser.add_argument("--kpi-out", default=None)
     args = parser.parse_args(argv)
 
@@ -976,6 +1199,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         profile_preset=args.profile_preset,
         manual_delta_path=args.manual_delta,
         frozen_decisions_path=args.frozen_decisions,
+        run_blender_stage=bool(args.run_blender_stage),
+        blender_bin=args.blender_bin,
+        blender_dry_run=bool(args.blender_dry_run),
     )
     kpi = run_batch_builds([cfg], kpi_output_path=args.kpi_out, tools_bin_dir=args.tools_bin_dir)
     print(json.dumps(kpi, indent=2))

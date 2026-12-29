@@ -41,6 +41,7 @@ from tools.blender.generate_map import (
     validate_bake_safety,
 )
 from tools.map_generator.orchestrator import (
+    BuildStageError,
     Level2BuildConfig,
     Level2Orchestrator,
     TransientBuildError,
@@ -940,6 +941,122 @@ class TestLevel2MapPipeline(unittest.TestCase):
         self.assertIn("backlit_car_paint", md)
         self.assertIn("fisheye_edge_distortion", md)
         self.assertIn("120.27", md)
+
+    # ------------------------------------------------------------------
+    # Orchestrator Category Aliases & Blender Dry-Run / Report Validation
+    # ------------------------------------------------------------------
+    def test_11_orchestrator_category_aliases_and_blender_stage(self) -> None:
+        import hashlib
+
+        ws = self.tmp_root / "orch_alias_blender_ws"
+        alias_lib = ws / "alias_asset_lib"
+        scaffold_library(alias_lib)
+        staging = alias_lib / "_import_staging"
+        staging.mkdir(parents=True, exist_ok=True)
+
+        # Populate library using gs-sim-assets alias categories (concrete, street_furniture, vegetation)
+        alias_specs = [
+            ("asphalt_020l", "asphalt", ["asphalt", "road"], "materials/asphalt", b"ASPHALT_ALIAS_PAYLOAD"),
+            ("concrete_patch_01", "concrete", ["concrete", "patch"], "materials/concrete", b"CONCRETE_PATCH_PAYLOAD"),
+            ("bench_01", "street_furniture", ["bench"], "models/street_furniture", b"BENCH_PAYLOAD"),
+            ("street_lamp_01", "street_furniture", ["lamp", "pole"], "models/street_furniture", b"LAMP_ALIAS_PAYLOAD"),
+            ("oak_tree_01", "vegetation", ["tree", "foliage"], "models/vegetation", b"TREE_ALIAS_PAYLOAD"),
+            ("concrete_facade_01", "concrete", ["building", "facade"], "materials/concrete", b"FACADE_ALIAS_PAYLOAD"),
+        ]
+        for aid, cat, tags, subdir, payload in alias_specs:
+            pdir = staging / aid
+            pdir.mkdir(parents=True, exist_ok=True)
+            fname = f"{aid}.bin"
+            (pdir / fname).write_bytes(payload)
+            sha = hashlib.sha256(payload).hexdigest()
+            meta = make_asset_metadata_template(
+                asset_id=aid,
+                revision="r1",
+                category=cat,
+                tags=tags,
+                files=[{"path": fname, "role": "primary", "size_bytes": len(payload), "sha256": sha}],
+                local_sha256=sha,
+            )
+            ok, info = import_local_pack(alias_lib, pdir, meta, category_subdir=subdir)
+            self.assertTrue(ok, f"Import failed for {aid}: {info}")
+        shutil.rmtree(staging, ignore_errors=True)
+
+        # Run full Level 2 build with alias library + Blender dry-run stage enabled
+        res = run_level2_build(
+            Level2BuildConfig(
+                map_id="Map01",
+                xodr_path=self.map01_xodr,
+                workspace_dir=ws / "build",
+                asset_library_dir=alias_lib,
+                map_seed=42,
+                run_blender_stage=True,
+                blender_dry_run=True,
+            )
+        )
+        self.assertEqual(res["status"], "passed", f"Build failed: {res}")
+        self.assertEqual(res["bundled_asset_count"], 5)
+
+        full_dir = Path(res["full_package_dir"])
+        bm_path = full_dir / "assets" / "bundled_assets_manifest.json"
+        self.assertTrue(bm_path.is_file())
+        bundled = {b["category"]: b for b in json.loads(bm_path.read_text(encoding="utf-8"))["bundled_assets"]}
+        self.assertEqual(bundled["asphalt"]["asset_id"], "asphalt_020l")
+        self.assertEqual(bundled["repair"]["asset_id"], "concrete_patch_01")
+        self.assertEqual(bundled["repair"]["source_category"], "concrete")
+        self.assertEqual(bundled["street_lamp"]["asset_id"], "street_lamp_01")
+        self.assertEqual(bundled["street_lamp"]["source_category"], "street_furniture")
+        self.assertEqual(bundled["tree"]["asset_id"], "oak_tree_01")
+        self.assertEqual(bundled["tree"]["source_category"], "vegetation")
+        self.assertEqual(bundled["building"]["asset_id"], "concrete_facade_01")
+        self.assertEqual(bundled["building"]["source_category"], "concrete")
+
+        # Verify Blender dry-run report & propagated sidecar exist
+        self.assertTrue((full_dir / "editor" / "whitebox.primitive_mappings.json").is_file())
+
+        # Direct test of _run_blender_stage report validation (missing & non-ok blender_job_report.json)
+        orch = Level2Orchestrator()
+        fake_work = ws / "fake_blender_work"
+        (fake_work / "editor").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(full_dir / "editor" / "scene.json", fake_work / "editor" / "scene.json")
+        shutil.copy2(full_dir / "editor" / "whitebox.glb", fake_work / "editor" / "whitebox.glb")
+
+        # Fake blender binary that exits 0 without writing blender_job_report.json -> must raise BuildStageError!
+        fake_blender_missing = ws / "fake_blender_missing.sh"
+        fake_blender_missing.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_blender_missing.chmod(0o755)
+        cfg_missing = Level2BuildConfig(
+            map_id="Map01",
+            xodr_path=self.map01_xodr,
+            workspace_dir=ws / "unused",
+            run_blender_stage=True,
+            blender_dry_run=False,
+            blender_bin=str(fake_blender_missing),
+        )
+        with self.assertRaises(BuildStageError) as ctx_miss:
+            orch._run_blender_stage(fake_work, cfg_missing)
+        self.assertEqual(ctx_miss.exception.category, "blender_stage_error")
+        self.assertIn("blender_job_report.json", str(ctx_miss.exception))
+
+        # Fake blender binary that writes blender_job_report.json with status="failed" -> must raise BuildStageError!
+        report_file = fake_work / "editor" / "blender_stage" / "blender_job_report.json"
+        fake_blender_failed = ws / "fake_blender_failed.sh"
+        fake_blender_failed.write_text(
+            f"#!/bin/sh\nprintf '{{\"status\":\"failed\",\"errors\":[\"bad\"]}}\\n' > \"{report_file}\"\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_blender_failed.chmod(0o755)
+        cfg_failed = Level2BuildConfig(
+            map_id="Map01",
+            xodr_path=self.map01_xodr,
+            workspace_dir=ws / "unused",
+            run_blender_stage=True,
+            blender_dry_run=False,
+            blender_bin=str(fake_blender_failed),
+        )
+        with self.assertRaises(BuildStageError) as ctx_fail:
+            orch._run_blender_stage(fake_work, cfg_failed)
+        self.assertEqual(ctx_fail.exception.category, "blender_stage_error")
+        self.assertIn("non-ok", str(ctx_fail.exception))
 
 
 if __name__ == "__main__":

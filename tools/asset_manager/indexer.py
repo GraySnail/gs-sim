@@ -359,9 +359,114 @@ def rebuild_index(root_dir: str | Path) -> AssetIndex:
     return idx
 
 
+def _try_load_cached_index(root: Path) -> Optional[AssetIndex]:
+    """Load and validate cached index.json if present and up-to-date; return None if stale/corrupt."""
+    idx_path = root / "index.json"
+    if not idx_path.is_file():
+        return None
+
+    try:
+        idx_mtime_ns = idx_path.stat().st_mtime_ns
+        raw = json.loads(idx_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+        return None
+    entries = raw.get("entries")
+    raw_issues = raw.get("issues", [])
+    if not isinstance(entries, list) or not isinstance(raw_issues, list):
+        return None
+    if raw_issues:
+        return None
+    if "entry_count" in raw and raw["entry_count"] != len(entries):
+        return None
+
+    cached_aj_rels: Set[str] = set()
+    for e in entries:
+        if not isinstance(e, dict):
+            return None
+        aj_rel = e.get("asset_json_rel")
+        if not isinstance(aj_rel, str) or not aj_rel:
+            return None
+        cached_aj_rels.add(aj_rel)
+    if len(cached_aj_rels) != len(entries):
+        return None
+
+    # Check publishable root directory timestamps AND exact discovered asset.json path set
+    # for additions/removals after index.json write (eliminates coarse-mtime race).
+    discovered_aj_rels: Set[str] = set()
+    for sub in PUBLISHABLE_ROOTS:
+        sub_path = root / sub
+        if not sub_path.is_dir():
+            continue
+        try:
+            for dirpath, _dirnames, filenames in os.walk(sub_path):
+                dp = Path(dirpath)
+                if dp.stat().st_mtime_ns > idx_mtime_ns:
+                    return None
+                if "asset.json" in filenames:
+                    discovered_aj_rels.add((dp / "asset.json").relative_to(root).as_posix())
+        except OSError:
+            return None
+
+    if discovered_aj_rels != cached_aj_rels:
+        return None
+
+    cached = AssetIndex(schema_version=1)
+    for e in entries:
+        if not isinstance(e, dict):
+            return None
+        aid = e.get("asset_id")
+        rev = e.get("revision")
+        rel_dir = e.get("rel_dir")
+        aj_rel = e.get("asset_json_rel")
+        digest = e.get("content_digest")
+        if not all(isinstance(v, str) and v for v in (aid, rev, rel_dir, aj_rel, digest)):
+            return None
+
+        safe, aj_path, _err = is_safe_relative_path(root, aj_rel)
+        if not safe or aj_path is None or not aj_path.is_file():
+            return None
+        try:
+            if aj_path.stat().st_mtime_ns > idx_mtime_ns:
+                return None
+            meta = json.loads(aj_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(meta, dict):
+            return None
+        if compute_metadata_content_digest(meta) != digest:
+            return None
+
+        cached.assets[(aid, rev)] = IndexedAsset(
+            asset_id=aid,
+            revision=rev,
+            rel_dir=rel_dir,
+            asset_json_rel=aj_rel,
+            content_digest=digest,
+            metadata=meta,
+        )
+
+    for iss in raw_issues:
+        if isinstance(iss, dict):
+            cached.issues.append(
+                ScanIssue(
+                    code=str(iss.get("code", "unknown")),
+                    path=str(iss.get("path", "")),
+                    message=str(iss.get("message", "")),
+                )
+            )
+    return cached
+
+
 def load_or_scan_index(root_dir: str | Path) -> AssetIndex:
-    """Scan filesystem directly (never blindly trusting index.json if missing/corrupt)."""
-    return scan_library(root_dir)
+    """Return cached index.json when valid and up-to-date, falling back to full filesystem scan."""
+    root = Path(root_dir).resolve()
+    cached = _try_load_cached_index(root)
+    if cached is not None:
+        return cached
+    return scan_library(root)
 
 
 def verify_asset_integrity(
@@ -528,9 +633,29 @@ def reverse_lookup(
             )
 
     affected_ids = {k[0] for k in visited}
+    sha_to_affected_ids: Dict[str, Set[str]] = {}
+    for k in visited:
+        a = idx.assets.get(k)
+        if a is None:
+            continue
+        for fe in a.metadata.get("files", []):
+            sha = fe.get("sha256")
+            if isinstance(sha, str) and sha:
+                sha_to_affected_ids.setdefault(sha, set()).add(a.asset_id)
+
+    def _collect_refs_from_path(path_str: str, refs_out: Set[str]) -> None:
+        parts = Path(path_str.replace("\\", "/")).parts
+        for part in parts:
+            if part in affected_ids:
+                refs_out.add(part)
+        stem = Path(path_str).stem
+        if stem in affected_ids:
+            refs_out.add(stem)
+
     affected_maps: List[Dict[str, Any]] = []
     for md in map_dirs or []:
-        mp = Path(md) / "map.json"
+        md_path = Path(md)
+        mp = md_path / "map.json"
         if not mp.is_file():
             continue
         try:
@@ -538,16 +663,56 @@ def reverse_lookup(
         except Exception:
             continue
         refs: Set[str] = set()
+        # 1) Legacy / synthetic map.json "assets" list
         for entry in mj.get("assets", []):
             if isinstance(entry, dict) and entry.get("asset_id"):
                 refs.add(entry["asset_id"])
             elif isinstance(entry, str):
                 refs.add(entry)
+        # 2) Real asset_compiler map.json "deduplicated_assets"
+        for entry in mj.get("deduplicated_assets", []):
+            if isinstance(entry, dict):
+                if entry.get("asset_id"):
+                    refs.add(str(entry["asset_id"]))
+                sha = entry.get("sha256")
+                if isinstance(sha, str) and sha in sha_to_affected_ids:
+                    refs.update(sha_to_affected_ids[sha])
+                for pkey in ("canonical_path", "path"):
+                    pval = entry.get(pkey)
+                    if isinstance(pval, str) and pval:
+                        _collect_refs_from_path(pval, refs)
+            elif isinstance(entry, str):
+                refs.add(entry)
+                _collect_refs_from_path(entry, refs)
+        # 3) Real asset_compiler map.json "files" manifest
+        for entry in mj.get("files", []):
+            if isinstance(entry, dict):
+                if entry.get("asset_id"):
+                    refs.add(str(entry["asset_id"]))
+                sha = entry.get("sha256")
+                if isinstance(sha, str) and sha in sha_to_affected_ids:
+                    refs.update(sha_to_affected_ids[sha])
+                pval = entry.get("path")
+                if isinstance(pval, str) and pval:
+                    _collect_refs_from_path(pval, refs)
+            elif isinstance(entry, str):
+                _collect_refs_from_path(entry, refs)
+        # 4) Optional bundled_assets_manifest.json inside packaged map assets/
+        bm_path = md_path / "assets" / "bundled_assets_manifest.json"
+        if bm_path.is_file():
+            try:
+                bm = json.loads(bm_path.read_text(encoding="utf-8"))
+                for entry in bm.get("bundled_assets", []):
+                    if isinstance(entry, dict) and entry.get("asset_id"):
+                        refs.add(str(entry["asset_id"]))
+            except Exception:
+                pass
+
         overlap = sorted(affected_ids & refs)
         if overlap:
             affected_maps.append(
                 {
-                    "map_id": mj.get("map_id", Path(md).name),
+                    "map_id": mj.get("map_id", md_path.name),
                     "map_dir": str(md),
                     "matched_asset_ids": overlap,
                 }

@@ -5,6 +5,8 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <map>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -293,7 +295,72 @@ bool ValidateSchemaVersion(const YAML::Node& root, const std::string& file,
                 "Missing required top-level mapping '" + expected_top_key + "'");
         return false;
     }
+
+    for (const auto& kv : root) {
+        std::string key = kv.first.as<std::string>();
+        if (key != "schema_version" && key != expected_top_key) {
+            AddDiag(diags, SimErrorCode::kInvalidArgument, file, key, NodeToString(kv.second), {},
+                    "Unknown top-level configuration key '" + key + "'");
+        }
+    }
     return true;
+}
+
+void CheckAllowedKeys(const YAML::Node& map_node,
+                      const std::set<std::string>& allowed,
+                      const std::string& file,
+                      const std::string& prefix,
+                      std::vector<ConfigDiagnostic>& diags) {
+    if (!map_node || !map_node.IsMap()) return;
+    for (const auto& kv : map_node) {
+        std::string key = kv.first.as<std::string>();
+        if (allowed.find(key) == allowed.end()) {
+            std::string path = prefix.empty() ? key : (prefix + "." + key);
+            AddDiag(diags, SimErrorCode::kInvalidArgument, file, path, NodeToString(kv.second), {},
+                    "Unknown configuration key '" + path + "'");
+        }
+    }
+}
+
+bool ParseStateSamplingModeStr(const std::string& s, StateSamplingMode& out) {
+    if (s == "interpolate") {
+        out = StateSamplingMode::kInterpolate;
+        return true;
+    }
+    if (s == "latest") {
+        out = StateSamplingMode::kLatest;
+        return true;
+    }
+    if (s == "extrapolate") {
+        out = StateSamplingMode::kExtrapolate;
+        return true;
+    }
+    if (s == "analytic_only") {
+        out = StateSamplingMode::kAnalyticOnly;
+        return true;
+    }
+    return false;
+}
+
+bool ParsePositiveDoubleField(const YAML::Node& node,
+                              const std::string& file,
+                              const std::string& field_path,
+                              double& out,
+                              std::vector<ConfigDiagnostic>& diags) {
+    try {
+        double v = node.as<double>();
+        if (!std::isfinite(v) || v <= 0.0) {
+            AddDiag(diags, SimErrorCode::kInvalidArgument, file, field_path, NodeToString(node), {},
+                    field_path + " must be a finite positive number");
+            return false;
+        }
+        out = v;
+        return true;
+    } catch (const std::exception&) {
+        AddDiag(diags, SimErrorCode::kInvalidArgument, file, field_path, NodeToString(node), {},
+                field_path + " must be a finite positive number");
+        return false;
+    }
 }
 
 std::string ResolveRelativeToFile(const std::string& declaring_file, const std::string& ref) {
@@ -306,13 +373,190 @@ std::string ResolveRelativeToFile(const std::string& declaring_file, const std::
 bool IsDiscreteOnlyEgoModel(const std::string& model_name) {
     std::string lower = ToLower(model_name);
     if (lower.find("discrete") != std::string::npos ||
-        lower.find("endpoint_only") != std::string::npos) {
+        lower.find("endpoint_only") != std::string::npos ||
+        lower == "builtin/kinematic_bicycle" ||
+        lower.find("kinematic_bicycle") != std::string::npos ||
+        lower.find("14dof") != std::string::npos ||
+        lower.find("fmu") != std::string::npos) {
         return true;
     }
     return false;
 }
 
+std::string NormalizePathForConfigHash(const std::string& p_str,
+                                       const std::string& run_source_file) {
+    if (p_str.empty() || p_str.rfind("builtin/", 0) == 0) {
+        return p_str;
+    }
+    std::error_code ec;
+    fs::path p(p_str);
+    fs::path canon_run_dir;
+    if (!run_source_file.empty()) {
+        fs::path canon_src = fs::weakly_canonical(fs::path(run_source_file), ec);
+        if (!ec) {
+            canon_run_dir = canon_src.parent_path();
+        }
+        ec.clear();
+    }
+    fs::path resolved;
+    if (p.is_absolute()) {
+        resolved = fs::weakly_canonical(p, ec);
+    } else if (!canon_run_dir.empty() && fs::exists(canon_run_dir / p, ec)) {
+        resolved = fs::weakly_canonical(canon_run_dir / p, ec);
+    } else if (fs::exists(p, ec)) {
+        resolved = fs::weakly_canonical(p, ec);
+    } else if (!canon_run_dir.empty()) {
+        resolved = (canon_run_dir / p).lexically_normal();
+    } else {
+        resolved = p.lexically_normal();
+    }
+    if (!canon_run_dir.empty() && !resolved.empty()) {
+        fs::path rel = resolved.lexically_relative(canon_run_dir);
+        if (!rel.empty()) {
+            return rel.generic_string();
+        }
+    }
+    return resolved.empty() ? p.lexically_normal().generic_string() : resolved.generic_string();
+}
+
+__int128 Gcd128Local(__int128 a, __int128 b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b != 0) {
+        __int128 t = a % b;
+        a = b;
+        b = t;
+    }
+    return a == 0 ? 1 : a;
+}
+
+// Compute hyperperiod step count lcm(p_step, p_ego, s_period) / p_step, safely capped.
+int64_t ComputeCausalHyperperiodSteps(const RationalTime& p_step,
+                                      const RationalTime& p_ego,
+                                      const RationalTime& s_period,
+                                      int64_t max_steps = 256) {
+    constexpr __int128 kSafeMulCap = static_cast<__int128>(1) << 60;
+    auto lcm_rat = [&](__int128 n1, __int128 d1, __int128 n2, __int128 d2,
+                       __int128& out_n, __int128& out_d) -> bool {
+        __int128 gn = Gcd128Local(n1, n2);
+        __int128 q1 = n1 / gn;
+        if (n2 > 0 && q1 > kSafeMulCap / n2) return false;
+        __int128 ln = q1 * n2;
+        __int128 gd = Gcd128Local(d1, d2);
+        __int128 g = Gcd128Local(ln, gd);
+        out_n = ln / g;
+        out_d = gd / g;
+        return true;
+    };
+
+    __int128 h_num = p_step.num;
+    __int128 h_den = p_step.den;
+    if (!lcm_rat(h_num, h_den, p_ego.num, p_ego.den, h_num, h_den)) return max_steps;
+    if (!lcm_rat(h_num, h_den, s_period.num, s_period.den, h_num, h_den)) return max_steps;
+
+    if (p_step.den > 0 && h_num > kSafeMulCap / static_cast<__int128>(p_step.den)) {
+        return max_steps;
+    }
+    __int128 steps_num = h_num * static_cast<__int128>(p_step.den);
+    __int128 steps_den = h_den * static_cast<__int128>(p_step.num);
+    if (steps_den <= 0) return max_steps;
+    __int128 steps = steps_num / steps_den;
+    if (steps < 1) return 1;
+    if (steps > max_steps) return max_steps;
+    return static_cast<int64_t>(steps);
+}
+
+bool SensorFiresInCausalWindow(const SensorConfig& s,
+                               const RationalTime& last_ego_tick,
+                               const RationalTime& t_step) {
+    if (s.frequency_num <= 0 || s.frequency_den <= 0) return false;
+    if (t_step < s.phase) return false;
+    if (last_ego_tick < s.phase) {
+        return true;
+    }
+    const RationalTime s_period = RationalTime::FromRateHz(s.frequency_num, s.frequency_den);
+    const RationalTime lo = last_ego_tick - s.phase;
+    const RationalTime hi = t_step - s.phase;
+    const __int128 lo_q = (static_cast<__int128>(lo.num) * static_cast<__int128>(s_period.den)) /
+                          (static_cast<__int128>(lo.den) * static_cast<__int128>(s_period.num));
+    const __int128 hi_q = (static_cast<__int128>(hi.num) * static_cast<__int128>(s_period.den)) /
+                          (static_cast<__int128>(hi.den) * static_cast<__int128>(s_period.num));
+    return hi_q > lo_q;
+}
+
 }  // namespace
+
+std::string RecomputeConfigHash(EffectiveConfig& cfg) {
+    std::ostringstream oss;
+    oss << std::setprecision(17);
+    const std::string norm_scene = NormalizePathForConfigHash(cfg.run.scene, cfg.run.source_file);
+    const std::string norm_resolved_scene =
+        NormalizePathForConfigHash(cfg.run.resolved_scene, cfg.run.source_file);
+    const std::string norm_map_pkg =
+        NormalizePathForConfigHash(cfg.run.map_package, cfg.run.source_file);
+    oss << "v=" << cfg.config_version << "\n";
+    oss << "run:" << cfg.run.schema_version << "|" << cfg.run.use_case << "|" << norm_scene
+        << "|" << norm_resolved_scene << "|" << norm_map_pkg << "|"
+        << cfg.run.expected_map_version << "|" << cfg.run.seed << "|"
+        << (cfg.run.has_seed ? 1 : 0) << "|" << (cfg.run.strict_calibration ? 1 : 0) << "\n";
+    oss << "time:" << static_cast<int>(cfg.run.time.mode) << "|"
+        << (cfg.run.time.step_period ? cfg.run.time.step_period->ToString() : "none") << "|"
+        << (cfg.run.time.tick_period_auto ? 1 : 0) << "|"
+        << (cfg.run.time.tick_period ? cfg.run.time.tick_period->ToString() : "none") << "|"
+        << static_cast<int>(cfg.run.time.completion) << "|" << cfg.run.time.step_timeout_ms << "|"
+        << (cfg.run.time.strict ? 1 : 0) << "\n";
+
+    oss << "engine:" << cfg.engine.schema_version << "|" << cfg.engine.time_representation << "|"
+        << cfg.engine.logical_tick << "|" << (cfg.engine.collision_enabled ? 1 : 0) << "|"
+        << static_cast<int>(cfg.engine.state_sampling_mode) << "|"
+        << static_cast<int>(cfg.engine.on_unavailable) << "|" << cfg.engine.sensor_backend << "|"
+        << (cfg.engine.monitoring_enabled ? 1 : 0) << "|" << cfg.engine.physics_backend << "|"
+        << cfg.engine.hil_compute_deadline_ms << "|" << cfg.engine.hil_delivery_deadline_ms << "|"
+        << cfg.engine.hil_ack_deadline_ms << "|" << cfg.engine.hil_control_deadline_ms << "|"
+        << (cfg.engine.map_streaming_enabled ? 1 : 0) << "\n";
+
+    const auto& ss = cfg.engine.state_sampling;
+    oss << "ss:" << static_cast<int>(ss.default_mode) << "|" << ss.interpolation_position << "|"
+        << ss.interpolation_orientation << "|" << ss.extrapolation_model << "|"
+        << ss.extrapolation_max_horizon_ms << "|" << static_cast<int>(ss.on_unavailable) << "\n";
+    std::map<std::string, StateSamplingGroupConfig> sorted_groups(ss.groups.begin(), ss.groups.end());
+    for (const auto& [gname, gcfg] : sorted_groups) {
+        oss << "ss_grp:" << gname << "|" << (gcfg.has_mode ? static_cast<int>(gcfg.mode) : -1)
+            << "|" << (gcfg.has_max_horizon_ms ? gcfg.max_horizon_ms : -1.0);
+        std::map<std::string, double> sorted_roles(gcfg.max_horizon_ms_by_role.begin(),
+                                                   gcfg.max_horizon_ms_by_role.end());
+        for (const auto& [rname, rval] : sorted_roles) {
+            oss << "|" << rname << "=" << rval;
+        }
+        oss << "\n";
+    }
+
+    oss << "rig:" << cfg.rig.schema_version << "|" << cfg.rig.ego.id << "|" << cfg.rig.ego.model
+        << "|" << cfg.rig.ego.speed_mps << "|" << (cfg.rig.ego.has_speed_mps ? 1 : 0) << "|"
+        << cfg.rig.ego.dynamics_rate_num << "/" << cfg.rig.ego.dynamics_rate_den << "|"
+        << (cfg.rig.ego.provides_analytic_segments ? 1 : 0) << "|"
+        << cfg.rig.ego.calibration_yaml << "|" << cfg.rig.ego.tir_file << "|"
+        << cfg.rig.ego.fmu_file << "\n";
+
+    for (const auto& s : cfg.sensors.sensors) {
+        oss << "sensor:" << s.id << "|" << static_cast<int>(s.type) << "|" << s.calibration << "|"
+            << s.frequency_num << "/" << s.frequency_den << "|" << s.phase.ToString() << "|"
+            << static_cast<int>(s.measurement) << "|" << s.fields << "|"
+            << static_cast<int>(s.projection) << "|" << s.width << "x" << s.height << "|"
+            << static_cast<int>(s.pixel_format) << "|"
+            << (s.enable_rolling_shutter ? 1 : 0) << "|" << s.row_readout_time_s << "|"
+            << (s.enable_auto_exposure ? 1 : 0) << "|" << s.exposure_ev << "|"
+            << (s.camera.enable_rolling_shutter ? 1 : 0) << "|" << s.camera.row_readout_time_s
+            << "|" << (s.camera.enable_auto_exposure ? 1 : 0) << "|" << s.camera.exposure_ev << "|"
+            << s.rotation_hz << "|" << s.horizontal_fov_deg << "|" << s.output << "\n";
+    }
+    oss << "map:" << cfg.map_package.map_id << "|" << cfg.map_package.map_version << "\n";
+
+    const std::string canonical = oss.str();
+    cfg.config_hash = ComputeBytesSha256Hex(
+        reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size());
+    return cfg.config_hash;
+}
 
 ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                                      const ConfigLoadOptions& options) {
@@ -321,7 +565,6 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
 
     // Track visited canonical config paths to prevent reference cycles.
     std::set<std::string> visited_files;
-    std::ostringstream hash_accumulator;
 
     // -----------------------------------------------------------------------
     // 1. Load & validate run.yaml
@@ -332,7 +575,6 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
         return res;
     }
     visited_files.insert(fs::weakly_canonical(run_yaml_path).string());
-    hash_accumulator << "RUN:" << run_raw << "\n";
 
     if (!ValidateSchemaVersion(run_root, run_yaml_path, "run", diags)) {
         return res;
@@ -340,6 +582,12 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
     CheckForbiddenSensorTimingKeys(run_root["run"], run_yaml_path, "run", diags);
 
     const YAML::Node run_node = run_root["run"];
+    CheckAllowedKeys(run_node,
+                     {"engine_config", "rig_config", "use_case", "scene", "map_package",
+                      "expected_map_version", "strict_calibration", "time", "seed", "weather",
+                      "hil"},
+                     run_yaml_path, "run", diags);
+
     RunConfig& run_cfg = res.config.run;
     run_cfg.schema_version = 1;
     run_cfg.source_file = run_yaml_path;
@@ -367,6 +615,32 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
     require_str(run_node, "map_package", run_yaml_path, "run.map_package",
                 SimErrorCode::kMapAssetMissing, run_cfg.map_package);
 
+    // Resolve non-builtin run.scene relative to run.yaml per docs/operations.md.
+    if (run_cfg.scene.rfind("builtin/", 0) == 0) {
+        run_cfg.resolved_scene = run_cfg.scene;
+    } else if (!run_cfg.scene.empty()) {
+        std::string candidate = ResolveRelativeToFile(run_yaml_path, run_cfg.scene);
+        std::error_code ec;
+        if (fs::exists(candidate, ec)) {
+            fs::path canon_cand = fs::weakly_canonical(candidate, ec);
+            run_cfg.resolved_scene = ec ? candidate : canon_cand.string();
+            fs::path canon_cwd = fs::weakly_canonical(fs::current_path(ec), ec);
+            if (!ec) {
+                fs::path rel = canon_cand.lexically_relative(canon_cwd);
+                if (!rel.empty() && rel.native().rfind("..", 0) != 0) {
+                    run_cfg.scene = rel.generic_string();
+                } else {
+                    run_cfg.scene = candidate;
+                }
+            }
+        } else if (fs::exists(run_cfg.scene, ec)) {
+            run_cfg.resolved_scene = fs::weakly_canonical(run_cfg.scene, ec).string();
+        } else {
+            fs::path canon_cand = fs::weakly_canonical(candidate, ec);
+            run_cfg.resolved_scene = ec ? candidate : canon_cand.string();
+        }
+    }
+
     if (run_node["expected_map_version"] && run_node["expected_map_version"].IsScalar()) {
         run_cfg.expected_map_version = run_node["expected_map_version"].as<std::string>();
     }
@@ -387,12 +661,50 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
         }
     }
 
+    double run_hil_compute_ms = 0.0;
+    double run_hil_delivery_ms = 0.0;
+    double run_hil_ack_ms = 0.0;
+    double run_hil_control_ms = 0.0;
+    if (run_node["hil"]) {
+        if (!run_node["hil"].IsMap()) {
+            AddDiag(diags, SimErrorCode::kInvalidArgument, run_yaml_path, "run.hil",
+                    NodeToString(run_node["hil"]), {}, "run.hil must be a mapping");
+        } else {
+            const YAML::Node rhil = run_node["hil"];
+            CheckAllowedKeys(rhil,
+                             {"compute_deadline_ms", "delivery_deadline_ms", "ack_deadline_ms",
+                              "control_deadline_ms"},
+                             run_yaml_path, "run.hil", diags);
+            if (rhil["compute_deadline_ms"]) {
+                ParsePositiveDoubleField(rhil["compute_deadline_ms"], run_yaml_path,
+                                         "run.hil.compute_deadline_ms", run_hil_compute_ms, diags);
+            }
+            if (rhil["delivery_deadline_ms"]) {
+                ParsePositiveDoubleField(rhil["delivery_deadline_ms"], run_yaml_path,
+                                         "run.hil.delivery_deadline_ms", run_hil_delivery_ms, diags);
+            }
+            if (rhil["ack_deadline_ms"]) {
+                ParsePositiveDoubleField(rhil["ack_deadline_ms"], run_yaml_path,
+                                         "run.hil.ack_deadline_ms", run_hil_ack_ms, diags);
+            }
+            if (rhil["control_deadline_ms"]) {
+                ParsePositiveDoubleField(rhil["control_deadline_ms"], run_yaml_path,
+                                         "run.hil.control_deadline_ms", run_hil_control_ms, diags);
+            }
+        }
+    }
+
     // Parse & validate run.time
     if (!run_node["time"] || !run_node["time"].IsMap()) {
         AddDiag(diags, SimErrorCode::kTimeModeConflict, run_yaml_path, "run.time", "<missing>", {},
                 "Missing required run.time mapping");
     } else {
         const YAML::Node time_node = run_node["time"];
+        CheckAllowedKeys(time_node,
+                         {"mode", "step_period", "tick_period", "completion", "step_timeout_ms",
+                          "strict", "hil_compute_deadline_ms", "hil_delivery_deadline_ms",
+                          "hil_ack_deadline_ms", "hil_control_deadline_ms"},
+                         run_yaml_path, "run.time", diags);
         std::string mode_str;
         if (!time_node["mode"] || !time_node["mode"].IsScalar()) {
             AddDiag(diags, SimErrorCode::kTimeModeConflict, run_yaml_path, "run.time.mode",
@@ -519,6 +831,23 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                         "strict flag is only valid in real_time mode");
             }
         }
+
+        if (time_node["hil_compute_deadline_ms"]) {
+            ParsePositiveDoubleField(time_node["hil_compute_deadline_ms"], run_yaml_path,
+                                     "run.time.hil_compute_deadline_ms", run_hil_compute_ms, diags);
+        }
+        if (time_node["hil_delivery_deadline_ms"]) {
+            ParsePositiveDoubleField(time_node["hil_delivery_deadline_ms"], run_yaml_path,
+                                     "run.time.hil_delivery_deadline_ms", run_hil_delivery_ms, diags);
+        }
+        if (time_node["hil_ack_deadline_ms"]) {
+            ParsePositiveDoubleField(time_node["hil_ack_deadline_ms"], run_yaml_path,
+                                     "run.time.hil_ack_deadline_ms", run_hil_ack_ms, diags);
+        }
+        if (time_node["hil_control_deadline_ms"]) {
+            ParsePositiveDoubleField(time_node["hil_control_deadline_ms"], run_yaml_path,
+                                     "run.time.hil_control_deadline_ms", run_hil_control_ms, diags);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -537,41 +866,162 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                 AddDiag(diags, SimErrorCode::kInvalidArgument, run_yaml_path, "run.engine_config",
                         run_cfg.engine_config_ref, {}, "Configuration reference cycle detected");
             } else {
-                hash_accumulator << "ENGINE:" << eng_raw << "\n";
                 if (ValidateSchemaVersion(eng_root, run_cfg.resolved_engine_config, "engine", diags)) {
                     engine_loaded = true;
                     const YAML::Node eng = eng_root["engine"];
                     CheckForbiddenSensorTimingKeys(eng, run_cfg.resolved_engine_config, "engine", diags);
+                    CheckAllowedKeys(eng,
+                                     {"scheduler", "simulation", "sensor_backend", "monitoring",
+                                      "physics", "physics_backend", "hil",
+                                      "hil_compute_deadline_ms", "hil_delivery_deadline_ms",
+                                      "hil_ack_deadline_ms", "hil_control_deadline_ms",
+                                      "streaming", "map_streaming_enabled"},
+                                     run_cfg.resolved_engine_config, "engine", diags);
 
                     EngineConfig& ec = res.config.engine;
                     ec.schema_version = 1;
                     ec.source_file = run_cfg.resolved_engine_config;
-                    if (eng["scheduler"] && eng["scheduler"].IsMap()) {
-                        if (eng["scheduler"]["time_representation"]) {
-                            ec.time_representation =
-                                eng["scheduler"]["time_representation"].as<std::string>();
-                        }
-                        if (eng["scheduler"]["logical_tick"]) {
-                            ec.logical_tick = eng["scheduler"]["logical_tick"].as<std::string>();
+                    if (eng["scheduler"]) {
+                        if (!eng["scheduler"].IsMap()) {
+                            AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                    "engine.scheduler", NodeToString(eng["scheduler"]), {},
+                                    "engine.scheduler must be a mapping");
+                        } else {
+                            CheckAllowedKeys(eng["scheduler"],
+                                             {"time_representation", "logical_tick"},
+                                             ec.source_file, "engine.scheduler", diags);
+                            if (eng["scheduler"]["time_representation"]) {
+                                ec.time_representation =
+                                    eng["scheduler"]["time_representation"].as<std::string>();
+                            }
+                            if (eng["scheduler"]["logical_tick"]) {
+                                ec.logical_tick = eng["scheduler"]["logical_tick"].as<std::string>();
+                            }
                         }
                     }
-                    if (eng["simulation"] && eng["simulation"].IsMap()) {
+                    if (eng["physics"]) {
+                        if (!eng["physics"].IsMap()) {
+                            AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                    "engine.physics", NodeToString(eng["physics"]), {},
+                                    "engine.physics must be a mapping");
+                        } else {
+                            CheckAllowedKeys(eng["physics"], {"backend"}, ec.source_file,
+                                             "engine.physics", diags);
+                            if (eng["physics"]["backend"]) {
+                                ec.physics_backend = eng["physics"]["backend"].as<std::string>();
+                            }
+                        }
+                    }
+                    if (eng["physics_backend"]) {
+                        ec.physics_backend = eng["physics_backend"].as<std::string>();
+                    }
+                    if (eng["streaming"]) {
+                        if (!eng["streaming"].IsMap()) {
+                            AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                    "engine.streaming", NodeToString(eng["streaming"]), {},
+                                    "engine.streaming must be a mapping");
+                        } else {
+                            CheckAllowedKeys(eng["streaming"], {"enabled"}, ec.source_file,
+                                             "engine.streaming", diags);
+                            if (eng["streaming"]["enabled"]) {
+                                ec.map_streaming_enabled = eng["streaming"]["enabled"].as<bool>();
+                            }
+                        }
+                    }
+                    if (eng["map_streaming_enabled"]) {
+                        ec.map_streaming_enabled = eng["map_streaming_enabled"].as<bool>();
+                    }
+                    if (eng["hil"]) {
+                        if (!eng["hil"].IsMap()) {
+                            AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                    "engine.hil", NodeToString(eng["hil"]), {},
+                                    "engine.hil must be a mapping");
+                        } else {
+                            const auto& ehil = eng["hil"];
+                            CheckAllowedKeys(ehil,
+                                             {"compute_deadline_ms", "delivery_deadline_ms",
+                                              "ack_deadline_ms", "control_deadline_ms"},
+                                             ec.source_file, "engine.hil", diags);
+                            if (ehil["compute_deadline_ms"]) {
+                                ParsePositiveDoubleField(ehil["compute_deadline_ms"], ec.source_file,
+                                                         "engine.hil.compute_deadline_ms",
+                                                         ec.hil_compute_deadline_ms, diags);
+                            }
+                            if (ehil["delivery_deadline_ms"]) {
+                                ParsePositiveDoubleField(ehil["delivery_deadline_ms"], ec.source_file,
+                                                         "engine.hil.delivery_deadline_ms",
+                                                         ec.hil_delivery_deadline_ms, diags);
+                            }
+                            if (ehil["ack_deadline_ms"]) {
+                                ParsePositiveDoubleField(ehil["ack_deadline_ms"], ec.source_file,
+                                                         "engine.hil.ack_deadline_ms",
+                                                         ec.hil_ack_deadline_ms, diags);
+                            }
+                            if (ehil["control_deadline_ms"]) {
+                                ParsePositiveDoubleField(ehil["control_deadline_ms"], ec.source_file,
+                                                         "engine.hil.control_deadline_ms",
+                                                         ec.hil_control_deadline_ms, diags);
+                            }
+                        }
+                    }
+                    if (eng["hil_compute_deadline_ms"]) {
+                        ParsePositiveDoubleField(eng["hil_compute_deadline_ms"], ec.source_file,
+                                                 "engine.hil_compute_deadline_ms",
+                                                 ec.hil_compute_deadline_ms, diags);
+                    }
+                    if (eng["hil_delivery_deadline_ms"]) {
+                        ParsePositiveDoubleField(eng["hil_delivery_deadline_ms"], ec.source_file,
+                                                 "engine.hil_delivery_deadline_ms",
+                                                 ec.hil_delivery_deadline_ms, diags);
+                    }
+                    if (eng["hil_ack_deadline_ms"]) {
+                        ParsePositiveDoubleField(eng["hil_ack_deadline_ms"], ec.source_file,
+                                                 "engine.hil_ack_deadline_ms",
+                                                 ec.hil_ack_deadline_ms, diags);
+                    }
+                    if (eng["hil_control_deadline_ms"]) {
+                        ParsePositiveDoubleField(eng["hil_control_deadline_ms"], ec.source_file,
+                                                 "engine.hil_control_deadline_ms",
+                                                 ec.hil_control_deadline_ms, diags);
+                    }
+                    // Apply any run.yaml HIL deadline overrides on top of engine.yaml defaults.
+                    if (run_hil_compute_ms > 0.0) ec.hil_compute_deadline_ms = run_hil_compute_ms;
+                    if (run_hil_delivery_ms > 0.0) ec.hil_delivery_deadline_ms = run_hil_delivery_ms;
+                    if (run_hil_ack_ms > 0.0) ec.hil_ack_deadline_ms = run_hil_ack_ms;
+                    if (run_hil_control_ms > 0.0) ec.hil_control_deadline_ms = run_hil_control_ms;
+
+                    if (eng["simulation"] && !eng["simulation"].IsMap()) {
+                        AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                "engine.simulation", NodeToString(eng["simulation"]), {},
+                                "engine.simulation must be a mapping");
+                    } else if (eng["simulation"]) {
                         const auto& sim = eng["simulation"];
+                        CheckAllowedKeys(sim, {"collision", "state_sampling", "physics_backend"},
+                                         ec.source_file, "engine.simulation", diags);
                         if (sim["collision"]) {
                             ec.collision_enabled = sim["collision"].as<bool>();
                         }
-                        if (sim["state_sampling"] && sim["state_sampling"].IsMap()) {
+                        if (sim["physics_backend"]) {
+                            ec.physics_backend = sim["physics_backend"].as<std::string>();
+                        }
+                        if (sim["state_sampling"] && !sim["state_sampling"].IsMap()) {
+                            AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                    "engine.simulation.state_sampling",
+                                    NodeToString(sim["state_sampling"]), {},
+                                    "engine.simulation.state_sampling must be a mapping");
+                        } else if (sim["state_sampling"]) {
                             const auto& ss = sim["state_sampling"];
+                            CheckAllowedKeys(ss,
+                                             {"default_mode", "interpolation", "extrapolation",
+                                              "groups", "on_unavailable"},
+                                             ec.source_file, "engine.simulation.state_sampling",
+                                             diags);
                             if (ss["default_mode"]) {
                                 std::string dm = ss["default_mode"].as<std::string>();
-                                if (dm == "interpolate") {
-                                    ec.state_sampling_mode = StateSamplingMode::kInterpolate;
-                                } else if (dm == "latest") {
-                                    ec.state_sampling_mode = StateSamplingMode::kLatest;
-                                } else if (dm == "extrapolate") {
-                                    ec.state_sampling_mode = StateSamplingMode::kExtrapolate;
-                                } else if (dm == "analytic_only") {
-                                    ec.state_sampling_mode = StateSamplingMode::kAnalyticOnly;
+                                StateSamplingMode parsed_mode = StateSamplingMode::kInterpolate;
+                                if (ParseStateSamplingModeStr(dm, parsed_mode)) {
+                                    ec.state_sampling_mode = parsed_mode;
+                                    ec.state_sampling.default_mode = parsed_mode;
                                 } else {
                                     AddDiag(diags, SimErrorCode::kInvalidArgument,
                                             ec.source_file,
@@ -579,14 +1029,159 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                                             dm, {}, "Unknown state_sampling.default_mode: " + dm);
                                 }
                             }
+                            if (ss["interpolation"]) {
+                                if (!ss["interpolation"].IsMap()) {
+                                    AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                            "engine.simulation.state_sampling.interpolation",
+                                            NodeToString(ss["interpolation"]), {},
+                                            "state_sampling.interpolation must be a mapping");
+                                } else {
+                                    const auto& interp = ss["interpolation"];
+                                    CheckAllowedKeys(interp, {"position", "orientation"},
+                                                     ec.source_file,
+                                                     "engine.simulation.state_sampling.interpolation",
+                                                     diags);
+                                    if (interp["position"]) {
+                                        std::string pos = interp["position"].as<std::string>();
+                                        if (pos == "linear" || pos == "hermite") {
+                                            ec.state_sampling.interpolation_position = pos;
+                                        } else {
+                                            AddDiag(diags, SimErrorCode::kInvalidArgument,
+                                                    ec.source_file,
+                                                    "engine.simulation.state_sampling.interpolation.position",
+                                                    pos, {},
+                                                    "Unsupported interpolation.position: " + pos);
+                                        }
+                                    }
+                                    if (interp["orientation"]) {
+                                        std::string ori = interp["orientation"].as<std::string>();
+                                        if (ori == "slerp") {
+                                            ec.state_sampling.interpolation_orientation = ori;
+                                        } else {
+                                            AddDiag(diags, SimErrorCode::kInvalidArgument,
+                                                    ec.source_file,
+                                                    "engine.simulation.state_sampling.interpolation.orientation",
+                                                    ori, {},
+                                                    "Unsupported interpolation.orientation: " + ori);
+                                        }
+                                    }
+                                }
+                            }
+                            if (ss["extrapolation"]) {
+                                if (!ss["extrapolation"].IsMap()) {
+                                    AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                            "engine.simulation.state_sampling.extrapolation",
+                                            NodeToString(ss["extrapolation"]), {},
+                                            "state_sampling.extrapolation must be a mapping");
+                                } else {
+                                    const auto& extrap = ss["extrapolation"];
+                                    CheckAllowedKeys(extrap, {"model", "max_horizon_ms"},
+                                                     ec.source_file,
+                                                     "engine.simulation.state_sampling.extrapolation",
+                                                     diags);
+                                    if (extrap["model"]) {
+                                        std::string em = extrap["model"].as<std::string>();
+                                        if (em == "constant_velocity" ||
+                                            em == "constant_acceleration") {
+                                            ec.state_sampling.extrapolation_model = em;
+                                        } else {
+                                            AddDiag(diags, SimErrorCode::kInvalidArgument,
+                                                    ec.source_file,
+                                                    "engine.simulation.state_sampling.extrapolation.model",
+                                                    em, {},
+                                                    "Unsupported extrapolation.model: " + em);
+                                        }
+                                    }
+                                    if (extrap["max_horizon_ms"]) {
+                                        ParsePositiveDoubleField(
+                                            extrap["max_horizon_ms"], ec.source_file,
+                                            "engine.simulation.state_sampling.extrapolation.max_horizon_ms",
+                                            ec.state_sampling.extrapolation_max_horizon_ms, diags);
+                                    }
+                                }
+                            }
+                            if (ss["groups"]) {
+                                if (!ss["groups"].IsMap()) {
+                                    AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                            "engine.simulation.state_sampling.groups",
+                                            NodeToString(ss["groups"]), {},
+                                            "state_sampling.groups must be a mapping");
+                                } else {
+                                    for (const auto& gkv : ss["groups"]) {
+                                        std::string gname = gkv.first.as<std::string>();
+                                        const YAML::Node gnode = gkv.second;
+                                        std::string gpath =
+                                            "engine.simulation.state_sampling.groups." + gname;
+                                        if (!gnode.IsMap()) {
+                                            AddDiag(diags, SimErrorCode::kInvalidArgument,
+                                                    ec.source_file, gpath, NodeToString(gnode), {},
+                                                    "state_sampling group must be a mapping");
+                                            continue;
+                                        }
+                                        CheckAllowedKeys(gnode,
+                                                         {"mode", "max_horizon_ms",
+                                                          "max_horizon_ms_by_role"},
+                                                         ec.source_file, gpath, diags);
+                                        StateSamplingGroupConfig gcfg;
+                                        if (gnode["mode"]) {
+                                            std::string gm = gnode["mode"].as<std::string>();
+                                            StateSamplingMode parsed_gm =
+                                                StateSamplingMode::kInterpolate;
+                                            if (ParseStateSamplingModeStr(gm, parsed_gm)) {
+                                                gcfg.mode = parsed_gm;
+                                                gcfg.has_mode = true;
+                                            } else {
+                                                AddDiag(diags, SimErrorCode::kInvalidArgument,
+                                                        ec.source_file, gpath + ".mode", gm, {},
+                                                        "Unknown group state_sampling mode: " + gm);
+                                            }
+                                        }
+                                        if (gnode["max_horizon_ms"]) {
+                                            if (ParsePositiveDoubleField(
+                                                    gnode["max_horizon_ms"], ec.source_file,
+                                                    gpath + ".max_horizon_ms",
+                                                    gcfg.max_horizon_ms, diags)) {
+                                                gcfg.has_max_horizon_ms = true;
+                                            }
+                                        }
+                                        if (gnode["max_horizon_ms_by_role"]) {
+                                            if (!gnode["max_horizon_ms_by_role"].IsMap()) {
+                                                AddDiag(diags, SimErrorCode::kInvalidArgument,
+                                                        ec.source_file,
+                                                        gpath + ".max_horizon_ms_by_role",
+                                                        NodeToString(gnode["max_horizon_ms_by_role"]),
+                                                        {},
+                                                        "max_horizon_ms_by_role must be a mapping");
+                                            } else {
+                                                for (const auto& rkv :
+                                                     gnode["max_horizon_ms_by_role"]) {
+                                                    std::string role = rkv.first.as<std::string>();
+                                                    double h_ms = 0.0;
+                                                    if (ParsePositiveDoubleField(
+                                                            rkv.second, ec.source_file,
+                                                            gpath + ".max_horizon_ms_by_role." +
+                                                                role,
+                                                            h_ms, diags)) {
+                                                        gcfg.max_horizon_ms_by_role[role] = h_ms;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ec.state_sampling.groups[gname] = std::move(gcfg);
+                                    }
+                                }
+                            }
                             if (ss["on_unavailable"]) {
                                 std::string ou = ss["on_unavailable"].as<std::string>();
                                 if (ou == "report_invalid") {
                                     ec.on_unavailable = OnUnavailablePolicy::kReportInvalid;
+                                    ec.state_sampling.on_unavailable = ec.on_unavailable;
                                 } else if (ou == "hold_last") {
                                     ec.on_unavailable = OnUnavailablePolicy::kHoldLast;
+                                    ec.state_sampling.on_unavailable = ec.on_unavailable;
                                 } else if (ou == "error") {
                                     ec.on_unavailable = OnUnavailablePolicy::kError;
+                                    ec.state_sampling.on_unavailable = ec.on_unavailable;
                                 } else {
                                     AddDiag(diags, SimErrorCode::kInvalidArgument,
                                             ec.source_file,
@@ -599,9 +1194,16 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                     if (eng["sensor_backend"]) {
                         ec.sensor_backend = eng["sensor_backend"].as<std::string>();
                     }
-                    if (eng["monitoring"] && eng["monitoring"].IsMap() &&
-                        eng["monitoring"]["enabled"]) {
-                        ec.monitoring_enabled = eng["monitoring"]["enabled"].as<bool>();
+                    if (eng["monitoring"] && !eng["monitoring"].IsMap()) {
+                        AddDiag(diags, SimErrorCode::kInvalidArgument, ec.source_file,
+                                "engine.monitoring", NodeToString(eng["monitoring"]), {},
+                                "engine.monitoring must be a mapping");
+                    } else if (eng["monitoring"]) {
+                        CheckAllowedKeys(eng["monitoring"], {"enabled"}, ec.source_file,
+                                         "engine.monitoring", diags);
+                        if (eng["monitoring"]["enabled"]) {
+                            ec.monitoring_enabled = eng["monitoring"]["enabled"].as<bool>();
+                        }
                     }
 
                     // Cross-check: mock sensor_backend is forbidden in formal HIL runs.
@@ -610,6 +1212,27 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                                 "engine.sensor_backend", ec.sensor_backend,
                                 {"run.use_case"},
                                 "mock sensor_backend is forbidden when run.use_case is 'hil'");
+                    }
+
+                    // Cross-check: strict real_time mode requires explicit positive HIL deadlines
+                    // (docs/operations.md & docs/hil-architecture.md).
+                    if (run_cfg.time.mode == SteppingMode::kRealTime && run_cfg.time.strict) {
+                        const bool deadlines_ok =
+                            ec.hil_compute_deadline_ms > 0.0 &&
+                            ec.hil_delivery_deadline_ms > 0.0 &&
+                            ec.hil_ack_deadline_ms > 0.0 &&
+                            ec.hil_control_deadline_ms > 0.0;
+                        if (!deadlines_ok) {
+                            AddDiag(
+                                diags, SimErrorCode::kTimeModeConflict, run_yaml_path,
+                                "run.time.strict", "true",
+                                {"run.time.mode", "engine.hil_compute_deadline_ms",
+                                 "engine.hil_delivery_deadline_ms", "engine.hil_ack_deadline_ms",
+                                 "engine.hil_control_deadline_ms"},
+                                "real_time mode with strict: true requires positive "
+                                "hil_compute_deadline_ms, hil_delivery_deadline_ms, "
+                                "hil_ack_deadline_ms, and hil_control_deadline_ms budgets");
+                        }
                     }
                 }
             }
@@ -632,11 +1255,12 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                 AddDiag(diags, SimErrorCode::kInvalidArgument, run_yaml_path, "run.rig_config",
                         run_cfg.rig_config_ref, {}, "Configuration reference cycle detected");
             } else {
-                hash_accumulator << "RIG:" << rig_raw << "\n";
                 if (ValidateSchemaVersion(rig_root, run_cfg.resolved_rig_config, "rig", diags)) {
                     rig_loaded = true;
                     const YAML::Node rig = rig_root["rig"];
                     CheckForbiddenSensorTimingKeys(rig, run_cfg.resolved_rig_config, "rig", diags);
+                    CheckAllowedKeys(rig, {"ego", "sensor_config"}, run_cfg.resolved_rig_config,
+                                     "rig", diags);
 
                     RigConfig& rc = res.config.rig;
                     rc.schema_version = 1;
@@ -647,6 +1271,12 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                                 "<missing>", {}, "Missing required rig.ego mapping");
                     } else {
                         const YAML::Node ego = rig["ego"];
+                        CheckAllowedKeys(ego,
+                                         {"id", "model", "speed_mps", "dynamics_hz",
+                                          "analytic_segments", "provides_analytic_segments",
+                                          "continuous_query", "calibration_yaml", "tir_file",
+                                          "fmu_file"},
+                                         rc.source_file, "rig.ego", diags);
                         require_str(ego, "id", rc.source_file, "rig.ego.id",
                                     SimErrorCode::kInvalidArgument, rc.ego.id);
                         require_str(ego, "model", rc.source_file, "rig.ego.model",
@@ -661,6 +1291,16 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                                 ego["provides_analytic_segments"].as<bool>();
                         } else if (ego["continuous_query"]) {
                             rc.ego.provides_analytic_segments = ego["continuous_query"].as<bool>();
+                        }
+
+                        if (ego["calibration_yaml"] && ego["calibration_yaml"].IsScalar()) {
+                            rc.ego.calibration_yaml = ego["calibration_yaml"].as<std::string>();
+                        }
+                        if (ego["tir_file"] && ego["tir_file"].IsScalar()) {
+                            rc.ego.tir_file = ego["tir_file"].as<std::string>();
+                        }
+                        if (ego["fmu_file"] && ego["fmu_file"].IsScalar()) {
+                            rc.ego.fmu_file = ego["fmu_file"].as<std::string>();
                         }
 
                         if (ego["speed_mps"]) {
@@ -720,7 +1360,6 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                         "rig.sensor_config", res.config.rig.sensor_config_ref, {},
                         "Configuration reference cycle detected");
             } else {
-                hash_accumulator << "SENSORS:" << sens_raw << "\n";
                 if (ValidateSchemaVersion(sens_root, res.config.rig.resolved_sensor_config,
                                           "sensors", diags)) {
                     sensors_loaded = true;
@@ -750,21 +1389,45 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
 
                         // Sensor type
                         std::string type_str;
+                        bool known_type = false;
                         if (require_str(snode, "type", sc.source_file, spath + ".type",
                                         SimErrorCode::kInvalidArgument, type_str)) {
-                            if (type_str == "chassis") cfg.type = SensorType::kChassis;
-                            else if (type_str == "camera") cfg.type = SensorType::kCamera;
-                            else if (type_str == "lidar") cfg.type = SensorType::kLidar;
-                            else if (type_str == "radar") cfg.type = SensorType::kRadar;
-                            else if (type_str == "ultrasonic" || type_str == "uss")
+                            if (type_str == "chassis") { cfg.type = SensorType::kChassis; known_type = true; }
+                            else if (type_str == "camera") { cfg.type = SensorType::kCamera; known_type = true; }
+                            else if (type_str == "lidar") { cfg.type = SensorType::kLidar; known_type = true; }
+                            else if (type_str == "radar") { cfg.type = SensorType::kRadar; known_type = true; }
+                            else if (type_str == "ultrasonic" || type_str == "uss") {
                                 cfg.type = SensorType::kUltrasonic;
-                            else if (type_str == "imu") cfg.type = SensorType::kImu;
-                            else if (type_str == "gnss") cfg.type = SensorType::kGnss;
+                                known_type = true;
+                            }
+                            else if (type_str == "imu") { cfg.type = SensorType::kImu; known_type = true; }
+                            else if (type_str == "gnss") { cfg.type = SensorType::kGnss; known_type = true; }
                             else {
                                 AddDiag(diags, SimErrorCode::kInvalidArgument, sc.source_file,
                                         spath + ".type", type_str, {},
                                         "Unsupported sensor type: " + type_str);
                             }
+                        }
+
+                        // Reject unknown sensor-level keys based on sensor type.
+                        if (known_type) {
+                            std::set<std::string> allowed_sensor_keys = {
+                                "type", "frequency_hz", "phase_s", "measurement", "calibration"};
+                            if (cfg.type == SensorType::kChassis) {
+                                allowed_sensor_keys.insert("fields");
+                            } else if (cfg.type == SensorType::kCamera) {
+                                allowed_sensor_keys.insert(
+                                    {"projection", "width", "height", "pixel_format",
+                                     "enable_rolling_shutter", "row_readout_time_s",
+                                     "enable_auto_exposure", "exposure_ev"});
+                            } else if (cfg.type == SensorType::kLidar) {
+                                allowed_sensor_keys.insert(
+                                    {"rotation_hz", "horizontal_fov_deg", "output"});
+                            } else {
+                                allowed_sensor_keys.insert("output");
+                            }
+                            CheckAllowedKeys(snode, allowed_sensor_keys, sc.source_file, spath,
+                                             diags);
                         }
 
                         // frequency_hz (mandatory, > 0)
@@ -921,6 +1584,55 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
                                                 std::to_string(cfg.height));
                                 }
                             }
+
+                            // Optional rolling shutter & exposure controls
+                            if (snode["enable_rolling_shutter"]) {
+                                cfg.enable_rolling_shutter =
+                                    snode["enable_rolling_shutter"].as<bool>();
+                                cfg.camera.enable_rolling_shutter = cfg.enable_rolling_shutter;
+                            }
+                            if (snode["row_readout_time_s"]) {
+                                try {
+                                    double rt = snode["row_readout_time_s"].as<double>();
+                                    if (!std::isfinite(rt) || rt < 0.0) {
+                                        AddDiag(diags, SimErrorCode::kInvalidArgument,
+                                                sc.source_file, spath + ".row_readout_time_s",
+                                                NodeToString(snode["row_readout_time_s"]), {},
+                                                "row_readout_time_s must be finite and >= 0");
+                                    } else {
+                                        cfg.row_readout_time_s = rt;
+                                        cfg.camera.row_readout_time_s = rt;
+                                    }
+                                } catch (const std::exception&) {
+                                    AddDiag(diags, SimErrorCode::kInvalidArgument, sc.source_file,
+                                            spath + ".row_readout_time_s",
+                                            NodeToString(snode["row_readout_time_s"]), {},
+                                            "row_readout_time_s must be numeric");
+                                }
+                            }
+                            if (snode["enable_auto_exposure"]) {
+                                cfg.enable_auto_exposure = snode["enable_auto_exposure"].as<bool>();
+                                cfg.camera.enable_auto_exposure = cfg.enable_auto_exposure;
+                            }
+                            if (snode["exposure_ev"]) {
+                                try {
+                                    double ev = snode["exposure_ev"].as<double>();
+                                    if (!std::isfinite(ev)) {
+                                        AddDiag(diags, SimErrorCode::kInvalidArgument,
+                                                sc.source_file, spath + ".exposure_ev",
+                                                NodeToString(snode["exposure_ev"]), {},
+                                                "exposure_ev must be finite");
+                                    } else {
+                                        cfg.exposure_ev = ev;
+                                        cfg.camera.exposure_ev = ev;
+                                    }
+                                } catch (const std::exception&) {
+                                    AddDiag(diags, SimErrorCode::kInvalidArgument, sc.source_file,
+                                            spath + ".exposure_ev",
+                                            NodeToString(snode["exposure_ev"]), {},
+                                            "exposure_ev must be numeric");
+                                }
+                            }
                         }
 
                         // LiDAR-specific validation
@@ -970,10 +1682,10 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
     // 5. Cross-module causal dependency validation
     // -----------------------------------------------------------------------
     // If ego dynamics model provides only discrete endpoints (no analytic motion segments)
-    // and state_sampling.default_mode == interpolate, then any step boundary (or sensor sample
-    // timestamp within step 1) that does not fall on or before the last ego dynamics tick in
-    // that step requires a future ego state beyond the step boundary -> CAUSAL_DEPENDENCY!
-    if (engine_loaded && rig_loaded &&
+    // and state_sampling.default_mode == interpolate, reject when an actual sensor sample
+    // timestamp falls strictly in (last_ego_tick, p_step] requiring a future ego state
+    // beyond the step boundary -> CAUSAL_DEPENDENCY!
+    if (engine_loaded && rig_loaded && sensors_loaded &&
         res.config.engine.state_sampling_mode == StateSamplingMode::kInterpolate &&
         !res.config.rig.ego.provides_analytic_segments &&
         res.config.rig.ego.dynamics_rate_num > 0) {
@@ -996,46 +1708,72 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
             __int128 numer = static_cast<__int128>(p_step.num) * static_cast<__int128>(p_ego.den);
             __int128 denom = static_cast<__int128>(p_step.den) * static_cast<__int128>(p_ego.num);
             if ((numer % denom) != 0) {
-                int64_t k = static_cast<int64_t>(numer / denom);
-                RationalTime last_ego_tick = p_ego * k;
-                RationalTime missing_future_tick = p_ego * (k + 1);
+                // Check across multi-step boundaries m = 1..M up to the rational hyperperiod
+                // lcm(p_step, p_ego, s_period) / p_step (safely capped at 256 steps) to detect
+                // any sensor whose fire time falls strictly inside (last_ego_tick(m), m * p_step].
+                constexpr int64_t kMaxCausalSteps = 256;
+                int64_t max_steps = 1;
+                for (const auto& s : res.config.sensors.sensors) {
+                    if (s.frequency_num <= 0 || s.frequency_den <= 0) continue;
+                    RationalTime s_period =
+                        RationalTime::FromRateHz(s.frequency_num, s.frequency_den);
+                    max_steps = std::max(
+                        max_steps,
+                        ComputeCausalHyperperiodSteps(p_step, p_ego, s_period, kMaxCausalSteps));
+                }
 
-                // Collect any sensors whose sample time in step 1 falls strictly in (last_ego_tick, p_step].
-                std::vector<std::string> deps = {
-                    "rig.ego.model",
-                    "rig.ego.dynamics_hz",
-                    boundary_field,
-                    "engine.simulation.state_sampling.default_mode",
-                };
-                if (sensors_loaded) {
+                int64_t failing_step = 0;
+                RationalTime failing_t_step{};
+                RationalTime failing_future_tick{};
+                std::vector<std::string> offending_sensor_deps;
+
+                for (int64_t m = 1; m <= max_steps; ++m) {
+                    __int128 m_numer = static_cast<__int128>(m) * numer;
+                    if ((m_numer % denom) == 0) {
+                        continue;  // Step m boundary aligns exactly with an ego dynamics tick.
+                    }
+                    int64_t k = static_cast<int64_t>(m_numer / denom);
+                    RationalTime t_step = p_step * m;
+                    RationalTime last_ego_tick = p_ego * k;
+
                     for (const auto& s : res.config.sensors.sensors) {
-                        if (s.frequency_num <= 0) continue;
-                        RationalTime s_period =
-                            RationalTime::FromRateHz(s.frequency_num, s.frequency_den);
-                        // Check first few sample timestamps of this sensor up to p_step.
-                        for (uint64_t seq = 1; seq <= 1000; ++seq) {
-                            RationalTime t_sample = s.phase + s_period * static_cast<int64_t>(seq);
-                            if (t_sample > p_step) break;
-                            if (t_sample > last_ego_tick) {
-                                deps.push_back("sensors." + s.id + ".frequency_hz");
-                                break;
-                            }
+                        if (SensorFiresInCausalWindow(s, last_ego_tick, t_step)) {
+                            offending_sensor_deps.push_back("sensors." + s.id + ".frequency_hz");
                         }
+                    }
+
+                    if (!offending_sensor_deps.empty()) {
+                        failing_step = m;
+                        failing_t_step = t_step;
+                        failing_future_tick = p_ego * (k + 1);
+                        break;
                     }
                 }
 
-                std::ostringstream oss;
-                oss << "CAUSAL_DEPENDENCY: discrete-endpoint ego model '"
-                    << res.config.rig.ego.model << "' (" << res.config.rig.ego.dynamics_hz
-                    << " Hz) with state_sampling.default_mode='interpolate' cannot interpolate "
-                    << "at step boundary " << (p_step.ToSecondsDouble() * 1000.0)
-                    << " ms because required future ego state at "
-                    << (missing_future_tick.ToSecondsDouble() * 1000.0)
-                    << " ms is unavailable before step 1 completes";
+                if (!offending_sensor_deps.empty()) {
+                    std::vector<std::string> deps = {
+                        "rig.ego.model",
+                        "rig.ego.dynamics_hz",
+                        boundary_field,
+                        "engine.simulation.state_sampling.default_mode",
+                    };
+                    deps.insert(deps.end(), offending_sensor_deps.begin(),
+                                offending_sensor_deps.end());
 
-                AddDiag(diags, SimErrorCode::kCausalDependency,
-                        res.config.rig.source_file, "rig.ego.model",
-                        res.config.rig.ego.model, std::move(deps), oss.str());
+                    std::ostringstream oss;
+                    oss << "CAUSAL_DEPENDENCY: discrete-endpoint ego model '"
+                        << res.config.rig.ego.model << "' (" << res.config.rig.ego.dynamics_hz
+                        << " Hz) with state_sampling.default_mode='interpolate' cannot interpolate "
+                        << "at step " << failing_step << " boundary "
+                        << (failing_t_step.ToSecondsDouble() * 1000.0)
+                        << " ms because required future ego state at "
+                        << (failing_future_tick.ToSecondsDouble() * 1000.0)
+                        << " ms is unavailable before step " << failing_step << " completes";
+
+                    AddDiag(diags, SimErrorCode::kCausalDependency,
+                            res.config.rig.source_file, "rig.ego.model",
+                            res.config.rig.ego.model, std::move(deps), oss.str());
+                }
             }
         }
     }
@@ -1063,9 +1801,7 @@ ConfigLoadResult LoadEffectiveConfig(const std::string& run_yaml_path,
     // 7. Freeze EffectiveConfig snapshot if zero errors
     // -----------------------------------------------------------------------
     if (diags.empty()) {
-        std::string all_text = hash_accumulator.str();
-        res.config.config_hash = ComputeBytesSha256Hex(
-            reinterpret_cast<const uint8_t*>(all_text.data()), all_text.size());
+        RecomputeConfigHash(res.config);
         res.config.frozen = true;
         res.ok = true;
     }

@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
 import sys
 import xml.etree.ElementTree as ET
@@ -267,6 +268,11 @@ def _parse_xodr_independent(xodr_path: Path) -> List[Dict[str, Any]]:
             for br in objs.findall("bridge"):
                 bridges.append((float(br.attrib["s"]), float(br.attrib["length"])))
 
+        try:
+            elevation_level = int(r.attrib.get("elevationLevel", "0"))
+        except ValueError:
+            elevation_level = 0
+
         roads.append(
             {
                 "id": road_id,
@@ -277,6 +283,7 @@ def _parse_xodr_independent(xodr_path: Path) -> List[Dict[str, Any]]:
                 "lane_offsets": lane_offsets,
                 "lane_sections": lane_sections,
                 "bridges": bridges,
+                "elevation_level": elevation_level,
             }
         )
     return roads
@@ -363,9 +370,9 @@ def _eval_road_pt_py(road: Dict[str, Any], s: float, t: float, h: float = 0.0) -
 
 
 def _eval_lanes_at_s(road: Dict[str, Any], s: float) -> Tuple[int, List[Dict[str, Any]]]:
-    x0, y0, z0, _hdg, _se = _eval_ref_pose_py(road, s)
+    _x0, _y0, _z0, _hdg, _se = _eval_ref_pose_py(road, s)
     on_bridge = any(bs - 1e-6 <= s <= bs + bl + 1e-6 for bs, bl in road["bridges"])
-    elev_layer = 1 if (on_bridge or z0 > 3.0) else 0
+    elev_layer = 1 if (on_bridge or int(road.get("elevation_level", 0)) > 0) else 0
     lane_off = _eval_cubic(road["lane_offsets"], s, 0.0)
 
     sec = road["lane_sections"][0]
@@ -746,7 +753,7 @@ def validate_map_directory(
     all_tris: List[MeshTri] = []
     if tiles_dir.is_dir():
         for glb in sorted(tiles_dir.glob("tile_*.glb")):
-            if glb.name.endswith("_lod1.glb"):
+            if re.search(r"_lod[1-9]\d*\.glb$", glb.name):
                 continue
             try:
                 extras, tris = _read_glb_triangles(glb)
@@ -1034,12 +1041,39 @@ def validate_map_directory(
                     )
 
     # 5. Non-Zero-Lag Autocorrelation Texture Repetition Metric
+    warnings: List[Dict[str, Any]] = []
     surface_grid_path = root / "editor" / "surface_grid.json"
+    surface_grid_source = "fallback_synthetic"
+    grid: List[List[float]]
     if surface_grid_path.is_file():
         sg = json.loads(surface_grid_path.read_text(encoding="utf-8"))
-        grid = sg.get("luminance_grid", _default_surface_strip())
+        if isinstance(sg, dict) and isinstance(sg.get("luminance_grid"), list) and sg["luminance_grid"]:
+            grid = sg["luminance_grid"]
+            surface_grid_source = "editor_surface_grid"
+        else:
+            grid = _default_surface_strip()
+            warnings.append(
+                {
+                    "warning_id": "WARN-SURFACE-GRID-FALLBACK",
+                    "category": "texture_repetition",
+                    "message": (
+                        "editor/surface_grid.json lacked a valid luminance_grid; "
+                        "evaluated texture_repetition_peak using fallback_synthetic strip"
+                    ),
+                }
+            )
     else:
         grid = _default_surface_strip()
+        warnings.append(
+            {
+                "warning_id": "WARN-SURFACE-GRID-FALLBACK",
+                "category": "texture_repetition",
+                "message": (
+                    "editor/surface_grid.json is absent; texture_repetition_peak evaluated "
+                    "using fallback_synthetic strip rather than measured surface texture"
+                ),
+            }
+        )
     repetition_peak = compute_nonzero_lag_autocorrelation(grid)
     if repetition_peak > th["max_texture_repetition_peak"]:
         add_defect(
@@ -1064,6 +1098,7 @@ def validate_map_directory(
             "max_seam_discrepancy_m": round(max_seam_disc, 6),
             "marking_mask_violations": mask_violations,
             "texture_repetition_peak": round(repetition_peak, 6),
+            "surface_grid_source": surface_grid_source,
             "overpass_checked": overpass_checked,
             "overpass_min_separation_m": round(overpass_min_separation, 6)
             if overpass_min_separation is not None
@@ -1073,6 +1108,7 @@ def validate_map_directory(
             "tile_count": len(tile_glbs),
             "triangle_count": len(all_tris),
         },
+        "warnings": warnings,
         "defects": defects,
         "passed": passed,
     }

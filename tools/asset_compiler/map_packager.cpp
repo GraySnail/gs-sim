@@ -8,6 +8,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -136,7 +137,7 @@ const char* TextureSemanticRoleToString(TextureSemanticRole role) {
         case TextureSemanticRole::kBaseColor: return "base_color";
         case TextureSemanticRole::kEmissive: return "emissive";
         case TextureSemanticRole::kNormal: return "normal";
-        case TextureSemanticRole::kRoughnessMetallicAo: return "roughness_metallic_ao";
+        case TextureSemanticRole::kRoughnessMetallicAo: return "occlusion_roughness_metallic";
     }
     return "base_color";
 }
@@ -323,13 +324,13 @@ std::vector<uint8_t> SynthesizeDeterministicPbrTile(const std::string& texture_i
                 px[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((nz * 0.5f + 0.5f) * 255.0f)), 0, 255));
                 px[3] = 255u;
             } else {
-                // ORM: R = AO, G = Roughness, B = Metallic
+                // glTF 2.0 ORM: R = Occlusion (AO), G = Roughness, B = Metallic
                 const float ao = std::clamp(0.88f + micro * 0.16f, 0.4f, 1.0f);
                 const float rough = std::clamp(base_rough + micro * 0.14f, 0.08f, 0.98f);
                 const float metal = std::clamp(base_metal, 0.0f, 1.0f);
-                px[0] = static_cast<uint8_t>(std::lround(ao * 255.0f));
-                px[1] = static_cast<uint8_t>(std::lround(rough * 255.0f));
-                px[2] = static_cast<uint8_t>(std::lround(metal * 255.0f));
+                px[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(ao * 255.0f)), 0, 255));
+                px[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(rough * 255.0f)), 0, 255));
+                px[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(metal * 255.0f)), 0, 255));
                 px[3] = 255u;
             }
         }
@@ -359,6 +360,7 @@ nlohmann::json SerializePackedTextureDescriptor(const PackedTextureDescriptor& d
         {"semantic_role", TextureSemanticRoleToString(d.semantic_role)},
         {"compression_format", TextureCompressionFormatToString(d.format)},
         {"color_space", d.color_space},
+        {"channel_layout", d.channel_layout},
         {"block_footprint", "4x4"},
         {"bytes_per_block", 16},
         {"base_width", d.base_width},
@@ -375,6 +377,270 @@ nlohmann::json SerializePackedTextureDescriptor(const PackedTextureDescriptor& d
         {"gstex_compression_ratio", d.gstex_compression_ratio},
         {"mips", std::move(mips_j)},
     };
+}
+
+bool AllNonEmptyPrimitivesMissingMappings(const ToolScene& scene) {
+    bool saw_non_empty = false;
+    for (const auto& p : scene.primitives) {
+        if (p.indices.size() < 3) continue;
+        saw_non_empty = true;
+        if (!p.primitive_mappings.empty()) {
+            return false;
+        }
+    }
+    return saw_non_empty;
+}
+
+bool ParseMappingEntry(const nlohmann::json& m, ToolPrimitiveMapping& out) {
+    if (!m.is_object()) return false;
+    out.part_id = m.value("part_id", 0u);
+    out.material_id = m.value("material_id", 0u);
+    out.semantic_class_id = m.value("semantic_class_id", 0u);
+    out.source_road_id = m.value("source_road_id", int64_t{0});
+    out.source_lane_id = m.value("source_lane_id", int32_t{0});
+    out.elevation_layer = m.value("elevation_layer", int32_t{0});
+    return true;
+}
+
+// Populate stripped primitive mappings from a sidecar <tile>.primitive_mappings.json
+// (for example after Blender glTF round-trip export strips custom primitive extras).
+bool ApplyPrimitiveMappingsSidecar(ToolScene& scene, const fs::path& sidecar_path,
+                                   std::string* error_out) {
+    nlohmann::json sj;
+    try {
+        std::ifstream ifs(sidecar_path);
+        if (!ifs.is_open()) {
+            if (error_out) *error_out = "Unable to open sidecar: " + sidecar_path.string();
+            return false;
+        }
+        ifs >> sj;
+    } catch (const std::exception& e) {
+        if (error_out) {
+            *error_out = "Failed parsing primitive_mappings sidecar '" + sidecar_path.string() +
+                         "': " + e.what();
+        }
+        return false;
+    }
+
+    if (!sj.is_object() || !sj.contains("primitives") || !sj["primitives"].is_array()) {
+        if (error_out) *error_out = "Invalid sidecar schema: missing 'primitives' array";
+        return false;
+    }
+
+    const auto& sprims = sj["primitives"];
+    for (size_t pi = 0; pi < scene.primitives.size(); ++pi) {
+        auto& prim = scene.primitives[pi];
+        const size_t tri_count = prim.indices.size() / 3;
+        if (tri_count == 0) continue;
+
+        std::string mat_name;
+        if (prim.material_index >= 0 &&
+            static_cast<size_t>(prim.material_index) < scene.materials.size()) {
+            mat_name = scene.materials[static_cast<size_t>(prim.material_index)].name;
+        }
+
+        const nlohmann::json* matched = nullptr;
+        // 1. Prefer exact material/name + triangle_count match.
+        for (const auto& sp : sprims) {
+            if (!sp.is_object()) continue;
+            std::string smat = sp.value("material_name", sp.value("name", std::string("")));
+            size_t stri = sp.value(
+                "triangle_count",
+                (sp.contains("primitive_mappings") && sp["primitive_mappings"].is_array())
+                    ? sp["primitive_mappings"].size()
+                    : size_t{0});
+            if (!mat_name.empty() && smat == mat_name && stri == tri_count) {
+                matched = &sp;
+                break;
+            }
+        }
+        // 2. Material_name match with uniform_mapping (e.g., after Blender re-ordering / re-triangulation).
+        if (!matched && !mat_name.empty()) {
+            for (const auto& sp : sprims) {
+                if (!sp.is_object()) continue;
+                std::string smat = sp.value("material_name", sp.value("name", std::string("")));
+                if (smat == mat_name && sp.contains("uniform_mapping") &&
+                    sp["uniform_mapping"].is_object()) {
+                    matched = &sp;
+                    break;
+                }
+            }
+        }
+        // 3. Fallback to exact primitive_index match only when material_name is compatible/empty
+        //    and triangle_count matches exactly (so reordered/re-triangulated primitives never
+        //    inherit wrong semantics from another material).
+        if (!matched && pi < sprims.size() && sprims[pi].is_object()) {
+            const auto& sp = sprims[pi];
+            std::string smat = sp.value("material_name", sp.value("name", std::string("")));
+            const bool mat_compatible = mat_name.empty() || smat.empty() || smat == mat_name;
+            const bool has_exact_per_tri =
+                sp.contains("primitive_mappings") && sp["primitive_mappings"].is_array() &&
+                sp["primitive_mappings"].size() == tri_count;
+            const bool has_exact_tri_count =
+                sp.contains("triangle_count") && sp["triangle_count"].is_number_unsigned() &&
+                sp["triangle_count"].get<size_t>() == tri_count;
+            if (mat_compatible &&
+                (has_exact_per_tri ||
+                 (has_exact_tri_count && sp.contains("uniform_mapping") &&
+                  sp["uniform_mapping"].is_object()))) {
+                matched = &sp;
+            }
+        }
+
+        if (!matched) continue;
+
+        if (matched->contains("primitive_mappings") && (*matched)["primitive_mappings"].is_array() &&
+            (*matched)["primitive_mappings"].size() == tri_count) {
+            prim.primitive_mappings.clear();
+            prim.primitive_mappings.reserve(tri_count);
+            for (const auto& me : (*matched)["primitive_mappings"]) {
+                ToolPrimitiveMapping pm{};
+                if (!ParseMappingEntry(me, pm)) {
+                    if (error_out) *error_out = "Malformed primitive_mapping entry in sidecar";
+                    return false;
+                }
+                prim.primitive_mappings.push_back(pm);
+            }
+        } else if (matched->contains("uniform_mapping") && (*matched)["uniform_mapping"].is_object()) {
+            ToolPrimitiveMapping um{};
+            if (!ParseMappingEntry((*matched)["uniform_mapping"], um)) {
+                if (error_out) *error_out = "Malformed uniform_mapping entry in sidecar";
+                return false;
+            }
+            prim.primitive_mappings.assign(tri_count, um);
+        }
+    }
+    return true;
+}
+
+std::string BuildThirdPartyNoticesText(const fs::path& in_root,
+                                       const std::string& map_id,
+                                       const std::string& revision) {
+    struct AssetNoticeRecord {
+        std::string asset_id;
+        std::string asset_revision;
+        std::string license_name;
+        std::string license_version;
+        std::string terms_url;
+        std::string platform;
+        std::string author;
+        std::string detail_url;
+        std::vector<std::string> obligations;
+        std::vector<std::string> restrictions;
+    };
+
+    std::vector<AssetNoticeRecord> records;
+    std::set<std::string> unique_obligations;
+    std::set<std::pair<std::string, std::string>> seen_assets;
+
+    std::error_code ec;
+    fs::path assets_dir = in_root / "assets";
+    if (fs::is_directory(assets_dir, ec)) {
+        std::vector<fs::path> manifest_paths;
+        for (const auto& entry : fs::recursive_directory_iterator(assets_dir, ec)) {
+            if (entry.is_regular_file(ec) && entry.path().filename() == "asset.json") {
+                manifest_paths.push_back(entry.path());
+            }
+        }
+        std::sort(manifest_paths.begin(), manifest_paths.end());
+
+        for (const auto& mp : manifest_paths) {
+            try {
+                nlohmann::json mj;
+                std::ifstream ifs(mp);
+                ifs >> mj;
+                if (!mj.is_object()) continue;
+
+                AssetNoticeRecord rec;
+                if (mj.contains("identity") && mj["identity"].is_object()) {
+                    rec.asset_id = mj["identity"].value("asset_id", std::string(""));
+                    rec.asset_revision = mj["identity"].value("revision", std::string(""));
+                }
+                if (rec.asset_id.empty()) {
+                    rec.asset_id = mp.parent_path().filename().string();
+                }
+                if (!seen_assets.insert({rec.asset_id, rec.asset_revision}).second) {
+                    continue;
+                }
+                if (mj.contains("source") && mj["source"].is_object()) {
+                    const auto& src = mj["source"];
+                    rec.platform = src.value("platform", std::string(""));
+                    rec.author = src.value("author", std::string(""));
+                    rec.detail_url = src.value("detail_url", std::string(""));
+                }
+                if (mj.contains("rights") && mj["rights"].is_object()) {
+                    const auto& rights = mj["rights"];
+                    rec.license_name = rights.value("license_name", std::string("unspecified"));
+                    rec.license_version = rights.value("license_version", std::string(""));
+                    rec.terms_url = rights.value("terms_url", std::string(""));
+                    if (rights.contains("obligations") && rights["obligations"].is_array()) {
+                        for (const auto& ob : rights["obligations"]) {
+                            if (ob.is_string() && !ob.get<std::string>().empty()) {
+                                rec.obligations.push_back(ob.get<std::string>());
+                                unique_obligations.insert(ob.get<std::string>());
+                            }
+                        }
+                    }
+                    if (rights.contains("restrictions") && rights["restrictions"].is_array()) {
+                        for (const auto& rs : rights["restrictions"]) {
+                            if (rs.is_string() && !rs.get<std::string>().empty()) {
+                                rec.restrictions.push_back(rs.get<std::string>());
+                            }
+                        }
+                    }
+                }
+                records.push_back(std::move(rec));
+            } catch (const std::exception&) {
+                // Skip unreadable manifest without crashing packaging.
+            }
+        }
+    }
+
+    std::sort(records.begin(), records.end(),
+              [](const AssetNoticeRecord& a, const AssetNoticeRecord& b) {
+                  if (a.asset_id != b.asset_id) return a.asset_id < b.asset_id;
+                  return a.asset_revision < b.asset_revision;
+              });
+
+    std::ostringstream oss;
+    oss << "Map ID: " << map_id << "\n"
+        << "Revision: " << revision << "\n"
+        << "Generated by gs-sim offline asset_compiler 1.1.0 (with meshoptimizer)\n"
+        << "All bundled assets verified for relative self-containment and SHA-256 integrity.\n\n"
+        << "=== Bundled Third-Party Asset Licenses & Attribution Obligations ===\n";
+
+    if (records.empty()) {
+        oss << "No external third-party asset manifests bundled in this map package.\n";
+    } else {
+        for (const auto& r : records) {
+            oss << "- Asset: " << r.asset_id;
+            if (!r.asset_revision.empty()) oss << "@" << r.asset_revision;
+            oss << "\n";
+            oss << "  License: " << r.license_name;
+            if (!r.license_version.empty()) oss << " " << r.license_version;
+            if (!r.terms_url.empty()) oss << " (" << r.terms_url << ")";
+            oss << "\n";
+            if (!r.platform.empty() || !r.author.empty() || !r.detail_url.empty()) {
+                oss << "  Source: " << r.platform;
+                if (!r.author.empty()) oss << " / " << r.author;
+                if (!r.detail_url.empty()) oss << " (" << r.detail_url << ")";
+                oss << "\n";
+            }
+            for (const auto& ob : r.obligations) {
+                oss << "  Obligation: " << ob << "\n";
+            }
+            for (const auto& rs : r.restrictions) {
+                oss << "  Restriction: " << rs << "\n";
+            }
+        }
+        if (!unique_obligations.empty()) {
+            oss << "\n=== Aggregated Attribution Obligations ===\n";
+            for (const auto& ob : unique_obligations) {
+                oss << "* " << ob << "\n";
+            }
+        }
+    }
+    return oss.str();
 }
 
 bool CollectBundledFiles(const fs::path& root, nlohmann::json& files_out,
@@ -434,20 +700,23 @@ PackedTextureDescriptor BuildTextureCompressionDescriptor(const std::string& tex
     // Per docs/asset-specification.md:
     // - BaseColor / Emissive: sRGB color space, BC7_SRGB (16 bytes per 4x4 block)
     // - Normal: linear color space, BC5_UNORM (two-channel RG normal compression, 16 bytes per 4x4 block)
-    // - Roughness/Metallic/AO: linear color space, BC7_UNORM (16 bytes per 4x4 block)
+    // - ORM (Occlusion/Roughness/Metallic): linear color space, BC7_UNORM (16 bytes per 4x4 block)
     switch (role) {
         case TextureSemanticRole::kBaseColor:
         case TextureSemanticRole::kEmissive:
             desc.format = TextureCompressionFormat::kBC7_SRGB;
             desc.color_space = "sRGB";
+            desc.channel_layout = "R=red,G=green,B=blue,A=alpha";
             break;
         case TextureSemanticRole::kNormal:
             desc.format = TextureCompressionFormat::kBC5_UNORM;
             desc.color_space = "linear";
+            desc.channel_layout = "R=normal_x,G=normal_y";
             break;
         case TextureSemanticRole::kRoughnessMetallicAo:
             desc.format = TextureCompressionFormat::kBC7_UNORM;
             desc.color_space = "linear";
+            desc.channel_layout = "R=occlusion,G=roughness,B=metallic";
             break;
     }
 
@@ -713,6 +982,9 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
         }
 
         // Strict validation: MUST reject missing or incomplete primitive mappings before publishing!
+        // First load & validate GLB structure without requiring embedded mappings; ONLY if ALL
+        // non-empty primitives had their mappings stripped (e.g. Blender glTF export round-trip),
+        // load a companion <tile>.primitive_mappings.json sidecar before strict mapping validation.
         AssetValidationOptions vopts;
         vopts.category_key = "road";
         vopts.lod_level = 0;
@@ -720,10 +992,51 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
         vopts.enforce_budget = false;
         vopts.require_primitive_mappings = true;
 
+        AssetValidationOptions load_opts = vopts;
+        load_opts.require_primitive_mappings = false;
+
         ToolScene tile_scene;
-        auto vr = ValidateAssetFile(resolved_glb, vopts, &tile_scene);
+        auto vr = ValidateAssetFile(resolved_glb, load_opts, &tile_scene);
         if (!vr.ok) {
             res.error = "Tile '" + chunk_id + "' failed validation: " + vr.error;
+            cleanup_staging();
+            return res;
+        }
+
+        if (AllNonEmptyPrimitivesMissingMappings(tile_scene)) {
+            fs::path sidecar_path;
+            std::string explicit_sidecar = t.value("primitive_mappings_path", std::string(""));
+            if (!explicit_sidecar.empty()) {
+                std::string resolved_sidecar;
+                if (!IsRelativePathSafeWithinRoot(in_root.string(), explicit_sidecar,
+                                                  &resolved_sidecar, &res.error)) {
+                    cleanup_staging();
+                    return res;
+                }
+                if (fs::is_regular_file(resolved_sidecar)) {
+                    sidecar_path = resolved_sidecar;
+                }
+            }
+            if (sidecar_path.empty()) {
+                fs::path glb_p(resolved_glb);
+                fs::path cand = glb_p.parent_path() / (glb_p.stem().string() + ".primitive_mappings.json");
+                if (fs::is_regular_file(cand)) {
+                    sidecar_path = cand;
+                }
+            }
+            if (!sidecar_path.empty()) {
+                std::string sidecar_err;
+                if (!ApplyPrimitiveMappingsSidecar(tile_scene, sidecar_path, &sidecar_err)) {
+                    res.error = "Tile '" + chunk_id + "' sidecar primitive_mappings failed: " + sidecar_err;
+                    cleanup_staging();
+                    return res;
+                }
+            }
+        }
+
+        auto strict_vr = ValidateToolScene(tile_scene, vopts);
+        if (!strict_vr.ok) {
+            res.error = "Tile '" + chunk_id + "' failed validation: " + strict_vr.error;
             cleanup_staging();
             return res;
         }
@@ -856,11 +1169,10 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
 
         if (!loaded_real_image) {
             src_rgba = SynthesizeDeterministicPbrTile(td.texture_id, td.semantic_role, enc_w, enc_h);
-        } else {
-            // Update descriptor dimensions to match real decoded source image.
-            td = BuildTextureCompressionDescriptor(
-                td.texture_id, td.source_path, td.source_sha256, td.semantic_role, enc_w, enc_h);
         }
+        // Always align descriptor base_width/base_height/mip_count with actual encoded .gstex dimensions.
+        td = BuildTextureCompressionDescriptor(
+            td.texture_id, td.source_path, td.source_sha256, td.semantic_role, enc_w, enc_h);
 
         gs::GsTexImage gstex;
         if (!gs::EncodeRgbaToGsTex(src_rgba.data(), enc_w, enc_h, bc_fmt, gstex, /*generate_mips=*/true)) {
@@ -903,8 +1215,8 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
              canonical_path.find("/textures/") != std::string::npos)) {
             TextureSemanticRole role = InferTextureRoleFromPath(canonical_path);
             std::string tex_id = fs::path(canonical_path).stem().string();
-            PackedTextureDescriptor td =
-                BuildTextureCompressionDescriptor(tex_id, canonical_path, sha, role, 2048u, 2048u);
+            PackedTextureDescriptor td = BuildTextureCompressionDescriptor(
+                tex_id, canonical_path, sha, role, kSynthesizedTileDim, kSynthesizedTileDim);
             if (!emit_gstex_for_descriptor(td)) {
                 cleanup_staging();
                 return res;
@@ -930,7 +1242,8 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
         };
         for (const auto& sp : specs) {
             PackedTextureDescriptor td = BuildTextureCompressionDescriptor(
-                mat_name + sp.suffix, "", source_map_digest, sp.role, 2048u, 2048u);
+                mat_name + sp.suffix, "", source_map_digest, sp.role,
+                kSynthesizedTileDim, kSynthesizedTileDim);
             if (!emit_gstex_for_descriptor(td)) {
                 cleanup_staging();
                 return res;
@@ -968,6 +1281,7 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
         {"color_format", "BC7_SRGB"},
         {"normal_format", "BC5_UNORM"},
         {"orm_format", "BC7_UNORM"},
+        {"orm_channel_layout", "R=occlusion,G=roughness,B=metallic"},
         {"bc7_texture_count", bc7_count},
         {"bc5_texture_count", bc5_count},
         {"total_compressed_bytes", total_compressed_tex_bytes},
@@ -979,7 +1293,7 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
     };
 
     // Write rewritten editor/scene.json, runtime/semantics/primitive_mappings.json,
-    // runtime/textures/texture_descriptors.json, and notices.
+    // runtime/textures/texture_descriptors.json, and aggregated third-party notices.
     {
         std::ofstream ofs(staging / "editor" / "scene.json");
         ofs << rewritten_scene.dump(2) << "\n";
@@ -994,10 +1308,7 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
     }
     {
         std::ofstream ofs(staging / "notices" / "THIRD_PARTY_NOTICES.txt");
-        ofs << "Map ID: " << map_id << "\n"
-            << "Revision: " << options.revision << "\n"
-            << "Generated by gs-sim offline asset_compiler 1.1.0 (with meshoptimizer)\n"
-            << "All bundled assets verified for relative self-containment and SHA-256 integrity.\n";
+        ofs << BuildThirdPartyNoticesText(in_root, map_id, options.revision);
     }
 
     nlohmann::json bundled_files;

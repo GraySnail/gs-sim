@@ -166,6 +166,97 @@ def _validate_glb_header(glb_path: Path) -> Tuple[bool, Dict[str, Any], str]:
     )
 
 
+def extract_primitive_mappings_from_glb(glb_path: Path) -> Optional[Dict[str, Any]]:
+    """Extract per-primitive mapping metadata from a GLB (or its existing sidecar JSON).
+
+    Blender's glTF exporter strips custom `extras.primitive_mappings` arrays on round-trip
+    export; preserving them in a companion `<stem>.primitive_mappings.json` sidecar lets
+    `asset_compiler` consume Blender-exported geometry without losing semantic/material IDs.
+    """
+    existing_sidecar = glb_path.with_suffix(".primitive_mappings.json")
+    if existing_sidecar.is_file():
+        try:
+            data = json.loads(existing_sidecar.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("primitives"), list) and data["primitives"]:
+                return data
+        except Exception:
+            pass
+
+    if not glb_path.is_file():
+        return None
+    raw = glb_path.read_bytes()
+    if len(raw) < 20:
+        return None
+    magic, version, total_len = struct.unpack_from("<III", raw, 0)
+    if magic != 0x46546C67 or version != 2 or total_len > len(raw):
+        return None
+    clen, ctype = struct.unpack_from("<II", raw, 12)
+    if ctype != 0x4E4F534A:
+        return None
+    gltf = json.loads(raw[20 : 20 + clen].decode("utf-8"))
+    materials = gltf.get("materials", [])
+    accessors = gltf.get("accessors", [])
+
+    prim_records: List[Dict[str, Any]] = []
+    prim_idx = 0
+    for mesh in gltf.get("meshes", []):
+        for prim in mesh.get("primitives", []):
+            ex = prim.get("extras", {}) or {}
+            mappings = ex.get("primitive_mappings")
+            uniform = ex.get("uniform_mapping")
+            if not mappings and not uniform:
+                prim_idx += 1
+                continue
+            mat_i = prim.get("material", -1)
+            mat_name = (
+                str(materials[mat_i].get("name", ""))
+                if isinstance(mat_i, int) and 0 <= mat_i < len(materials)
+                else ""
+            )
+            idx_acc = prim.get("indices")
+            tri_count = (
+                int(accessors[idx_acc]["count"]) // 3
+                if isinstance(idx_acc, int) and 0 <= idx_acc < len(accessors)
+                else (len(mappings) if isinstance(mappings, list) else 0)
+            )
+            rec: Dict[str, Any] = {
+                "primitive_index": prim_idx,
+                "name": mat_name or f"prim_{prim_idx}",
+                "material_name": mat_name,
+                "triangle_count": tri_count,
+            }
+            if isinstance(mappings, list) and mappings:
+                rec["primitive_mappings"] = mappings
+                rec["uniform_mapping"] = mappings[0]
+            elif isinstance(uniform, dict):
+                rec["uniform_mapping"] = uniform
+            prim_records.append(rec)
+            prim_idx += 1
+
+    if not prim_records:
+        return None
+    return {
+        "schema_version": 1,
+        "source_glb": glb_path.name,
+        "glb_file": glb_path.name,
+        "primitives": prim_records,
+    }
+
+
+def save_primitive_mappings_sidecar(source_glb: Path, target_glb: Path) -> Optional[Path]:
+    """Save a companion `<target_glb>.primitive_mappings.json` sidecar next to target_glb."""
+    payload = extract_primitive_mappings_from_glb(source_glb)
+    if payload is None:
+        return None
+    out_payload = dict(payload)
+    out_payload["source_glb"] = source_glb.name
+    out_payload["glb_file"] = target_glb.name
+    sidecar_path = target_glb.with_suffix(".primitive_mappings.json")
+    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar_path.write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+    return sidecar_path
+
+
 def validate_bake_safety(
     *,
     tile_size_m: float,
@@ -428,10 +519,15 @@ def run_dry_run_verification(
     )
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    sidecar_path = None
+    if ok:
+        target_glb_stub = out_dir / f"{plan.get('map_id', 'map')}_level2.glb"
+        sidecar_path = save_primitive_mappings_sidecar(Path(whitebox_glb).resolve(), target_glb_stub)
     report = {
         "status": "ok" if ok else "failed",
         "mode": "dry_run_no_blender",
         "bpy_available": False,
+        "primitive_mappings_sidecar": str(sidecar_path) if sidecar_path else None,
         **plan,
     }
     report_path = out_dir / "blender_job_report.json"
@@ -1728,6 +1824,10 @@ def _run_blender_production(
         export_apply=True,
     )
 
+    # Preserve primitive_mappings sidecar alongside exported GLB so asset_compiler can
+    # consume Blender output without rejecting missing glTF custom primitive extras.
+    sidecar_out = save_primitive_mappings_sidecar(whitebox_glb, glb_out)
+
     # 13. Clean re-import round-trip scale & axis verification
     roundtrip_info = _verify_glb_roundtrip(bpy, glb_out, road_bounds)
     if not roundtrip_info["passed"]:
@@ -1755,6 +1855,9 @@ def _run_blender_production(
         )
 
     all_ok = len(errors) == 0 and bmesh_verification["scale_ok"] and bmesh_verification["degenerate_normals"] == 0
+    exported_files = [blend_out.name, glb_out.name]
+    if sidecar_out is not None:
+        exported_files.append(sidecar_out.name)
     report = {
         "status": "ok" if all_ok else "failed",
         "mode": "bpy",
@@ -1769,7 +1872,8 @@ def _run_blender_production(
         "render": render_info,
         "output_blend": str(blend_out),
         "output_glb": str(glb_out),
-        "exported_files": [blend_out.name, glb_out.name],
+        "primitive_mappings_sidecar": str(sidecar_out) if sidecar_out is not None else None,
+        "exported_files": exported_files,
         **plan,
         "errors": errors,
     }

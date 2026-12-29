@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import tempfile
@@ -279,9 +281,10 @@ class AgentRefinementResult:
     model_calls: int
     accepted_operations: List[Dict[str, Any]] = field(default_factory=list)
     history: List[Dict[str, Any]] = field(default_factory=list)
+    validation_context: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "schema_version": self.schema_version,
             "task_id": self.task_id,
             "initial_input_version": self.initial_input_version,
@@ -293,6 +296,9 @@ class AgentRefinementResult:
             "accepted_operations": copy.deepcopy(self.accepted_operations),
             "history": copy.deepcopy(self.history),
         }
+        if self.validation_context is not None:
+            out["validation_context"] = copy.deepcopy(self.validation_context)
+        return out
 
 
 class AgentProposerBackend(ABC):
@@ -387,15 +393,26 @@ class GenericCliProposerBackend(AgentProposerBackend):
 
             staged_images: List[Path] = []
             for idx, img_ref in enumerate(task_input.get("evidence_images", [])):
-                src_img = Path(str(img_ref))
+                raw_ref = str(img_ref).strip()
+                norm_parts = [p for p in raw_ref.replace("\\", "/").split("/") if p]
+                if not raw_ref or ".." in norm_parts or ".." in Path(raw_ref).parts:
+                    raise ValueError(
+                        f"L2-05 forbidden path traversal in evidence_images[{idx}]: {raw_ref!r}"
+                    )
+                src_img = Path(raw_ref)
+                if src_img.is_symlink():
+                    raise ValueError(
+                        f"L2-05 symlink forbidden in evidence_images[{idx}]: {raw_ref!r}"
+                    )
                 if src_img.is_file():
                     dst_img = evidence_dir / f"evidence_{idx}{src_img.suffix or '.png'}"
                     shutil.copy2(src_img, dst_img)
                     staged_images.append(dst_img)
 
-            # Lock evidence files read-only before launching the agent CLI
+            # Lock evidence files (0o444) AND evidence directory (0o555) read-only before launching CLI
             for p in evidence_dir.iterdir():
                 p.chmod(0o444)
+            evidence_dir.chmod(0o555)
 
             cmd = list(self.command)
             cmd.extend([self.schema_flag, str(schema_path)])
@@ -451,6 +468,10 @@ class GenericCliProposerBackend(AgentProposerBackend):
                 raise ValueError("AI agent CLI proposal root must be a JSON object")
             return proposal
         finally:
+            try:
+                evidence_dir.chmod(0o755)
+            except OSError:
+                pass
             for p in evidence_dir.iterdir():
                 try:
                     p.chmod(0o644)
@@ -680,8 +701,108 @@ def validate_refinement_proposal(
     return (len(violations) == 0), violations
 
 
+def _apply_surface_grid_refinement(
+    grid_data: Dict[str, Any], operations: List[Dict[str, Any]]
+) -> bool:
+    """Deterministically modulate surface_grid.json luminance_grid to reflect accepted surface ops."""
+    lgrid = grid_data.get("luminance_grid")
+    if not isinstance(lgrid, list) or not lgrid or not isinstance(lgrid[0], list):
+        return False
+
+    surface_ops = [
+        op
+        for op in operations
+        if op.get("action_type")
+        in (
+            "swap_paving_appearance",
+            "modify_crack_patch_mask",
+            "rebake_or_rebuild_derived_mesh",
+        )
+        or any(
+            k in op.get("params", {})
+            for k in (
+                "adjust_roughness",
+                "roughness_delta",
+                "adjust_crack_density",
+                "crack_density_scale",
+                "uv_offset_u",
+                "uv_offset_m",
+                "wear_ratio",
+                "wear_intensity",
+                "template_id",
+            )
+        )
+    ]
+    if not surface_ops:
+        return False
+
+    rows = len(lgrid)
+    cols = len(lgrid[0])
+    for op in surface_ops:
+        params = op.get("params", {})
+        rough_delta = float(
+            params.get("adjust_roughness", params.get("roughness_delta", 0.0))
+        )
+        crack_scale = float(
+            params.get("adjust_crack_density", params.get("crack_density_scale", 1.0))
+        )
+        wear_ratio = float(
+            params.get("wear_ratio", params.get("wear_intensity", 0.0))
+        )
+        uv_shift = float(params.get("uv_offset_u", params.get("uv_offset_m", 0.0)))
+        tpl = str(params.get("template_id", ""))
+
+        seed_src = (
+            f"{op.get('op_id', '')}|{op.get('target_object_id', '')}|"
+            f"{op.get('action_type', '')}|{tpl}|{rough_delta:.6f}|"
+            f"{crack_scale:.6f}|{wear_ratio:.6f}|{uv_shift:.6f}"
+        )
+        seed_int = int(hashlib.sha256(seed_src.encode("utf-8")).hexdigest()[:16], 16)
+        rng = random.Random(seed_int)
+
+        # Deterministic non-periodic micro-modulation + gentle luminance shift
+        # so autocorrelation and measured surface metrics reflect the delta.
+        luma_bias = -0.08 * rough_delta - 0.05 * wear_ratio - 0.03 * (crack_scale - 1.0)
+        amp = 0.025 + min(0.06, abs(rough_delta) * 0.08 + abs(wear_ratio) * 0.06 + abs(uv_shift) * 0.005)
+        if tpl:
+            amp = max(amp, 0.04)
+
+        col_shift = int(round(abs(uv_shift) * 3.0)) % max(1, cols)
+        new_grid: List[List[float]] = []
+        for r in range(rows):
+            src_row = lgrid[r]
+            out_row: List[float] = []
+            for c in range(cols):
+                base_val = float(src_row[(c + col_shift) % cols])
+                jitter = rng.uniform(-amp, amp)
+                val = max(0.05, min(0.95, base_val + luma_bias + jitter))
+                out_row.append(round(val, 6))
+            new_grid.append(out_row)
+        lgrid = new_grid
+
+    grid_data["luminance_grid"] = lgrid
+    applied = list(grid_data.get("refinement_applied_ops", []))
+    overrides = dict(grid_data.get("refinement_overrides", {}))
+    for op in surface_ops:
+        if op["op_id"] not in applied:
+            applied.append(op["op_id"])
+        overrides[op["target_object_id"]] = {
+            "op_id": op["op_id"],
+            "action_type": op["action_type"],
+            "params": copy.deepcopy(op.get("params", {})),
+        }
+    grid_data["refinement_applied_ops"] = applied
+    grid_data["refinement_overrides"] = overrides
+    return True
+
+
 def apply_operations_to_state_dir(state_dir: Path, operations: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Deterministically apply validated refinement operations to a map state directory."""
+    """Deterministically apply validated refinement operations to a map state directory.
+
+    Updates `editor/modifications/refinement_state.json` and propagates overrides into
+    `editor/auto_layer.json`, `editor/surface_modifications.json`, and
+    `editor/surface_grid.json` when present so subsequent evaluation reflects deltas.
+    """
     mod_dir = state_dir / "editor" / "modifications"
     mod_dir.mkdir(parents=True, exist_ok=True)
     state_file = mod_dir / "refinement_state.json"
@@ -701,6 +822,109 @@ def apply_operations_to_state_dir(state_dir: Path, operations: List[Dict[str, An
 
     state["version"] = int(state.get("version", 1)) + 1
     state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+    if not operations:
+        return state
+
+    editor_dir = state_dir / "editor"
+
+    # 1) Propagate overrides into editor/auto_layer.json when present
+    auto_layer_path = editor_dir / "auto_layer.json"
+    if auto_layer_path.is_file():
+        try:
+            auto_layer = json.loads(auto_layer_path.read_text(encoding="utf-8"))
+            if isinstance(auto_layer, dict):
+                overrides = dict(auto_layer.get("refinement_overrides", {}))
+                applied_ids = list(auto_layer.get("refinement_applied_ops", []))
+                rough_acc = float(auto_layer.get("roughness_delta", 0.0))
+                crack_scale = float(auto_layer.get("crack_density_scale", 1.0))
+                for op in operations:
+                    tid = op["target_object_id"]
+                    params = copy.deepcopy(op.get("params", {}))
+                    overrides[tid] = {
+                        "op_id": op["op_id"],
+                        "action_type": op["action_type"],
+                        "params": params,
+                    }
+                    if op["op_id"] not in applied_ids:
+                        applied_ids.append(op["op_id"])
+                    if "adjust_roughness" in params or "roughness_delta" in params:
+                        rough_acc += float(
+                            params.get("adjust_roughness", params.get("roughness_delta", 0.0))
+                        )
+                    if "adjust_crack_density" in params or "crack_density_scale" in params:
+                        crack_scale *= float(
+                            params.get(
+                                "adjust_crack_density", params.get("crack_density_scale", 1.0)
+                            )
+                        )
+                auto_layer["refinement_overrides"] = overrides
+                auto_layer["refinement_applied_ops"] = applied_ids
+                auto_layer["roughness_delta"] = round(rough_acc, 6)
+                auto_layer["crack_density_scale"] = round(crack_scale, 6)
+                auto_layer_path.write_text(
+                    json.dumps(auto_layer, indent=2) + "\n", encoding="utf-8"
+                )
+        except Exception:
+            pass
+
+    # 2) Propagate overrides into editor/surface_modifications.json when present
+    surf_mods_path = editor_dir / "surface_modifications.json"
+    if surf_mods_path.is_file():
+        try:
+            surf_mods = json.loads(surf_mods_path.read_text(encoding="utf-8"))
+            if isinstance(surf_mods, dict):
+                overrides = dict(surf_mods.get("refinement_overrides", {}))
+                paving_segs = surf_mods.get("paving_segments")
+                for op in operations:
+                    tid = op["target_object_id"]
+                    params = copy.deepcopy(op.get("params", {}))
+                    overrides[tid] = {
+                        "op_id": op["op_id"],
+                        "action_type": op["action_type"],
+                        "params": params,
+                    }
+                    if isinstance(paving_segs, list):
+                        for seg in paving_segs:
+                            if not isinstance(seg, dict):
+                                continue
+                            seg_id = str(seg.get("segment_id", seg.get("id", "")))
+                            if seg_id == tid or op.get("action_type") == "swap_paving_appearance":
+                                if "template_id" in params:
+                                    seg["template_id"] = params["template_id"]
+                                if "adjust_roughness" in params or "roughness_delta" in params:
+                                    delta = float(
+                                        params.get(
+                                            "adjust_roughness", params.get("roughness_delta", 0.0)
+                                        )
+                                    )
+                                    base_r = float(seg.get("roughness", 0.65))
+                                    seg["roughness"] = round(max(0.05, min(0.99, base_r + delta)), 6)
+                                if "wear_ratio" in params:
+                                    seg["wear_ratio"] = float(params["wear_ratio"])
+                                if "uv_offset_u" in params or "uv_offset_m" in params:
+                                    seg["uv_offset_u"] = float(
+                                        params.get("uv_offset_u", params.get("uv_offset_m", 0.0))
+                                    )
+                surf_mods["refinement_overrides"] = overrides
+                surf_mods_path.write_text(
+                    json.dumps(surf_mods, indent=2) + "\n", encoding="utf-8"
+                )
+        except Exception:
+            pass
+
+    # 3) Propagate deterministic surface deltas into editor/surface_grid.json when present
+    surf_grid_path = editor_dir / "surface_grid.json"
+    if surf_grid_path.is_file():
+        try:
+            grid_data = json.loads(surf_grid_path.read_text(encoding="utf-8"))
+            if isinstance(grid_data, dict) and _apply_surface_grid_refinement(grid_data, operations):
+                surf_grid_path.write_text(
+                    json.dumps(grid_data, indent=2) + "\n", encoding="utf-8"
+                )
+        except Exception:
+            pass
+
     return state
 
 
@@ -847,6 +1071,15 @@ class AgentRefiner:
             finally:
                 shutil.rmtree(tmp_parent, ignore_errors=True)
 
+        validation_context = {
+            "chunk_id": task_input.get("chunk_id", ""),
+            "defect_id": task_input.get("defect_id", "DEF-REPLAY"),
+            "read_only_objects": list(task_input.get("read_only_objects", [])),
+            "approved_templates": list(task_input.get("approved_templates", [])),
+            "approved_anchors": list(task_input.get("approved_anchors", [])),
+            "param_bounds": copy.deepcopy(task_input.get("param_bounds", {})),
+        }
+
         result = AgentRefinementResult(
             schema_version=1,
             task_id=task_input["task_id"],
@@ -858,6 +1091,7 @@ class AgentRefiner:
             model_calls=model_calls,
             accepted_operations=accepted_operations,
             history=history,
+            validation_context=validation_context,
         )
 
         # Persist frozen decisions for zero-model deterministic replay
@@ -903,12 +1137,81 @@ def replay_frozen_decisions(
     frozen_decisions_path: str | Path,
     *,
     evaluator_fn: Optional[Callable[[Path], EvaluationScore]] = None,
+    task_input: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Replay frozen accepted operations deterministically with ZERO model calls."""
+    """Replay frozen accepted operations deterministically with ZERO model calls.
+
+    Re-validates every frozen operation through `validate_refinement_proposal()` before
+    applying any change so tampered frozen JSON files cannot bypass L2-05 allowlists.
+    """
     target_root = Path(target_map_dir).resolve()
-    frozen = json.loads(Path(frozen_decisions_path).read_text(encoding="utf-8"))
+    frozen_path = Path(frozen_decisions_path)
+    frozen = json.loads(frozen_path.read_text(encoding="utf-8"))
+    if not isinstance(frozen, dict):
+        raise RefinementGuardrailError("L2-05", ["L2-05 frozen decisions root must be a JSON object"])
+
     ops = frozen.get("accepted_operations", [])
+    if not isinstance(ops, list):
+        raise RefinementGuardrailError("L2-05", ["L2-05 frozen accepted_operations must be a list"])
+
     if ops:
+        vctx = frozen.get("validation_context")
+        if not isinstance(vctx, dict):
+            vctx = {}
+
+        if task_input is not None:
+            base_task_input = copy.deepcopy(task_input)
+        else:
+            base_version = str(frozen.get("initial_input_version", ""))
+            base_task_input = {
+                "task_id": str(frozen.get("task_id", "")),
+                "input_version": base_version,
+                "chunk_id": str(vctx.get("chunk_id", "")),
+                "defect_id": str(vctx.get("defect_id", "DEF-REPLAY")),
+                "read_only_objects": list(vctx.get("read_only_objects", [])),
+                "approved_templates": list(vctx.get("approved_templates", [])),
+                "approved_anchors": list(vctx.get("approved_anchors", [])),
+                "param_bounds": copy.deepcopy(vctx.get("param_bounds", {})),
+            }
+
+        base_ver = str(base_task_input.get("input_version", ""))
+        # Group operations into sequential round batches (initial_ver, initial_ver_r1, ...)
+        # while keeping any unexpected/tampered prev_version inside the active batch so
+        # validate_refinement_proposal() rejects it strictly.
+        batches: List[Tuple[str, List[Dict[str, Any]]]] = []
+        round_num = 0
+        cur_ver = base_ver
+        cur_batch: List[Dict[str, Any]] = []
+        for op in ops:
+            next_ver = f"{base_ver}_r{round_num + 1}" if base_ver else ""
+            op_ver = op.get("prev_version") if isinstance(op, dict) else None
+            if cur_batch and next_ver and op_ver == next_ver:
+                batches.append((cur_ver, cur_batch))
+                round_num += 1
+                cur_ver = next_ver
+                cur_batch = [op]
+            else:
+                cur_batch.append(op)
+        if cur_batch:
+            batches.append((cur_ver, cur_batch))
+
+        applied_op_ids: Set[str] = set()
+        for batch_ver, batch_ops in batches:
+            batch_input = copy.deepcopy(base_task_input)
+            batch_input["input_version"] = batch_ver
+            proposal = {
+                "task_id": batch_input.get("task_id", ""),
+                "decision": "propose",
+                "defect_id": str(batch_input.get("defect_id", "DEF-REPLAY")),
+                "reason": f"Deterministic frozen replay validation from {frozen_path.name}",
+                "operations": batch_ops,
+            }
+            valid, violations = validate_refinement_proposal(proposal, batch_input, applied_op_ids)
+            if not valid:
+                raise RefinementGuardrailError("L2-05", violations)
+            for op in batch_ops:
+                applied_op_ids.add(op["op_id"])
+
         apply_operations_to_state_dir(target_root, ops)
 
     eval_result = None

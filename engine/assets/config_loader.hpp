@@ -74,12 +74,31 @@ struct RunConfig {
     std::string resolved_rig_config;
     std::string use_case = "sil";  // "sil" or "hil"
     std::string scene;
+    std::string resolved_scene;
     std::string map_package;
     std::string expected_map_version;  // Optional strict version assertion
     TimeConfig time{};
     uint64_t seed = 0;
     bool has_seed = false;
     bool strict_calibration = false;
+};
+
+struct StateSamplingGroupConfig {
+    StateSamplingMode mode = StateSamplingMode::kInterpolate;
+    bool has_mode = false;
+    double max_horizon_ms = 0.0;
+    bool has_max_horizon_ms = false;
+    std::unordered_map<std::string, double> max_horizon_ms_by_role;
+};
+
+struct StateSamplingConfig {
+    StateSamplingMode default_mode = StateSamplingMode::kInterpolate;
+    std::string interpolation_position = "hermite";         // "linear", "hermite"
+    std::string interpolation_orientation = "slerp";        // "slerp"
+    std::string extrapolation_model = "constant_velocity";  // "constant_velocity", "constant_acceleration"
+    double extrapolation_max_horizon_ms = 8.0;
+    std::unordered_map<std::string, StateSamplingGroupConfig> groups;
+    OnUnavailablePolicy on_unavailable = OnUnavailablePolicy::kReportInvalid;
 };
 
 struct EngineConfig {
@@ -90,8 +109,15 @@ struct EngineConfig {
     bool collision_enabled = true;
     StateSamplingMode state_sampling_mode = StateSamplingMode::kInterpolate;
     OnUnavailablePolicy on_unavailable = OnUnavailablePolicy::kReportInvalid;
+    StateSamplingConfig state_sampling{};
     std::string sensor_backend = "mock";  // "mock", "cpu", "vulkan"
     bool monitoring_enabled = true;
+    std::string physics_backend = "jolt";
+    double hil_compute_deadline_ms = 0.0;
+    double hil_delivery_deadline_ms = 0.0;
+    double hil_ack_deadline_ms = 0.0;
+    double hil_control_deadline_ms = 0.0;
+    bool map_streaming_enabled = true;
 };
 
 struct EgoConfig {
@@ -103,6 +129,9 @@ struct EgoConfig {
     int64_t dynamics_rate_num = 0;
     int64_t dynamics_rate_den = 1;
     bool provides_analytic_segments = true;
+    std::string calibration_yaml;
+    std::string tir_file;
+    std::string fmu_file;
 };
 
 struct RigConfig {
@@ -111,6 +140,13 @@ struct RigConfig {
     EgoConfig ego{};
     std::string sensor_config_ref;
     std::string resolved_sensor_config;
+};
+
+struct CameraSensorConfig {
+    bool enable_rolling_shutter = false;
+    double row_readout_time_s = 0.0;
+    bool enable_auto_exposure = false;
+    double exposure_ev = 0.0;
 };
 
 struct SensorConfig {
@@ -131,6 +167,11 @@ struct SensorConfig {
     int32_t width = 0;
     int32_t height = 0;
     PixelFormat pixel_format = PixelFormat::kRGB24;
+    CameraSensorConfig camera{};
+    bool enable_rolling_shutter = false;
+    double row_readout_time_s = 0.0;
+    bool enable_auto_exposure = false;
+    double exposure_ev = 0.0;
 
     // LiDAR-specific
     double rotation_hz = 0.0;
@@ -184,6 +225,10 @@ struct ConfigLoadResult {
         return false;
     }
 };
+
+// Deterministically recompute EffectiveConfig::config_hash from all effective fields
+// (useful when callers apply runtime overrides before freezing).
+std::string RecomputeConfigHash(EffectiveConfig& cfg);
 
 // Load and cross-module validate the 4-file YAML hierarchy starting from run.yaml.
 // Resolves relative references from the declaring file, enforces single source of truth

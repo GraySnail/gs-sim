@@ -36,6 +36,7 @@ from tools.agent_refiner.refiner import (
     EvaluationScore,
     FrozenReplayProposerBackend,
     GenericCliProposerBackend,
+    RefinementGuardrailError,
     TransientServiceError,
     get_proposal_json_schema,
     process_level3_constraints,
@@ -46,7 +47,9 @@ from tools.agent_refiner.refiner import (
 )
 from tools.asset_manager.downloader import AmbientCGClient, HttpResponse, PolyHavenClient
 from tools.asset_manager.indexer import (
+    _try_load_cached_index,
     import_local_pack,
+    load_or_scan_index,
     query_assets,
     rebuild_index,
     reverse_lookup,
@@ -62,6 +65,7 @@ from tools.asset_manager.schema import (
 )
 from tools.asset_manager import sync_assets
 from tools.map_validator.validator import (
+    _read_glb_triangles,
     compute_nonzero_lag_autocorrelation,
     validate_map_directory,
 )
@@ -337,6 +341,318 @@ class TestMapConverterAndValidator(unittest.TestCase):
         for tool_bin in (self.map_converter, self.asset_compiler):
             ldd_proc = _run_cmd(["ldd", str(tool_bin)])
             self.assertNotIn("vulkan", ldd_proc.stdout.lower(), f"{tool_bin.name} must not link Vulkan")
+
+    @staticmethod
+    def _rewrite_glb_json(glb_path: Path, mutator) -> Dict[str, Any]:
+        raw = glb_path.read_bytes()
+        magic, version, length = struct.unpack_from("<III", raw, 0)
+        assert magic == 0x46546C67 and version == 2
+        off = 12
+        gltf_chunk = None
+        bin_chunk = b""
+        while off + 8 <= length:
+            clen, ctype = struct.unpack_from("<II", raw, off)
+            off += 8
+            data = raw[off : off + clen]
+            off += clen
+            if ctype == 0x4E4F534A:
+                gltf_chunk = json.loads(data.decode("utf-8"))
+            elif ctype == 0x004E4942:
+                bin_chunk = data
+        assert gltf_chunk is not None
+        mutator(gltf_chunk)
+        json_bytes = json.dumps(gltf_chunk, separators=(",", ":")).encode("utf-8")
+        while len(json_bytes) % 4 != 0:
+            json_bytes += b" "
+        bin_bytes = bytearray(bin_chunk)
+        while len(bin_bytes) % 4 != 0:
+            bin_bytes.append(0)
+        total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+        out = bytearray()
+        out += struct.pack("<III", 0x46546C67, 2, total_len)
+        out += struct.pack("<II", len(json_bytes), 0x4E4F534A)
+        out += json_bytes
+        out += struct.pack("<II", len(bin_bytes), 0x004E4942)
+        out += bin_bytes
+        glb_path.write_bytes(bytes(out))
+        return gltf_chunk
+
+    @staticmethod
+    def _read_glb_json(glb_path: Path) -> Dict[str, Any]:
+        raw = glb_path.read_bytes()
+        magic, version, length = struct.unpack_from("<III", raw, 0)
+        assert magic == 0x46546C67 and version == 2
+        off = 12
+        while off + 8 <= length:
+            clen, ctype = struct.unpack_from("<II", raw, off)
+            off += 8
+            data = raw[off : off + clen]
+            off += clen
+            if ctype == 0x4E4F534A:
+                return json.loads(data.decode("utf-8"))
+        raise AssertionError(f"No JSON chunk in {glb_path}")
+
+    def test_06_reordered_sidecar_material_name_matching_and_third_party_notices(self) -> None:
+        # Part A: Reordered & re-triangulated sidecar material_name matching
+        src_dir = self.tmp_root / "Map01_reordered_sidecar"
+        shutil.copytree(self.std_maps_dir / "Map01", src_dir)
+
+        tile_glb = src_dir / "runtime" / "tiles" / "tile_0_0.glb"
+        sidecar_path = src_dir / "runtime" / "tiles" / "tile_0_0.primitive_mappings.json"
+        self.assertTrue(sidecar_path.is_file())
+        orig_sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        expected_by_mat = {
+            p["material_name"]: p["uniform_mapping"]
+            for p in orig_sidecar["primitives"]
+            if p.get("material_name") and p.get("uniform_mapping")
+        }
+        self.assertGreaterEqual(len(expected_by_mat), 2)
+
+        # Strip embedded primitive mappings and reverse GLB primitives order
+        def _strip_and_reverse(gltf: Dict[str, Any]) -> None:
+            for mesh in gltf.get("meshes", []):
+                prims = mesh.get("primitives", [])
+                for prim in prims:
+                    ex = prim.get("extras")
+                    if isinstance(ex, dict):
+                        ex.pop("primitive_mappings", None)
+                        ex.pop("uniform_mapping", None)
+                prims.reverse()
+
+        self._rewrite_glb_json(tile_glb, _strip_and_reverse)
+
+        # Simulate Blender re-triangulation (mismatched triangle_count, uniform_mapping only)
+        # so index fallback MUST NOT steal semantics from another material!
+        retri_sidecar = json.loads(json.dumps(orig_sidecar))
+        for sp in retri_sidecar["primitives"]:
+            sp["triangle_count"] = int(sp.get("triangle_count", 0)) + 7
+            sp.pop("primitive_mappings", None)
+        sidecar_path.write_text(json.dumps(retri_sidecar, indent=2) + "\n", encoding="utf-8")
+
+        # Part B: Add bundled third-party asset.json manifests for THIRD_PARTY_NOTICES.txt aggregation
+        a1_dir = src_dir / "assets" / "asphalt" / "Asphalt020L"
+        a2_dir = src_dir / "assets" / "street_lamp" / "StreetLamp01"
+        a1_dir.mkdir(parents=True, exist_ok=True)
+        a2_dir.mkdir(parents=True, exist_ok=True)
+        (a1_dir / "asset.json").write_text(
+            json.dumps(
+                {
+                    "identity": {"asset_id": "Asphalt020L", "revision": "r1"},
+                    "source": {
+                        "platform": "ambientCG",
+                        "author": "Lennart Demes",
+                        "detail_url": "https://ambientcg.com/view?id=Asphalt020L",
+                    },
+                    "rights": {
+                        "license_name": "CC0-1.0",
+                        "license_version": "1.0",
+                        "terms_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+                        "obligations": ["Retain provenance metadata"],
+                        "restrictions": [],
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (a2_dir / "asset.json").write_text(
+            json.dumps(
+                {
+                    "identity": {"asset_id": "StreetLamp01", "revision": "r2"},
+                    "source": {
+                        "platform": "PolyHaven",
+                        "author": "Poly Haven Team",
+                        "detail_url": "https://polyhaven.com/a/street_lamp_01",
+                    },
+                    "rights": {
+                        "license_name": "CC-BY-4.0",
+                        "license_version": "4.0",
+                        "terms_url": "https://creativecommons.org/licenses/by/4.0/",
+                        "obligations": ["Retain provenance metadata", "Credit Poly Haven API"],
+                        "restrictions": ["No standalone resale"],
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        pkg_dir = self.tmp_root / "maps" / "Map01_reordered_pkg"
+        _run_cmd(
+            [
+                str(self.asset_compiler),
+                "--package-map",
+                str(src_dir),
+                "--output",
+                str(pkg_dir),
+                "--map-id",
+                "Map01",
+                "--revision",
+                "r1",
+            ]
+        )
+
+        # Verify compiled tile_0_0.glb preserves exact material_name -> semantics mapping
+        compiled_gltf = self._read_glb_json(pkg_dir / "runtime" / "tiles" / "tile_0_0.glb")
+        mats = compiled_gltf.get("materials", [])
+        checked_mats = set()
+        for mesh in compiled_gltf.get("meshes", []):
+            for prim in mesh.get("primitives", []):
+                m_idx = prim.get("material", -1)
+                self.assertGreaterEqual(m_idx, 0)
+                m_name = mats[m_idx]["name"]
+                exp = expected_by_mat[m_name]
+                extras = prim.get("extras", {})
+                if isinstance(extras.get("uniform_mapping"), dict):
+                    first_map = extras["uniform_mapping"]
+                else:
+                    p_maps = extras.get("primitive_mappings", [])
+                    self.assertGreater(len(p_maps), 0)
+                    first_map = p_maps[0]
+                self.assertEqual(first_map["material_id"], exp["material_id"], f"Wrong mat_id for {m_name}")
+                self.assertEqual(
+                    first_map["semantic_class_id"], exp["semantic_class_id"], f"Wrong sem_id for {m_name}"
+                )
+                checked_mats.add(m_name)
+        self.assertEqual(checked_mats, set(expected_by_mat.keys()))
+
+        # Verify notices/THIRD_PARTY_NOTICES.txt aggregates both assets and deduplicated obligations
+        notices_txt = (pkg_dir / "notices" / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+        self.assertIn("Asphalt020L@r1", notices_txt)
+        self.assertIn("StreetLamp01@r2", notices_txt)
+        self.assertIn("CC0-1.0", notices_txt)
+        self.assertIn("CC-BY-4.0", notices_txt)
+        self.assertIn("No standalone resale", notices_txt)
+        self.assertIn("=== Aggregated Attribution Obligations ===", notices_txt)
+        self.assertEqual(notices_txt.count("* Retain provenance metadata"), 1)
+        self.assertEqual(notices_txt.count("* Credit Poly Haven API"), 1)
+
+        # Negative check: unknown material_name with mismatched triangle_count MUST NOT fall back by index
+        bad_mat_dir = self.tmp_root / "Map01_unmapped_mat"
+        shutil.copytree(src_dir, bad_mat_dir)
+
+        def _rename_first_mat(gltf: Dict[str, Any]) -> None:
+            m_idx = gltf["meshes"][0]["primitives"][0]["material"]
+            gltf["materials"][m_idx]["name"] = "mat_unmapped_blender_extra"
+
+        self._rewrite_glb_json(bad_mat_dir / "runtime" / "tiles" / "tile_0_0.glb", _rename_first_mat)
+        bad_pkg = self.tmp_root / "maps" / "Map01_unmapped_mat_pkg"
+        bad_proc = _run_cmd(
+            [
+                str(self.asset_compiler),
+                "--package-map",
+                str(bad_mat_dir),
+                "--output",
+                str(bad_pkg),
+            ],
+            check=False,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0, "Unmatched material_name must not silently inherit index semantics")
+        self.assertFalse(bad_pkg.exists())
+
+    def test_07_elevation_level_bridge_layer_and_non_bridge_hill(self) -> None:
+        xodr_path = self.tmp_root / "elev_level_and_hill.xodr"
+        xodr_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="6" name="ElevLevelAndHill" version="1.0"/>
+  <road name="GroundRoad" length="120.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="120.0"><line/></geometry>
+    </planView>
+    <elevationProfile><elevation s="0.0" a="0.0" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left><lane id="1" type="driving"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane></left>
+        <center><lane id="0" type="none"/></center>
+        <right><lane id="-1" type="driving"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane></right>
+      </laneSection>
+    </lanes>
+  </road>
+  <road name="ElevatedOverpassNoBridgeTag" length="100.0" id="2" junction="-1" elevationLevel="1">
+    <planView>
+      <geometry s="0.0" x="60.0" y="-50.0" hdg="1.5707963267948966" length="100.0"><line/></geometry>
+    </planView>
+    <elevationProfile><elevation s="0.0" a="6.0" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left><lane id="1" type="driving"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane></left>
+        <center><lane id="0" type="none"/></center>
+        <right><lane id="-1" type="driving"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane></right>
+      </laneSection>
+    </lanes>
+  </road>
+  <road name="NonBridgeHillRoad" length="100.0" id="3" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="120.0" hdg="0.0" length="100.0"><line/></geometry>
+    </planView>
+    <elevationProfile><elevation s="0.0" a="5.0" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left><lane id="1" type="driving"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane></left>
+        <center><lane id="0" type="none"/></center>
+        <right><lane id="-1" type="driving"><width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/></lane></right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>
+"""
+        xodr_path.write_text(xodr_xml, encoding="utf-8")
+        out_dir = self.tmp_root / "elev_level_and_hill_conv"
+        _run_cmd([str(self.map_converter), "--input", str(xodr_path), "--output", str(out_dir)])
+
+        rn = json.loads((out_dir / "roads" / "road_network.json").read_text(encoding="utf-8"))
+        roads_by_id = {r["id"]: r for r in rn["roads"]}
+        self.assertEqual(roads_by_id[2]["elevation_level"], 1)
+        self.assertTrue(all(pt["elevation_layer"] == 1 for pt in roads_by_id[2]["reference_line"]))
+        self.assertEqual(roads_by_id[3]["elevation_level"], 0)
+        self.assertTrue(all(pt["elevation_layer"] == 0 for pt in roads_by_id[3]["reference_line"]))
+
+        # Verify tile GLB triangles have matching elevation_layer (road 2 -> 1, road 3 hill z=5m -> 0)
+        road2_layers = set()
+        road3_layers = set()
+        for glb in sorted((out_dir / "runtime" / "tiles").glob("tile_*.glb")):
+            _, tris = _read_glb_triangles(glb)
+            for tr in tris:
+                if tr.source_road_id == 2:
+                    road2_layers.add(tr.elevation_layer)
+                elif tr.source_road_id == 3:
+                    road3_layers.add(tr.elevation_layer)
+        self.assertEqual(road2_layers, {1})
+        self.assertEqual(road3_layers, {0})
+
+        # Independent validator must pass and detect overpass separation >= 4.5 m
+        rep = validate_map_directory(out_dir)
+        self.assertTrue(rep["passed"], f"Validation failed: {rep['defects']}")
+        self.assertTrue(rep["measured"]["overpass_checked"])
+        self.assertGreaterEqual(rep["measured"]["overpass_min_separation_m"], 5.5)
+
+    def test_08_validator_excludes_lod2_and_reports_fallback_synthetic(self) -> None:
+        copy_dir = self.tmp_root / "Map01_lod2_fallback"
+        shutil.copytree(self.std_maps_dir / "Map01", copy_dir)
+
+        # Drop deliberately corrupt _lod1.glb and _lod2.glb into runtime/tiles/; validator MUST ignore them!
+        (copy_dir / "runtime" / "tiles" / "tile_0_0_lod1.glb").write_bytes(b"CORRUPT_LOD1_IGNORED")
+        (copy_dir / "runtime" / "tiles" / "tile_0_0_lod2.glb").write_bytes(b"CORRUPT_LOD2_IGNORED")
+
+        # Without editor/surface_grid.json -> fallback_synthetic + WARN-SURFACE-GRID-FALLBACK
+        rep_fb = validate_map_directory(copy_dir, write_report=False)
+        self.assertTrue(rep_fb["passed"], f"LOD1/LOD2 files should be ignored: {rep_fb['defects']}")
+        self.assertEqual(rep_fb["measured"]["surface_grid_source"], "fallback_synthetic")
+        warn_ids = [w["warning_id"] for w in rep_fb["warnings"]]
+        self.assertIn("WARN-SURFACE-GRID-FALLBACK", warn_ids)
+
+        # With valid non-repeating editor/surface_grid.json -> editor_surface_grid and no fallback warning
+        import random as _random
+
+        rng = _random.Random(123)
+        non_rep = [[round(rng.uniform(0.2, 0.8), 4) for _ in range(32)] for _ in range(16)]
+        (copy_dir / "editor" / "surface_grid.json").write_text(
+            json.dumps({"luminance_grid": non_rep}), encoding="utf-8"
+        )
+        rep_sg = validate_map_directory(copy_dir, write_report=False)
+        self.assertTrue(rep_sg["passed"], f"Validation with surface_grid failed: {rep_sg['defects']}")
+        self.assertEqual(rep_sg["measured"]["surface_grid_source"], "editor_surface_grid")
+        self.assertEqual(rep_sg["warnings"], [])
 
 
 class TestAssetLibraryManager(unittest.TestCase):
@@ -658,6 +974,126 @@ class TestAssetLibraryManager(unittest.TestCase):
         self.assertTrue(ph_rec["api_attribution"]["required"])
         self.assertEqual(ph_rec["asset_license"], "CC0-1.0")
         self.assertEqual(len(ph_rec["files"]), 2)
+
+    def test_06_reverse_lookup_on_deduplicated_assets_and_cache_invalidation(self) -> None:
+        # Part A: reverse_lookup on real asset_compiler map.json using deduplicated_assets
+        tex_bytes = b"BRAND_LOGO_RESTRICTED_PAYLOAD"
+        tex_sha = hashlib.sha256(tex_bytes).hexdigest()
+        zp_tex = self._make_pack_zip("brand_logo.zip", {"BrandLogo.png": tex_bytes})
+        ok1, _ = import_local_pack(
+            self.lib_root,
+            zp_tex,
+            make_asset_metadata_template(
+                asset_id="BrandLogoTex",
+                revision="r1",
+                category="building_texture",
+                usage_rights={"bundle_with_map": "deny", "commercial_use": "deny"},
+            ),
+            category_subdir="materials/concrete",
+        )
+        self.assertTrue(ok1)
+
+        zp_bldg = self._make_pack_zip("shop_bldg.zip", {"ShopBldg.glb": b"SHOP_GLB_BYTES"})
+        ok2, _ = import_local_pack(
+            self.lib_root,
+            zp_bldg,
+            make_asset_metadata_template(
+                asset_id="ShopBldg_01",
+                revision="r1",
+                category="building",
+                dependencies=[{"asset_id": "BrandLogoTex", "revision": "r1", "role": "albedo"}],
+            ),
+            category_subdir="models/buildings",
+        )
+        self.assertTrue(ok2)
+
+        # Map manifest WITHOUT legacy "assets" list — only asset_compiler "deduplicated_assets"
+        dedup_map = self.tmp / "maps" / "DedupTown"
+        dedup_map.mkdir(parents=True)
+        (dedup_map / "map.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "map_id": "DedupTown",
+                    "deduplicated_assets": [
+                        {
+                            "canonical_path": "assets/building/ShopBldg_01/BrandLogo.png",
+                            "sha256": tex_sha,
+                            "reference_count": 2,
+                        }
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        rl = reverse_lookup(
+            self.lib_root,
+            "BrandLogoTex",
+            check_delivery_right="bundle_with_map",
+            map_dirs=[dedup_map],
+        )
+        self.assertEqual([m["map_id"] for m in rl["affected_maps"]], ["DedupTown"])
+        self.assertEqual(rl["delivery_conflicts"][0]["blocked_maps"], ["DedupTown"])
+
+        # Part B: Cache invalidation even when new asset.json has mtime <= index.json (coarse mtime)
+        rebuild_index(self.lib_root)
+        cached_ok = _try_load_cached_index(self.lib_root)
+        self.assertIsNotNone(cached_ok)
+        self.assertEqual(len(cached_ok.assets), 2)
+
+        idx_path = self.lib_root / "index.json"
+        idx_st = idx_path.stat()
+
+        new_dir = self.lib_root / "materials" / "asphalt" / "AsphaltFast" / "r1"
+        new_dir.mkdir(parents=True, exist_ok=True)
+        albedo_bytes = b"FAST_ASPHALT_TEX"
+        albedo_p = new_dir / "BaseColor.png"
+        albedo_p.write_bytes(albedo_bytes)
+        new_meta = make_asset_metadata_template(
+            asset_id="AsphaltFast",
+            revision="r1",
+            category="asphalt",
+            files=[
+                {
+                    "path": "BaseColor.png",
+                    "role": "albedo",
+                    "size_bytes": len(albedo_bytes),
+                    "sha256": hashlib.sha256(albedo_bytes).hexdigest(),
+                }
+            ],
+        )
+        new_aj = new_dir / "asset.json"
+        new_aj.write_text(json.dumps(new_meta, indent=2) + "\n", encoding="utf-8")
+
+        # Force all newly created directory & file mtimes to match/precede index.json mtime
+        old_ns = idx_st.st_mtime_ns - 1_000_000
+        for p in (
+            albedo_p,
+            new_aj,
+            new_dir,
+            new_dir.parent,
+            self.lib_root / "materials" / "asphalt",
+            self.lib_root / "materials",
+        ):
+            os.utime(p, ns=(old_ns, old_ns))
+
+        # Cache MUST be rejected due to discovered asset.json set mismatch, and load_or_scan_index finds 3 assets
+        self.assertIsNone(_try_load_cached_index(self.lib_root))
+        fresh = load_or_scan_index(self.lib_root)
+        self.assertIn(("AsphaltFast", "r1"), fresh.assets)
+        self.assertEqual(len(fresh.assets), 3)
+
+        # Also reject cached index when index.json contains non-empty raw_issues
+        rebuild_index(self.lib_root)
+        idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+        idx_data["issues"] = [{"code": "stale_issue", "path": "x/asset.json", "message": "old"}]
+        idx_path.write_text(json.dumps(idx_data, indent=2) + "\n", encoding="utf-8")
+        self.assertIsNone(_try_load_cached_index(self.lib_root))
+        rescanned = load_or_scan_index(self.lib_root)
+        self.assertEqual(rescanned.issues, [])
+        self.assertEqual(len(rescanned.assets), 3)
 
 
 class TestAgentRefinerGuardrail(unittest.TestCase):
@@ -1042,6 +1478,104 @@ class TestAgentRefinerGuardrail(unittest.TestCase):
         self.assertEqual(cli_res["backend_name"], "generic_cli")
         self.assertEqual(len(seen_cmds), 1)
 
+    def test_05_tampered_frozen_replay_rejected_and_surface_auto_delta_applied(self) -> None:
+        # Part A: Verify accepted surface/auto refinement propagates deltas to
+        # editor/auto_layer.json, editor/surface_modifications.json, and editor/surface_grid.json
+        editor_dir = self.map_dir / "editor"
+        editor_dir.mkdir(parents=True, exist_ok=True)
+        (editor_dir / "auto_layer.json").write_text(
+            json.dumps({"schema_version": 1, "roughness_delta": 0.0, "crack_density_scale": 1.0}, indent=2),
+            encoding="utf-8",
+        )
+        (editor_dir / "surface_modifications.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "paving_segments": [
+                        {"segment_id": "paving_seg_0", "template_id": "asphalt_base_v1", "roughness": 0.70}
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        orig_grid = [[0.5 for _ in range(16)] for _ in range(8)]
+        (editor_dir / "surface_grid.json").write_text(
+            json.dumps({"schema_version": 1, "luminance_grid": orig_grid}, indent=2),
+            encoding="utf-8",
+        )
+
+        def delta_proposer(inp: Dict[str, Any], round_idx: int) -> Dict[str, Any]:
+            if round_idx == 1:
+                return {
+                    "task_id": inp["task_id"],
+                    "decision": "propose",
+                    "defect_id": "DEF-0001",
+                    "reason": "Apply surface roughness & template refinement",
+                    "operations": [
+                        {
+                            "op_id": "op_delta_1",
+                            "target_object_id": "paving_seg_0",
+                            "prev_version": inp["input_version"],
+                            "action_type": "swap_paving_appearance",
+                            "params": {
+                                "template_id": "asphalt_fine_v2",
+                                "uv_offset_m": 1.5,
+                                "adjust_roughness": -0.05,
+                                "adjust_crack_density": 0.8,
+                            },
+                        }
+                    ],
+                }
+            return {
+                "task_id": inp["task_id"],
+                "decision": "accept",
+                "defect_id": "DEF-0001",
+                "reason": "Done",
+                "operations": [],
+            }
+
+        res = run_refinement_loop(
+            self.map_dir,
+            self.task_input,
+            proposer_fn=delta_proposer,
+            evaluator_fn=self._make_evaluator({"asphalt_fine_v2": 0.28}),
+        )
+        self.assertEqual(res["final_status"], "accepted")
+
+        auto_after = json.loads((editor_dir / "auto_layer.json").read_text(encoding="utf-8"))
+        self.assertIn("op_delta_1", auto_after["refinement_applied_ops"])
+        self.assertAlmostEqual(auto_after["roughness_delta"], -0.05, places=5)
+        self.assertAlmostEqual(auto_after["crack_density_scale"], 0.8, places=5)
+
+        surf_after = json.loads((editor_dir / "surface_modifications.json").read_text(encoding="utf-8"))
+        self.assertIn("paving_seg_0", surf_after["refinement_overrides"])
+        self.assertEqual(surf_after["paving_segments"][0]["template_id"], "asphalt_fine_v2")
+        self.assertAlmostEqual(surf_after["paving_segments"][0]["roughness"], 0.65, places=5)
+
+        grid_after = json.loads((editor_dir / "surface_grid.json").read_text(encoding="utf-8"))
+        self.assertIn("op_delta_1", grid_after["refinement_applied_ops"])
+        self.assertNotEqual(grid_after["luminance_grid"], orig_grid)
+
+        # Part B: Tampered frozen_decisions.json MUST be rejected by L2-05 during replay!
+        frozen_path = self.map_dir / "editor" / "modifications" / "frozen_decisions.json"
+        tampered = json.loads(frozen_path.read_text(encoding="utf-8"))
+        tampered["accepted_operations"][0]["target_object_id"] = "stop_line_west"
+        tampered["accepted_operations"][0]["action_type"] = "run_python_script"
+        tampered_path = self.tmp / "tampered_frozen_decisions.json"
+        tampered_path.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+
+        replay_dir = self.tmp / "Map01_tampered_replay"
+        (replay_dir / "editor").mkdir(parents=True)
+        with self.assertRaises(RefinementGuardrailError) as ctx:
+            replay_frozen_decisions(replay_dir, tampered_path)
+        self.assertEqual(ctx.exception.code, "L2-05")
+        self.assertTrue(len(ctx.exception.violations) >= 1)
+        self.assertFalse(
+            (replay_dir / "editor" / "modifications" / "refinement_state.json").exists(),
+            "Tampered frozen replay must NOT mutate target map directory",
+        )
+
 
 class SyncAssetsTests(unittest.TestCase):
     """Regression tests for tools/asset_manager/sync_assets.py git transport & fallback."""
@@ -1141,6 +1675,34 @@ class SyncAssetsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             sync_assets.sync_from_git(lock["source"], self.tmp / "dest_fail", lock, bad_url)
         self.assertIn("--repo-override", str(ctx.exception))
+
+    def test_verify_directory_detects_extra_untracked_file(self) -> None:
+        dest = self.tmp / "verified_assets"
+        (dest / "materials" / "asphalt").mkdir(parents=True)
+        tracked = dest / "materials" / "asphalt" / "base.png"
+        tracked.write_bytes(b"TRACKED_PNG_BYTES")
+        lock = {
+            "schema_version": 1,
+            "files": [
+                {
+                    "path": "materials/asphalt/base.png",
+                    "size_bytes": len(b"TRACKED_PNG_BYTES"),
+                    "sha256": sync_assets.sha256_file(tracked),
+                }
+            ],
+        }
+        ok_clean, errs_clean = sync_assets.verify_directory(dest, lock)
+        self.assertTrue(ok_clean, f"Expected clean verify: {errs_clean}")
+
+        # Drop an unexpected untracked file under tracked directory
+        rogue = dest / "materials" / "asphalt" / "rogue_untracked.png"
+        rogue.write_bytes(b"UNTRACKED_PAYLOAD")
+        ok_extra, errs_extra = sync_assets.verify_directory(dest, lock)
+        self.assertFalse(ok_extra)
+        self.assertTrue(
+            any("Unexpected untracked file" in e and "rogue_untracked.png" in e for e in errs_extra),
+            f"Expected untracked file error, got {errs_extra}",
+        )
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ struct MapConvertOptions {
     double max_heading_step_rad = 0.03;    // ~1.7 deg
     double max_segment_len_m = 8.0;
     std::string map_id;
+    bool export_primitive_mappings_sidecar = true;
 };
 
 struct MapConvertSummary {

@@ -4,7 +4,7 @@ run:
   engine_config: engine.yaml
   rig_config: rig.yaml
   use_case: sil
-  scene: examples/cut_in_scenario.xosc
+  scene: ../cut_in_scenario.xosc
   map_package: builtin/straight_road_v1
   time:
     mode: synchronous

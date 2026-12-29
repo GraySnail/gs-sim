@@ -179,6 +179,7 @@ std::optional<XodrMap> ParseXodrString(const std::string& xml_content,
         road.name = rnode->Attr("name", "road_" + std::to_string(road.id));
         road.length = rnode->AttrDouble("length", 0.0);
         road.junction_id = rnode->AttrInt64("junction", -1);
+        road.elevation_level = rnode->AttrInt32("elevationLevel", 0);
         if (road.length <= 0.0) {
             if (error_out) {
                 *error_out = source_label + ": road id=" + std::to_string(road.id) +

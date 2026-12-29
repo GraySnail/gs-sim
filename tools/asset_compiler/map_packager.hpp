@@ -38,6 +38,7 @@ struct PackedTextureDescriptor {
     TextureSemanticRole semantic_role = TextureSemanticRole::kBaseColor;
     TextureCompressionFormat format = TextureCompressionFormat::kBC7_SRGB;
     std::string color_space = "sRGB";  // "sRGB" for color/emissive, "linear" for normal/ORM
+    std::string channel_layout = "R=red,G=green,B=blue,A=alpha";
     uint32_t base_width = 2048;
     uint32_t base_height = 2048;
     uint32_t mip_count = 0;

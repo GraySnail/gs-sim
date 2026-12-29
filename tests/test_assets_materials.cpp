@@ -401,6 +401,360 @@ TEST(ConfigLoaderTest, ValidatesStandaloneMapPackageChecksumsVersionAndPathTrave
     EXPECT_EQ(trav_bad.error_code, SimErrorCode::kMapAssetMissing);
 }
 
+TEST(ConfigLoaderTest, RejectsUnknownYamlKeysAndNonMapEngineSections) {
+    // 1) Unknown key in run.yaml
+    {
+        ScopedTempDir tmp("unknown_run_key");
+        CopyExamplesTo(tmp.Path());
+        std::string run_txt = ReadTextFile(tmp.Path() / "run.yaml");
+        run_txt += "  unknown_run_key: 123\n";
+        WriteTextFile(tmp.Path() / "run.yaml", run_txt);
+
+        ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kInvalidArgument));
+    }
+
+    // 2) Unknown key in engine.yaml
+    {
+        ScopedTempDir tmp("unknown_eng_key");
+        CopyExamplesTo(tmp.Path());
+        std::string eng_txt = ReadTextFile(tmp.Path() / "engine.yaml");
+        eng_txt += "  unknown_engine_flag: true\n";
+        WriteTextFile(tmp.Path() / "engine.yaml", eng_txt);
+
+        ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kInvalidArgument));
+    }
+
+    // 3) Unknown key in sensors.yaml
+    {
+        ScopedTempDir tmp("unknown_sens_key");
+        CopyExamplesTo(tmp.Path());
+        std::string sens_txt = ReadTextFile(tmp.Path() / "sensors.yaml");
+        ReplaceAll(sens_txt, "    fields: all\n", "    fields: all\n    unknown_sensor_opt: 7\n");
+        WriteTextFile(tmp.Path() / "sensors.yaml", sens_txt);
+
+        ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kInvalidArgument));
+    }
+
+    // 4) Non-map scalar/sequence for engine.{hil,physics,streaming,scheduler,monitoring,simulation}
+    //    and engine.simulation.state_sampling
+    const std::vector<std::pair<std::string, std::string>> bad_engine_yamls = {
+        {"engine.hil",
+         "schema_version: 1\nengine:\n  hil: [1, 2, 3]\n  sensor_backend: mock\n"},
+        {"engine.physics",
+         "schema_version: 1\nengine:\n  physics: jolt\n  sensor_backend: mock\n"},
+        {"engine.streaming",
+         "schema_version: 1\nengine:\n  streaming: true\n  sensor_backend: mock\n"},
+        {"engine.scheduler",
+         "schema_version: 1\nengine:\n  scheduler: rational\n  sensor_backend: mock\n"},
+        {"engine.monitoring",
+         "schema_version: 1\nengine:\n  monitoring: [enabled]\n  sensor_backend: mock\n"},
+        {"engine.simulation",
+         "schema_version: 1\nengine:\n  simulation: 42\n  sensor_backend: mock\n"},
+        {"engine.simulation.state_sampling",
+         "schema_version: 1\nengine:\n  simulation:\n    state_sampling: interpolate\n"
+         "  sensor_backend: mock\n"},
+    };
+    for (size_t i = 0; i < bad_engine_yamls.size(); ++i) {
+        ScopedTempDir tmp("non_map_eng_" + std::to_string(i));
+        CopyExamplesTo(tmp.Path());
+        WriteTextFile(tmp.Path() / "engine.yaml", bad_engine_yamls[i].second);
+
+        ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok) << "Expected rejection for non-map " << bad_engine_yamls[i].first;
+        EXPECT_TRUE(res.HasError(SimErrorCode::kInvalidArgument))
+            << "Expected kInvalidArgument for non-map " << bad_engine_yamls[i].first;
+        bool matched_path = false;
+        for (const auto& d : res.diagnostics) {
+            if (d.field_path == bad_engine_yamls[i].first) {
+                matched_path = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(matched_path) << "Missing diagnostic field_path " << bad_engine_yamls[i].first;
+    }
+}
+
+TEST(ConfigLoaderTest, ParsesFullStateSamplingHierarchy) {
+    ScopedTempDir tmp("full_state_sampling");
+    CopyExamplesTo(tmp.Path());
+
+    WriteTextFile(tmp.Path() / "engine.yaml",
+                  "schema_version: 1\n"
+                  "engine:\n"
+                  "  scheduler:\n"
+                  "    time_representation: rational\n"
+                  "    logical_tick: auto\n"
+                  "  simulation:\n"
+                  "    collision: true\n"
+                  "    state_sampling:\n"
+                  "      default_mode: extrapolate\n"
+                  "      interpolation:\n"
+                  "        position: linear\n"
+                  "        orientation: slerp\n"
+                  "      extrapolation:\n"
+                  "        model: constant_acceleration\n"
+                  "        max_horizon_ms: 12.5\n"
+                  "      groups:\n"
+                  "        ego:\n"
+                  "          mode: interpolate\n"
+                  "          max_horizon_ms: 6.0\n"
+                  "          max_horizon_ms_by_role:\n"
+                  "            camera: 4.5\n"
+                  "            lidar: 8.0\n"
+                  "        npc:\n"
+                  "          mode: latest\n"
+                  "      on_unavailable: hold_last\n"
+                  "  sensor_backend: mock\n"
+                  "  monitoring:\n"
+                  "    enabled: true\n");
+
+    ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+    ASSERT_TRUE(res.ok) << (res.diagnostics.empty() ? "" : res.diagnostics[0].message);
+    EXPECT_EQ(res.config.engine.state_sampling_mode, StateSamplingMode::kExtrapolate);
+    EXPECT_EQ(res.config.engine.on_unavailable, OnUnavailablePolicy::kHoldLast);
+
+    const auto& ss = res.config.engine.state_sampling;
+    EXPECT_EQ(ss.default_mode, StateSamplingMode::kExtrapolate);
+    EXPECT_EQ(ss.interpolation_position, "linear");
+    EXPECT_EQ(ss.interpolation_orientation, "slerp");
+    EXPECT_EQ(ss.extrapolation_model, "constant_acceleration");
+    EXPECT_DOUBLE_EQ(ss.extrapolation_max_horizon_ms, 12.5);
+    EXPECT_EQ(ss.on_unavailable, OnUnavailablePolicy::kHoldLast);
+
+    ASSERT_EQ(ss.groups.count("ego"), 1u);
+    const auto& ego_grp = ss.groups.at("ego");
+    EXPECT_TRUE(ego_grp.has_mode);
+    EXPECT_EQ(ego_grp.mode, StateSamplingMode::kInterpolate);
+    EXPECT_TRUE(ego_grp.has_max_horizon_ms);
+    EXPECT_DOUBLE_EQ(ego_grp.max_horizon_ms, 6.0);
+    ASSERT_EQ(ego_grp.max_horizon_ms_by_role.count("camera"), 1u);
+    ASSERT_EQ(ego_grp.max_horizon_ms_by_role.count("lidar"), 1u);
+    EXPECT_DOUBLE_EQ(ego_grp.max_horizon_ms_by_role.at("camera"), 4.5);
+    EXPECT_DOUBLE_EQ(ego_grp.max_horizon_ms_by_role.at("lidar"), 8.0);
+
+    ASSERT_EQ(ss.groups.count("npc"), 1u);
+    EXPECT_TRUE(ss.groups.at("npc").has_mode);
+    EXPECT_EQ(ss.groups.at("npc").mode, StateSamplingMode::kLatest);
+}
+
+TEST(ConfigLoaderTest, RecomputeConfigHashSensitivityAndPathInvariance) {
+    // 1) Sensitivity to runtime overrides including nested camera fields
+    fs::path run_yaml = FindExamplesDir() / "run.yaml";
+    ConfigLoadResult base_res = LoadEffectiveConfig(run_yaml.string());
+    ASSERT_TRUE(base_res.ok);
+    const std::string h0 = base_res.config.config_hash;
+    ASSERT_FALSE(h0.empty());
+
+    EffectiveConfig cfg = base_res.config;
+    EXPECT_EQ(RecomputeConfigHash(cfg), h0);
+
+    // Mutate nested camera field -> hash must change
+    size_t cam_idx = cfg.sensors.id_to_index.at("front");
+    cfg.sensors.sensors[cam_idx].camera.enable_rolling_shutter = true;
+    const std::string h_cam_nested = RecomputeConfigHash(cfg);
+    EXPECT_NE(h_cam_nested, h0);
+
+    // Mutate flat camera field -> hash must change
+    cfg.sensors.sensors[cam_idx].exposure_ev = 1.25;
+    const std::string h_cam_flat = RecomputeConfigHash(cfg);
+    EXPECT_NE(h_cam_flat, h_cam_nested);
+
+    // Mutate state_sampling field -> hash must change
+    cfg.engine.state_sampling.extrapolation_max_horizon_ms = 16.0;
+    const std::string h_ss = RecomputeConfigHash(cfg);
+    EXPECT_NE(h_ss, h_cam_flat);
+
+    // 2) Path/CWD invariance when run.yaml references a file-based scene
+    ScopedTempDir tmp("hash_cwd_invariance");
+    fs::path cfg_dir = tmp.Path() / "cfg";
+    CopyExamplesTo(cfg_dir);
+    WriteTextFile(cfg_dir / "custom_scene.xosc", "<OpenSCENARIO/>\n");
+    std::string run_txt = ReadTextFile(cfg_dir / "run.yaml");
+    ReplaceAll(run_txt, "scene: builtin/straight_road", "scene: custom_scene.xosc");
+    WriteTextFile(cfg_dir / "run.yaml", run_txt);
+
+    struct ScopedCwd {
+        fs::path prev;
+        explicit ScopedCwd(const fs::path& next) : prev(fs::current_path()) {
+            fs::current_path(next);
+        }
+        ~ScopedCwd() {
+            std::error_code ec;
+            fs::current_path(prev, ec);
+        }
+    };
+
+    std::string hash_from_parent_rel;
+    std::string hash_from_tmp_abs;
+    {
+        ScopedCwd guard(tmp.Path());
+        ConfigLoadResult r1 = LoadEffectiveConfig("cfg/run.yaml");
+        ASSERT_TRUE(r1.ok) << (r1.diagnostics.empty() ? "" : r1.diagnostics[0].message);
+        hash_from_parent_rel = r1.config.config_hash;
+    }
+    {
+        ScopedCwd guard(fs::temp_directory_path());
+        ConfigLoadResult r2 = LoadEffectiveConfig((cfg_dir / "run.yaml").string());
+        ASSERT_TRUE(r2.ok) << (r2.diagnostics.empty() ? "" : r2.diagnostics[0].message);
+        hash_from_tmp_abs = r2.config.config_hash;
+    }
+    EXPECT_EQ(hash_from_parent_rel, hash_from_tmp_abs);
+}
+
+TEST(ConfigLoaderTest, MultiStepCausalDependencyRejects15HzAtStep2AndAllowsAlignedSensors) {
+    // Subcase A: 15 Hz sensor fires at t = 66.67 ms (step 2), strictly inside (60 ms, 66.67 ms],
+    // while step 1 (33.33 ms) has no unaligned sensor fire. Must fail with CAUSAL_DEPENDENCY!
+    {
+        ScopedTempDir tmp("causal_multistep_15hz");
+        CopyExamplesTo(tmp.Path());
+
+        std::string rig_txt = ReadTextFile(tmp.Path() / "rig.yaml");
+        ReplaceAll(rig_txt, "builtin/constant_velocity", "builtin/kinematic_bicycle");
+        WriteTextFile(tmp.Path() / "rig.yaml", rig_txt);
+
+        WriteTextFile(tmp.Path() / "sensors.yaml",
+                      "schema_version: 1\n"
+                      "sensors:\n"
+                      "  chassis:\n"
+                      "    type: chassis\n"
+                      "    frequency_hz: 100\n"
+                      "    phase_s: 0\n"
+                      "    measurement: ideal\n"
+                      "    fields: all\n"
+                      "  cam15:\n"
+                      "    type: camera\n"
+                      "    calibration: builtin/front_pinhole\n"
+                      "    frequency_hz: 15\n"
+                      "    phase_s: 0\n"
+                      "    measurement: realistic\n"
+                      "    projection: pinhole\n"
+                      "    width: 1280\n"
+                      "    height: 720\n"
+                      "    pixel_format: RGB24\n");
+
+        ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kCausalDependency));
+        ASSERT_FALSE(res.diagnostics.empty());
+        EXPECT_NE(res.diagnostics[0].message.find("step 2"), std::string::npos);
+        EXPECT_NE(res.diagnostics[0].message.find("70"), std::string::npos);
+    }
+
+    // Subcase B: Aligned sensors (100 Hz chassis, 20 Hz camera, 10 Hz lidar) never fire in
+    // (last_ego_tick(m), m * p_step] across the hyperperiod -> MUST pass!
+    {
+        ScopedTempDir tmp("causal_multistep_aligned");
+        CopyExamplesTo(tmp.Path());
+
+        std::string rig_txt = ReadTextFile(tmp.Path() / "rig.yaml");
+        ReplaceAll(rig_txt, "builtin/constant_velocity", "builtin/kinematic_bicycle");
+        WriteTextFile(tmp.Path() / "rig.yaml", rig_txt);
+
+        WriteTextFile(tmp.Path() / "sensors.yaml",
+                      "schema_version: 1\n"
+                      "sensors:\n"
+                      "  chassis:\n"
+                      "    type: chassis\n"
+                      "    frequency_hz: 100\n"
+                      "    phase_s: 0\n"
+                      "    measurement: ideal\n"
+                      "    fields: all\n"
+                      "  cam20:\n"
+                      "    type: camera\n"
+                      "    calibration: builtin/front_pinhole\n"
+                      "    frequency_hz: 20\n"
+                      "    phase_s: 0\n"
+                      "    measurement: realistic\n"
+                      "    projection: pinhole\n"
+                      "    width: 1280\n"
+                      "    height: 720\n"
+                      "    pixel_format: RGB24\n"
+                      "  lidar:\n"
+                      "    type: lidar\n"
+                      "    calibration: builtin/roof_lidar\n"
+                      "    frequency_hz: 10\n"
+                      "    phase_s: 0\n"
+                      "    measurement: ideal\n"
+                      "    rotation_hz: 10\n"
+                      "    horizontal_fov_deg: 360\n"
+                      "    output: full_scan\n");
+
+        ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_TRUE(res.ok) << (res.diagnostics.empty() ? "" : res.diagnostics[0].message);
+    }
+}
+
+TEST(ConfigLoaderTest, RealTimeStrictRequiresPositiveHilDeadlines) {
+    // Subcase A: real_time + strict: true without HIL deadlines -> kTimeModeConflict
+    {
+        ScopedTempDir tmp("rt_strict_missing_hil");
+        CopyExamplesTo(tmp.Path());
+
+        WriteTextFile(tmp.Path() / "run.yaml",
+                      "schema_version: 1\n"
+                      "run:\n"
+                      "  engine_config: engine.yaml\n"
+                      "  rig_config: rig.yaml\n"
+                      "  use_case: hil\n"
+                      "  scene: builtin/straight_road\n"
+                      "  map_package: builtin/straight_road_v1\n"
+                      "  time:\n"
+                      "    mode: real_time\n"
+                      "    tick_period: {num: 1, den: 100}\n"
+                      "    strict: true\n"
+                      "  seed: 42\n");
+        std::string eng_txt = ReadTextFile(tmp.Path() / "engine.yaml");
+        ReplaceAll(eng_txt, "sensor_backend: mock", "sensor_backend: cpu");
+        WriteTextFile(tmp.Path() / "engine.yaml", eng_txt);
+
+        ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kTimeModeConflict));
+    }
+
+    // Subcase B: Providing all 4 positive HIL deadlines succeeds
+    {
+        ScopedTempDir tmp("rt_strict_valid_hil");
+        CopyExamplesTo(tmp.Path());
+
+        WriteTextFile(tmp.Path() / "run.yaml",
+                      "schema_version: 1\n"
+                      "run:\n"
+                      "  engine_config: engine.yaml\n"
+                      "  rig_config: rig.yaml\n"
+                      "  use_case: hil\n"
+                      "  scene: builtin/straight_road\n"
+                      "  map_package: builtin/straight_road_v1\n"
+                      "  time:\n"
+                      "    mode: real_time\n"
+                      "    tick_period: {num: 1, den: 100}\n"
+                      "    strict: true\n"
+                      "  seed: 42\n");
+        std::string eng_txt = ReadTextFile(tmp.Path() / "engine.yaml");
+        ReplaceAll(eng_txt, "sensor_backend: mock", "sensor_backend: cpu");
+        eng_txt += "  hil:\n"
+                   "    compute_deadline_ms: 4.0\n"
+                   "    delivery_deadline_ms: 2.0\n"
+                   "    ack_deadline_ms: 1.0\n"
+                   "    control_deadline_ms: 5.0\n";
+        WriteTextFile(tmp.Path() / "engine.yaml", eng_txt);
+
+        ConfigLoadResult res = LoadEffectiveConfig((tmp.Path() / "run.yaml").string());
+        ASSERT_TRUE(res.ok) << (res.diagnostics.empty() ? "" : res.diagnostics[0].message);
+        EXPECT_TRUE(res.config.run.time.strict);
+        EXPECT_DOUBLE_EQ(res.config.engine.hil_compute_deadline_ms, 4.0);
+        EXPECT_DOUBLE_EQ(res.config.engine.hil_delivery_deadline_ms, 2.0);
+        EXPECT_DOUBLE_EQ(res.config.engine.hil_ack_deadline_ms, 1.0);
+        EXPECT_DOUBLE_EQ(res.config.engine.hil_control_deadline_ms, 5.0);
+    }
+}
+
 // ===========================================================================
 // 2. Unified Physical Material Database Tests
 // ===========================================================================

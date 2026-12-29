@@ -381,6 +381,69 @@ void AddWorldTriangleToScene(ToolScene& scene, const WorldTriangle& wt,
     prim.primitive_mappings.push_back(wt.mapping);
 }
 
+bool WritePrimitiveMappingsSidecar(const ToolScene& scene,
+                                   const std::string& glb_filename,
+                                   const fs::path& sidecar_path,
+                                   std::string* error_out) {
+    nlohmann::json prims_j = nlohmann::json::array();
+    size_t out_idx = 0;
+    for (const auto& prim : scene.primitives) {
+        if (prim.vertices.empty() || prim.indices.empty()) continue;
+        std::string mat_name = prim.name;
+        if (prim.material_index >= 0 &&
+            static_cast<size_t>(prim.material_index) < scene.materials.size()) {
+            mat_name = scene.materials[static_cast<size_t>(prim.material_index)].name;
+        }
+        nlohmann::json maps_j = nlohmann::json::array();
+        for (const auto& pm : prim.primitive_mappings) {
+            maps_j.push_back({
+                {"part_id", pm.part_id},
+                {"material_id", pm.material_id},
+                {"semantic_class_id", pm.semantic_class_id},
+                {"source_road_id", pm.source_road_id},
+                {"source_lane_id", pm.source_lane_id},
+                {"elevation_layer", pm.elevation_layer},
+            });
+        }
+        nlohmann::json entry = {
+            {"primitive_index", out_idx++},
+            {"name", prim.name},
+            {"material_name", mat_name},
+            {"triangle_count", prim.indices.size() / 3},
+            {"primitive_mappings", std::move(maps_j)},
+        };
+        if (!prim.primitive_mappings.empty()) {
+            const auto& first = prim.primitive_mappings.front();
+            entry["uniform_mapping"] = {
+                {"part_id", first.part_id},
+                {"material_id", first.material_id},
+                {"semantic_class_id", first.semantic_class_id},
+                {"source_road_id", first.source_road_id},
+                {"source_lane_id", first.source_lane_id},
+                {"elevation_layer", first.elevation_layer},
+            };
+        }
+        prims_j.push_back(std::move(entry));
+    }
+
+    nlohmann::json root = {
+        {"schema_version", 1},
+        {"glb_file", glb_filename},
+        {"primitives", std::move(prims_j)},
+    };
+    std::ofstream ofs(sidecar_path);
+    if (!ofs.is_open()) {
+        if (error_out) *error_out = "Unable to write primitive mappings sidecar: " + sidecar_path.string();
+        return false;
+    }
+    ofs << root.dump(2) << "\n";
+    return ofs.good();
+}
+
+int32_t EvaluateElevationLayer(const XodrRoad& road, double s) {
+    return (road.elevation_level > 0 || IsRoadPointOnBridge(road, s)) ? 1 : 0;
+}
+
 }  // namespace
 
 MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
@@ -457,6 +520,43 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
         {"sections", nlohmann::json::array()},
     };
 
+    // Deterministic junction connecting-road layer rank by sorted road ID to prevent coplanar
+    // Z-fighting (e.g. Map05 Conn_EW vs Conn_SN) while remaining flush at junction entry/exit seams.
+    std::map<int64_t, std::vector<int64_t>> junction_road_ids;
+    for (const auto& r : map.roads) {
+        if (r.junction_id >= 0) {
+            junction_road_ids[r.junction_id].push_back(r.id);
+        }
+    }
+    std::map<int64_t, size_t> connecting_road_layer_rank;
+    std::map<int64_t, size_t> junction_max_rank;
+    for (auto& [jid, rids] : junction_road_ids) {
+        std::sort(rids.begin(), rids.end());
+        rids.erase(std::unique(rids.begin(), rids.end()), rids.end());
+        junction_max_rank[jid] = (rids.size() > 1) ? (rids.size() - 1) : 1;
+        for (size_t idx = 0; idx < rids.size(); ++idx) {
+            connecting_road_layer_rank[rids[idx]] = idx;
+        }
+    }
+    auto junction_z_offset = [&](const XodrRoad& r, double s) -> double {
+        if (r.junction_id < 0) return 0.0;
+        auto it = connecting_road_layer_rank.find(r.id);
+        if (it == connecting_road_layer_rank.end() || it->second == 0) return 0.0;
+        size_t max_rank = 1;
+        auto mit = junction_max_rank.find(r.junction_id);
+        if (mit != junction_max_rank.end()) {
+            max_rank = mit->second;
+        }
+        const double layer_step_m =
+            std::min(0.0005, 0.0025 / static_cast<double>(std::max<size_t>(1, max_rank)));
+        const double max_off = std::min(static_cast<double>(it->second) * layer_step_m, 0.0025);
+        const double ramp = std::min(1.0, 0.1 * r.length);
+        if (ramp <= 1e-6) return max_off;
+        const double w_start = std::clamp(s / ramp, 0.0, 1.0);
+        const double w_end = std::clamp((r.length - s) / ramp, 0.0, 1.0);
+        return max_off * std::min(w_start, w_end);
+    };
+
     uint32_t next_part_id = 1;
 
     for (const auto& road : map.roads) {
@@ -465,6 +565,7 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
             {"name", road.name},
             {"length", road.length},
             {"junction_id", road.junction_id},
+            {"elevation_level", road.elevation_level},
             {"has_bridge", !road.bridges.empty()},
             {"predecessor", {
                 {"element_type", road.predecessor.element_type},
@@ -498,7 +599,7 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
             // Emit reference line polyline samples for road_network.json
             for (double s : samples) {
                 RefPose rp = EvaluateRefPose(road, s);
-                int elev_layer = (IsRoadPointOnBridge(road, s) || rp.z > 3.0) ? 1 : 0;
+                int elev_layer = EvaluateElevationLayer(road, s);
                 road_j["reference_line"].push_back({
                     {"s", s},
                     {"x", rp.x},
@@ -569,14 +670,16 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                     }
                 }
 
+                const double jz0 = junction_z_offset(road, s0);
+                const double jz1 = junction_z_offset(road, s1);
+
                 double smid = 0.5 * (s0 + s1);
-                bool on_bridge = IsRoadPointOnBridge(road, smid) ||
-                                 (0.5 * (c0.ref_pose.z + c1.ref_pose.z) > 3.0);
-                int32_t elev_layer = on_bridge ? 1 : 0;
+                bool on_bridge = IsRoadPointOnBridge(road, smid);
+                int32_t elev_layer = EvaluateElevationLayer(road, smid);
 
                 // Center road marking
                 EmitRoadMarkStrip(all_world_tris, road, s0, s1,
-                                  c0.lane_offset, c1.lane_offset, 0.0, 0.0,
+                                  c0.lane_offset, c1.lane_offset, jz0, jz1,
                                   c0.center_mark, 0, elev_layer, center_mark_part_id,
                                   exclusion_zones["marking_protection_masks"]);
 
@@ -620,10 +723,15 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                     pm.source_lane_id = l0.lane_id;
                     pm.elevation_layer = elev_layer;
 
-                    DoubleVertex v0_in{l0.p_inner, l0.normal, s0 / 4.0, l0.t_inner / 4.0};
-                    DoubleVertex v0_out{l0.p_outer, l0.normal, s0 / 4.0, l0.t_outer / 4.0};
-                    DoubleVertex v1_in{l1.p_inner, l1.normal, s1 / 4.0, l1.t_inner / 4.0};
-                    DoubleVertex v1_out{l1.p_outer, l1.normal, s1 / 4.0, l1.t_outer / 4.0};
+                    Vec3d p0_in = l0.p_inner + Vec3d{0.0, 0.0, jz0};
+                    Vec3d p0_out = l0.p_outer + Vec3d{0.0, 0.0, jz0};
+                    Vec3d p1_in = l1.p_inner + Vec3d{0.0, 0.0, jz1};
+                    Vec3d p1_out = l1.p_outer + Vec3d{0.0, 0.0, jz1};
+
+                    DoubleVertex v0_in{p0_in, l0.normal, s0 / 4.0, l0.t_inner / 4.0};
+                    DoubleVertex v0_out{p0_out, l0.normal, s0 / 4.0, l0.t_outer / 4.0};
+                    DoubleVertex v1_in{p1_in, l1.normal, s1 / 4.0, l1.t_inner / 4.0};
+                    DoubleVertex v1_out{p1_out, l1.normal, s1 / 4.0, l1.t_outer / 4.0};
 
                     if (l0.width < 1e-4) {
                         // Widening from zero: emit single clean triangle
@@ -638,15 +746,15 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
 
                     // Emit vertical curb riser wall when sidewalk/curb steps up from adjacent road
                     if (l0.type == "sidewalk" && l0.h_inner > 0.02) {
-                        Vec3d base0 = EvaluateRoadPoint(road, s0, l0.t_inner, 0.0);
-                        Vec3d base1 = EvaluateRoadPoint(road, s1, l1.t_inner, 0.0);
+                        Vec3d base0 = EvaluateRoadPoint(road, s0, l0.t_inner, jz0);
+                        Vec3d base1 = EvaluateRoadPoint(road, s1, l1.t_inner, jz1);
                         Vec3d riser_n = (l0.lane_id > 0)
                                             ? Vec3d{std::sin(c0.ref_pose.hdg), -std::cos(c0.ref_pose.hdg), 0.0}
                                             : Vec3d{-std::sin(c0.ref_pose.hdg), std::cos(c0.ref_pose.hdg), 0.0};
                         DoubleVertex rb0{base0, riser_n, s0 / 4.0, 0.0};
                         DoubleVertex rb1{base1, riser_n, s1 / 4.0, 0.0};
-                        DoubleVertex rt0{l0.p_inner, riser_n, s0 / 4.0, l0.h_inner / 4.0};
-                        DoubleVertex rt1{l1.p_inner, riser_n, s1 / 4.0, l1.h_inner / 4.0};
+                        DoubleVertex rt0{p0_in, riser_n, s0 / 4.0, l0.h_inner / 4.0};
+                        DoubleVertex rt1{p1_in, riser_n, s1 / 4.0, l1.h_inner / 4.0};
                         ToolPrimitiveMapping curb_pm = pm;
                         curb_pm.material_id = kMatCurbConcrete;
                         curb_pm.semantic_class_id = kSemCurb;
@@ -660,7 +768,7 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                     // Outer lane road mark
                     if (l0.type == "driving" && l0.road_mark.type != "none") {
                         EmitRoadMarkStrip(all_world_tris, road, s0, s1,
-                                          l0.t_outer, l1.t_outer, l0.h_outer, l1.h_outer,
+                                          l0.t_outer, l1.t_outer, l0.h_outer + jz0, l1.h_outer + jz1,
                                           l0.road_mark, l0.lane_id, elev_layer,
                                           part_id + 100000U,
                                           exclusion_zones["marking_protection_masks"]);
@@ -793,7 +901,7 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
         for (double f : kFracs) {
             double s_gt = road.length * f;
             auto cs = EvaluateCrossSection(road, s_gt);
-            int elev_layer = (IsRoadPointOnBridge(road, s_gt) || cs.ref_pose.z > 3.0) ? 1 : 0;
+            int elev_layer = EvaluateElevationLayer(road, s_gt);
             nlohmann::json sec_gt = {
                 {"road_id", road.id},
                 {"s", s_gt},
@@ -858,6 +966,13 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
     }
     if (!WriteGlb(whitebox, (out_root / "editor" / "whitebox.glb").string(), &summary.error)) {
         return summary;
+    }
+    if (options.export_primitive_mappings_sidecar) {
+        if (!WritePrimitiveMappingsSidecar(
+                whitebox, "whitebox.glb", out_root / "editor" / "whitebox.primitive_mappings.json",
+                &summary.error)) {
+            return summary;
+        }
     }
 
     // Partition and clip triangles into exact locked-boundary ENU tiles
@@ -962,8 +1077,15 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
 
         std::string rel_glb = "runtime/tiles/" + chunk_id + ".glb";
         std::string rel_meta = "runtime/tiles/" + chunk_id + ".meta.json";
+        std::string rel_sidecar = "runtime/tiles/" + chunk_id + ".primitive_mappings.json";
         if (!WriteGlb(tile_scene, (out_root / rel_glb).string(), &summary.error)) {
             return summary;
+        }
+        if (options.export_primitive_mappings_sidecar) {
+            if (!WritePrimitiveMappingsSidecar(
+                    tile_scene, chunk_id + ".glb", out_root / rel_sidecar, &summary.error)) {
+                return summary;
+            }
         }
 
         nlohmann::json tile_meta = {
@@ -977,19 +1099,26 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
             {"triangle_count", tris.size()},
             {"boundary_vertices", std::move(boundary_verts)},
         };
+        if (options.export_primitive_mappings_sidecar) {
+            tile_meta["primitive_mappings_path"] = rel_sidecar;
+        }
         {
             std::ofstream mofs(out_root / rel_meta);
             mofs << tile_meta.dump(2) << "\n";
         }
 
-        scene_json["tiles"].push_back({
+        nlohmann::json tile_entry = {
             {"chunk_id", chunk_id},
             {"tile_x", tx},
             {"tile_y", ty},
             {"glb_path", rel_glb},
             {"meta_path", rel_meta},
             {"triangle_count", tris.size()},
-        });
+        };
+        if (options.export_primitive_mappings_sidecar) {
+            tile_entry["primitive_mappings_path"] = rel_sidecar;
+        }
+        scene_json["tiles"].push_back(std::move(tile_entry));
         total_tile_tris += tris.size();
     }
 

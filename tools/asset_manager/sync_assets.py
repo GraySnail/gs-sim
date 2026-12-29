@@ -91,26 +91,45 @@ def generate_lockfile(assets_repo_dir: Path, lock_path: Path, repo_url: str, tag
     return lock
 
 
+GIT_SUBPROCESS_TIMEOUT_S = 120
+
+
 def verify_directory(dest: Path, lock: Dict[str, object]) -> Tuple[bool, List[str]]:
     errors: List[str] = []
     expected_files = lock.get("files", [])
+    expected_rel_paths = set()
     for entry in expected_files:
         rel = str(entry["path"])
         p = Path(rel)
         if p.is_absolute() or ".." in p.parts:
             errors.append(f"Unsafe path in lockfile: {rel}")
             continue
-        target = dest / rel
+        norm_rel = p.as_posix()
+        expected_rel_paths.add(norm_rel)
+        target = dest / norm_rel
         if not target.is_file():
-            errors.append(f"Missing file: {rel}")
+            errors.append(f"Missing file: {norm_rel}")
             continue
         actual_size = target.stat().st_size
         if actual_size != int(entry["size_bytes"]):
-            errors.append(f"Size mismatch for {rel}: expected {entry['size_bytes']}, got {actual_size}")
+            errors.append(f"Size mismatch for {norm_rel}: expected {entry['size_bytes']}, got {actual_size}")
             continue
         actual_sha = sha256_file(target)
         if actual_sha != str(entry["sha256"]):
-            errors.append(f"SHA-256 mismatch for {rel}: expected {entry['sha256']}, got {actual_sha}")
+            errors.append(f"SHA-256 mismatch for {norm_rel}: expected {entry['sha256']}, got {actual_sha}")
+
+    # Detect unexpected/untracked extra files under tracked asset directories
+    if dest.is_dir():
+        for dirpath, dirnames, filenames in os.walk(dest):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for fname in sorted(filenames):
+                if fname in SKIP_FILES:
+                    continue
+                fpath = Path(dirpath) / fname
+                rel = fpath.relative_to(dest).as_posix()
+                if rel not in expected_rel_paths:
+                    errors.append(f"Unexpected untracked file: {rel}")
+
     return len(errors) == 0, errors
 
 
@@ -179,7 +198,7 @@ def sync_from_git(source: Dict[str, object], dest: Path, lock: Dict[str, object]
     with tempfile.TemporaryDirectory(prefix="gs_sim_assets_sync_") as td:
         clone_dir = Path(td) / "repo"
         cloned = False
-        last_error: subprocess.CalledProcessError | None = None
+        last_error: subprocess.SubprocessError | None = None
         for idx, candidate in enumerate(candidates):
             if clone_dir.exists():
                 shutil.rmtree(clone_dir)
@@ -189,21 +208,32 @@ def sync_from_git(source: Dict[str, object], dest: Path, lock: Dict[str, object]
             cmd += [candidate, str(clone_dir)]
             print(f"[sync_assets] Cloning from {candidate} ...")
             try:
-                subprocess.run(cmd, check=True, env=git_env)
+                subprocess.run(cmd, check=True, env=git_env, timeout=GIT_SUBPROCESS_TIMEOUT_S)
                 cloned = True
                 break
-            except subprocess.CalledProcessError as exc:
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 last_error = exc
                 if idx + 1 < len(candidates):
+                    err_desc = (
+                        f"timed out after {GIT_SUBPROCESS_TIMEOUT_S}s"
+                        if isinstance(exc, subprocess.TimeoutExpired)
+                        else f"exit {exc.returncode}"
+                    )
                     print(
-                        f"[sync_assets] Clone via {candidate} failed (exit {exc.returncode}); "
+                        f"[sync_assets] Clone via {candidate} failed ({err_desc}); "
                         f"falling back to {candidates[idx + 1]} ...",
                         file=sys.stderr,
                     )
         if not cloned:
             tried = ", ".join(candidates)
+            if isinstance(last_error, subprocess.TimeoutExpired):
+                err_info = f"timeout={GIT_SUBPROCESS_TIMEOUT_S}s"
+            elif isinstance(last_error, subprocess.CalledProcessError):
+                err_info = f"last exit={last_error.returncode}"
+            else:
+                err_info = "last exit=unknown"
             raise RuntimeError(
-                f"Failed to clone assets repository (tried: {tried}; last exit={last_error.returncode if last_error else 'unknown'}). "
+                f"Failed to clone assets repository (tried: {tried}; {err_info}). "
                 "GitHub does not support HTTPS password authentication for Git operations; "
                 "configure an SSH key for GitHub, configure a GitHub PAT / credential helper, "
                 "or pass --repo-override <git@github.com:.../gs-sim-assets.git or local path>."
@@ -212,6 +242,7 @@ def sync_from_git(source: Dict[str, object], dest: Path, lock: Dict[str, object]
         actual_commit = subprocess.check_output(
             ["git", "-C", str(clone_dir), "rev-parse", "HEAD"],
             text=True,
+            timeout=GIT_SUBPROCESS_TIMEOUT_S,
         ).strip()
         if expected_commit and actual_commit != expected_commit:
             # Fetch exact commit in case tag was moved or commit is pinned directly
@@ -219,11 +250,17 @@ def sync_from_git(source: Dict[str, object], dest: Path, lock: Dict[str, object]
                 ["git", "-C", str(clone_dir), "fetch", "--depth", "1", "origin", expected_commit],
                 check=True,
                 env=git_env,
+                timeout=GIT_SUBPROCESS_TIMEOUT_S,
             )
-            subprocess.run(["git", "-C", str(clone_dir), "checkout", "--detach", expected_commit], check=True)
+            subprocess.run(
+                ["git", "-C", str(clone_dir), "checkout", "--detach", expected_commit],
+                check=True,
+                timeout=GIT_SUBPROCESS_TIMEOUT_S,
+            )
             actual_commit = subprocess.check_output(
                 ["git", "-C", str(clone_dir), "rev-parse", "HEAD"],
                 text=True,
+                timeout=GIT_SUBPROCESS_TIMEOUT_S,
             ).strip()
             if actual_commit != expected_commit:
                 raise RuntimeError(f"Pinned commit mismatch: expected {expected_commit}, got {actual_commit}")
