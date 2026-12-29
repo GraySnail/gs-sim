@@ -12,6 +12,7 @@
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
 
 #include <unistd.h>
@@ -94,7 +95,7 @@ struct alignas(16) GpuDenoisePush {
     float bloom_strength = 0.18f;
     float vignette_strength = 0.12f;
     uint32_t use_svgf_variance = 0;
-    uint32_t pad0 = 0;
+    uint32_t remodulate_out = 0;
     uint32_t pad1 = 0;
     uint32_t pad2 = 0;
 };
@@ -726,7 +727,13 @@ bool PhotorealVulkanRenderer::Initialize(VulkanContext* ctx,
                            VramCategory::kLightingDenoise, sharc_resolved_buf_, error_out) ||
         !vk_->CreateBuffer(sizeof(GpuSharcStats), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                            host_mem | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                           VramCategory::kLightingDenoise, sharc_stats_buf_, error_out)) {
+                           VramCategory::kLightingDenoise, sharc_stats_buf_, error_out) ||
+        !vk_->CreateBuffer(static_cast<VkDeviceSize>(kMaxDynamicMaterials) * sizeof(GpuPbrMaterialEntry),
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
+                           VramCategory::kOther, pbr_material_buf_, error_out) ||
+        !vk_->CreateBuffer(static_cast<VkDeviceSize>(kMaxBindlessTextures) * sizeof(uint32_t),
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
+                           VramCategory::kOther, tex_flags_buf_, error_out)) {
         Shutdown();
         return false;
     }
@@ -752,6 +759,12 @@ bool PhotorealVulkanRenderer::Initialize(VulkanContext* ctx,
         }
     }
     active_ray_lut_vk_buf_ = dummy_ray_lut_buf_.buffer;
+    pbr_materials_host_.assign(kDynamicMaterialBase, GpuPbrMaterialEntry{});
+    pbr_materials_dirty_ = true;
+    std::memset(pbr_material_buf_.mapped, 0,
+                static_cast<size_t>(kMaxDynamicMaterials) * sizeof(GpuPbrMaterialEntry));
+    std::memcpy(tex_flags_buf_.mapped, tex_flags_host_.data(),
+                tex_flags_host_.size() * sizeof(uint32_t));
     Mat4f ident = Mat4f::Identity();
     std::memcpy(prev_inst_mat_buf_.mapped, ident.m.data(), sizeof(ident.m));
     std::memset(sharc_stats_buf_.mapped, 0, sizeof(GpuSharcStats));
@@ -812,12 +825,22 @@ void PhotorealVulkanRenderer::Shutdown() {
         vk_->DestroyBuffer(sharc_accum_buf_);
         vk_->DestroyBuffer(sharc_resolved_buf_);
         vk_->DestroyBuffer(sharc_stats_buf_);
+        vk_->DestroyBuffer(pbr_material_buf_);
+        vk_->DestroyBuffer(tex_flags_buf_);
 
         for (uint32_t i = 0; i < kPbrTextureSlots; ++i) {
             vk_->DestroyImage(tex_base_[i]);
             vk_->DestroyImage(tex_normal_[i]);
             vk_->DestroyImage(tex_rough_[i]);
         }
+        for (auto& img : extra_bindless_textures_) {
+            vk_->DestroyImage(img);
+        }
+        extra_bindless_textures_.clear();
+        bindless_tex_cache_.clear();
+        pbr_materials_host_.clear();
+        tex_flags_host_.fill(0u);
+        pbr_materials_dirty_ = true;
         vk_->DestroyImage(tex_hdri_);
 
         if (pbr_sampler_ != VK_NULL_HANDLE) {
@@ -1594,9 +1617,9 @@ bool PhotorealVulkanRenderer::CreatePipelines(const std::string& spv_dir, std::s
     for (uint32_t b = 2; b <= 7; ++b) {
         pt_b[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
-    pt_b[8] = {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPbrTextureSlots, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    pt_b[9] = {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPbrTextureSlots, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    pt_b[10] = {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPbrTextureSlots, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    pt_b[8] = {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxBindlessTextures, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    pt_b[9] = {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    pt_b[10] = {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     pt_b[11] = {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     for (uint32_t b = 12; b <= 16; ++b) {
         pt_b[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -1605,12 +1628,23 @@ bool PhotorealVulkanRenderer::CreatePipelines(const std::string& spv_dir, std::s
         pt_b[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
 
+    std::array<VkDescriptorBindingFlags, 21> pt_flags{};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo pt_flags_ci{};
+    pt_flags_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+    pt_flags_ci.bindingCount = static_cast<uint32_t>(pt_flags.size());
+    pt_flags_ci.pBindingFlags = pt_flags.data();
+    if (vk_->Capabilities().descriptor_indexing) {
+        pt_flags[8] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+        dsl_ci.pNext = &pt_flags_ci;
+    }
+
     dsl_ci.bindingCount = static_cast<uint32_t>(pt_b.size());
     dsl_ci.pBindings = pt_b.data();
     if (vkCreateDescriptorSetLayout(dev, &dsl_ci, nullptr, &pt_dsl_) != VK_SUCCESS) {
         if (error_out) *error_out = "Failed to create photoreal_pt descriptor set layout";
         return false;
     }
+    dsl_ci.pNext = nullptr;
     pl_ci.pSetLayouts = &pt_dsl_;
     pl_ci.pushConstantRangeCount = 0;
     pl_ci.pPushConstantRanges = nullptr;
@@ -1703,8 +1737,8 @@ bool PhotorealVulkanRenderer::CreatePipelines(const std::string& spv_dir, std::s
     std::array<VkDescriptorPoolSize, 5> pool_sizes{};
     pool_sizes[0] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 4};
     pool_sizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4};
-    pool_sizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32};
-    pool_sizes[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32};
+    pool_sizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48};
+    pool_sizes[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxBindlessTextures + 16};
     pool_sizes[4] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128};
 
     VkDescriptorPoolCreateInfo dp_ci{};
@@ -1839,7 +1873,9 @@ bool PhotorealVulkanRenderer::BuildBlasEntry(const PhotorealMeshInput& mesh,
     }
 
     out_entry.mesh_id = mesh.mesh_id;
-    out_entry.geom_hash = HashMeshGeometry(g);
+    out_entry.geom_hash = HashMeshGeometry(g) ^
+                          (static_cast<uint64_t>(mesh.materials.size()) * 0x9e3779b97f4a7c15ULL) ^
+                          (g.has_vertex_color ? 0x517cc1b727220a95ULL : 0ULL);
     out_entry.host_verts.resize(vcount);
     std::vector<Vec4f> blas_pos(vcount);
     for (size_t i = 0; i < vcount; ++i) {
@@ -1857,15 +1893,62 @@ bool PhotorealVulkanRenderer::BuildBlasEntry(const PhotorealMeshInput& mesh,
         out_entry.host_verts[i].pos_u = {v.position.x, v.position.y, v.position.z, v.uv.x};
         out_entry.host_verts[i].norm_v = {n.x, n.y, n.z, v.uv.y};
         out_entry.host_verts[i].tangent_w = {t.x, t.y, t.z, hand};
+        out_entry.host_verts[i].color = {v.color.x, v.color.y, v.color.z, v.color.w};
         blas_pos[i] = {v.position.x, v.position.y, v.position.z, 0.0f};
     }
+
+    // Register per-asset glTF 2.0 PBR materials into the dynamic bindless material table,
+    // and map road-surface detail materials from map_converter to their rich physical shaders.
+    std::vector<uint32_t> gltf_mat_ids;
+    bool has_alpha_mask = false;
+    if (!mesh.materials.empty()) {
+        gltf_mat_ids.reserve(mesh.materials.size());
+        for (const auto& mat : mesh.materials) {
+            const bool has_pbr_tex = mat.base_color_tex.IsValid() || mat.normal_tex.IsValid() ||
+                                     mat.orm_tex.IsValid() || mat.emissive_tex.IsValid();
+            const float em_sum = mat.emissive_factor[0] + mat.emissive_factor[1] + mat.emissive_factor[2];
+            const bool has_optical = (mat.alpha_mode != AlphaMode::kOpaque) ||
+                                     (mat.transmission_factor > 0.05f) ||
+                                     (mat.subsurface_factor > 0.01f) ||
+                                     (em_sum > 0.01f);
+            if (has_pbr_tex || has_optical) {
+                uint32_t dyn_id = RegisterPbrMaterial(mat);
+                gltf_mat_ids.push_back(dyn_id);
+                if (dyn_id >= kDynamicMaterialBase && mat.alpha_mode == AlphaMode::kMask) {
+                    has_alpha_mask = true;
+                }
+            } else if (mat.name == "mat_asphalt_patch") {
+                gltf_mat_ids.push_back(24u);
+            } else if (mat.name == "mat_crack_tar") {
+                gltf_mat_ids.push_back(25u);
+            } else if (mat.name == "mat_manhole_iron") {
+                gltf_mat_ids.push_back(26u);
+            } else if (mat.name == "mat_storm_drain") {
+                gltf_mat_ids.push_back(27u);
+            } else if (mat.name == "mat_asphalt_road") {
+                gltf_mat_ids.push_back(1u);
+            } else if (mat.name == "mat_sidewalk_concrete" || mat.name == "mat_curb_stone") {
+                gltf_mat_ids.push_back(2u);
+            } else {
+                // Keep pm.material_id (or register untextured custom material if pm.material_id == 0).
+                gltf_mat_ids.push_back(0u);
+            }
+        }
+    }
+    out_entry.has_alpha_mask = has_alpha_mask;
 
     out_entry.host_indices = g.indices;
     out_entry.host_tris.resize(tcount);
     for (size_t t = 0; t < tcount; ++t) {
         if (t < g.primitive_mappings.size()) {
             const auto& pm = g.primitive_mappings[t];
-            out_entry.host_tris[t] = {pm.material_id, pm.part_id, pm.semantic_class_id, 0u};
+            uint32_t resolved_mat_id = pm.material_id;
+            if (pm.gltf_material_index >= 0 &&
+                static_cast<size_t>(pm.gltf_material_index) < gltf_mat_ids.size() &&
+                gltf_mat_ids[static_cast<size_t>(pm.gltf_material_index)] != 0u) {
+                resolved_mat_id = gltf_mat_ids[static_cast<size_t>(pm.gltf_material_index)];
+            }
+            out_entry.host_tris[t] = {resolved_mat_id, pm.part_id, pm.semantic_class_id, 0u};
         } else {
             out_entry.host_tris[t] = {1u, 0u, 0u, 0u};
         }
@@ -1902,7 +1985,8 @@ bool PhotorealVulkanRenderer::BuildBlasEntry(const PhotorealMeshInput& mesh,
     VkAccelerationStructureGeometryKHR as_geom{};
     as_geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     as_geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    as_geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    as_geom.flags = has_alpha_mask ? static_cast<VkGeometryFlagsKHR>(0)
+                                   : static_cast<VkGeometryFlagsKHR>(VK_GEOMETRY_OPAQUE_BIT_KHR);
     as_geom.geometry.triangles = tri_data;
 
     VkAccelerationStructureBuildGeometryInfoKHR build_info{};
@@ -2064,7 +2148,9 @@ bool PhotorealVulkanRenderer::UploadSceneMeshesAndInstances(
     VkDevice dev = vk_->Device();
     const auto& fn = vk_->ExtFunctions();
     for (const auto& mesh : meshes) {
-        uint64_t h = HashMeshGeometry(mesh.geometry);
+        uint64_t h = HashMeshGeometry(mesh.geometry) ^
+                     (static_cast<uint64_t>(mesh.materials.size()) * 0x9e3779b97f4a7c15ULL) ^
+                     (mesh.geometry.has_vertex_color ? 0x517cc1b727220a95ULL : 0ULL);
         auto it = blas_map_.find(mesh.mesh_id);
         if (it != blas_map_.end() && it->second.geom_hash == h) {
             continue;  // Static BLAS already cached!
@@ -2237,20 +2323,34 @@ bool PhotorealVulkanRenderer::UploadCompressedPbrSlot(uint32_t slot,
         vkDeviceWaitIdle(vk_->Device());
     }
     VulkanImage* dst_slot = nullptr;
+    uint32_t bindless_idx = slot;
+    uint32_t tf = 0u;
     if (channel_kind == 0) {
         dst_slot = &tex_base_[slot];
-        if (IsSrgbFormat(format)) base_srgb_mask_ |= (1u << slot);
-        else base_srgb_mask_ &= ~(1u << slot);
+        bindless_idx = slot;
+        if (IsSrgbFormat(format)) {
+            base_srgb_mask_ |= (1u << slot);
+            tf |= 1u;
+        } else {
+            base_srgb_mask_ &= ~(1u << slot);
+        }
     } else if (channel_kind == 1) {
         dst_slot = &tex_normal_[slot];
+        bindless_idx = kPbrTextureSlots + slot;
         if (format == VK_FORMAT_BC5_UNORM_BLOCK || format == VK_FORMAT_BC5_SNORM_BLOCK) {
             normal_bc5_mask_ |= (1u << slot);
+            tf |= 2u;
         } else {
             normal_bc5_mask_ &= ~(1u << slot);
         }
     } else {
         dst_slot = &tex_rough_[slot];
         rough_orm_mask_ &= ~(1u << slot);
+        bindless_idx = kPbrTextureSlots * 2u + slot;
+    }
+    if (bindless_idx < kMaxBindlessTextures) {
+        tex_flags_host_[bindless_idx] = tf;
+        pbr_materials_dirty_ = true;
     }
 
     vk_->DestroyImage(*dst_slot);
@@ -2261,6 +2361,255 @@ bool PhotorealVulkanRenderer::UploadCompressedPbrSlot(uint32_t slot,
     if (initialized_ && targets_.width > 0 && tlas_ != VK_NULL_HANDLE) {
         UpdatePtDescriptorSet();
     }
+    return true;
+}
+
+uint32_t PhotorealVulkanRenderer::EnsureBindlessTexture(const MeshTextureRef& ref, int channel_kind) {
+    constexpr uint32_t kInvalidSlot = 0xFFFFFFFFu;
+    if (!vk_ || !vk_->IsInitialized() || !ref.IsValid()) {
+        return kInvalidSlot;
+    }
+    const uint32_t kDynamicBase = kPbrTextureSlots * 3u;
+    if (kDynamicBase + extra_bindless_textures_.size() >= kMaxBindlessTextures) {
+        return kInvalidSlot;
+    }
+
+    const BcFormat bc_fmt = (channel_kind == 0 || channel_kind == 3) ? BcFormat::kBC7_SRGB
+                          : (channel_kind == 1)                      ? BcFormat::kBC5_UNORM
+                                                                     : BcFormat::kBC7_UNORM;
+
+    auto fnv1a_bytes = [](const uint8_t* p, size_t n) -> uint64_t {
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+
+    std::string cache_key;
+    std::string canon_path;
+    uint64_t file_size = 0;
+    int64_t file_mtime = 0;
+    const bool from_file = !ref.resolved_path.empty();
+    if (from_file) {
+        std::error_code ec;
+        canon_path = std::filesystem::weakly_canonical(ref.resolved_path, ec).string();
+        if (canon_path.empty()) canon_path = ref.resolved_path;
+        file_size = std::filesystem::file_size(ref.resolved_path, ec);
+        file_mtime = std::filesystem::last_write_time(ref.resolved_path, ec).time_since_epoch().count();
+        std::ostringstream ks;
+        ks << "file|" << canon_path << "|" << file_size << "|" << file_mtime << "|" << static_cast<uint32_t>(bc_fmt);
+        cache_key = ks.str();
+    } else {
+        uint64_t bh = fnv1a_bytes(ref.embedded_bytes.data(), ref.embedded_bytes.size());
+        std::ostringstream ks;
+        ks << "mem|" << ref.embedded_bytes.size() << "|" << std::hex << bh << "|" << static_cast<uint32_t>(bc_fmt);
+        cache_key = ks.str();
+    }
+
+    auto cit = bindless_tex_cache_.find(cache_key);
+    if (cit != bindless_tex_cache_.end()) {
+        return cit->second;
+    }
+
+    VkFormatProperties fmt_props{};
+    VkFormat vk_fmt = (bc_fmt == BcFormat::kBC7_SRGB)  ? VK_FORMAT_BC7_SRGB_BLOCK
+                    : (bc_fmt == BcFormat::kBC5_UNORM) ? VK_FORMAT_BC5_UNORM_BLOCK
+                                                       : VK_FORMAT_BC7_UNORM_BLOCK;
+    vkGetPhysicalDeviceFormatProperties(vk_->PhysicalDevice(), vk_fmt, &fmt_props);
+    if ((fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
+        return kInvalidSlot;
+    }
+
+    // Single-path BC5/BC7 .gstex encoding with atomic /tmp cache for disk textures.
+    GsTexImage gstex{};
+    bool have_gstex = false;
+    std::filesystem::path disk_cache_file;
+    if (from_file) {
+        std::error_code ec;
+        const std::filesystem::path cache_dir = std::filesystem::temp_directory_path() / "gs_sim_gstex_cache";
+        std::filesystem::create_directories(cache_dir, ec);
+        uint64_t kh = fnv1a_bytes(reinterpret_cast<const uint8_t*>(cache_key.data()), cache_key.size());
+        std::ostringstream fn_ss;
+        fn_ss << "gltf_" << std::hex << kh << ".gstex";
+        disk_cache_file = cache_dir / fn_ss.str();
+        if (std::filesystem::is_regular_file(disk_cache_file, ec) &&
+            LoadGsTex(disk_cache_file.string(), gstex, nullptr) &&
+            gstex.header.format == bc_fmt) {
+            have_gstex = true;
+        }
+    }
+
+    if (!have_gstex) {
+        int w = 0, h = 0, comp = 0;
+        stbi_uc* pixels = nullptr;
+        if (from_file) {
+            pixels = stbi_load(ref.resolved_path.c_str(), &w, &h, &comp, 4);
+        } else if (!ref.embedded_bytes.empty()) {
+            pixels = stbi_load_from_memory(
+                ref.embedded_bytes.data(), static_cast<int>(ref.embedded_bytes.size()), &w, &h, &comp, 4);
+        }
+        if (!pixels || w <= 0 || h <= 0) {
+            if (pixels) stbi_image_free(pixels);
+            return kInvalidSlot;
+        }
+        // Encode directly through single-path BC5/BC7 codec (with mip chain).
+        have_gstex = EncodeRgbaToGsTex(pixels, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                                       bc_fmt, gstex, /*generate_mips=*/true);
+        stbi_image_free(pixels);
+        if (!have_gstex) {
+            return kInvalidSlot;
+        }
+        if (from_file && !disk_cache_file.empty()) {
+            std::filesystem::path tmp_file = disk_cache_file;
+            tmp_file += ".tmp." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+            if (SaveGsTex(tmp_file.string(), gstex, nullptr)) {
+                std::error_code ec;
+                std::filesystem::rename(tmp_file, disk_cache_file, ec);
+            }
+        }
+    }
+
+    const size_t block_bytes = CompressedBlockBytes(vk_fmt);
+    if (block_bytes == 0 || gstex.payload.empty() || gstex.mips.empty()) {
+        return kInvalidSlot;
+    }
+
+    const uint32_t mip_levels = gstex.header.mip_levels;
+    std::vector<VkBufferImageCopy> copies(mip_levels);
+    uint32_t mw = gstex.header.width;
+    uint32_t mh = gstex.header.height;
+    for (uint32_t lvl = 0; lvl < mip_levels; ++lvl) {
+        copies[lvl].bufferOffset = static_cast<VkDeviceSize>(gstex.mips[lvl].offset);
+        copies[lvl].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        copies[lvl].imageSubresource.mipLevel = lvl;
+        copies[lvl].imageSubresource.baseArrayLayer = 0;
+        copies[lvl].imageSubresource.layerCount = 1;
+        copies[lvl].imageExtent = {mw, mh, 1};
+        mw = std::max(1u, mw / 2u);
+        mh = std::max(1u, mh / 2u);
+    }
+
+    const VkMemoryPropertyFlags host_mem =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VulkanBuffer staging{};
+    if (!vk_->CreateBuffer(gstex.payload.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_mem,
+                           VramCategory::kTextures, staging, nullptr)) {
+        return kInvalidSlot;
+    }
+    std::memcpy(staging.mapped, gstex.payload.data(), gstex.payload.size());
+
+    VulkanImage new_img{};
+    if (!vk_->CreateImage2DMipped(gstex.header.width, gstex.header.height, mip_levels, vk_fmt,
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  VramCategory::kTextures, new_img, nullptr)) {
+        vk_->DestroyBuffer(staging);
+        return kInvalidSlot;
+    }
+
+    VkCommandBuffer cmd = vk_->BeginSingleTimeCommands();
+    TransitionImageLayout(cmd, new_img.image, mip_levels,
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyBufferToImage(cmd, staging.buffer, new_img.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           static_cast<uint32_t>(copies.size()), copies.data());
+    TransitionImageLayout(cmd, new_img.image, mip_levels,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    bool ok = vk_->EndSingleTimeCommands(cmd);
+    vk_->DestroyBuffer(staging);
+    if (!ok) {
+        vk_->DestroyImage(new_img);
+        return kInvalidSlot;
+    }
+
+    const uint32_t slot = kDynamicBase + static_cast<uint32_t>(extra_bindless_textures_.size());
+    extra_bindless_textures_.push_back(new_img);
+    uint32_t tf = 0u;
+    if (IsSrgbFormat(vk_fmt)) tf |= 1u;
+    if (vk_fmt == VK_FORMAT_BC5_UNORM_BLOCK || vk_fmt == VK_FORMAT_BC5_SNORM_BLOCK) tf |= 2u;
+    tex_flags_host_[slot] = tf;
+    bindless_tex_cache_[cache_key] = slot;
+    pbr_materials_dirty_ = true;
+
+    tex_stats_.max_pbr_texture_width = std::max(tex_stats_.max_pbr_texture_width, gstex.header.width);
+    tex_stats_.max_pbr_texture_height = std::max(tex_stats_.max_pbr_texture_height, gstex.header.height);
+    return slot;
+}
+
+uint32_t PhotorealVulkanRenderer::RegisterPbrMaterial(const MeshMaterialPbr& mat, std::string* error_out) {
+    if (!vk_ || !vk_->IsInitialized()) {
+        if (error_out) *error_out = "PhotorealVulkanRenderer is not initialized";
+        return 0u;
+    }
+    if (pbr_materials_host_.size() < kDynamicMaterialBase) {
+        pbr_materials_host_.resize(kDynamicMaterialBase);
+    }
+    if (pbr_materials_host_.size() >= kMaxDynamicMaterials) {
+        if (error_out) *error_out = "Exceeded kMaxDynamicMaterials bindless material table capacity";
+        return 0u;
+    }
+
+    GpuPbrMaterialEntry e{};
+    e.base_color_factor = mat.base_color_factor;
+    e.emissive_alpha_cutoff = {
+        mat.emissive_factor[0], mat.emissive_factor[1], mat.emissive_factor[2],
+        std::clamp(mat.alpha_cutoff, 0.0f, 1.0f)
+    };
+    e.pbr_params = {
+        std::clamp(mat.roughness_factor, 0.03f, 1.0f),
+        std::clamp(mat.metallic_factor, 0.0f, 1.0f),
+        std::max(mat.ior, 1.05f),
+        std::clamp(mat.transmission_factor, 0.0f, 1.0f)
+    };
+    e.tex_indices = {
+        EnsureBindlessTexture(mat.base_color_tex, 0),
+        EnsureBindlessTexture(mat.normal_tex, 1),
+        EnsureBindlessTexture(mat.orm_tex, 2),
+        EnsureBindlessTexture(mat.emissive_tex, 3)
+    };
+
+    uint32_t fl = 1u;  // bit0 = active dynamic glTF PBR material
+    if (mat.alpha_mode == AlphaMode::kMask) fl |= 2u;
+    if (mat.alpha_mode == AlphaMode::kBlend) fl |= 4u;
+    if (mat.double_sided) fl |= 8u;
+    if (e.tex_indices[2] != 0xFFFFFFFFu) fl |= 16u;  // glTF standard ORM/ARM packing (R=AO, G=rough, B=metal)
+
+    uint32_t sss_bits = 0u;
+    float sss_val = std::clamp(mat.subsurface_factor, 0.0f, 1.0f);
+    std::memcpy(&sss_bits, &sss_val, sizeof(sss_bits));
+    uint32_t uvs_bits = 0u;
+    float uvs_val = 1.0f;
+    std::memcpy(&uvs_bits, &uvs_val, sizeof(uvs_bits));
+    e.flags = {fl, sss_bits, uvs_bits, 0u};
+
+    const uint32_t mat_id = static_cast<uint32_t>(pbr_materials_host_.size());
+    pbr_materials_host_.push_back(e);
+    pbr_materials_dirty_ = true;
+    return mat_id;
+}
+
+bool PhotorealVulkanRenderer::SyncBindlessBuffers(std::string* error_out) {
+    if (!pbr_materials_dirty_) {
+        return true;
+    }
+    if (!pbr_material_buf_.IsValid() || !tex_flags_buf_.IsValid()) {
+        if (error_out) *error_out = "Bindless material/flags buffers are not initialized";
+        return false;
+    }
+    const size_t mat_count = std::min(pbr_materials_host_.size(), static_cast<size_t>(kMaxDynamicMaterials));
+    if (mat_count > 0) {
+        std::memcpy(pbr_material_buf_.mapped, pbr_materials_host_.data(),
+                    mat_count * sizeof(GpuPbrMaterialEntry));
+    }
+    std::memcpy(tex_flags_buf_.mapped, tex_flags_host_.data(),
+                tex_flags_host_.size() * sizeof(uint32_t));
+    pbr_materials_dirty_ = false;
     return true;
 }
 
@@ -2574,6 +2923,7 @@ void PhotorealVulkanRenderer::UpdateDdgiDescriptorSet() {
 
 void PhotorealVulkanRenderer::UpdatePtDescriptorSet() {
     if (!initialized_ || tlas_ == VK_NULL_HANDLE || targets_.width == 0) return;
+    SyncBindlessBuffers(nullptr);
 
     VkWriteDescriptorSetAccelerationStructureKHR as_w{};
     as_w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
@@ -2591,13 +2941,24 @@ void PhotorealVulkanRenderer::UpdatePtDescriptorSet() {
     VkDescriptorBufferInfo inst_i{inst_desc_buf_.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo lut_i{lut_vk_buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo probe_i{ddgi_probe_buf_.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo mat_i{pbr_material_buf_.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo tflags_i{tex_flags_buf_.buffer, 0, VK_WHOLE_SIZE};
 
-    std::array<VkDescriptorImageInfo, kPbrTextureSlots> base_i{}, norm_i{}, rough_i{};
-    for (uint32_t s = 0; s < kPbrTextureSlots; ++s) {
-        base_i[s] = {pbr_sampler_, tex_base_[s].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        norm_i[s] = {pbr_sampler_, tex_normal_[s].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        rough_i[s] = {pbr_sampler_, tex_rough_[s].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkImageView fallback_view = tex_base_[0].view;
+    std::array<VkDescriptorImageInfo, kMaxBindlessTextures> bindless_i{};
+    for (uint32_t s = 0; s < kMaxBindlessTextures; ++s) {
+        bindless_i[s] = {pbr_sampler_, fallback_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     }
+    for (uint32_t s = 0; s < kPbrTextureSlots; ++s) {
+        bindless_i[s] = {pbr_sampler_, tex_base_[s].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        bindless_i[kPbrTextureSlots + s] = {pbr_sampler_, tex_normal_[s].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        bindless_i[kPbrTextureSlots * 2u + s] = {pbr_sampler_, tex_rough_[s].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
+    const uint32_t dyn_base = kPbrTextureSlots * 3u;
+    for (size_t i = 0; i < extra_bindless_textures_.size() && dyn_base + i < kMaxBindlessTextures; ++i) {
+        bindless_i[dyn_base + i] = {pbr_sampler_, extra_bindless_textures_[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
+
     VkDescriptorImageInfo hdri_i{hdri_sampler_, tex_hdri_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo out_hdr_i{VK_NULL_HANDLE, targets_.hdr_raw.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo out_alb_i{VK_NULL_HANDLE, targets_.albedo.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -2627,11 +2988,9 @@ void PhotorealVulkanRenderer::UpdatePtDescriptorSet() {
     w[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[7].pBufferInfo = &probe_i;
 
     w[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w[8].descriptorCount = kPbrTextureSlots; w[8].pImageInfo = base_i.data();
-    w[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w[9].descriptorCount = kPbrTextureSlots; w[9].pImageInfo = norm_i.data();
-    w[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w[10].descriptorCount = kPbrTextureSlots; w[10].pImageInfo = rough_i.data();
+    w[8].descriptorCount = kMaxBindlessTextures; w[8].pImageInfo = bindless_i.data();
+    w[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[9].pBufferInfo = &mat_i;
+    w[10].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[10].pBufferInfo = &tflags_i;
     w[11].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[11].pImageInfo = &hdri_i;
 
     w[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w[12].pImageInfo = &out_hdr_i;
@@ -3465,8 +3824,12 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                        has_prev_pose ? 1u : 0u,
                        shutter_flags,
                        fisheye_kind};
+    const uint32_t dyn_mat_count = static_cast<uint32_t>(
+        std::min(pbr_materials_host_.size(), static_cast<size_t>(kMaxDynamicMaterials)));
     const uint32_t flags_w = (rough_orm_mask_ & 0xFFu) |
-                             (env_.enable_procedural_road_markings ? (1u << 8u) : 0u);
+                             (env_.enable_procedural_road_markings ? (1u << 8u) : 0u) |
+                             (env_.enable_denoiser ? (1u << 9u) : 0u) |
+                             ((dyn_mat_count & 0xFFFFu) << 16u);
     ubo.tex_format_flags = {base_srgb_mask_, normal_bc5_mask_, kSharcCapacity, flags_w};
 
     std::memcpy(pt_ubo_buf_.mapped, &ubo, sizeof(ubo));
@@ -3707,6 +4070,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         for (int pass = 0; pass < 3; ++pass) {
             pc.mode = 0u;
             pc.step_size = steps[pass];
+            pc.remodulate_out = (pass == 2) ? 1u : 0u;
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, denoise_pipe_layout_,
                                     0, 1, &denoise_ds_[pass], 0, nullptr);
             vkCmdPushConstants(cmd, denoise_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -3714,6 +4078,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
             vkCmdDispatch(cmd, gx, gy, 1);
             compute_barrier();
         }
+        pc.remodulate_out = 0u;
     }
     if (use_ts) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 4);

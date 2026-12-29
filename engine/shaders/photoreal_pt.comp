@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_query : enable
+#extension GL_EXT_nonuniform_qualifier : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -10,6 +11,9 @@ const uint DDGI_GRID_X = 8u;
 const uint DDGI_GRID_Y = 8u;
 const uint DDGI_GRID_Z = 4u;
 const uint DDGI_PROBES_PER_TIER = DDGI_GRID_X * DDGI_GRID_Y * DDGI_GRID_Z;
+const uint MAX_BINDLESS_TEXTURES = 256u;
+const uint DYNAMIC_MATERIAL_BASE = 32u;
+const uint INVALID_TEX_SLOT = 0xFFFFFFFFu;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
 
@@ -37,7 +41,7 @@ layout(set = 0, binding = 1, std140) uniform PhotorealCameraUbo {
     vec4 fisheye_k1_k4;            // k1, k2, k3, k4
     vec4 fisheye_k0_center_scale;  // x = k0, y = pixel_center, z = scale_x, w = scale_y
     vec4 fisheye_crop_fov;         // x = crop_x, y = crop_y, z = max_fov_rad, w = reserved
-    uvec4 tex_format_flags;        // x = base_srgb_mask, y = normal_bc5_mask, z = sharc_capacity, w = (rough_orm_mask & 0xFF) | (proc_road_markings << 8)
+    uvec4 tex_format_flags;        // x = base_srgb_mask, y = normal_bc5_mask, z = sharc_capacity, w = (rough_orm_mask & 0xFF) | (proc_road_markings << 8) | (albedo_demod << 9) | (mat_count << 16)
     ivec4 ddgi_tier_scroll[3];     // xyz = toroidal integer scroll offset per DDGI tier
 } ubo;
 
@@ -45,6 +49,7 @@ struct GpuPhotorealVertex {
     vec4 pos_u;      // xyz = local pos, w = uv.x
     vec4 norm_v;     // xyz = local normal, w = uv.y
     vec4 tangent_w;  // xyz = local tangent, w = handedness
+    vec4 color;      // rgba = COLOR_0 road/surface variation or vertex color
 };
 
 layout(set = 0, binding = 2, std430) readonly buffer VertexBuffer {
@@ -86,9 +91,27 @@ layout(set = 0, binding = 7, std430) readonly buffer DdgiProbeBuffer {
     GpuDdgiProbe probes[];
 } ddgi_buf;
 
-layout(set = 0, binding = 8) uniform sampler2D tex_base[8];
-layout(set = 0, binding = 9) uniform sampler2D tex_normal[8];
-layout(set = 0, binding = 10) uniform sampler2D tex_rough[8];
+// Unified Bindless PBR Texture Table (slots 0..7 = built-in base, 8..15 = built-in normal,
+// 16..23 = built-in rough, 24..255 = dynamic per-asset glTF BC5/BC7 textures).
+layout(set = 0, binding = 8) uniform sampler2D bindless_tex[256];
+
+struct GpuPbrMaterial {
+    vec4 base_color_factor;      // linear RGBA factor
+    vec4 emissive_alpha_cutoff;  // xyz = emissive factor, w = alpha_cutoff
+    vec4 pbr_params;             // x = roughness, y = metallic, z = ior, w = transmission
+    uvec4 tex_indices;           // x = base, y = normal, z = orm, w = emissive (0xFFFFFFFF = none)
+    uvec4 flags;                 // x: bit0=active, bit1=alpha_mask, bit2=alpha_blend, bit3=double_sided, bit4=orm_packed_gltf
+                                 // y: subsurface_bits, z: uv_scale_bits, w: reserved
+};
+
+layout(set = 0, binding = 9, std430) readonly buffer PbrMaterialBuffer {
+    GpuPbrMaterial materials[];
+} mat_buf;
+
+layout(set = 0, binding = 10, std430) readonly buffer TexFlagsBuffer {
+    uint flags[];  // bit0 = hw_srgb_decode, bit1 = bc5_two_channel_normal
+} tex_flags_buf;
+
 layout(set = 0, binding = 11) uniform sampler2D tex_hdri;
 
 layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D out_hdr_color;
@@ -249,36 +272,28 @@ vec3 ClampRadianceLuminance(vec3 c, float max_lum) {
     return c;
 }
 
-// Uniform-safe texture array samplers (zero nonuniform descriptor indexing requirement).
-vec3 SampleBaseTex(int slot, vec2 uv, float lod) {
-    vec3 s = vec3(0.5);
-    if (slot == 0) s = textureLod(tex_base[0], uv, lod).rgb;
-    else if (slot == 1) s = textureLod(tex_base[1], uv, lod).rgb;
-    else if (slot == 2) s = textureLod(tex_base[2], uv, lod).rgb;
-    else if (slot == 3) s = textureLod(tex_base[3], uv, lod).rgb;
-    else if (slot == 4) s = textureLod(tex_base[4], uv, lod).rgb;
-    else if (slot == 5) s = textureLod(tex_base[5], uv, lod).rgb;
-    else if (slot == 6) s = textureLod(tex_base[6], uv, lod).rgb;
-    else s = textureLod(tex_base[7], uv, lod).rgb;
-    if ((ubo.tex_format_flags.x & (1u << uint(slot))) != 0u) {
-        return s;
+// Bindless texture array samplers using Vulkan 1.2 descriptorIndexing + nonuniformEXT.
+vec4 SampleBindlessColor(uint tex_slot, vec2 uv, float lod) {
+    if (tex_slot >= MAX_BINDLESS_TEXTURES) {
+        return vec4(1.0);
     }
-    return SrgbToLinear(s);
+    vec4 s = textureLod(bindless_tex[nonuniformEXT(tex_slot)], uv, lod);
+    uint tf = tex_flags_buf.flags[tex_slot];
+    if ((tf & 1u) == 0u) {
+        s.rgb = SrgbToLinear(s.rgb);
+    }
+    return s;
 }
 
-vec3 SampleNormalTex(int slot, vec2 uv, float lod) {
-    vec3 n = vec3(0.5, 0.5, 1.0);
-    if (slot == 0) n = textureLod(tex_normal[0], uv, lod).rgb;
-    else if (slot == 1) n = textureLod(tex_normal[1], uv, lod).rgb;
-    else if (slot == 2) n = textureLod(tex_normal[2], uv, lod).rgb;
-    else if (slot == 3) n = textureLod(tex_normal[3], uv, lod).rgb;
-    else if (slot == 4) n = textureLod(tex_normal[4], uv, lod).rgb;
-    else if (slot == 5) n = textureLod(tex_normal[5], uv, lod).rgb;
-    else if (slot == 6) n = textureLod(tex_normal[6], uv, lod).rgb;
-    else n = textureLod(tex_normal[7], uv, lod).rgb;
+vec3 SampleBindlessNormal(uint tex_slot, vec2 uv, float lod) {
+    if (tex_slot >= MAX_BINDLESS_TEXTURES) {
+        return vec3(0.0, 0.0, 1.0);
+    }
+    vec3 n = textureLod(bindless_tex[nonuniformEXT(tex_slot)], uv, lod).rgb;
     vec2 xy = n.xy * 2.0 - 1.0;
+    uint tf = tex_flags_buf.flags[tex_slot];
     vec3 tn;
-    if ((ubo.tex_format_flags.y & (1u << uint(slot))) != 0u) {
+    if ((tf & 2u) != 0u) {
         float z = sqrt(max(1.0 - dot(xy, xy), 0.0025));
         tn = vec3(xy, z);
     } else {
@@ -287,17 +302,24 @@ vec3 SampleNormalTex(int slot, vec2 uv, float lod) {
     return normalize(tn);
 }
 
+vec4 SampleBindlessLinear(uint tex_slot, vec2 uv, float lod) {
+    if (tex_slot >= MAX_BINDLESS_TEXTURES) {
+        return vec4(1.0);
+    }
+    return textureLod(bindless_tex[nonuniformEXT(tex_slot)], uv, lod);
+}
+
+// Built-in PBR texture slot wrappers (0..7 = base, 8..15 = normal, 16..23 = rough/ORM).
+vec3 SampleBaseTex(int slot, vec2 uv, float lod) {
+    return SampleBindlessColor(uint(clamp(slot, 0, 7)), uv, lod).rgb;
+}
+
+vec3 SampleNormalTex(int slot, vec2 uv, float lod) {
+    return SampleBindlessNormal(8u + uint(clamp(slot, 0, 7)), uv, lod);
+}
+
 vec3 SampleRoughOrmRaw(int slot, vec2 uv, float lod) {
-    vec3 s = vec3(1.0, 0.6, 0.0);
-    if (slot == 0) s = textureLod(tex_rough[0], uv, lod).rgb;
-    else if (slot == 1) s = textureLod(tex_rough[1], uv, lod).rgb;
-    else if (slot == 2) s = textureLod(tex_rough[2], uv, lod).rgb;
-    else if (slot == 3) s = textureLod(tex_rough[3], uv, lod).rgb;
-    else if (slot == 4) s = textureLod(tex_rough[4], uv, lod).rgb;
-    else if (slot == 5) s = textureLod(tex_rough[5], uv, lod).rgb;
-    else if (slot == 6) s = textureLod(tex_rough[6], uv, lod).rgb;
-    else s = textureLod(tex_rough[7], uv, lod).rgb;
-    return s;
+    return SampleBindlessLinear(16u + uint(clamp(slot, 0, 7)), uv, lod).rgb;
 }
 
 float SampleRoughTex(int slot, vec2 uv, float lod) {
@@ -308,10 +330,49 @@ float SampleRoughTex(int slot, vec2 uv, float lod) {
 }
 
 float SampleOrmAo(int slot, vec2 uv, float lod) {
-    if ((ubo.tex_format_flags.w & (1u << uint(slot))) != 0u) {
+    if ((ubo.tex_format_flags.w & (1u << uint(clamp(slot, 0, 7)))) != 0u) {
         return clamp(SampleRoughOrmRaw(slot, uv, lod).r, 0.25, 1.0);
     }
     return 1.0;
+}
+
+// Alpha-Test (AlphaMode::kMask) candidate intersection check for non-opaque BLAS geometries.
+// Opaque BLASes carry VK_GEOMETRY_OPAQUE_BIT_KHR so hardware never invokes this for opaque meshes.
+bool TestCandidateAlpha(rayQueryEXT rq) {
+    uint mat_count = ubo.tex_format_flags.w >> 16u;
+    if (mat_count <= DYNAMIC_MATERIAL_BASE) {
+        return true;
+    }
+    uint inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+    uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+    GpuInstanceDesc inst = inst_buf.insts[inst_idx];
+    uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
+    uint mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
+    if (mat_id < DYNAMIC_MATERIAL_BASE || mat_id >= mat_count) {
+        return true;
+    }
+    GpuPbrMaterial pm = mat_buf.materials[mat_id];
+    if ((pm.flags.x & 2u) == 0u) {
+        return true;
+    }
+    float alpha = pm.base_color_factor.a;
+    uint base_slot = pm.tex_indices.x;
+    if (base_slot < MAX_BINDLESS_TEXTURES) {
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+        float b0 = 1.0 - bary.x - bary.y;
+        uint base_v = inst.offsets_ids.x;
+        uint base_i = inst.offsets_ids.y + prim_id * 3u;
+        GpuPhotorealVertex v0 = vbuf.verts[base_v + ibuf.indices[base_i + 0u]];
+        GpuPhotorealVertex v1 = vbuf.verts[base_v + ibuf.indices[base_i + 1u]];
+        GpuPhotorealVertex v2 = vbuf.verts[base_v + ibuf.indices[base_i + 2u]];
+        vec2 uv = vec2(v0.pos_u.w, v0.norm_v.w) * b0 +
+                  vec2(v1.pos_u.w, v1.norm_v.w) * bary.x +
+                  vec2(v2.pos_u.w, v2.norm_v.w) * bary.y;
+        float uv_scale = uintBitsToFloat(pm.flags.z);
+        if (uv_scale > 1e-4) uv *= uv_scale;
+        alpha *= textureLod(bindless_tex[nonuniformEXT(base_slot)], uv, 0.0).a;
+    }
+    return alpha >= pm.emissive_alpha_cutoff.w;
 }
 
 // ============================================================================
@@ -490,7 +551,8 @@ struct SurfaceEval {
 
 SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
                              vec3 world_pos, vec3 geom_N, vec3 smooth_N, vec3 world_T, float handedness,
-                             vec2 mesh_uv, float ray_dist, vec4 paint_tint) {
+                             vec2 mesh_uv, vec4 v_color, float ray_dist, float cone_spread, vec3 ray_dir,
+                             vec4 paint_tint) {
     SurfaceEval m;
     m.albedo = vec3(0.45);
     m.normal = smooth_N;
@@ -507,8 +569,13 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
 
     float wetness = clamp(ubo.env_params.x, 0.0, 1.0);
     float boost = max(ubo.haze_color_emissive.w, 0.1);
-    float mip_lod = clamp(log2(max(ray_dist * 0.06, 1.0)), 0.0, 5.0);
     bool proc_road_markings = ((ubo.tex_format_flags.w & (1u << 8u)) != 0u);
+
+    // Analytical Ray Cone Texture LOD using isotropic minor-axis footprint
+    // (sqrt-clamped foreshortening avoids over-blurring grazing roads/facades while preventing distant shimmer).
+    float ndotv_iso = max(sqrt(max(abs(dot(smooth_N, -ray_dir)), 0.04)), 0.55);
+    float cone_footprint = cone_spread * max(ray_dist, 0.05) / ndotv_iso;
+    float mip_lod = clamp(log2(max(cone_footprint * 110.0, 1.0)) - 0.5, 0.0, 3.5);
 
     // Orthonormal tangent frame for normal mapping.
     vec3 T = world_T - smooth_N * dot(world_T, smooth_N);
@@ -521,44 +588,142 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         BuildOrthonormalBasis(smooth_N, T, B);
     }
 
+    // Dynamic per-asset glTF 2.0 Bindless PBR material evaluation (mat_id >= 32).
+    uint dyn_mat_count = ubo.tex_format_flags.w >> 16u;
+    if (mat_id >= DYNAMIC_MATERIAL_BASE && mat_id < dyn_mat_count) {
+        GpuPbrMaterial pm = mat_buf.materials[mat_id];
+        if ((pm.flags.x & 1u) != 0u) {
+            float uv_scale = uintBitsToFloat(pm.flags.z);
+            vec2 uv = (uv_scale > 1e-4) ? (mesh_uv * uv_scale) : mesh_uv;
+
+            vec4 base_s = pm.base_color_factor;
+            if (pm.tex_indices.x < MAX_BINDLESS_TEXTURES) {
+                base_s *= SampleBindlessColor(pm.tex_indices.x, uv, mip_lod);
+            }
+            vec3 alb = base_s.rgb;
+            if (paint_tint.a > 0.001) {
+                alb = mix(alb, paint_tint.rgb, clamp(paint_tint.a, 0.0, 1.0));
+            }
+
+            float rough = pm.pbr_params.x;
+            float metal = pm.pbr_params.y;
+            float ao = 1.0;
+            if (pm.tex_indices.z < MAX_BINDLESS_TEXTURES) {
+                vec4 orm = SampleBindlessLinear(pm.tex_indices.z, uv, mip_lod);
+                if ((pm.flags.x & 16u) != 0u) {
+                    // glTF 2.0 standard ORM / ARM layout: R = AO, G = roughness, B = metallic
+                    ao = clamp(orm.r, 0.15, 1.0);
+                    rough *= orm.g;
+                    metal *= orm.b;
+                } else {
+                    rough *= orm.r;
+                }
+            }
+
+            vec3 out_n = smooth_N;
+            if (pm.tex_indices.y < MAX_BINDLESS_TEXTURES) {
+                vec3 tn = SampleBindlessNormal(pm.tex_indices.y, uv, mip_lod);
+                out_n = normalize(T * tn.x + B * tn.y + smooth_N * tn.z);
+            }
+
+            vec3 em = pm.emissive_alpha_cutoff.xyz;
+            if (pm.tex_indices.w < MAX_BINDLESS_TEXTURES) {
+                em *= SampleBindlessColor(pm.tex_indices.w, uv, mip_lod).rgb;
+            }
+            em *= boost;
+
+            m.albedo = alb * ao;
+            m.normal = out_n;
+            m.emissive = em;
+            m.roughness = clamp(rough, 0.03, 0.98);
+            m.metallic = clamp(metal, 0.0, 1.0);
+            m.clearcoat_ior = max(pm.pbr_params.z, 1.05);
+            m.transmission = clamp(pm.pbr_params.w, 0.0, 0.98);
+            if ((pm.flags.x & 4u) != 0u && m.transmission < 0.05 && base_s.a < 0.95) {
+                // glTF alphaMode == BLEND glass/translucent panes map cleanly to dielectric transmission.
+                m.transmission = clamp(1.0 - base_s.a, 0.15, 0.92);
+                m.clearcoat = 1.0;
+                m.clearcoat_rough = clamp(m.roughness, 0.015, 0.12);
+            }
+            if (m.transmission > 0.05) {
+                m.clearcoat = max(m.clearcoat, 0.85);
+                m.clearcoat_rough = min(m.clearcoat_rough, 0.04);
+                m.absorption = max(vec3(1.0) - clamp(alb, vec3(0.05), vec3(0.99)), vec3(0.04)) * 1.4;
+            }
+            m.translucency = clamp(uintBitsToFloat(pm.flags.y), 0.0, 1.0);
+
+            if (wetness > 0.01 && m.transmission < 0.05 && m.metallic < 0.5) {
+                float up_w = smoothstep(0.2, 0.85, smooth_N.z) * wetness;
+                m.albedo *= mix(1.0, 0.62, up_w);
+                m.roughness = mix(m.roughness, max(m.roughness * 0.45, 0.10), up_w);
+                m.clearcoat = max(m.clearcoat, up_w * 0.55);
+                m.clearcoat_rough = 0.06;
+                m.clearcoat_ior = 1.333;
+            }
+            return m;
+        }
+    }
+
     if (mat_id == 1u) {
         // ====================================================================
-        // ASPHALT ROAD: Real CC0 Asphalt020L + ph_asphalt_02, optional procedural
-        // diorama markings/ruts, and wet water puddles with RT mirror!
+        // ASPHALT ROAD: Real CC0 Asphalt020L + ph_asphalt_02, per-vertex COLOR_0
+        // surface variation (asphalt aging, OpenDRIVE lane-local tire ruts,
+        // puddle retention, curb grime / paint wear), optional procedural markings & wet RT mirror!
         // ====================================================================
+        bool has_vcol = any(lessThan(v_color, vec4(0.995)));
         vec2 road_uv = world_pos.xy / 4.6;
         vec2 macro_uv = world_pos.xy / 13.8;
         vec3 base0 = SampleBaseTex(0, road_uv, mip_lod);
         vec3 base1 = SampleBaseTex(1, macro_uv, mip_lod);
-        float blend_f = Fbm2D(world_pos.xy * 0.12);
+        float blend_f = has_vcol
+            ? clamp(mix(Fbm2D(world_pos.xy * 0.12), v_color.r, 0.72), 0.0, 1.0)
+            : Fbm2D(world_pos.xy * 0.12);
         float ao0 = SampleOrmAo(0, road_uv, mip_lod);
-        vec3 asphalt_col = mix(base0, base1, 0.35 * blend_f) * (0.68 * ao0);
+        vec3 asphalt_col = mix(base0, base1, 0.42 * blend_f) * (mix(0.60, 0.76, blend_f) * ao0);
 
         // Distance-tamed aggregate micro-normals prevent grazing white sparkle on dry asphalt.
         vec3 tn0 = SampleNormalTex(0, road_uv, mip_lod);
         vec3 tn1 = SampleNormalTex(1, macro_uv, mip_lod);
         float norm_fade = mix(1.0, 0.52, clamp(ray_dist / 45.0, 0.0, 1.0));
-        vec3 tn = normalize(vec3((tn0.xy * 0.58 + tn1.xy * 0.22) * norm_fade, max(tn0.z, 0.35)));
+        vec3 tn = normalize(vec3((tn0.xy * 0.58 + tn1.xy * 0.24) * norm_fade, max(tn0.z, 0.35)));
         float r0 = SampleRoughTex(0, road_uv, mip_lod);
         float r1 = SampleRoughTex(1, macro_uv, mip_lod);
-        // Clean realistic matte dry aggregate roughness (no glossy plastic speckle on dry road).
-        float rough = clamp(mix(r0, r1, 0.35) * 0.96 + 0.14, 0.52, 0.95);
+        float rough = clamp(mix(r0, r1, 0.35 + 0.20 * blend_f) * 0.96 + 0.14, 0.50, 0.95);
 
+        // Twin tire ruts, center oil-strip wear, and curb grime: prefer OpenDRIVE COLOR_0 when present.
         float tire_rut = 0.0;
+        float center_oil = 0.0;
+        float grime_w = has_vcol ? clamp(v_color.a, 0.0, 1.0) : 0.0;
         if (proc_road_markings) {
-            // Realistic twin tire ruts & center oil-strip wear in lane centers (|y| ~ 1.75m and 5.25m).
             float lane1_d = abs(abs(world_pos.y) - 1.75);
             float lane2_d = abs(abs(world_pos.y) - 5.25);
             float track_d = min(lane1_d, lane2_d);
-            tire_rut = exp(-pow(abs(track_d - 0.72) / 0.26, 2.0));
-            float center_oil = exp(-pow(track_d / 0.44, 2.0));
-            float track_dark = clamp(tire_rut * 0.22 + center_oil * 0.16, 0.0, 0.34);
-            asphalt_col *= (1.0 - track_dark);
-            rough = mix(rough, max(rough * 0.76, 0.42), clamp(tire_rut * 0.85 + center_oil * 0.35, 0.0, 1.0));
+            float proc_rut = exp(-pow(abs(track_d - 0.72) / 0.26, 2.0));
+            float proc_oil = exp(-pow(track_d / 0.44, 2.0));
+            tire_rut = has_vcol ? clamp(max(v_color.g, proc_rut * 0.65), 0.0, 1.0) : proc_rut;
+            center_oil = has_vcol ? clamp(v_color.g * 0.65, 0.0, 1.0) : proc_oil;
+        } else if (has_vcol) {
+            tire_rut = clamp(v_color.g, 0.0, 1.0);
+            center_oil = clamp(v_color.g * 0.65, 0.0, 1.0);
+        }
 
+        if (tire_rut > 0.001 || center_oil > 0.001 || grime_w > 0.001) {
+            float track_dark = clamp(tire_rut * 0.22 + center_oil * 0.16 + grime_w * 0.14, 0.0, 0.42);
+            asphalt_col *= (1.0 - track_dark);
+            rough = mix(rough, max(rough * 0.76, 0.40), clamp(tire_rut * 0.85 + center_oil * 0.35, 0.0, 1.0));
+        }
+
+        // Subtle longitudinal tar crack micro-veins driven by high-frequency noise + grime channel.
+        float crack_n = abs(Fbm2D(world_pos.xy * vec2(0.35, 1.15) + vec2(7.3, -4.1)) - 0.5);
+        float micro_crack = (1.0 - smoothstep(0.004, 0.015, crack_n)) * (0.28 + 0.55 * grime_w);
+        asphalt_col *= (1.0 - micro_crack * 0.48);
+        rough = mix(rough, 0.36, micro_crack * 0.65);
+
+        if (proc_road_markings) {
             // World-space crisp road markings with real asphalt grain micro-wear bleeding through.
             float ay = abs(world_pos.y);
-            float paint_grain = clamp(0.68 + 0.45 * (base0.r + base0.g + base0.b) - 0.25 * Fbm2D(world_pos.xy * 2.8), 0.35, 1.0);
+            float paint_wear = 1.0 - clamp(grime_w * 0.30 + tire_rut * 0.16, 0.0, 0.45);
+            float paint_grain = clamp((0.68 + 0.45 * (base0.r + base0.g + base0.b) - 0.25 * Fbm2D(world_pos.xy * 2.8)) * paint_wear, 0.30, 1.0);
 
             // 1) Double-yellow centerline (|y| < 0.22 m).
             float dy_mask = (ay < 0.22) ? (1.0 - smoothstep(0.038, 0.048, abs(ay - 0.105))) : 0.0;
@@ -588,12 +753,12 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         vec3 road_B = vec3(0.0, 1.0, 0.0);
         vec3 perturbed_N = normalize(road_T * tn.x + road_B * tn.y + smooth_N * tn.z);
 
-        // Wetness & multi-octave fBm water puddles with silky mirror core + realistic wet-border falloff.
+        // Wetness & multi-octave fBm water puddles with silky mirror core + COLOR_0 depression bias.
         if (wetness > 0.005) {
             float puddle_fbm = Fbm2D(world_pos.xy * 0.22 + vec2(3.1, -1.7)) * 0.74 +
                                Fbm2D(world_pos.xy * 0.78 + vec2(-1.4, 2.3)) * 0.26;
-            // Water pools naturally along tire ruts and road micro-depressions.
-            float puddle_thresh = mix(0.76, 0.40, wetness) - tire_rut * 0.09;
+            float vcol_puddle_bias = has_vcol ? ((v_color.b - 0.5) * 0.18) : 0.0;
+            float puddle_thresh = mix(0.76, 0.40, wetness) - tire_rut * 0.09 - vcol_puddle_bias;
             float puddle_core = smoothstep(puddle_thresh, puddle_thresh + 0.11, puddle_fbm) * wetness;
             float wet_border = smoothstep(puddle_thresh - 0.14, puddle_thresh + 0.03, puddle_fbm) * wetness;
 
@@ -882,6 +1047,35 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         float g_n = Fbm2D(world_pos.xy * 0.45);
         m.albedo = mix(vec3(0.09, 0.13, 0.06), vec3(0.17, 0.22, 0.10), g_n);
         m.roughness = 0.86;
+    } else if (mat_id == 24u) {
+        // Fresh dark bitumen asphalt repair patch (from map_converter non-whitebox detail).
+        vec2 p_uv = world_pos.xy / 3.8;
+        vec3 base0 = SampleBaseTex(0, p_uv, mip_lod);
+        vec3 tn0 = SampleNormalTex(0, p_uv, mip_lod);
+        m.albedo = base0 * 0.36;
+        m.normal = normalize(vec3(tn0.xy * 0.45, max(tn0.z, 0.45)));
+        m.roughness = mix(0.62, 0.18, wetness);
+        m.clearcoat = wetness * 0.55;
+        m.clearcoat_rough = 0.06;
+        m.clearcoat_ior = 1.333;
+    } else if (mat_id == 25u) {
+        // Tar-sealed road crack strip (glossy dark bitumen).
+        m.albedo = vec3(0.032, 0.032, 0.035);
+        m.roughness = mix(0.34, 0.12, wetness);
+        m.clearcoat = 0.45 + 0.45 * wetness;
+        m.clearcoat_rough = 0.08;
+    } else if (mat_id == 26u) {
+        // Cast-iron utility manhole cover with embossed concentric tread pattern.
+        float tread = sin(length(fract(world_pos.xy * 1.4) - 0.5) * 48.0) * 0.5 + 0.5;
+        m.albedo = mix(vec3(0.14, 0.13, 0.12), vec3(0.24, 0.22, 0.20), tread);
+        m.metallic = 0.78;
+        m.roughness = mix(0.46, 0.22, wetness);
+    } else if (mat_id == 27u) {
+        // Curb-side steel storm drain grate with slotted bar modulation.
+        float slot_pat = smoothstep(0.35, 0.55, abs(fract(world_pos.x * 16.0) - 0.5));
+        m.albedo = mix(vec3(0.025, 0.025, 0.028), vec3(0.26, 0.27, 0.28), slot_pat);
+        m.metallic = mix(0.15, 0.75, slot_pat);
+        m.roughness = mix(0.75, 0.38, slot_pat);
     } else {
         // Generic PBR fallback.
         m.albedo = mix(vec3(0.42, 0.44, 0.46), paint_tint.rgb, clamp(paint_tint.a, 0.0, 1.0));
@@ -947,7 +1141,7 @@ vec3 EvaluateDirectBrdf(SurfaceEval m, vec3 V, vec3 L) {
     return result;
 }
 
-// Soft area-light sun shadow ray (jittered cone around sun_dir).
+// Soft area-light sun shadow ray (jittered cone around sun_dir, with Alpha-Test cutout support).
 float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backlit, inout uint seed) {
     if (ubo.sun_dir_intensity.w <= 0.001) {
         return 0.0;
@@ -972,11 +1166,35 @@ float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backli
 
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, topLevelAS,
-                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                          gl_RayFlagsTerminateOnFirstHitEXT,
                           mask, ray_orig, 0.008, jittered_L, ubo.clip_planes.y);
     while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (TestCandidateAlpha(rq)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
     }
     return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? backlit_att : 0.0;
+}
+
+// Fast short-range Contact Ambient Occlusion ray (grounds tires, curbs, bollards, and street lamps).
+float TraceContactAo(vec3 hit_pos, vec3 geom_N, vec3 shade_N, uint mask, inout uint seed) {
+    vec3 ao_dir = SampleCosineHemisphere(shade_N, seed);
+    if (dot(ao_dir, geom_N) <= 0.02) {
+        ao_dir = SampleCosineHemisphere(geom_N, seed);
+    }
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS,
+                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                          mask, hit_pos + geom_N * 0.012, 0.006, ao_dir, 0.55);
+    while (rayQueryProceedEXT(rq)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return 1.0;
+    }
+    float d = rayQueryGetIntersectionTEXT(rq, true);
+    return mix(0.42, 1.0, smoothstep(0.02, 0.55, d));
 }
 
 // ============================================================================
@@ -1353,7 +1571,13 @@ void main() {
         uvec2 primary_ids = uvec2(0u, 0u);
         vec2 primary_mv = vec2(0.0, 0.0);
         float primary_prev_depth = 0.0;
+        bool primary_can_demod = false;
         bool valid_pixel = false;
+
+        // Analytical primary pixel ray cone angular spread (rad / pixel).
+        float cone_spread = (ubo.cam_flags.x == 1u)
+            ? (max(ubo.fisheye_crop_fov.z, 2.4) / max(float(width), 1.0))
+            : (1.0 / max(ubo.intrinsics.x, 1.0));
 
         for (uint s = 0u; s < spp; ++s) {
             // Sample 0 uses exact pixel center (0.5, 0.5) so G-buffer IDs & depth have zero subpixel jitter!
@@ -1396,9 +1620,14 @@ void main() {
 
             for (uint bounce = 0u; bounce <= max_bounces; ++bounce) {
                 rayQueryEXT rq;
-                rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, mask,
+                rayQueryInitializeEXT(rq, topLevelAS, 0u, mask,
                                       ro, (bounce == 0u) ? t_min : 0.008, rd, t_max);
                 while (rayQueryProceedEXT(rq)) {
+                    if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                        if (TestCandidateAlpha(rq)) {
+                            rayQueryConfirmIntersectionEXT(rq);
+                        }
+                    }
                 }
 
                 if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
@@ -1438,6 +1667,7 @@ void main() {
                 vec2 mesh_uv = vec2(v0.pos_u.w, v0.norm_v.w) * b0 +
                                vec2(v1.pos_u.w, v1.norm_v.w) * bary.x +
                                vec2(v2.pos_u.w, v2.norm_v.w) * bary.y;
+                vec4 v_color = v0.color * b0 + v1.color * bary.x + v2.color * bary.y;
                 float handedness = (v0.tangent_w.w < 0.0) ? -1.0 : 1.0;
 
                 vec3 e1 = v1.pos_u.xyz - v0.pos_u.xyz;
@@ -1464,10 +1694,11 @@ void main() {
                 uint sem_id = (inst.mat_info.y != 0u) ? inst.mat_info.y : tri.z;
 
                 vec3 hit_pos = ro + rd * t_hit;
+                float eff_cone = (bounce == 0u) ? cone_spread : (cone_spread * 3.0);
                 SurfaceEval mat = EvaluateMaterial(
                     mat_id, inst.offsets_ids.w, part_id,
                     hit_pos, geom_N, smooth_N, world_T, handedness,
-                    mesh_uv, t_hit, inst.paint_tint_rgba);
+                    mesh_uv, v_color, t_hit, eff_cone, rd, inst.paint_tint_rgba);
 
                 // Smoothly pull grazing normal-mapped normals back toward geometric normal to avoid microfacet spikes.
                 vec3 V = -rd;
@@ -1477,7 +1708,7 @@ void main() {
                     mat.normal = normalize(mix(mat.normal, geom_N, max(blend_g, 0.5)));
                 }
 
-                // Record exact primary G-buffer outputs + motion vector + expected previous depth on sample 0, bounce 0.
+                // Record exact primary G-buffer outputs + motion vector + expected previous depth + demodulation eligibility.
                 if (s == 0u && bounce == 0u) {
                     primary_albedo = mat.albedo;
                     primary_normal = mat.normal;
@@ -1485,17 +1716,30 @@ void main() {
                     primary_ids = uvec2(inst.offsets_ids.w, (mat_id & 0xFFFFu) | ((sem_id & 0xFFFFu) << 16u));
                     vec3 prev_world_pos = (prev_inst_buf.prev_model_mats[inst_idx] * vec4(local_pos, 1.0)).xyz;
                     primary_mv = ComputeMotionVector(u, v, prev_world_pos, t_hit, primary_prev_depth);
+                    float em_mag = dot(mat.emissive, mat.emissive);
+                    primary_can_demod = (mat.metallic < 0.65 && mat.transmission < 0.1 && em_mag < 0.04);
                 }
 
-                // Atmospheric aerial perspective on primary AND reflected/transmitted rays.
+                // Physical Rayleigh + Mie Aerial Perspective on primary AND reflected/transmitted rays.
                 vec3 fog_trans = vec3(1.0);
                 vec3 fog_inscatter = vec3(0.0);
                 if (fog_density > 1e-6) {
-                    float tr = exp(-fog_density * t_hit);
+                    float height_atten = exp(-max(hit_pos.z, 0.0) * 0.015);
+                    float optical_d = fog_density * t_hit * mix(0.65, 1.0, height_atten);
+                    float tr = exp(-optical_d);
                     fog_trans = vec3(tr);
                     vec3 horizon_col = SampleHdriEnvironment(normalize(vec3(rd.x, rd.y, max(rd.z, 0.06))), false);
                     horizon_col = ClampRadianceLuminance(horizon_col, 1.5);
-                    fog_inscatter = mix(horizon_col, ubo.haze_color_emissive.rgb, 0.45) * (1.0 - tr);
+                    // Mie forward-scattering solar aureole along distant urban corridors.
+                    float sun_align = max(dot(rd, sun_dir), 0.0);
+                    vec3 mie_glow = sun_rad * (0.045 * pow(sun_align, 6.0));
+                    fog_inscatter = (mix(horizon_col, ubo.haze_color_emissive.rgb, 0.42) + mie_glow) * (1.0 - tr);
+                }
+
+                // Short-range Contact AO grounding on primary diffuse surfaces (tires, curbs, lamps, walls).
+                float contact_ao = 1.0;
+                if (bounce == 0u && mat.transmission < 0.05 && dot(mat.emissive, mat.emissive) < 0.01) {
+                    contact_ao = TraceContactAo(hit_pos, geom_N, mat.normal, mask, seed);
                 }
 
                 // 1. Emissive radiance + 2. Direct Sun Next-Event Estimation (NEE) with soft area-light shadows.
@@ -1504,7 +1748,7 @@ void main() {
                     vec3 brdf_sun = EvaluateDirectBrdf(mat, V, sun_dir);
                     if (dot(brdf_sun, brdf_sun) > 1e-9) {
                         float vis = TraceSoftSunShadow(hit_pos, geom_N, mask, (mat.translucency > 0.01), seed);
-                        local_direct += fog_trans * brdf_sun * sun_rad * vis;
+                        local_direct += fog_trans * brdf_sun * sun_rad * vis * mix(0.82, 1.0, contact_ao);
                     }
                 }
                 vec3 hit_contrib = throughput * local_direct;
@@ -1520,6 +1764,9 @@ void main() {
                 }
                 sample_rad += hit_contrib + inscatter_contrib;
                 throughput *= fog_trans;
+                if (bounce == 0u) {
+                    throughput *= mix(1.0, contact_ao, (1.0 - mat.metallic) * (1.0 - mat.transmission));
+                }
 
                 // If we hit the final bounce, add 3-tier DDGI diffuse indirect irradiance fallback & stop.
                 if (bounce == max_bounces) {
@@ -1538,10 +1785,10 @@ void main() {
                 }
 
                 // 3. Multi-Bounce Path Continuation:
-                //    Importance-sample Clearcoat / Glass Refraction / Specular GGX / Diffuse GI!
+                //    Importance-sample Clearcoat / Glass Refraction & Transmission / Specular GGX / Diffuse GI!
                 float NdotV = max(dot(mat.normal, V), 1e-4);
 
-                // Automotive Glass (mat 5): exact Fresnel reflection vs Snell's law refraction + thickness Beer-Lambert.
+                // Dielectric Glass (automotive mat 5 or glTF transmission/BLEND): exact Fresnel reflection vs Snell's law refraction + Beer-Lambert.
                 if (mat.transmission > 0.01) {
                     float ior = max(mat.clearcoat_ior, 1.01);
                     float eta = entering ? (1.0 / ior) : ior;
@@ -1723,14 +1970,22 @@ void main() {
 
         if (!valid_pixel) {
             imageStore(out_hdr_color, px, vec4(0.0, 0.0, 0.0, 1.0));
-            imageStore(out_albedo, px, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(out_albedo, px, vec4(0.0, 0.0, 0.0, 0.0));
             imageStore(out_normal_depth, px, vec4(0.0, 0.0, 1.0, 0.0));
             imageStore(out_ids, px, uvec4(0u, 0u, 0u, 0u));
             imageStore(out_motion_vec, px, vec4(0.0, 0.0, 0.0, 0.0));
         } else {
-            vec3 final_hdr = accum_radiance / float(spp);
-            imageStore(out_hdr_color, px, vec4(max(final_hdr, vec3(0.0)), 1.0));
-            imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), 1.0));
+            vec3 final_hdr = max(accum_radiance / float(spp), vec3(0.0));
+            bool do_demod = ((ubo.tex_format_flags.w & (1u << 9u)) != 0u) && primary_can_demod && (primary_depth > 0.0);
+            if (do_demod) {
+                vec3 demod_alb = clamp(max(primary_albedo, vec3(0.06)), vec3(0.06), vec3(2.0));
+                vec3 irr = min(final_hdr / demod_alb, vec3(400.0));
+                imageStore(out_hdr_color, px, vec4(irr, 1.0));
+                imageStore(out_albedo, px, vec4(demod_alb, 1.0));
+            } else {
+                imageStore(out_hdr_color, px, vec4(final_hdr, 1.0));
+                imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), 0.0));
+            }
             imageStore(out_normal_depth, px, vec4(primary_normal, primary_depth));
             imageStore(out_ids, px, uvec4(primary_ids, 0u, 0u));
             imageStore(out_motion_vec, px, vec4(primary_mv, primary_prev_depth, 0.0));

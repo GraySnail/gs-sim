@@ -309,8 +309,12 @@ void MapStreamingSceneBridge::UploadLoadedTexturesToRenderer() {
 std::optional<MeshGeometry> MapStreamingSceneBridge::LoadChunkGeometry(const ChunkAssetSpec& spec,
                                                                        ResidencyTier tier,
                                                                        uint32_t& out_lod_level,
+                                                                       std::vector<MeshMaterialPbr>* out_materials,
                                                                        std::string* error_out) const {
     out_lod_level = 0;
+    if (out_materials) {
+        out_materials->clear();
+    }
 
     if (manifest_.is_builtin && spec.visual_lod0_path.empty()) {
         // Built-in synthetic map package (no external .glb files).
@@ -356,6 +360,9 @@ std::optional<MeshGeometry> MapStreamingSceneBridge::LoadChunkGeometry(const Chu
                                    /*convert_yup_to_enu_zup=*/false, error_out);
     if (!asset || asset->visual_lods.empty()) {
         return std::nullopt;
+    }
+    if (out_materials) {
+        *out_materials = std::move(asset->materials);
     }
     return asset->visual_lods.front().geometry;
 }
@@ -406,8 +413,9 @@ StreamingBridgeStepReport MapStreamingSceneBridge::Update(
         if (spec_it == chunk_specs_.end() || !rec) continue;
 
         uint32_t loaded_lod = 0;
+        std::vector<MeshMaterialPbr> loaded_mats;
         std::string load_err;
-        auto geom = LoadChunkGeometry(spec_it->second, rec->target_tier, loaded_lod, &load_err);
+        auto geom = LoadChunkGeometry(spec_it->second, rec->target_tier, loaded_lod, &loaded_mats, &load_err);
         if (!geom) {
             // Never silently fabricate procedural fallback for missing offline map chunk.
             streamer_.ReportChunkLoadFailure(cid, load_err);
@@ -427,13 +435,14 @@ StreamingBridgeStepReport MapStreamingSceneBridge::Update(
         data.loaded_lod = loaded_lod;
         data.request_generation = rec->request_generation;
         data.geometry = std::move(*geom);
+        data.materials = std::move(loaded_mats);
         data.uploaded_to_renderer = false;
 
         if (!streamer_.MarkGpuReady(cid, rec->request_generation)) {
             continue;
         }
 
-        meshes_to_upload.push_back({data.mesh_id, data.geometry});
+        meshes_to_upload.push_back({data.mesh_id, data.geometry, data.materials});
         staged_chunks_[cid] = std::move(data);
         ++stats_.total_chunk_loads;
     }
@@ -449,13 +458,15 @@ StreamingBridgeStepReport MapStreamingSceneBridge::Update(
         if (active.loaded_lod > 0u &&
             (rec->current_tier == ResidencyTier::kCore || rec->current_tier == ResidencyTier::kActive)) {
             uint32_t new_lod = 0;
+            std::vector<MeshMaterialPbr> new_mats;
             std::string load_err;
-            auto geom = LoadChunkGeometry(spec_it->second, ResidencyTier::kCore, new_lod, &load_err);
+            auto geom = LoadChunkGeometry(spec_it->second, ResidencyTier::kCore, new_lod, &new_mats, &load_err);
             if (geom) {
                 active.geometry = std::move(*geom);
+                active.materials = std::move(new_mats);
                 active.loaded_lod = new_lod;
                 active.uploaded_to_renderer = false;
-                meshes_to_upload.push_back({active.mesh_id, active.geometry});
+                meshes_to_upload.push_back({active.mesh_id, active.geometry, active.materials});
             }
         }
     }
@@ -492,7 +503,7 @@ StreamingBridgeStepReport MapStreamingSceneBridge::Update(
         for (const auto& m : meshes_to_upload) queued_ids.insert(m.mesh_id);
         for (const auto& kv : active_chunks_) {
             if (!kv.second.uploaded_to_renderer && queued_ids.insert(kv.second.mesh_id).second) {
-                meshes_to_upload.push_back({kv.second.mesh_id, kv.second.geometry});
+                meshes_to_upload.push_back({kv.second.mesh_id, kv.second.geometry, kv.second.materials});
             }
         }
     }

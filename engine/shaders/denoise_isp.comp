@@ -12,7 +12,7 @@ layout(push_constant) uniform DenoiseIspPush {
     float bloom_strength;
     float vignette_strength;
     uint use_svgf_variance; // 0 = legacy sigma_l, 1 = SVGF variance-guided sigma_l
-    uint pad0;
+    uint remodulate_out;    // 1 = multiply denoised irradiance by primary albedo when out_albedo.a > 0.5
     uint pad1;
     uint pad2;
 } pc;
@@ -96,7 +96,9 @@ void RunATrousDenoise(ivec2 px) {
     }
 
     vec3 center_n = normalize(center_nd.xyz + vec3(0.0, 0.0, 1e-6));
-    vec3 center_alb = imageLoad(img_albedo, px).rgb;
+    vec4 center_alb4 = imageLoad(img_albedo, px);
+    vec3 center_alb = center_alb4.rgb;
+    bool center_demod = (center_alb4.a > 0.5);
     uvec2 center_id = imageLoad(img_ids, px).xy;
     uint center_mat = center_id.y & 0xFFFFu;
     bool center_is_emissive = IsEmissiveMaterial(center_mat);
@@ -104,7 +106,8 @@ void RunATrousDenoise(ivec2 px) {
 
     // Keep crisp emissive primary surfaces (headlights/taillights/traffic lights/lit windows) untouched.
     if (center_is_emissive && center_lum > 4.0) {
-        imageStore(img_out_hdr, px, vec4(center_hdr.rgb, 0.0));
+        vec3 em_col = (pc.remodulate_out != 0u && center_demod) ? (center_hdr.rgb * center_alb) : center_hdr.rgb;
+        imageStore(img_out_hdr, px, vec4(max(em_col, vec3(0.0)), 0.0));
         return;
     }
 
@@ -128,9 +131,9 @@ void RunATrousDenoise(ivec2 px) {
                 if (q_nd.w <= 0.0) continue;
                 uvec2 q_id = imageLoad(img_ids, q).xy;
                 if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) continue;
-                vec3 q_alb = imageLoad(img_albedo, q).rgb;
-                // Preserve crisp lane markings and sharp albedo features by comparing against similar-albedo neighbors.
-                if (length(center_alb - q_alb) > 0.25) continue;
+                vec4 q_alb4 = imageLoad(img_albedo, q);
+                if ((q_alb4.a > 0.5) != center_demod) continue;
+                if (!center_demod && length(center_alb - q_alb4.rgb) > 0.25) continue;
                 float ql = Luminance(imageLoad(img_in_hdr, q).rgb);
                 lums[cnt++] = ql;
                 if (dx != 0 || dy != 0) {
@@ -185,6 +188,10 @@ void RunATrousDenoise(ivec2 px) {
     }
     float sum_var = (w0 * w0) * center_var;
 
+    // In demodulated irradiance space, texture contrast is already factored out, so relax w_alb
+    // to cleanly denoise illumination while preserving 100% crisp primary albedo on remodulation!
+    float alb_edge_gain = center_demod ? 2.5 : 14.0;
+
     for (int dy = -2; dy <= 2; ++dy) {
         int qy = clamp(px.y + dy * step_sz, 0, int(pc.height) - 1);
         float wy_k = k_weights[dy + 2];
@@ -201,12 +208,15 @@ void RunATrousDenoise(ivec2 px) {
             if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) {
                 continue;
             }
+            vec4 q_alb4 = imageLoad(img_albedo, q);
+            if ((q_alb4.a > 0.5) != center_demod) {
+                continue;
+            }
 
             float w_z = exp(-abs(q_nd.w - center_z) / sigma_z);
             vec3 q_n = normalize(q_nd.xyz + vec3(0.0, 0.0, 1e-6));
             float w_n = pow(max(dot(center_n, q_n), 0.0), 48.0);
-            vec3 q_alb = imageLoad(img_albedo, q).rgb;
-            float w_alb = exp(-length(center_alb - q_alb) * 14.0);
+            float w_alb = exp(-length(center_alb - q_alb4.rgb) * alb_edge_gain);
 
             vec4 q_hdr = imageLoad(img_in_hdr, q);
             vec3 q_col = q_hdr.rgb;
@@ -230,6 +240,9 @@ void RunATrousDenoise(ivec2 px) {
 
     vec3 out_col = (sum_w > 1e-6) ? (sum_col / sum_w) : center_hdr.rgb;
     float out_var = (sum_w > 1e-6) ? (sum_var / (sum_w * sum_w)) : center_var;
+    if (pc.remodulate_out != 0u && center_demod) {
+        out_col *= center_alb;
+    }
     imageStore(img_out_hdr, px, vec4(max(out_col, vec3(0.0)), clamp(out_var, 0.0, 1000.0)));
 }
 

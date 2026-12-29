@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -139,6 +140,7 @@ struct MeshVertex {
     Vec3f position{};
     Vec3f normal{0.0f, 0.0f, 1.0f};
     Vec2f uv{};
+    Vec4f color{1.0f, 1.0f, 1.0f, 1.0f};
 };
 
 // Per-triangle identity mapping preserved across LOD/proxy compilation.
@@ -148,6 +150,38 @@ struct PrimitiveMapping {
     uint32_t semantic_class_id = 0;
     int64_t source_road_id = 0;
     int32_t source_lane_id = 0;
+    int32_t gltf_material_index = -1;
+};
+
+enum class AlphaMode : uint8_t {
+    kOpaque = 0,
+    kMask = 1,
+    kBlend = 2,
+};
+
+struct MeshTextureRef {
+    std::string resolved_path;           // Resolved absolute path on disk (for external glTF URIs)
+    std::string mime_type;               // e.g. "image/png", "image/jpeg"
+    std::vector<uint8_t> embedded_bytes; // Raw encoded PNG/JPEG bytes from GLB bufferView or data URI
+    bool IsValid() const { return !resolved_path.empty() || !embedded_bytes.empty(); }
+};
+
+struct MeshMaterialPbr {
+    std::string name;
+    std::array<float, 4> base_color_factor{1.0f, 1.0f, 1.0f, 1.0f};
+    float metallic_factor = 0.0f;
+    float roughness_factor = 0.8f;
+    std::array<float, 3> emissive_factor{0.0f, 0.0f, 0.0f};
+    AlphaMode alpha_mode = AlphaMode::kOpaque;
+    float alpha_cutoff = 0.5f;
+    float ior = 1.5f;
+    float transmission_factor = 0.0f;
+    float subsurface_factor = 0.0f;
+    bool double_sided = false;
+    MeshTextureRef base_color_tex;
+    MeshTextureRef normal_tex;
+    MeshTextureRef orm_tex;       // glTF metallicRoughness (G=roughness, B=metallic, optional R=AO)
+    MeshTextureRef emissive_tex;
 };
 
 struct MeshGeometry {
@@ -155,6 +189,7 @@ struct MeshGeometry {
     std::vector<uint32_t> indices;  // Triangle list (multiple of 3)
     std::vector<PrimitiveMapping> primitive_mappings;  // One per triangle (indices.size() / 3)
     Aabb3f bounds{};
+    bool has_vertex_color = false;
 
     size_t TriangleCount() const { return indices.size() / 3; }
     void RecomputeBounds();
@@ -182,6 +217,7 @@ struct MeshAsset {
     std::vector<MeshLod> visual_lods;
     MeshGeometry collision_proxy;
     MeshGeometry ranging_proxy;
+    std::vector<MeshMaterialPbr> materials;
 
     bool Validate(bool enforce_budget = true, std::string* error_out = nullptr) const;
     static uint32_t TriangleBudgetFor(AssetCategory category, uint32_t lod_level);

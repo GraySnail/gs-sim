@@ -2240,7 +2240,11 @@ bool SimEngineApp::SetupPhotorealUrbanScene(std::string* error_out) {
             pm.material_id = mat_id;
             pm.semantic_class_id = sem_id;
         }
-        meshes.push_back({mesh_id, std::move(geom)});
+        PhotorealMeshInput mesh_in{};
+        mesh_in.mesh_id = mesh_id;
+        mesh_in.geometry = std::move(geom);
+        mesh_in.materials = std::move(opt_asset->materials);
+        meshes.push_back(std::move(mesh_in));
         return true;
     };
 
@@ -2294,7 +2298,6 @@ bool SimEngineApp::SetupPhotorealUrbanScene(std::string* error_out) {
         inst.scale = {1.0f, 1.0f, 1.0f};
         inst.material_override = 0u;
         inst.semantic_override = 0u;
-        inst.paint_tint_rgba = {0.72f, 0.08f, 0.06f, 1.0f};
         photoreal_base_instances_.push_back(inst);
     }
 

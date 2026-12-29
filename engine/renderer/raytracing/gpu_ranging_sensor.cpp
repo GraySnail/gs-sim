@@ -77,8 +77,9 @@ struct alignas(16) PackedRangingVertex {
     std::array<float, 4> pos_u{};
     std::array<float, 4> norm_v{};
     std::array<float, 4> tangent_w{};
+    std::array<float, 4> color{1.0f, 1.0f, 1.0f, 1.0f};
 };
-static_assert(sizeof(PackedRangingVertex) == 48, "PackedRangingVertex size mismatch");
+static_assert(sizeof(PackedRangingVertex) == 64, "PackedRangingVertex size mismatch");
 
 struct alignas(16) PackedRangingTriMeta {
     uint32_t material_id = 1;

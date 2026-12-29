@@ -128,6 +128,7 @@ private:
         uint32_t loaded_lod = 0;
         uint64_t request_generation = 0;
         MeshGeometry geometry;
+        std::vector<MeshMaterialPbr> materials;
         bool uploaded_to_renderer = false;
     };
 
@@ -136,6 +137,7 @@ private:
     std::optional<MeshGeometry> LoadChunkGeometry(const ChunkAssetSpec& spec,
                                                   ResidencyTier tier,
                                                   uint32_t& out_lod_level,
+                                                  std::vector<MeshMaterialPbr>* out_materials,
                                                   std::string* error_out) const;
     void RefreshStats();
 

@@ -102,6 +102,7 @@ struct VulkanCapabilities {
     bool timeline_semaphore = false;
     bool multiview = false;
     bool buffer_device_address = false;
+    bool descriptor_indexing = false;
     bool deferred_host_operations = false;
     bool acceleration_structure = false;
     bool ray_query = false;
@@ -114,6 +115,7 @@ struct VulkanCapabilities {
     uint32_t max_color_attachments = 0;
     uint32_t max_compute_workgroup_invocations = 0;
     uint32_t max_multiview_view_count = 0;
+    uint32_t max_per_stage_sampled_images = 0;
     uint32_t min_as_scratch_offset_alignment = 256;
     std::vector<std::string> supported_device_extensions;
 

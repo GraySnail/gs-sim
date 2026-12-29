@@ -66,6 +66,13 @@ struct PhotorealEnvConfig {
 struct PhotorealMeshInput {
     uint32_t mesh_id = 0;
     MeshGeometry geometry;
+    std::vector<MeshMaterialPbr> materials;
+
+    PhotorealMeshInput() = default;
+    PhotorealMeshInput(uint32_t id,
+                       MeshGeometry geom,
+                       std::vector<MeshMaterialPbr> mats = {})
+        : mesh_id(id), geometry(std::move(geom)), materials(std::move(mats)) {}
 };
 
 struct PhotorealInstanceInput {
@@ -189,6 +196,9 @@ struct PhotorealTextureStats {
 class PhotorealVulkanRenderer {
 public:
     static constexpr uint32_t kPbrTextureSlots = 8;
+    static constexpr uint32_t kMaxBindlessTextures = 256;
+    static constexpr uint32_t kDynamicMaterialBase = 32;
+    static constexpr uint32_t kMaxDynamicMaterials = 256;
     static constexpr uint32_t kDdgiGridX = 8;
     static constexpr uint32_t kDdgiGridY = 8;
     static constexpr uint32_t kDdgiGridZ = 4;
@@ -283,6 +293,17 @@ public:
                                  int channel_kind /*0=base,1=normal,2=rough*/,
                                  std::string* error_out = nullptr);
 
+    // Registers a per-asset glTF 2.0 PBR material (uploading its textures via single-path BC5/BC7
+    // into the bindless texture array) and returns a dynamic material_id >= kDynamicMaterialBase (0 on error).
+    uint32_t RegisterPbrMaterial(const MeshMaterialPbr& mat, std::string* error_out = nullptr);
+
+    uint32_t BindlessTextureCount() const {
+        return kPbrTextureSlots * 3u + static_cast<uint32_t>(extra_bindless_textures_.size());
+    }
+    uint32_t RegisteredMaterialCount() const {
+        return static_cast<uint32_t>(pbr_materials_host_.size());
+    }
+
     const PhotorealTextureStats& TextureStats() const { return tex_stats_; }
     const TemporalHistoryManager& TemporalHistory() const { return temporal_mgr_; }
     uint64_t BlasBuildCount() const { return blas_build_count_; }
@@ -301,12 +322,22 @@ private:
     static constexpr size_t kMaxPooledRenderTargets = 8;
     static constexpr size_t kMaxCachedRayLuts = 16;
 
+    struct alignas(16) GpuPbrMaterialEntry {
+        std::array<float, 4> base_color_factor{1.0f, 1.0f, 1.0f, 1.0f};
+        std::array<float, 4> emissive_alpha_cutoff{0.0f, 0.0f, 0.0f, 0.5f};
+        std::array<float, 4> pbr_params{0.8f, 0.0f, 1.5f, 0.0f};
+        std::array<uint32_t, 4> tex_indices{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        std::array<uint32_t, 4> flags{0u, 0u, 0u, 0u};
+    };
+    static_assert(sizeof(GpuPbrMaterialEntry) == 80, "GpuPbrMaterialEntry std430 size mismatch");
+
     struct PackedVertex {
         std::array<float, 4> pos_u{};
         std::array<float, 4> norm_v{};
         std::array<float, 4> tangent_w{};
+        std::array<float, 4> color{1.0f, 1.0f, 1.0f, 1.0f};
     };
-    static_assert(sizeof(PackedVertex) == 48, "PackedVertex size mismatch");
+    static_assert(sizeof(PackedVertex) == 64, "PackedVertex size mismatch");
 
     struct PackedTriMeta {
         uint32_t material_id = 1;
@@ -319,6 +350,7 @@ private:
     struct BlasEntry {
         uint32_t mesh_id = 0;
         uint64_t geom_hash = 0;
+        bool has_alpha_mask = false;
         VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
         VkDeviceAddress device_address = 0;
         VulkanBuffer as_buffer{};
@@ -467,9 +499,17 @@ private:
     // Samplers & CC0 PBR / HDRI textures.
     VkSampler pbr_sampler_ = VK_NULL_HANDLE;
     VkSampler hdri_sampler_ = VK_NULL_HANDLE;
+    uint32_t EnsureBindlessTexture(const MeshTextureRef& ref, int channel_kind /*0=base,1=normal,2=orm,3=emissive*/);
+    bool SyncBindlessBuffers(std::string* error_out);
+
     std::array<VulkanImage, kPbrTextureSlots> tex_base_{};
     std::array<VulkanImage, kPbrTextureSlots> tex_normal_{};
     std::array<VulkanImage, kPbrTextureSlots> tex_rough_{};
+    std::vector<VulkanImage> extra_bindless_textures_;
+    std::unordered_map<std::string, uint32_t> bindless_tex_cache_;
+    std::array<uint32_t, kMaxBindlessTextures> tex_flags_host_{};
+    std::vector<GpuPbrMaterialEntry> pbr_materials_host_;
+    bool pbr_materials_dirty_ = true;
     VulkanImage tex_hdri_{};
 
     // Pipelines & Descriptor sets.
@@ -501,7 +541,7 @@ private:
     // 6 pre-allocated descriptor sets for the multi-pass denoiser + bloom + ISP chain:
     // [0] A-Trous step 1 (raw/temporal -> ping)
     // [1] A-Trous step 2 (ping -> pong)
-    // [2] A-Trous step 4 (pong -> ping)
+    // [2] A-Trous step 4 (pong -> ping, remodulates crisp primary albedo)
     // [3] Bloom H (denoised -> bloom_h)
     // [4] Bloom V (bloom_h -> bloom_v)
     // [5] ACES ISP (denoised + bloom_v -> ldr_rgba8)
@@ -541,6 +581,8 @@ private:
     VulkanBuffer sharc_accum_buf_{};
     VulkanBuffer sharc_resolved_buf_{};
     VulkanBuffer sharc_stats_buf_{};
+    VulkanBuffer pbr_material_buf_{};
+    VulkanBuffer tex_flags_buf_{};
 
     RenderTargets targets_{};
     std::unordered_map<uint64_t, RenderTargets> targets_pool_;

@@ -216,6 +216,7 @@ VulkanCapabilities VulkanContext::ProbePhysicalDevice(VkPhysicalDevice phys) {
     caps.max_color_attachments = p.limits.maxColorAttachments;
     caps.max_compute_workgroup_invocations = p.limits.maxComputeWorkGroupInvocations;
     caps.max_multiview_view_count = mv_props.maxMultiviewViewCount;
+    caps.max_per_stage_sampled_images = p.limits.maxPerStageDescriptorSampledImages;
 
     // Query queue families for timestamp query support.
     uint32_t qcount = 0;
@@ -245,6 +246,9 @@ VulkanCapabilities VulkanContext::ProbePhysicalDevice(VkPhysicalDevice phys) {
 
     caps.timeline_semaphore = (vk12_features.timelineSemaphore == VK_TRUE);
     caps.buffer_device_address = (vk12_features.bufferDeviceAddress == VK_TRUE);
+    caps.descriptor_indexing =
+        (vk12_features.shaderSampledImageArrayNonUniformIndexing == VK_TRUE &&
+         vk12_features.descriptorBindingPartiallyBound == VK_TRUE);
     caps.multiview = (mv_features.multiview == VK_TRUE);
 
     // Enumerate device extensions.
@@ -619,11 +623,27 @@ VulkanInitResult VulkanContext::Initialize(const VulkanContextConfig& config) {
         enabled_extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     }
 
+    // Query Vulkan 1.2 feature support on the selected physical device.
+    VkPhysicalDeviceVulkan12Features vk12_feats{};
+    vk12_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceFeatures2 phys_feats2{};
+    phys_feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    phys_feats2.pNext = &vk12_feats;
+    vkGetPhysicalDeviceFeatures2(physical_device_, &phys_feats2);
+
     // Build pNext feature chain cleanly.
     VkPhysicalDeviceVulkan12Features enabled_vk12{};
     enabled_vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     enabled_vk12.timelineSemaphore = capabilities_.timeline_semaphore ? VK_TRUE : VK_FALSE;
     enabled_vk12.bufferDeviceAddress = capabilities_.buffer_device_address ? VK_TRUE : VK_FALSE;
+    if (capabilities_.descriptor_indexing) {
+        if (vk12_feats.descriptorIndexing == VK_TRUE) {
+            enabled_vk12.descriptorIndexing = VK_TRUE;
+        }
+        enabled_vk12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        enabled_vk12.descriptorBindingPartiallyBound = VK_TRUE;
+        enabled_vk12.runtimeDescriptorArray = vk12_feats.runtimeDescriptorArray;
+    }
 
     VkPhysicalDeviceMultiviewFeatures enabled_mv{};
     enabled_mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
@@ -642,7 +662,8 @@ VulkanInitResult VulkanContext::Initialize(const VulkanContextConfig& config) {
         feat_struct.pNext = pnext_head;
         pnext_head = &feat_struct;
     };
-    if (capabilities_.timeline_semaphore || capabilities_.buffer_device_address) {
+    if (capabilities_.timeline_semaphore || capabilities_.buffer_device_address ||
+        capabilities_.descriptor_indexing) {
         push_pnext(enabled_vk12);
     }
     if (can_enable_multiview) {

@@ -70,12 +70,12 @@
 - [x] **4.2 物理守恒与严格标定闸门**：非负能量与 `R+T+A<=1` 校验、`strict_calibration` 拒绝近似材质、LiDAR 反射率独立于 RGB、环境衰减与表面响应严格解耦
 - [x] **4.3 动态表面状态覆盖 (`simulation/weather/weather_system.hpp`)**：按实例/区域维护水膜、湿滑度、污染物、积雪、温度、结冰，不修改共享模板
 - [x] **4.4 汽车多层车漆与玻璃模型**：金属颗粒+双层清漆透射衰减与玻璃 Beer-Lambert 吸收 `exp(-a*d)`，已在材质库与 Vulkan 光追着色器双重验证
-- [x] **4.5 单路径 `.gstex` BC5/BC7 纹理、高模资产与分块 BLAS 流送 (`engine/assets/bc_codec.cpp`, `engine/assets/texture_loader.cpp`, `engine/assets/mesh_asset.cpp`, `engine/streaming/chunk_streamer.cpp`, `engine/renderer/raytracing/map_streaming_bridge.cpp`)**：
-  - 纯 CPU 单路径 BC5（法线）/ BC7（sRGB 反照率 & 线性 ORM/粗糙度）`.gstex` 编解码器 + Vulkan 4:1 原生块压缩显存上传（`test_bc_codec_and_streaming` 通过）
+- [x] **4.5 单路径 `.gstex` BC5/BC7 纹理、完整 glTF 2.0 PBR 资产与分块 BLAS 流送 (`engine/assets/bc_codec.cpp`, `engine/assets/texture_loader.cpp`, `engine/assets/mesh_asset.cpp`, `engine/streaming/chunk_streamer.cpp`, `engine/renderer/raytracing/map_streaming_bridge.cpp`)**：
+  - 纯 CPU 单路径 BC5（法线）/ BC7（sRGB 反照率 & 线性 ORM/粗糙度）`.gstex` 编解码器（含磁盘缓存与去重）+ Vulkan 4:1 原生块压缩显存上传（`test_bc_codec_and_streaming` 通过）
   - 集成隔离版 `stb_image` 加载真实 2K CC0 PBR 贴图（完整 Mipmap 链）与 4 套 2K `.hdr` 天空全景
-  - 完整外部 glTF 2.0 `.gltf`+`.bin` / `.glb` 导入器（实测导入 Poly Haven `concrete_road_barrier_02`、`street_lamp_01`、`fire_hydrant` 并转换 ENU Z-up）
-  - 平滑曲面多部件车辆（Sedan 3,996 面 / SUV 4,036 面，独立车漆/深色反射玻璃/内饰/宽体贯穿式 LED 尾灯/前大灯/双出排气/5 辐轮毂与轮胎）、3D 立体窗格多楼层建筑、24 分枝+262 叶簇真实树木、龙门红绿灯及延展街道地平线（`test_photoreal_assets` 9/9 通过）
-  - 5 档驻留半径流送状态机与速度/路线预取前瞻，已通过 `MapStreamingSceneBridge` 接入 `SimEngineApp` 执行分块静态 BLAS 动态流送与卸载
+  - 完整外部 glTF 2.0 `.gltf`+`.bin` / `.glb` 导入器：解析 `COLOR_0` 顶点权重、`materials[]`/`textures[]`/`images[]`（外部相对 URI / base64 / 内嵌 GLB `bufferView`）、`alphaMode`（`OPAQUE`/`MASK`/`BLEND`）、`KHR_materials_transmission` / `KHR_materials_ior`，实测导入 Poly Haven `concrete_road_barrier_02`、`street_lamp_01`、`fire_hydrant` 并转换 ENU Z-up
+  - 平滑曲面多部件车辆（Sedan 3,996 面 / SUV 4,036 面，独立车漆/深色反射玻璃/内饰/宽体贯穿式 LED 尾灯/前大灯/双出排气/5 辐轮毂与轮胎）、3D 立体窗格多楼层建筑、24 分枝+262 叶簇真实树木、龙门红绿灯及含 `COLOR_0` 路面变化权重的延展街道（`test_photoreal_assets` 9/9 通过）
+  - 5 档驻留半径流送状态机与速度/路线预取前瞻，已通过 `MapStreamingSceneBridge` 接入 `SimEngineApp` 执行分块静态 BLAS 与每资产 PBR 材质动态流送与卸载
 
 ---
 
@@ -114,12 +114,12 @@
 - [x] **7.2 GPU 场景表 (`engine/scene/gpu_scene.hpp`)**：`MeshTable`、`InstanceTable`（稳定 ID + 代次 + 脏区间 + 延迟回收）、`MaterialTable`、`ViewTable`
 - [x] **7.3 多相机 32 位可见性掩码、间接绘制与 `VK_KHR_multiview` 对照 (`engine/renderer/visibility/`, `engine/renderer/raster/multiview_pass.hpp`)**：32 位 `cameraMask`（11 相机 `0x7FF`）、前缀和压紧 `VkDrawIndexedIndirectCommand`（溢出显式上报）、实测 4 视图 `VK_KHR_multiview` 与按视图间接绘制对照
 - [x] **7.4 Render Graph 编译器 (`engine/renderer/graph/render_graph.hpp`)**：Kahn 拓扑排序、死分支裁剪（仅几何真值裁剪光照/ISP/RT，纯状态 0 Pass）、环路与缺失生产者报错
-- [x] **7.5 Vulkan 1.3 照片级光追主路径 + SHaRC + 每相机 SVGF + 3 级 DDGI + ACES ISP (`engine/renderer/raytracing/photoreal_vulkan_renderer.cpp`, `engine/shaders/{photoreal_pt,ddgi_update,sharc_resolve,svgf_temporal,denoise_isp}.comp`)**：
+- [x] **7.5 Vulkan 1.3 照片级光追主路径 + Bindless PBR + SHaRC + Albedo Demodulation SVGF + 3 级 DDGI + ACES ISP (`engine/renderer/raytracing/photoreal_vulkan_renderer.cpp`, `engine/shaders/{photoreal_pt,ddgi_update,sharc_resolve,svgf_temporal,denoise_isp}.comp`)**：
   - 统一透视 & 190° 鱼眼（`RayDirectionLut`）在真实 `VK_KHR_acceleration_structure` 三角网格 BLAS/TLAS 上执行 `GL_EXT_ray_query` 多反弹路径追踪（动态车辆原地更新 TLAS 不重建静态 BLAS），支持卷帘快门（rolling shutter）与步进式自动曝光（strided AE）
+  - **Vulkan 1.2 Descriptor Indexing Bindless 材质底座**：256 槽 `bindless_tex[]`（`GL_EXT_nonuniform_qualifier` + `PARTIALLY_BOUND`）+ 动态 `PbrMaterialBuffer`，打破 8 槽贴图上限，每个 `.glb`/`.gltf` 资产自动通过单路径 `.gstex` BC5/BC7 管道绑定自身扫描 PBR 贴图；非不透明 BLAS 支持 `GL_EXT_ray_query` Alpha-Test (`MASK`) 镂空裁切遍历
   - **SHaRC 多相机共享辐射缓存 (`sharc_resolve.comp`)**：64 位原子打包 + Tombstone 墓碑槽位 + 仅存漫反射辐射（diffuse-only）+ 老化去重，显著提升重叠视场多相机效率（`test_multicam_overlap_svgf` 通过）
-  - **每相机独立 SVGF 时域降噪 (`svgf_temporal.comp`)**：基于期望上一帧深度（expected-prev-depth）的遮挡剔除 + 每相机独立运动矢量，叠加 3×3 噪点抑制 + 3 Pass A-Trous 保边双边去噪 + Bloom + ACES Filmic ISP + `RGB24`/`RGBA32`/`NV12`/`YUV420` + 无滤波精确真值 ID/深度/法线输出
-  - **3 级 DDGI 探针 (`ddgi_update.comp`)**：环形滚动（toroidal scrolling）+ Chebyshev 可见性权重 + 主车 Z 轴跟踪（768 探针 `15/50/150 m`）
-  - 绑定 `.gstex` BC5/BC7 4:1 原生压缩 2K CC0 PBR 贴图与 4 套 2K 纯天空 HDRI（晴天/阴雨/金黄日落/晴夜），已在 `gs_sim_server --quality photoreal` 完整接入并通过 `test_vulkan_photoreal`、`test_multicam_overlap_svgf`、`test_e2e_acceptance` 及 16 SPP 晴天/湿路/黄昏/190° 鱼眼实图目视质检
+  - **每相机独立 SVGF + Albedo Demodulation + 各向同性 Ray Cone Texture LOD (`svgf_temporal.comp`, `denoise_isp.comp`)**：基于期望上一帧深度的遮挡剔除 + 每相机独立运动矢量 + 反照率解调/最终 A-Trous 复调，叠加 3×3 噪点抑制 + 3 Pass A-Trous 保边双边去噪 + Bloom + ACES Filmic ISP + 单趟 Q14 整数 `RGB24`/`RGBA32`/`NV12`/`YUV420` + 无滤波精确真值 ID/深度/法线输出
+  - **复杂光学与大气 + 3 级 DDGI 探针 (`ddgi_update.comp`)**：Snell 定律玻璃折射与 Beer-Lambert 吸收、植被背光 SSS、Rayleigh + Mie 大气透视、短距 Contact AO、环形滚动 DDGI + Chebyshev 可见性权重 + 主车 Z 轴跟踪（768 探针 `15/50/150 m`），已在 `gs_sim_server --quality photoreal` 完整接入并通过 `test_vulkan_photoreal`、`test_multicam_overlap_svgf`、`test_e2e_acceptance` 及 `v5_foundation` 晴天/湿路/黄昏/190° 鱼眼实图目视质检
 - [x] **7.6 时域历史重置管理器 (`engine/renderer/temporal_history.hpp`)**：全部 6 类重置事件 + 纯 ENU 换块保留历史
 - [x] **7.7 性能剖析、真实 Vulkan GPU 时间戳与 Config A/B/C 多相机基准 (`engine/renderer/camera_suite_benchmark.hpp`)**：照片级渲染器使用 **8 个真实 Vulkan 时间戳查询**（`vkCmdWriteTimestamp` 0..7 逐 Pass 实测，严禁伪造合成拆分，未执行阶段如实归零）；Config A (7 路) / B (7 路) / C (11 路) 全视图非空渲染基准与 1 km × 1 km 250 实体 CPU 多视裁剪压力基准全部通过
 - [~] **7.8 实体 NVIDIA RTX 5070/5080 性能长稳与 CARLA UE5 实机对照 (`tools/benchmark/carla_ab_harness.py`, `scripts/verify_rtx_gpu.sh`)**：
@@ -161,7 +161,7 @@
 ## 10. 资产库管理与离线地图工具链 (`docs/asset-library.md`, `docs/asset-specification.md`, `docs/ai-agent-blender-map-pipeline.md`, `docs/map-toolchain-development-plan.md`)
 
 - [x] **10.1 本地 CC0 资产管理器 CLI 与锁定资产库 (`tools/asset_manager/`, `assets.lock.json`, `asset_library/`)**：纯文件系统 + 可重建 `index.json`（含 `deduplicated_assets` 去重统计与缓存一致性校验）、7 组 Schema + 6 权矩阵、SHA-256 校验与反查；`sync_assets.py` 支持网络/子进程超时控制与冗余文件（extra-file）检测，通过 `GraySnail/gs-sim-assets@v1.0.0` 锁定校验 **21 组资产 / 100 文件（0 问题）**
-- [x] **10.2 C++17 OpenDRIVE 离线地图转换器 (`tools/map_converter/`)**：解析 `.xodr` 并自动生成/转换全部 6 张标准地图 `Map01`–`Map06`，支持基于 `elevationLevel` 的立交桥/高架分层分类
+- [x] **10.2 C++17 OpenDRIVE 离线地图转换器 (`tools/map_converter/`)**：解析 `.xodr` 并自动生成/转换全部 6 张标准地图 `Map01`–`Map06`，支持基于 `elevationLevel` 的立交桥/高架分层分类；升级为非白盒 PBR 道路网格生成器——输出 10 类真实 PBR 道路/细节材质（含 `mat_asphalt_patch`、`mat_crack_tar`、`mat_manhole_iron`、`mat_storm_drain`）、基于 OpenDRIVE `(s, t_rel)` 的 4 通道 `COLOR_0` 顶点路面变化权重（沥青老化/轮辙油渍/积水微洼/路缘污垢）与确定性几何贴附细节（修补块/沥青灌缝/铸铁井盖/雨水箅子），经 `asset_compiler` 与 `MapStreamingSceneBridge` 无损直通至光追着色器
 - [x] **10.3 C++17 资产离线编译器 + 真实 `meshoptimizer` + `.gstex` BC5/BC7 打包 (`tools/asset_compiler/`)**：链接真实 `libmeshoptimizer` 执行顶点缓存/过绘制/顶点抓取优化、`meshopt_simplify` LOD1/LOD2 与 `meshopt_buildMeshlets`、伴生 `primitive_mappings.json` 往返无损保留图元映射表（缺映射拦截）、`.gstex` BC7/BC5 Mipmap 纹理编译、独立 `maps/<MapName>/` 打包与 `--export-slim`（零 Vulkan 依赖）
 - [x] **10.4 独立地图质量验证器 (`tools/map_validator/validator.py`)**：实测 `Map01`–`Map06` 全部满足水平 `<= 1 cm`、高程 `<= 5 mm`、接缝 `<= 1 mm`、立交 6.0 m 隔离、保护掩码 0 违规、`_lod2.glb` 校验与回退告警及自相关重复度检测
 - [x] **10.5 真实 Blender 4.0.2 无头制图与视频交付 — Milestone M3 (`tools/blender/generate_map.py`, `tests/test_blender_m3.py`)**：实跑 **Blender 4.0.2** `--background --factory-startup` 导入 `Map01` + 真实 `Asphalt020L` 2K 贴图 + HDRI，生成可移植 `.blend`、`0.0 m` 往返误差 GLB、Cycles 驾驶视角 PNG + 256 m 接缝顶视图，并用 `ffmpeg` 生成 H.264 `.mp4` 驾驶视频（4/4 通过）

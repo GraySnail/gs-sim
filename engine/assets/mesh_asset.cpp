@@ -648,6 +648,49 @@ bool ParseNodeLocalMatrix(const nlohmann::json& node, Mat4f& out_mat, std::strin
     return true;
 }
 
+std::string DecodePercentUri(const std::string& uri) {
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string out;
+    out.reserve(uri.size());
+    for (size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%' && i + 2 < uri.size()) {
+            int hi = hex_val(uri[i + 1]);
+            int lo = hex_val(uri[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(uri[i]);
+    }
+    return out;
+}
+
+std::string InferImageMimeType(const std::string& path_str, const std::vector<uint8_t>& bytes) {
+    if (bytes.size() >= 4) {
+        if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) {
+            return "image/png";
+        }
+        if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+            return "image/jpeg";
+        }
+    }
+    std::string ext = fs::path(path_str).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".ktx2") return "image/ktx2";
+    return {};
+}
+
 }  // namespace
 
 std::optional<MeshAsset> LoadGltfOrGlbMesh(const std::string& file_path,
@@ -800,6 +843,149 @@ std::optional<MeshAsset> LoadGltfOrGlbMesh(const std::string& file_path,
     const auto& accessors = gltf["accessors"];
     const auto& buffer_views = gltf["bufferViews"];
 
+    // Parse glTF images[] (external relative URIs, data URIs, or embedded GLB bufferViews).
+    std::vector<MeshTextureRef> parsed_images;
+    if (gltf.contains("images") && gltf["images"].is_array()) {
+        parsed_images.reserve(gltf["images"].size());
+        for (const auto& img : gltf["images"]) {
+            MeshTextureRef ref;
+            ref.mime_type = img.value("mimeType", std::string(""));
+            if (img.contains("uri") && img["uri"].is_string()) {
+                std::string uri = img["uri"].get<std::string>();
+                if (uri.rfind("data:", 0) == 0) {
+                    size_t comma = uri.find(',');
+                    if (comma != std::string::npos) {
+                        if (ref.mime_type.empty()) {
+                            size_t semi = uri.find(';', 5);
+                            size_t end_mime = (semi != std::string::npos && semi < comma) ? semi : comma;
+                            if (end_mime > 5) {
+                                ref.mime_type = uri.substr(5, end_mime - 5);
+                            }
+                        }
+                        std::vector<uint8_t> decoded;
+                        if (DecodeBase64(uri.substr(comma + 1), decoded)) {
+                            ref.embedded_bytes = std::move(decoded);
+                        }
+                    }
+                } else {
+                    std::string decoded_uri = DecodePercentUri(uri);
+                    std::string resolved;
+                    std::string path_err;
+                    if (IsRelativePathSafeWithinRoot(parent_dir.string(), decoded_uri,
+                                                     &resolved, &path_err)) {
+                        std::error_code ec;
+                        if (fs::exists(resolved, ec) && !ec) {
+                            ref.resolved_path = std::move(resolved);
+                        }
+                    }
+                }
+            } else if (img.contains("bufferView") && img["bufferView"].is_number_integer()) {
+                int bv_idx = img["bufferView"].get<int>();
+                if (bv_idx >= 0 && static_cast<size_t>(bv_idx) < buffer_views.size()) {
+                    const auto& bv = buffer_views[static_cast<size_t>(bv_idx)];
+                    int buf_idx = bv.value("buffer", -1);
+                    size_t bv_offset = bv.value("byteOffset", 0u);
+                    size_t bv_len = bv.value("byteLength", 0u);
+                    if (buf_idx >= 0 && static_cast<size_t>(buf_idx) < buffers.size() &&
+                        bv_len > 0 && bv_offset + bv_len <= buffers[static_cast<size_t>(buf_idx)].size()) {
+                        const auto& buf = buffers[static_cast<size_t>(buf_idx)];
+                        ref.embedded_bytes.assign(buf.begin() + static_cast<std::ptrdiff_t>(bv_offset),
+                                                  buf.begin() + static_cast<std::ptrdiff_t>(bv_offset + bv_len));
+                    }
+                }
+            }
+            if (ref.mime_type.empty() && ref.IsValid()) {
+                ref.mime_type = InferImageMimeType(ref.resolved_path, ref.embedded_bytes);
+            }
+            parsed_images.push_back(std::move(ref));
+        }
+    }
+
+    auto resolve_texture_ref = [&](int tex_idx) -> MeshTextureRef {
+        if (!gltf.contains("textures") || !gltf["textures"].is_array() ||
+            tex_idx < 0 || static_cast<size_t>(tex_idx) >= gltf["textures"].size()) {
+            return {};
+        }
+        const auto& tex = gltf["textures"][static_cast<size_t>(tex_idx)];
+        int src = tex.value("source", -1);
+        if (src >= 0 && static_cast<size_t>(src) < parsed_images.size()) {
+            return parsed_images[static_cast<size_t>(src)];
+        }
+        return {};
+    };
+
+    // Parse glTF materials[] (PBR metallic-roughness, normal, emissive, alpha, extensions).
+    std::vector<MeshMaterialPbr> parsed_materials;
+    if (gltf.contains("materials") && gltf["materials"].is_array()) {
+        parsed_materials.reserve(gltf["materials"].size());
+        for (const auto& mat_json : gltf["materials"]) {
+            MeshMaterialPbr mat;
+            mat.name = mat_json.value("name", std::string(""));
+            mat.double_sided = mat_json.value("doubleSided", false);
+            mat.alpha_cutoff = mat_json.value("alphaCutoff", 0.5f);
+
+            std::string alpha_str = mat_json.value("alphaMode", std::string("OPAQUE"));
+            if (alpha_str == "MASK") {
+                mat.alpha_mode = AlphaMode::kMask;
+            } else if (alpha_str == "BLEND") {
+                mat.alpha_mode = AlphaMode::kBlend;
+            } else {
+                mat.alpha_mode = AlphaMode::kOpaque;
+            }
+
+            if (mat_json.contains("emissiveFactor") && mat_json["emissiveFactor"].is_array() &&
+                mat_json["emissiveFactor"].size() >= 3) {
+                for (size_t c = 0; c < 3; ++c) {
+                    mat.emissive_factor[c] = mat_json["emissiveFactor"][c].get<float>();
+                }
+            }
+
+            if (mat_json.contains("pbrMetallicRoughness") &&
+                mat_json["pbrMetallicRoughness"].is_object()) {
+                const auto& pbr = mat_json["pbrMetallicRoughness"];
+                if (pbr.contains("baseColorFactor") && pbr["baseColorFactor"].is_array() &&
+                    pbr["baseColorFactor"].size() >= 4) {
+                    for (size_t c = 0; c < 4; ++c) {
+                        mat.base_color_factor[c] = pbr["baseColorFactor"][c].get<float>();
+                    }
+                }
+                // glTF 2.0 spec default for metallicFactor & roughnessFactor inside
+                // pbrMetallicRoughness is 1.0 (multiplicative with metallicRoughnessTexture).
+                mat.metallic_factor = pbr.value("metallicFactor", 1.0f);
+                mat.roughness_factor = pbr.value("roughnessFactor", 1.0f);
+
+                if (pbr.contains("baseColorTexture") && pbr["baseColorTexture"].is_object()) {
+                    mat.base_color_tex = resolve_texture_ref(pbr["baseColorTexture"].value("index", -1));
+                }
+                if (pbr.contains("metallicRoughnessTexture") &&
+                    pbr["metallicRoughnessTexture"].is_object()) {
+                    mat.orm_tex = resolve_texture_ref(pbr["metallicRoughnessTexture"].value("index", -1));
+                }
+            }
+
+            if (mat_json.contains("normalTexture") && mat_json["normalTexture"].is_object()) {
+                mat.normal_tex = resolve_texture_ref(mat_json["normalTexture"].value("index", -1));
+            }
+            if (mat_json.contains("emissiveTexture") && mat_json["emissiveTexture"].is_object()) {
+                mat.emissive_tex = resolve_texture_ref(mat_json["emissiveTexture"].value("index", -1));
+            }
+
+            if (mat_json.contains("extensions") && mat_json["extensions"].is_object()) {
+                const auto& ext = mat_json["extensions"];
+                if (ext.contains("KHR_materials_transmission") &&
+                    ext["KHR_materials_transmission"].is_object()) {
+                    mat.transmission_factor =
+                        ext["KHR_materials_transmission"].value("transmissionFactor", 0.0f);
+                }
+                if (ext.contains("KHR_materials_ior") && ext["KHR_materials_ior"].is_object()) {
+                    mat.ior = ext["KHR_materials_ior"].value("ior", 1.5f);
+                }
+            }
+
+            parsed_materials.push_back(std::move(mat));
+        }
+    }
+
     auto get_accessor_view = [&](int acc_idx, const uint8_t*& ptr, size_t& count,
                                  int& comp_type, size_t& stride) -> bool {
         if (acc_idx < 0 || static_cast<size_t>(acc_idx) >= accessors.size()) return false;
@@ -821,6 +1007,9 @@ std::optional<MeshAsset> LoadGltfOrGlbMesh(const std::string& file_path,
         size_t num_comps = (type_str == "VEC3") ? 3 : (type_str == "VEC2") ? 2 :
                            (type_str == "VEC4") ? 4 : 1;
         stride = bv.value("byteStride", static_cast<uint32_t>(comp_size * num_comps));
+        if (stride == 0) {
+            stride = comp_size * num_comps;
+        }
         size_t start = bv_offset + acc_offset;
         if (count == 0 || start + (count - 1) * stride + comp_size * num_comps > buffers[buf_idx].size()) {
             return false;
@@ -952,6 +1141,30 @@ std::optional<MeshAsset> LoadGltfOrGlbMesh(const std::string& file_path,
                           uv_comp == 5126 && uv_count == pos_count;
             }
 
+            const uint8_t* color_ptr = nullptr;
+            size_t color_count = 0, color_stride = 0;
+            int color_comp = 0;
+            size_t color_num_comps = 0;
+            bool has_color = false;
+            if (prim["attributes"].contains("COLOR_0")) {
+                int color_acc_idx = prim["attributes"]["COLOR_0"].get<int>();
+                if (get_accessor_view(color_acc_idx, color_ptr, color_count, color_comp, color_stride) &&
+                    color_count == pos_count &&
+                    (color_comp == 5126 || color_comp == 5121 || color_comp == 5123)) {
+                    std::string ctype = accessors[static_cast<size_t>(color_acc_idx)].value("type", "");
+                    if (ctype == "VEC3") {
+                        color_num_comps = 3;
+                        has_color = true;
+                    } else if (ctype == "VEC4") {
+                        color_num_comps = 4;
+                        has_color = true;
+                    }
+                }
+            }
+            if (has_color) {
+                geom.has_vertex_color = true;
+            }
+
             uint32_t base_vertex = static_cast<uint32_t>(geom.vertices.size());
             geom.vertices.reserve(geom.vertices.size() + pos_count);
             for (size_t i = 0; i < pos_count; ++i) {
@@ -979,7 +1192,32 @@ std::optional<MeshAsset> LoadGltfOrGlbMesh(const std::string& file_path,
                     std::memcpy(t, uv_ptr + i * uv_stride, 8);
                     uv = {std::isfinite(t[0]) ? t[0] : 0.0f, std::isfinite(t[1]) ? t[1] : 0.0f};
                 }
-                geom.vertices.push_back({pos, nrm, uv});
+
+                Vec4f color{1.0f, 1.0f, 1.0f, 1.0f};
+                if (has_color) {
+                    const uint8_t* src = color_ptr + i * color_stride;
+                    float cvals[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                    if (color_comp == 5126) {
+                        std::memcpy(cvals, src, color_num_comps * sizeof(float));
+                    } else if (color_comp == 5121) {
+                        for (size_t c = 0; c < color_num_comps; ++c) {
+                            cvals[c] = static_cast<float>(src[c]) / 255.0f;
+                        }
+                    } else if (color_comp == 5123) {
+                        for (size_t c = 0; c < color_num_comps; ++c) {
+                            uint16_t v16 = 0;
+                            std::memcpy(&v16, src + c * sizeof(uint16_t), sizeof(uint16_t));
+                            cvals[c] = static_cast<float>(v16) / 65535.0f;
+                        }
+                    }
+                    color = {
+                        std::isfinite(cvals[0]) ? cvals[0] : 1.0f,
+                        std::isfinite(cvals[1]) ? cvals[1] : 1.0f,
+                        std::isfinite(cvals[2]) ? cvals[2] : 1.0f,
+                        std::isfinite(cvals[3]) ? cvals[3] : 1.0f,
+                    };
+                }
+                geom.vertices.push_back({pos, nrm, uv, color});
             }
 
             std::vector<uint32_t> raw_indices;
@@ -1059,10 +1297,15 @@ std::optional<MeshAsset> LoadGltfOrGlbMesh(const std::string& file_path,
                 }
             }
 
+            int prim_mat_idx = prim.value("material", -1);
             PrimitiveMapping mapping;
             mapping.part_id = part_counter++;
-            mapping.material_id = static_cast<uint32_t>(prim.value("material", 0) + 1);
+            mapping.material_id = static_cast<uint32_t>((prim_mat_idx >= 0 ? prim_mat_idx : 0) + 1);
             mapping.semantic_class_id = SemanticClassId::kUnknown;
+            mapping.gltf_material_index =
+                (prim_mat_idx >= 0 && static_cast<size_t>(prim_mat_idx) < parsed_materials.size())
+                    ? prim_mat_idx
+                    : -1;
             if (prim.contains("extras") && prim["extras"].is_object()) {
                 const auto& ex = prim["extras"];
                 mapping.part_id = ex.value("part_id", mapping.part_id);
@@ -1097,6 +1340,7 @@ std::optional<MeshAsset> LoadGltfOrGlbMesh(const std::string& file_path,
     asset.visual_lods.push_back({0, 1.0f, geom});
     asset.collision_proxy = geom;
     asset.ranging_proxy = geom;
+    asset.materials = std::move(parsed_materials);
 
     if (!asset.Validate(true, error_out)) {
         return std::nullopt;
@@ -2921,38 +3165,91 @@ MeshAsset MeshAssetLibrary::BuildDetailedUrbanRoadSegmentMesh(float length_m,
     constexpr float kGroundTileM = 8.0f;
 
     MeshGeometry g;
+    g.has_vertex_color = true;
 
-    // 1) 4-lane smooth asphalt road surface (z = 0, world-meter UVs tiled at 4.6 m)
+    // 1) 4-lane smooth asphalt road surface (z = 0, world-meter UVs tiled at 4.6 m).
+    //    4 lateral strips per lane place vertices directly on twin tire ruts (±0.25 * lane_w)
+    //    and center oil strip (0.0) while keeping total road-segment triangles (468) <= 500 budget.
     constexpr int kLanes = 4;
-    constexpr int kRoadSlices = 10;
+    constexpr int kLaneSubdivs = 4;
+    constexpr int kRoadSlices = 9;
     const float lane_w = road_width_m / static_cast<float>(kLanes);
+    const float sub_w = lane_w / static_cast<float>(kLaneSubdivs);
     const float slice_dx = length_m / static_cast<float>(kRoadSlices);
+
+    auto compute_road_vertex_color = [&](float x, float y, int lane_idx) -> Vec4f {
+        const float lane_cy = -half_road + (static_cast<float>(lane_idx) + 0.5f) * lane_w;
+        const float dy_lane = y - lane_cy;
+
+        // R: multi-frequency asphalt age / aggregate variation [0, 1]
+        const float f1 = 0.5f + 0.5f * std::sin(x * 0.055f + y * 0.23f + 0.4f);
+        const float f2 = 0.5f + 0.5f * std::cos(x * 0.17f - y * 0.41f + 1.1f);
+        const float f3 = 0.5f + 0.5f * std::sin((x * 0.31f + y * 0.73f) * 1.3f);
+        const float r_ch = std::clamp(0.45f * f1 + 0.35f * f2 + 0.20f * f3, 0.0f, 1.0f);
+
+        // G: twin tire-rut + center oil wear [0, 1]
+        const float rut_offset = 0.25f * lane_w;
+        const float rut_sigma = 0.11f * lane_w;
+        const float d_rut = std::abs(std::abs(dy_lane) - rut_offset) / rut_sigma;
+        const float tire_rut = std::exp(-0.5f * d_rut * d_rut);
+        const float oil_sigma = 0.13f * lane_w;
+        const float d_oil = dy_lane / oil_sigma;
+        const float center_oil = 0.55f * std::exp(-0.5f * d_oil * d_oil);
+        const float wear_mod = 0.80f + 0.20f * std::sin(x * 0.09f + static_cast<float>(lane_idx) * 1.7f);
+        const float g_ch = std::clamp((0.75f * tire_rut + center_oil) * wear_mod, 0.0f, 1.0f);
+
+        // B: micro-depression moisture / puddle retention [0, 1]
+        const float dip1 = 0.5f + 0.5f * std::sin(x * 0.085f + y * 0.37f + 2.3f);
+        const float dip2 = 0.5f + 0.5f * std::cos(x * 0.21f + y * 0.61f - 0.7f);
+        const float curb_dist = std::max(0.0f, half_road - std::abs(y));
+        const float gutter_wet = std::exp(-curb_dist * 1.4f);
+        const float b_ch =
+            std::clamp(0.45f * dip1 * dip2 + 0.35f * tire_rut * dip1 + 0.40f * gutter_wet, 0.0f, 1.0f);
+
+        // A: curb grime / repair-patch / paint wear [0, 1]
+        const float curb_grime = std::exp(-curb_dist * 1.1f);
+        const float patch_wave = std::sin(x * 0.13f + 0.8f) * std::cos(y * 0.45f - 0.3f);
+        const float repair_patch = std::clamp((patch_wave - 0.35f) * 1.8f, 0.0f, 1.0f);
+        const float a_ch = std::clamp(0.65f * curb_grime + 0.45f * repair_patch, 0.0f, 1.0f);
+
+        return {r_ch, g_ch, b_ch, a_ch};
+    };
+
     for (int i = 0; i < kRoadSlices; ++i) {
         const float x0 = x_min + static_cast<float>(i) * slice_dx;
         const float x1 = x0 + slice_dx;
         for (int l = 0; l < kLanes; ++l) {
-            const float y0 = -half_road + static_cast<float>(l) * lane_w;
-            const float y1 = y0 + lane_w;
+            const float lane_y0 = -half_road + static_cast<float>(l) * lane_w;
             PrimitiveMapping pm;
             pm.part_id = static_cast<uint32_t>(l + 1);
             pm.material_id = ToMaterialId(PhotorealMaterialSlot::kAsphalt);
             pm.semantic_class_id = SemanticClassId::kRoad;
             pm.source_road_id = 1;
             pm.source_lane_id = (l < 2) ? (l - 2) : (l - 1);
-            AppendOrientedQuad(g,
-                {x0, y0, 0.0f}, {x1, y0, 0.0f}, {x1, y1, 0.0f}, {x0, y1, 0.0f},
-                {0, 0, 1},
-                {x0 / kAsphaltTileM, y0 / kAsphaltTileM},
-                {x1 / kAsphaltTileM, y0 / kAsphaltTileM},
-                {x1 / kAsphaltTileM, y1 / kAsphaltTileM},
-                {x0 / kAsphaltTileM, y1 / kAsphaltTileM},
-                pm);
+            for (int s = 0; s < kLaneSubdivs; ++s) {
+                const float y0 = lane_y0 + static_cast<float>(s) * sub_w;
+                const float y1 = y0 + sub_w;
+                const size_t v_start = g.vertices.size();
+                AppendOrientedQuad(g,
+                    {x0, y0, 0.0f}, {x1, y0, 0.0f}, {x1, y1, 0.0f}, {x0, y1, 0.0f},
+                    {0, 0, 1},
+                    {x0 / kAsphaltTileM, y0 / kAsphaltTileM},
+                    {x1 / kAsphaltTileM, y0 / kAsphaltTileM},
+                    {x1 / kAsphaltTileM, y1 / kAsphaltTileM},
+                    {x0 / kAsphaltTileM, y1 / kAsphaltTileM},
+                    pm);
+                for (size_t vi = v_start; vi < g.vertices.size(); ++vi) {
+                    const Vec3f& vp = g.vertices[vi].position;
+                    g.vertices[vi].color = compute_road_vertex_color(vp.x, vp.y, l);
+                }
+            }
         }
     }
 
     // 2) Reflective lane markings (double center line + dashed lane dividers + solid edge lines)
     const PrimitiveMapping pm_mark_center{10, ToMaterialId(PhotorealMaterialSlot::kEmissiveYellow), SemanticClassId::kLaneMarking, 1, 0};
     const PrimitiveMapping pm_mark_white{11, ToMaterialId(PhotorealMaterialSlot::kSignReflective), SemanticClassId::kLaneMarking, 1, 0};
+    const size_t mark_v_start = g.vertices.size();
 
     // Double yellow center strips (z = 0.004 m)
     for (float cy : {-0.11f, 0.11f}) {
@@ -2985,6 +3282,13 @@ MeshAsset MeshAssetLibrary::BuildDetailedUrbanRoadSegmentMesh(float length_m,
             {x_min, ey - 0.06f, 0.004f}, {x_max, ey - 0.06f, 0.004f},
             {x_max, ey + 0.06f, 0.004f}, {x_min, ey + 0.06f, 0.004f},
             {0, 0, 1}, {0, 0}, {length_m * 0.2f, 0}, {length_m * 0.2f, 1}, {0, 1}, pm_mark_white);
+    }
+    for (size_t vi = mark_v_start; vi < g.vertices.size(); ++vi) {
+        const Vec3f& vp = g.vertices[vi].position;
+        const float paint_wear =
+            std::clamp(0.30f + 0.35f * (0.5f + 0.5f * std::sin(vp.x * 0.19f + vp.y * 0.53f)),
+                       0.0f, 1.0f);
+        g.vertices[vi].color = {0.5f, 0.2f, 0.15f, paint_wear};
     }
 
     // 3) Raised granite/concrete curbs with beveled curb faces (z = 0..0.16 m) + tiled sidewalks
