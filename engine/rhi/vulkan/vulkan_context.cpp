@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -70,24 +71,26 @@ void VramBudgetTracker::InitBudgetsLocked(VramBudgetProfile profile) {
     }
 
     if (profile == VramBudgetProfile::kRtx5070_10GB) {
-        // performance-budget.md RTX 5070 10 GB operational target (4 + 1 + 1.5 + 1.2 + 0.6 + 0.7 + 0.5 + 0.5 = 10.0 GB).
-        categories_[static_cast<size_t>(VramCategory::kTextures)].budget_bytes = 4096ULL * kMiB;
+        // Consistent binary MiB/GiB operational target: sum == 10240 MiB == 10 GiB exactly.
+        // Trimmed kTextures (4.0 -> 3.5 GiB via 4:1 BC5/BC7) to expand kLightingDenoise (~1.2 GiB)
+        // for compact 11-camera SVGF history + World-Space SHaRC + 3-tier DDGI.
+        categories_[static_cast<size_t>(VramCategory::kTextures)].budget_bytes = 3584ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kMeshes)].budget_bytes = 1024ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kRtAs)].budget_bytes = 1536ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kRenderTargets)].budget_bytes = 1228ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kShadows)].budget_bytes = 614ULL * kMiB;
-        categories_[static_cast<size_t>(VramCategory::kLightingDenoise)].budget_bytes = 716ULL * kMiB;
+        categories_[static_cast<size_t>(VramCategory::kLightingDenoise)].budget_bytes = 1228ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kOutputBuffers)].budget_bytes = 512ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kOther)].budget_bytes = 514ULL * kMiB;
         total_budget_bytes_ = 10ULL * kGiB;
     } else {
-        // RTX 5080 14 GB operational target.
-        categories_[static_cast<size_t>(VramCategory::kTextures)].budget_bytes = 5632ULL * kMiB;
+        // Consistent binary MiB/GiB operational target: sum == 14336 MiB == 14 GiB exactly.
+        categories_[static_cast<size_t>(VramCategory::kTextures)].budget_bytes = 5120ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kMeshes)].budget_bytes = 1536ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kRtAs)].budget_bytes = 2048ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kRenderTargets)].budget_bytes = 1638ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kShadows)].budget_bytes = 819ULL * kMiB;
-        categories_[static_cast<size_t>(VramCategory::kLightingDenoise)].budget_bytes = 1024ULL * kMiB;
+        categories_[static_cast<size_t>(VramCategory::kLightingDenoise)].budget_bytes = 1536ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kOutputBuffers)].budget_bytes = 819ULL * kMiB;
         categories_[static_cast<size_t>(VramCategory::kOther)].budget_bytes = 820ULL * kMiB;
         total_budget_bytes_ = 14ULL * kGiB;
@@ -98,11 +101,43 @@ void VramBudgetTracker::RecordAllocation(VramCategory category, uint64_t bytes) 
     std::lock_guard<std::mutex> lock(mu_);
     size_t idx = static_cast<size_t>(category);
     if (idx >= categories_.size()) idx = static_cast<size_t>(VramCategory::kOther);
+    const uint64_t prev_cat = categories_[idx].current_bytes;
+    const uint64_t prev_tot = total_current_bytes_;
+
     categories_[idx].current_bytes += bytes;
     categories_[idx].peak_bytes = std::max(categories_[idx].peak_bytes, categories_[idx].current_bytes);
     categories_[idx].allocation_count++;
     total_current_bytes_ += bytes;
     total_peak_bytes_ = std::max(total_peak_bytes_, total_current_bytes_);
+
+    // Soft (85%) and hard (100%) watermark logging on threshold crossing (avoids per-alloc spam).
+    const uint64_t cat_budget = categories_[idx].budget_bytes;
+    if (cat_budget > 0) {
+        const uint64_t cat_soft = (cat_budget * 85ULL) / 100ULL;
+        if (prev_cat <= cat_budget && categories_[idx].current_bytes > cat_budget) {
+            std::fprintf(stderr, "[gs-sim][VRAM HARD WATERMARK] category=%s exceeded budget: %.1f / %.1f MiB\n",
+                         VramCategoryToString(categories_[idx].category),
+                         static_cast<double>(categories_[idx].current_bytes) / static_cast<double>(kMiB),
+                         static_cast<double>(cat_budget) / static_cast<double>(kMiB));
+        } else if (prev_cat <= cat_soft && categories_[idx].current_bytes > cat_soft) {
+            std::fprintf(stderr, "[gs-sim][VRAM SOFT WATERMARK] category=%s reached >85%% budget: %.1f / %.1f MiB\n",
+                         VramCategoryToString(categories_[idx].category),
+                         static_cast<double>(categories_[idx].current_bytes) / static_cast<double>(kMiB),
+                         static_cast<double>(cat_budget) / static_cast<double>(kMiB));
+        }
+    }
+    if (total_budget_bytes_ > 0) {
+        const uint64_t tot_soft = (total_budget_bytes_ * 85ULL) / 100ULL;
+        if (prev_tot <= total_budget_bytes_ && total_current_bytes_ > total_budget_bytes_) {
+            std::fprintf(stderr, "[gs-sim][VRAM HARD WATERMARK] total exceeded budget: %.1f / %.1f MiB\n",
+                         static_cast<double>(total_current_bytes_) / static_cast<double>(kMiB),
+                         static_cast<double>(total_budget_bytes_) / static_cast<double>(kMiB));
+        } else if (prev_tot <= tot_soft && total_current_bytes_ > tot_soft) {
+            std::fprintf(stderr, "[gs-sim][VRAM SOFT WATERMARK] total reached >85%% budget: %.1f / %.1f MiB\n",
+                         static_cast<double>(total_current_bytes_) / static_cast<double>(kMiB),
+                         static_cast<double>(total_budget_bytes_) / static_cast<double>(kMiB));
+        }
+    }
 }
 
 void VramBudgetTracker::RecordFree(VramCategory category, uint64_t bytes) {

@@ -362,10 +362,54 @@ TEST(MultiCamOverlapSvgfTest, SvgfTemporalReducesNoiseAndResetsCleanly) {
     EXPECT_GT(mv_mag_sum / static_cast<double>(mv_road_cnt), 0.25)
         << "Forward ego motion must generate non-zero road screen-space motion vectors";
 
-    // Reset temporal history and move the lead car away -> verify zero ghosting on old car pixels!
+    // Warm up a second isolated camera ("cam_1") to verify ResetTemporalHistory("front_svgf")
+    // resets ONLY "front_svgf" while keeping "cam_1"'s SVGF temporal history intact!
+    PhotorealCameraView cam1 = view;
+    cam1.camera_id = "cam_1";
+    cam1.readback_svgf_history_len = true;
+    for (uint32_t f = 0; f < 3; ++f) {
+        cam1.frame_index = f;
+        cam1.has_prev_pose = (f > 0);
+        cam1.prev_t_world_cam = cam1.t_world_cam;
+        PhotorealRenderOutput cam1_out{};
+        ASSERT_TRUE(renderer.RenderCamera(cam1, cam1_out, &err)) << err;
+    }
+
+    const ViewHistoryKey front_key{1u, "front_svgf", static_cast<uint32_t>(view.projection_kind) + 1u,
+                                   view.width, view.height};
+    const ViewHistoryKey cam1_key{1u, "cam_1", static_cast<uint32_t>(cam1.projection_kind) + 1u,
+                                  cam1.width, cam1.height};
+    ASSERT_NE(renderer.TemporalHistory().FindViewHistory(front_key), nullptr);
+    ASSERT_NE(renderer.TemporalHistory().FindViewHistory(cam1_key), nullptr);
+    EXPECT_TRUE(renderer.TemporalHistory().FindViewHistory(front_key)->denoise_valid);
+    EXPECT_TRUE(renderer.TemporalHistory().FindViewHistory(cam1_key)->denoise_valid);
+
+    // Per-camera reset: invalidates ONLY "front_svgf"; "cam_1" stays completely untouched!
     uint64_t gen_before = renderer.TemporalHistory().WorldGeneration();
     renderer.ResetTemporalHistory("front_svgf");
-    EXPECT_GT(renderer.TemporalHistory().WorldGeneration(), gen_before);
+    EXPECT_EQ(renderer.TemporalHistory().WorldGeneration(), gen_before)
+        << "Per-camera ResetTemporalHistory must not bump global WorldGeneration";
+    EXPECT_FALSE(renderer.TemporalHistory().FindViewHistory(front_key)->denoise_valid);
+    EXPECT_TRUE(renderer.TemporalHistory().FindViewHistory(cam1_key)->denoise_valid)
+        << "Per-camera ResetTemporalHistory('front_svgf') must NOT invalidate 'cam_1' SVGF history!";
+
+    // Render one more frame on "cam_1" -> its road history_len must continue accumulating (> 2.5)!
+    cam1.frame_index = 3;
+    cam1.has_prev_pose = true;
+    cam1.prev_t_world_cam = cam1.t_world_cam;
+    PhotorealRenderOutput cam1_after{};
+    ASSERT_TRUE(renderer.RenderCamera(cam1, cam1_after, &err)) << err;
+    double cam1_hist_sum = 0.0;
+    uint32_t cam1_road_cnt = 0;
+    for (size_t i = 0; i < cam1_after.svgf_history_len.size(); ++i) {
+        if (cam1_after.instance_ids[i] == 10u) {
+            cam1_hist_sum += cam1_after.svgf_history_len[i];
+            cam1_road_cnt++;
+        }
+    }
+    ASSERT_GT(cam1_road_cnt, 2000u);
+    EXPECT_GT(cam1_hist_sum / static_cast<double>(cam1_road_cnt), 2.5)
+        << "Other camera ('cam_1') must keep accumulated SVGF history across ResetTemporalHistory('front_svgf')";
 
     // Move lead car far off to the side so its previous pixels now show open asphalt road.
     instances[3].transform.translation.y = 40.0f;
@@ -387,6 +431,12 @@ TEST(MultiCamOverlapSvgfTest, SvgfTemporalReducesNoiseAndResetsCleanly) {
     }
     EXPECT_LT(max_ghost_diff, 1e-3)
         << "After ResetTemporalHistory(), frame 1 must show zero residual ghosting from prior frames";
+
+    // Global reset (empty camera_id): bumps WorldGeneration and invalidates ALL cameras.
+    renderer.ResetTemporalHistory("");
+    EXPECT_GT(renderer.TemporalHistory().WorldGeneration(), gen_before);
+    EXPECT_FALSE(renderer.TemporalHistory().FindViewHistory(front_key)->denoise_valid);
+    EXPECT_FALSE(renderer.TemporalHistory().FindViewHistory(cam1_key)->denoise_valid);
 }
 
 // ============================================================================
@@ -596,6 +646,171 @@ TEST(MultiCamOverlapSvgfTest, AutoExposureConvergesFromUnderAndOverExposedStarts
     PhotorealRenderOutput ideal_out{};
     ASSERT_TRUE(renderer.RenderCamera(view, ideal_out, &err)) << err;
     EXPECT_FLOAT_EQ(ideal_out.adapted_exposure, over_env.exposure);
+}
+
+// ============================================================================
+// 5. SVGF Moving-Ego Highway Speed (20 m/s @ 30 Hz) Foreground Temporal Accumulation
+//    Verifies expected_prev_depth reprojection fixes moving-camera foreground rejection!
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, SvgfMovingEgoHighwaySpeedAccumulatesForegroundHistory) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 2;
+    env.enable_denoiser = false;
+    env.enable_bloom = false;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    PhotorealCameraView view{};
+    view.camera_id = "highway_front";
+    view.projection_kind = CameraProjectionKind::kPerspective;
+    view.width = 240;
+    view.height = 135;
+    view.intrinsics = {240, 135, 200.0f, 200.0f, 119.5f, 67.0f, 0.0f};
+    view.enable_svgf = true;
+    view.enable_sharc = false;
+    view.readback_hdr = true;
+    view.readback_depth = true;
+    view.readback_ids = true;
+    view.readback_svgf_history_len = true;
+
+    // Ego driving forward at 20 m/s @ 30 Hz = 0.6667 m/frame along +X.
+    // Foreground road at 6..12 m shifts depth by ~6-11% per frame, which previously failed
+    // the 5% relative depth test when comparing prev_depth against curr_depth!
+    constexpr float kDxPerFrame = 20.0f / 30.0f;
+    Transform3f prev_pose = MakeForwardCameraExtrinsics({0.0f, -0.5f, 1.45f});
+    PhotorealRenderOutput last_out{};
+
+    for (uint32_t f = 0; f < 5; ++f) {
+        Transform3f curr_pose = MakeForwardCameraExtrinsics({static_cast<float>(f) * kDxPerFrame, -0.5f, 1.45f});
+        view.frame_index = f;
+        view.t_world_cam = curr_pose;
+        view.prev_t_world_cam = prev_pose;
+        view.has_prev_pose = (f > 0);
+        ASSERT_TRUE(renderer.RenderCamera(view, last_out, &err)) << err;
+        ASSERT_TRUE(last_out.ok);
+        ASSERT_EQ(last_out.svgf_history_len.size(), static_cast<size_t>(view.width) * view.height);
+        prev_pose = curr_pose;
+    }
+
+    // Measure foreground road pixels (depth in [5m, 15m], instance_id == 10).
+    double hist_sum = 0.0;
+    uint32_t fg_road_cnt = 0;
+    uint32_t fg_accum_cnt = 0;
+    for (size_t i = 0; i < last_out.svgf_history_len.size(); ++i) {
+        if (last_out.instance_ids[i] == 10u &&
+            last_out.depth_m[i] >= 5.0f && last_out.depth_m[i] <= 15.0f) {
+            float hl = last_out.svgf_history_len[i];
+            hist_sum += static_cast<double>(hl);
+            fg_road_cnt++;
+            if (hl > 1.5f) fg_accum_cnt++;
+        }
+    }
+    ASSERT_GT(fg_road_cnt, 1000u);
+    double mean_hist = hist_sum / static_cast<double>(fg_road_cnt);
+    EXPECT_GT(mean_hist, 2.0)
+        << "Moving-ego foreground road must accumulate SVGF history instead of disocclusion-rejecting! mean_hist="
+        << mean_hist;
+    EXPECT_GT(static_cast<double>(fg_accum_cnt) / static_cast<double>(fg_road_cnt), 0.70)
+        << "Expected >70% of foreground road pixels to accumulate temporal history at 20 m/s";
+}
+
+// ============================================================================
+// 6. SHaRC Tombstone Linear Probing & Zero 11x Over-Aging on Same Timestamp
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, SharcTombstoneProbingAndNoElevenXOverAging) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 2;
+    env.max_bounces = 3;
+    env.enable_denoiser = false;
+    env.enable_bloom = false;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    // 6A. Render 11 cameras individually at the SAME sim_timestamp_ns -> SHaRC Mode 2 aging must run ONCE!
+    const uint64_t age_before = renderer.SharcAgeDispatchCount();
+    constexpr int64_t kSharedTsNs = 1000000000LL;
+    for (int c = 0; c < 11; ++c) {
+        PhotorealCameraView v{};
+        v.camera_id = "cam_" + std::to_string(c);
+        v.width = 96;
+        v.height = 54;
+        v.intrinsics = {96, 54, 80.0f, 80.0f, 47.5f, 26.5f, 0.0f};
+        float yaw = (static_cast<float>(c) - 5.0f) * (10.0f * kPiF / 180.0f);
+        v.t_world_cam = MakeForwardCameraExtrinsics({0.0f, 0.0f, 1.5f}, yaw);
+        v.enable_svgf = false;
+        v.enable_sharc = true;
+        v.readback_hdr = false;
+        v.readback_depth = false;
+        v.readback_normals = false;
+        v.readback_ids = false;
+        v.sim_timestamp_ns = kSharedTsNs;
+        v.has_ego_pos = true;
+        v.ego_pos_world = {0.0f, 0.0f, 1.5f};
+
+        PhotorealRenderOutput out{};
+        ASSERT_TRUE(renderer.RenderCamera(v, out, &err)) << err;
+    }
+    EXPECT_EQ(renderer.SharcAgeDispatchCount() - age_before, 1u)
+        << "Standalone RenderCamera() across 11 cameras at one timestamp must age SHaRC at most ONCE (not 11x)!";
+
+    // 6B. Tombstone linear probing: after >16 aging frames at a different view pose B,
+    //     stale pose A entries must transition to tombstones while pose B entries stay hit-able!
+    PhotorealCameraView pose_b_narrow{};
+    pose_b_narrow.camera_id = "pose_b_narrow";
+    pose_b_narrow.width = 128;
+    pose_b_narrow.height = 72;
+    pose_b_narrow.intrinsics = {128, 72, 110.0f, 110.0f, 63.5f, 35.5f, 0.0f};
+    pose_b_narrow.t_world_cam = MakeForwardCameraExtrinsics({35.0f, 0.0f, 1.5f}, 0.0f);
+    pose_b_narrow.enable_svgf = false;
+    pose_b_narrow.enable_sharc = true;
+    pose_b_narrow.readback_hdr = false;
+    pose_b_narrow.readback_depth = false;
+    pose_b_narrow.readback_normals = false;
+    pose_b_narrow.readback_ids = false;
+    pose_b_narrow.has_ego_pos = true;
+    pose_b_narrow.ego_pos_world = {35.0f, 0.0f, 1.5f};
+
+    for (int step = 1; step <= 19; ++step) {
+        pose_b_narrow.frame_index = static_cast<uint32_t>(step);
+        pose_b_narrow.sim_timestamp_ns = kSharedTsNs + static_cast<int64_t>(step) * 33333333LL;
+        PhotorealRenderOutput out{};
+        ASSERT_TRUE(renderer.RenderCamera(pose_b_narrow, out, &err)) << err;
+    }
+
+    uint32_t sharc_occupied = 0, sharc_tombstones = 0;
+    ASSERT_TRUE(renderer.ReadbackSharcDebugStats(sharc_occupied, sharc_tombstones));
+    EXPECT_GT(sharc_occupied, 0u) << "Active pose B cells must remain resident in SHaRC";
+    EXPECT_GT(sharc_tombstones, 0u)
+        << "Evicted pose A cells (age > 16) must become tombstones rather than zeroing probe chains";
+
+    // Overlapping wide camera at pose B must still get strong SHaRC cache hits across tombstones!
+    PhotorealCameraView pose_b_wide = pose_b_narrow;
+    pose_b_wide.camera_id = "pose_b_wide";
+    pose_b_wide.intrinsics = {128, 72, 70.0f, 70.0f, 63.5f, 35.5f, 0.0f};
+    pose_b_wide.t_world_cam = MakeForwardCameraExtrinsics({35.2f, 0.2f, 1.5f}, 6.0f * kPiF / 180.0f);
+
+    std::vector<PhotorealRenderOutput> suite_outs;
+    MultiCamOverlapStats suite_stats{};
+    ASSERT_TRUE(renderer.RenderCameraSuite({pose_b_narrow, pose_b_wide}, suite_outs, &suite_stats, &err)) << err;
+    EXPECT_GT(suite_stats.sharc_cache_hits, 0u)
+        << "SHaRC linear probing must traverse tombstones cleanly and hit live cells";
 }
 
 }  // namespace

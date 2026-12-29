@@ -512,6 +512,12 @@ TEST(MapStreamingBridgeTest, FiveTierTransitionsLookaheadAndZeroLeakedBlas) {
     EXPECT_EQ(bridge.Stats().loaded_gstex_count, 3u);
     EXPECT_GT(bridge.Stats().compressed_texture_bytes, 0u);
     EXPECT_GT(bridge.Stats().uncompressed_equivalent_bytes, bridge.Stats().compressed_texture_bytes * 3u);
+    if (renderer_ptr) {
+        EXPECT_EQ(bridge.Stats().uploaded_gstex_count, 3u)
+            << "Bundled .gstex textures must upload into attached PhotorealVulkanRenderer";
+        EXPECT_FALSE(renderer_ptr->Environment().enable_procedural_road_markings)
+            << "Offline authored map packages must disable legacy straight-road procedural markings";
+    }
 
     // Step 1: Ego stationary at x = 0 m -> verify exact 5-tier classification.
     auto r0 = bridge.UpdateForEgo({0.0, 0.0, 0.0}, {0.0f, 0.0f, 0.0f}, /*snapshot=*/1u, 5.0f);
@@ -578,11 +584,144 @@ TEST(MapStreamingBridgeTest, FiveTierTransitionsLookaheadAndZeroLeakedBlas) {
     EXPECT_TRUE(bridge.ActiveMeshIds().empty());
     EXPECT_EQ(bridge.Stats().evicted_chunks, bridge.Stats().total_chunk_loads)
         << "Every loaded chunk must be cleanly evicted with zero leaked BLAS/meshes";
+    if (renderer_ptr) {
+        EXPECT_EQ(renderer_ptr->TlasHandle(), VK_NULL_HANDLE)
+            << "TLAS must be cleared when last tile evicts with zero dynamic instances";
+        EXPECT_EQ(renderer_ptr->ActiveInstanceCount(), 0u);
+        EXPECT_EQ(renderer_ptr->ActiveBlasCount(), 0u);
+    }
 
     if (renderer_ptr) {
         renderer.Shutdown();
         vk_ctx.Shutdown();
     }
+}
+
+// ===========================================================================
+// Test 5: Tile Eviction WITH Active Dynamic Instances (Zero BLAS UAF Regression)
+// ===========================================================================
+
+TEST(MapStreamingBridgeTest, TileEvictionPreservesDynamicActorBlasAndClearsLastTileSafely) {
+    VulkanContext vk_ctx;
+    VulkanContextConfig vk_cfg;
+    vk_cfg.app_name = "test_streaming_dyn_blas_uaf";
+    vk_cfg.require_hardware_rt = true;
+    auto vk_init = vk_ctx.Initialize(vk_cfg);
+    ASSERT_TRUE(vk_init.ok) << vk_init.message;
+
+    PhotorealVulkanRenderer renderer;
+    std::string err;
+    ASSERT_TRUE(renderer.Initialize(&vk_ctx, "", "", &err)) << err;
+
+    ScopedTempDir tmp("gs_test_map_streaming_dyn_uaf");
+    const fs::path map_dir = tmp.path / "corridor_dyn_map";
+    constexpr int32_t kNumTiles = 12;
+    constexpr float kTileSizeM = 256.0f;
+    ASSERT_TRUE(BuildSyntheticOfflineMapPackage(map_dir, kNumTiles, kTileSizeM, &err)) << err;
+
+    // Upload a dynamic vehicle mesh (mesh_id = 777) into the renderer before streaming tiles.
+    constexpr uint32_t kDynMeshId = 777u;
+    constexpr uint32_t kDynInstanceId = 7770u;
+    MeshGeometry car_geom;
+    {
+        auto add_quad = [&](Vec3f p0, Vec3f p1, Vec3f p2, Vec3f p3, Vec3f n) {
+            uint32_t base = static_cast<uint32_t>(car_geom.vertices.size());
+            car_geom.vertices.push_back({p0, n, {0.0f, 0.0f}});
+            car_geom.vertices.push_back({p1, n, {1.0f, 0.0f}});
+            car_geom.vertices.push_back({p2, n, {1.0f, 1.0f}});
+            car_geom.vertices.push_back({p3, n, {0.0f, 1.0f}});
+            car_geom.indices.insert(car_geom.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+            PrimitiveMapping pm{};
+            pm.part_id = 1u;
+            pm.material_id = ToMaterialId(PhotorealMaterialSlot::kPaintRed);
+            pm.semantic_class_id = SemanticClassId::kVehicle;
+            car_geom.primitive_mappings.push_back(pm);
+            car_geom.primitive_mappings.push_back(pm);
+        };
+        Vec3f mn{-2.2f, -0.95f, 0.2f}, mx{2.2f, 0.95f, 1.5f};
+        add_quad({mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z}, {mx.x, mx.y, mx.z}, {mn.x, mx.y, mx.z}, {0, 0, 1});
+        add_quad({mn.x, mx.y, mn.z}, {mx.x, mx.y, mn.z}, {mx.x, mn.y, mn.z}, {mn.x, mn.y, mn.z}, {0, 0, -1});
+        add_quad({mx.x, mn.y, mn.z}, {mx.x, mx.y, mn.z}, {mx.x, mx.y, mx.z}, {mx.x, mn.y, mx.z}, {1, 0, 0});
+        add_quad({mn.x, mx.y, mn.z}, {mn.x, mn.y, mn.z}, {mn.x, mn.y, mx.z}, {mn.x, mx.y, mx.z}, {-1, 0, 0});
+        add_quad({mx.x, mx.y, mn.z}, {mn.x, mx.y, mn.z}, {mn.x, mx.y, mx.z}, {mx.x, mx.y, mx.z}, {0, 1, 0});
+        add_quad({mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mx.x, mn.y, mx.z}, {mn.x, mn.y, mx.z}, {0, -1, 0});
+        car_geom.RecomputeBounds();
+    }
+
+    PhotorealInstanceInput dyn_car{};
+    dyn_car.mesh_id = kDynMeshId;
+    dyn_car.instance_id = kDynInstanceId;
+    dyn_car.transform = Transform3f{{12.0f, 0.0f, 0.0f}, Quatf::Identity()};
+    dyn_car.scale = {1.0f, 1.0f, 1.0f};
+    ASSERT_TRUE(renderer.UploadSceneMeshesAndInstances({{kDynMeshId, car_geom}}, {dyn_car}, &err)) << err;
+    ASSERT_TRUE(renderer.HasBlas(kDynMeshId));
+
+    StreamingBridgeConfig cfg;
+    cfg.streaming.core_radius_m = 100.0f;
+    cfg.streaming.active_radius_m = 300.0f;
+    cfg.streaming.preload_radius_m = 800.0f;
+    cfg.streaming.far_hlod_radius_m = 2000.0f;
+    cfg.streaming.hysteresis_m = 25.0f;
+    cfg.streaming.tile_size_m = kTileSizeM;
+
+    MapStreamingSceneBridge bridge(&renderer, cfg);
+    ASSERT_TRUE(bridge.LoadMapPackage(map_dir.string(), "", "1.0.0", &err)) << err;
+
+    // Step 1: Stream tiles around x = 0 with active dynamic vehicle.
+    auto r1 = bridge.UpdateForEgo({0.0, 0.0, 0.0}, {0.0f, 0.0f, 0.0f}, 1u, 5.0f, {dyn_car});
+    ASSERT_TRUE(r1.ok) << r1.error;
+    EXPECT_TRUE(renderer.HasBlas(kDynMeshId));
+
+    // Step 2: Drive to x = 2500 m so Tile 0 evicts WHILE dynamic vehicle is still active!
+    dyn_car.transform.translation = {2512.0f, 0.0f, 0.0f};
+    auto r2 = bridge.UpdateForEgo({2500.0, 0.0, 0.0}, {0.0f, 0.0f, 0.0f}, 2u, 5.0f, {dyn_car});
+    ASSERT_TRUE(r2.ok) << r2.error;
+    ASSERT_FALSE(r2.newly_evicted_mesh_ids.empty()) << "Expected tile eviction at x = 2500 m";
+    EXPECT_TRUE(renderer.HasBlas(kDynMeshId))
+        << "CRITICAL: dynamic actor BLAS must NEVER be destroyed during map tile eviction!";
+
+    // Render a real Vulkan ray-query frame at x = 2500 m looking directly at the dynamic car at x = 2512 m.
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.enable_denoiser = false;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    PhotorealCameraView view{};
+    view.camera_id = "uaf_check_cam";
+    view.width = 128;
+    view.height = 72;
+    view.intrinsics = {128, 72, 110.0f, 110.0f, 63.5f, 35.5f, 0.0f};
+    view.t_world_cam = MakeForwardCameraExtrinsics({2500.0f, 0.0f, 1.4f});
+    view.enable_svgf = false;
+    view.enable_sharc = false;
+    view.readback_hdr = true;
+    view.readback_depth = true;
+    view.readback_ids = true;
+
+    PhotorealRenderOutput out{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out, &err)) << err;
+    ASSERT_TRUE(out.ok);
+    uint32_t car_hits = 0;
+    for (size_t i = 0; i < out.instance_ids.size(); ++i) {
+        if (out.instance_ids[i] == kDynInstanceId) {
+            car_hits++;
+            EXPECT_GT(out.depth_m[i], 8.0f);
+            EXPECT_LT(out.depth_m[i], 16.0f);
+            EXPECT_TRUE(std::isfinite(out.hdr_color[i].x));
+        }
+    }
+    EXPECT_GT(car_hits, 40u) << "Dynamic vehicle BLAS must remain intact and render cleanly after tile eviction";
+
+    // Step 3: Drive far beyond corridor with empty dynamic instances -> TLAS & all BLASes clear cleanly!
+    auto r3 = bridge.UpdateForEgo({6000.0, 0.0, 0.0}, {0.0f, 0.0f, 0.0f}, 3u, 5.0f, {});
+    ASSERT_TRUE(r3.ok) << r3.error;
+    EXPECT_EQ(renderer.TlasHandle(), VK_NULL_HANDLE);
+    EXPECT_EQ(renderer.ActiveInstanceCount(), 0u);
+    EXPECT_EQ(renderer.ActiveBlasCount(), 0u);
+
+    renderer.Shutdown();
+    vk_ctx.Shutdown();
 }
 
 }  // namespace

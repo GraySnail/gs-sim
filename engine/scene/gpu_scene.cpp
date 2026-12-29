@@ -421,14 +421,28 @@ uint32_t MaterialTable::RegisterMaterial(MaterialHandle handle,
 
 void MaterialTable::SyncFromDatabase(const MaterialDatabase& db,
                                      const std::vector<MaterialHandle>& handles,
-                                     const DynamicSurfaceState& /*surface_state*/,
+                                     const DynamicSurfaceState& surface_state,
                                      uint32_t table_version) {
     current_version_ = std::max(table_version, 1u);
+    MaterialQuery opt_query{};
+    opt_query.domain = MaterialDomain::kOptical;
+    opt_query.incidence_angle_rad = 0.0f;
     for (const auto& h : handles) {
         if (!h.IsValid()) continue;
         auto resolved = db.Resolve(h, MaterialDomain::kOptical);
         if (resolved.valid && resolved.record != nullptr) {
-            RegisterMaterial(h, resolved.record->optical, resolved.header.category);
+            OpticalMaterialParams effective = resolved.record->optical;
+            MaterialEvalResult eval = db.Evaluate(h, surface_state, opt_query);
+            if (eval.valid) {
+                effective.base_color = eval.base_color;
+                effective.metallic = eval.metallic;
+                effective.roughness = eval.roughness;
+                effective.clearcoat = eval.clearcoat;
+                effective.clearcoat_roughness = eval.clearcoat_roughness;
+                effective.ior = eval.ior;
+                effective.transmission = eval.transmission;
+            }
+            RegisterMaterial(h, effective, resolved.header.category);
         }
     }
     versioned_snapshots_[current_version_] = current_entries_;
@@ -529,48 +543,12 @@ bool GpuScene::UploadToGpu(VulkanContext& vk, std::string* error_out) {
 
     // 1. Instance SSBO (slot-indexed so gl_InstanceIndex == firstInstance == slot_index).
     const auto& slots = instances_.Slots();
+    const std::vector<DirtyRange> dirty_ranges = instances_.ConsumeDirtyRanges();
     size_t slot_count = std::max<size_t>(slots.size(), 1);
-    std::vector<GpuInstanceData> inst_data(slot_count);
-    std::vector<GpuFisheyeObb> obb_data;
-    obb_data.reserve(slot_count);
+    VkDeviceSize inst_bytes = slot_count * sizeof(GpuInstanceData);
 
-    for (size_t i = 0; i < slots.size(); ++i) {
-        const auto& rec = slots[i];
-        Mat4f curr_m = rec.transform.ToMatrix();
-        Mat4f prev_m = rec.has_prev_transform ? rec.prev_transform.ToMatrix() : curr_m;
-        inst_data[i].model = curr_m.m;
-        inst_data[i].prev_model = prev_m.m;
-        inst_data[i].ids = {rec.entity.id, rec.material_table_index,
-                            rec.material.material_id, rec.semantic_class_id};
-
-        if (rec.alive && (rec.visibility_mask & VisibilityCategory::kPrimary)) {
-            GpuFisheyeObb obb{};
-            Mat4f l2w = curr_m;
-            Mat4f w2l = rec.transform.Inverse().ToMatrix();
-            obb.world_to_local = w2l.m;
-            obb.local_to_world = l2w.m;
-            Vec3f mn = rec.local_bounds.min;
-            Vec3f mx = rec.local_bounds.max;
-            // Ensure ultra-thin planar surfaces (e.g., road quads) have finite downward OBB slab thickness
-            // while keeping the top surface at its exact world elevation.
-            if (mx.x - mn.x < 0.02f) mn.x = mx.x - 0.02f;
-            if (mx.y - mn.y < 0.02f) mn.y = mx.y - 0.02f;
-            if (mx.z - mn.z < 0.05f) mn.z = mx.z - 0.05f;
-            obb.local_min = {mn.x, mn.y, mn.z, 0.0f};
-            obb.local_max = {mx.x, mx.y, mx.z, 0.0f};
-            obb.ids = {rec.entity.id, rec.material_table_index,
-                       rec.material.material_id, rec.semantic_class_id};
-            obb_data.push_back(obb);
-        }
-    }
-
-    active_fisheye_obb_count_ = static_cast<uint32_t>(obb_data.size());
-    if (obb_data.empty()) {
-        obb_data.emplace_back();  // Non-zero SSBO size required by Vulkan.
-    }
-
-    VkDeviceSize inst_bytes = inst_data.size() * sizeof(GpuInstanceData);
-    if (!instance_ssbo_.IsValid() || instance_ssbo_.size < inst_bytes) {
+    bool full_inst_upload = (!instance_ssbo_.IsValid() || instance_ssbo_.size < inst_bytes);
+    if (full_inst_upload) {
         if (!vk.CreateBuffer(inst_bytes,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -580,24 +558,87 @@ bool GpuScene::UploadToGpu(VulkanContext& vk, std::string* error_out) {
             return false;
         }
     }
-    std::memcpy(instance_ssbo_.mapped, inst_data.data(), inst_bytes);
 
-    VkDeviceSize obb_bytes = obb_data.size() * sizeof(GpuFisheyeObb);
-    if (!fisheye_obb_ssbo_.IsValid() || fisheye_obb_ssbo_.size < obb_bytes) {
-        if (!vk.CreateBuffer(obb_bytes,
-                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                             VramCategory::kRtAs,
-                             fisheye_obb_ssbo_,
-                             error_out)) {
-            return false;
+    auto write_slot = [&](size_t i, GpuInstanceData* dst) {
+        if (i >= slots.size()) {
+            dst[i] = GpuInstanceData{};
+            return;
+        }
+        const auto& rec = slots[i];
+        Mat4f curr_m = rec.transform.ToMatrix();
+        Mat4f prev_m = rec.has_prev_transform ? rec.prev_transform.ToMatrix() : curr_m;
+        dst[i].model = curr_m.m;
+        dst[i].prev_model = prev_m.m;
+        dst[i].ids = {rec.entity.id, rec.material_table_index,
+                      rec.material.material_id, rec.semantic_class_id};
+    };
+
+    auto* inst_dst = static_cast<GpuInstanceData*>(instance_ssbo_.mapped);
+    if (full_inst_upload) {
+        for (size_t i = 0; i < slot_count; ++i) {
+            write_slot(i, inst_dst);
+        }
+    } else {
+        // Partial dirty-range update: write only modified instance slots!
+        for (const auto& dr : dirty_ranges) {
+            const uint32_t end = std::min<uint32_t>(dr.start_slot + dr.count,
+                                                    static_cast<uint32_t>(slots.size()));
+            for (uint32_t i = dr.start_slot; i < end; ++i) {
+                write_slot(i, inst_dst);
+            }
         }
     }
-    std::memcpy(fisheye_obb_ssbo_.mapped, obb_data.data(), obb_bytes);
 
-    // 2. Material SSBO.
+    if (full_inst_upload || !dirty_ranges.empty() || !fisheye_obb_ssbo_.IsValid() ||
+        (slots.empty() && active_fisheye_obb_count_ > 0)) {
+        std::vector<GpuFisheyeObb> obb_data;
+        obb_data.reserve(slot_count);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const auto& rec = slots[i];
+            if (rec.alive && (rec.visibility_mask & VisibilityCategory::kPrimary)) {
+                GpuFisheyeObb obb{};
+                Mat4f l2w = rec.transform.ToMatrix();
+                Mat4f w2l = rec.transform.Inverse().ToMatrix();
+                obb.world_to_local = w2l.m;
+                obb.local_to_world = l2w.m;
+                Vec3f mn = rec.local_bounds.min;
+                Vec3f mx = rec.local_bounds.max;
+                // Ensure ultra-thin planar surfaces (e.g., road quads) have finite downward OBB slab thickness
+                // while keeping the top surface at its exact world elevation.
+                if (mx.x - mn.x < 0.02f) mn.x = mx.x - 0.02f;
+                if (mx.y - mn.y < 0.02f) mn.y = mx.y - 0.02f;
+                if (mx.z - mn.z < 0.05f) mn.z = mx.z - 0.05f;
+                obb.local_min = {mn.x, mn.y, mn.z, 0.0f};
+                obb.local_max = {mx.x, mx.y, mx.z, 0.0f};
+                obb.ids = {rec.entity.id, rec.material_table_index,
+                           rec.material.material_id, rec.semantic_class_id};
+                obb_data.push_back(obb);
+            }
+        }
+
+        active_fisheye_obb_count_ = static_cast<uint32_t>(obb_data.size());
+        if (obb_data.empty()) {
+            obb_data.emplace_back();  // Non-zero SSBO size required by Vulkan.
+        }
+
+        VkDeviceSize obb_bytes = obb_data.size() * sizeof(GpuFisheyeObb);
+        if (!fisheye_obb_ssbo_.IsValid() || fisheye_obb_ssbo_.size < obb_bytes) {
+            if (!vk.CreateBuffer(obb_bytes,
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 VramCategory::kRtAs,
+                                 fisheye_obb_ssbo_,
+                                 error_out)) {
+                return false;
+            }
+        }
+        std::memcpy(fisheye_obb_ssbo_.mapped, obb_data.data(), obb_bytes);
+    }
+
+    // 2. Material SSBO (upload only when dirty or buffer resized).
     const auto& mats = materials_.Entries();
     VkDeviceSize mat_bytes = mats.size() * sizeof(GpuMaterialData);
+    const bool mat_dirty = materials_.ConsumeDirty();
     if (!material_ssbo_.IsValid() || material_ssbo_.size < mat_bytes) {
         if (!vk.CreateBuffer(mat_bytes,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -607,10 +648,10 @@ bool GpuScene::UploadToGpu(VulkanContext& vk, std::string* error_out) {
                              error_out)) {
             return false;
         }
+        std::memcpy(material_ssbo_.mapped, mats.data(), mat_bytes);
+    } else if (mat_dirty) {
+        std::memcpy(material_ssbo_.mapped, mats.data(), mat_bytes);
     }
-    std::memcpy(material_ssbo_.mapped, mats.data(), mat_bytes);
-    materials_.ConsumeDirty();
-    instances_.ConsumeDirtyRanges();
     return true;
 }
 

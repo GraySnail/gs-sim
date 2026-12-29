@@ -3,6 +3,8 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const float SHARC_FIXED_SCALE = 256.0;
+const uint SHARC_EMPTY = 0u;
+const uint SHARC_TOMBSTONE = 0xFFFFFFFFu;
 
 layout(push_constant) uniform SharcResolvePush {
     uint capacity;
@@ -16,8 +18,8 @@ layout(push_constant) uniform SharcResolvePush {
 } pc;
 
 struct GpuSharcAccumCell {
-    uint key_lo;      // 0 = empty slot
-    uint key_hi;      // upper hash tag for collision rejection
+    uint key_lo;      // 0 = empty slot, 0xFFFFFFFF = tombstone
+    uint key_hi;      // upper hash tag for collision rejection (non-zero when occupied)
     uint r_q;         // fixed-point quantized R * SHARC_FIXED_SCALE
     uint g_q;         // fixed-point quantized G * SHARC_FIXED_SCALE
     uint b_q;         // fixed-point quantized B * SHARC_FIXED_SCALE
@@ -27,7 +29,7 @@ struct GpuSharcAccumCell {
 };
 
 struct GpuSharcResolvedCell {
-    uint key_lo;        // 0 = empty/invalid
+    uint key_lo;        // 0 = empty, 0xFFFFFFFF = tombstone
     uint key_hi;
     uint pad0;
     uint pad1;
@@ -43,7 +45,7 @@ layout(set = 0, binding = 1, std430) buffer SharcResolvedBuffer {
 } sharc_resolved;
 
 void ClearSlot(uint idx) {
-    sharc_accum.cells[idx].key_lo = 0u;
+    sharc_accum.cells[idx].key_lo = SHARC_EMPTY;
     sharc_accum.cells[idx].key_hi = 0u;
     sharc_accum.cells[idx].r_q = 0u;
     sharc_accum.cells[idx].g_q = 0u;
@@ -52,15 +54,32 @@ void ClearSlot(uint idx) {
     sharc_accum.cells[idx].age = 0u;
     sharc_accum.cells[idx].pad = 0u;
 
-    sharc_resolved.cells[idx].key_lo = 0u;
+    sharc_resolved.cells[idx].key_lo = SHARC_EMPTY;
     sharc_resolved.cells[idx].key_hi = 0u;
     sharc_resolved.cells[idx].pad0 = 0u;
     sharc_resolved.cells[idx].pad1 = 0u;
     sharc_resolved.cells[idx].radiance_conf = vec4(0.0);
 }
 
-void ClearResolvedOnly(uint idx) {
-    sharc_resolved.cells[idx].key_lo = 0u;
+void MarkTombstone(uint idx) {
+    sharc_accum.cells[idx].key_lo = SHARC_TOMBSTONE;
+    sharc_accum.cells[idx].key_hi = 0u;
+    sharc_accum.cells[idx].r_q = 0u;
+    sharc_accum.cells[idx].g_q = 0u;
+    sharc_accum.cells[idx].b_q = 0u;
+    sharc_accum.cells[idx].sample_cnt = 0u;
+    sharc_accum.cells[idx].age = 0u;
+    sharc_accum.cells[idx].pad = 0u;
+
+    sharc_resolved.cells[idx].key_lo = SHARC_TOMBSTONE;
+    sharc_resolved.cells[idx].key_hi = 0u;
+    sharc_resolved.cells[idx].pad0 = 0u;
+    sharc_resolved.cells[idx].pad1 = 0u;
+    sharc_resolved.cells[idx].radiance_conf = vec4(0.0);
+}
+
+void ClearResolvedOnly(uint idx, uint sentinel_key) {
+    sharc_resolved.cells[idx].key_lo = sentinel_key;
     sharc_resolved.cells[idx].key_hi = 0u;
     sharc_resolved.cells[idx].pad0 = 0u;
     sharc_resolved.cells[idx].pad1 = 0u;
@@ -79,13 +98,25 @@ void main() {
     }
 
     GpuSharcAccumCell c = sharc_accum.cells[idx];
-    if (c.key_lo == 0u || c.sample_cnt == 0u) {
-        ClearResolvedOnly(idx);
+    if (c.key_lo == SHARC_EMPTY) {
+        ClearResolvedOnly(idx, SHARC_EMPTY);
+        return;
+    }
+    if (c.key_lo == SHARC_TOMBSTONE) {
+        ClearResolvedOnly(idx, SHARC_TOMBSTONE);
         return;
     }
 
     if (pc.mode == 1u) {
         // Intra-suite resolve (same timestamp): publish averaged radiance without decaying accumulation.
+        if (c.sample_cnt == 0u) {
+            sharc_resolved.cells[idx].key_lo = c.key_lo;
+            sharc_resolved.cells[idx].key_hi = c.key_hi;
+            sharc_resolved.cells[idx].pad0 = 0u;
+            sharc_resolved.cells[idx].pad1 = 0u;
+            sharc_resolved.cells[idx].radiance_conf = vec4(0.0);
+            return;
+        }
         float inv_scale = 1.0 / (SHARC_FIXED_SCALE * float(c.sample_cnt));
         vec3 rad = vec3(float(c.r_q), float(c.g_q), float(c.b_q)) * inv_scale;
         sharc_resolved.cells[idx].key_lo = c.key_lo;
@@ -97,10 +128,15 @@ void main() {
     }
 
     // Mode 2: Inter-frame aging, exponential decay, overflow clamping, and LRU eviction.
+    // Evicted slots become SHARC_TOMBSTONE so open-addressing probe chains remain unbroken.
+    if (c.sample_cnt == 0u) {
+        MarkTombstone(idx);
+        return;
+    }
     uint next_age = c.age + 1u;
     uint max_age = max(pc.max_age, 1u);
     if (next_age > max_age) {
-        ClearSlot(idx);
+        MarkTombstone(idx);
         return;
     }
 
@@ -112,7 +148,7 @@ void main() {
 
     uint new_cnt = uint(floor(float(c.sample_cnt) * decay + 0.5));
     if (new_cnt == 0u) {
-        ClearSlot(idx);
+        MarkTombstone(idx);
         return;
     }
 

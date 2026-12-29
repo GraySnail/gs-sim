@@ -706,13 +706,16 @@ TEST(E2EAcceptanceTest, PhotorealVulkanMultiCameraUrbanSceneAndPreset) {
     EXPECT_GE(parsed["gauges"]["gpu.photoreal.tlas_updates"].get<double>(), 1.0);
 
     const auto& win = parsed["windows"];
+    ASSERT_TRUE(win.contains("gpu.stage.04_perspective_geometry_ms"));
+    ASSERT_TRUE(win.contains("gpu.stage.05_fisheye_primary_ray_ms"));
     ASSERT_TRUE(win.contains("gpu.stage.07_ddgi_indirect_ms"));
-    ASSERT_TRUE(win.contains("gpu.stage.08_rt_reflections_ms"));
     ASSERT_TRUE(win.contains("gpu.stage.09_denoise_ms"));
     ASSERT_TRUE(win.contains("gpu.stage.10_distortion_and_isp_ms"));
+    EXPECT_GT(win["gpu.stage.04_perspective_geometry_ms"]["max"].get<double>(), 0.0);
+    EXPECT_GT(win["gpu.stage.05_fisheye_primary_ray_ms"]["max"].get<double>(), 0.0);
     EXPECT_GT(win["gpu.stage.07_ddgi_indirect_ms"]["max"].get<double>(), 0.0);
-    EXPECT_GT(win["gpu.stage.08_rt_reflections_ms"]["mean"].get<double>(), 0.0);
     EXPECT_GT(win["gpu.stage.09_denoise_ms"]["mean"].get<double>(), 0.0);
+    EXPECT_GT(win["gpu.stage.10_distortion_and_isp_ms"]["mean"].get<double>(), 0.0);
 #endif
 }
 

@@ -955,9 +955,13 @@ bool VulkanRenderer::RenderPerspectiveView(const ViewDescriptor& view,
         out_view.instance_ids.resize(px_count);
         out_view.material_ids.resize(px_count);
         const auto* src = reinterpret_cast<const uint32_t*>(stg_ids.mapped);
+        // perspective_pbr.frag packs (material_id & 0xFFFF) | ((semantic_id & 0xFFFF) << 16) into .y.
+        // Preserve packed semantic_id in upper 16 bits when perspective_semantic is subscribed,
+        // and unpack pure 16-bit material_id otherwise.
         for (size_t i = 0; i < px_count; ++i) {
             out_view.instance_ids[i] = src[i * 2 + 0];
-            out_view.material_ids[i] = src[i * 2 + 1];
+            const uint32_t packed = src[i * 2 + 1];
+            out_view.material_ids[i] = channels.perspective_semantic ? packed : (packed & 0xFFFFu);
         }
     }
     if (stg_motion.IsValid()) {

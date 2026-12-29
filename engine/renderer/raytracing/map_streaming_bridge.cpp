@@ -1,6 +1,8 @@
 #include "engine/renderer/raytracing/map_streaming_bridge.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -18,6 +20,14 @@ bool EndsWith(const std::string& s, const std::string& suffix) {
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+std::string ToLowerAscii(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
 }  // namespace
 
 MapStreamingSceneBridge::MapStreamingSceneBridge(PhotorealVulkanRenderer* renderer,
@@ -28,6 +38,12 @@ void MapStreamingSceneBridge::AttachRenderer(PhotorealVulkanRenderer* renderer) 
     renderer_ = renderer;
     for (auto& kv : active_chunks_) {
         kv.second.uploaded_to_renderer = false;
+    }
+    if (renderer_ != nullptr && renderer_->IsInitialized() && map_loaded_) {
+        if (!manifest_.is_builtin) {
+            renderer_->SetProceduralRoadMarkings(false);
+        }
+        UploadLoadedTexturesToRenderer();
     }
     RefreshStats();
 }
@@ -120,6 +136,12 @@ bool MapStreamingSceneBridge::LoadMapPackage(const std::string& map_package_ref,
 
     streamer_.LoadManifest(manifest_);
 
+    if (renderer_ != nullptr && renderer_->IsInitialized() && !manifest_.is_builtin) {
+        // Real offline OpenDRIVE/Blender map packages author their own lane markings;
+        // disable hardcoded straight-road procedural markings so curved maps aren't corrupted.
+        renderer_->SetProceduralRoadMarkings(false);
+    }
+
     if (config_.load_gstex_textures && !manifest_.is_builtin) {
         if (!LoadBundledGsTexTextures(error_out)) {
             return false;
@@ -134,6 +156,7 @@ bool MapStreamingSceneBridge::LoadMapPackage(const std::string& map_package_ref,
 bool MapStreamingSceneBridge::LoadBundledGsTexTextures(std::string* error_out) {
     loaded_textures_.clear();
     stats_.loaded_gstex_count = 0;
+    stats_.uploaded_gstex_count = 0;
     stats_.compressed_texture_bytes = 0;
     stats_.uncompressed_equivalent_bytes = 0;
 
@@ -181,7 +204,106 @@ bool MapStreamingSceneBridge::LoadBundledGsTexTextures(std::string* error_out) {
     }
 
     stats_.loaded_gstex_count = loaded_textures_.size();
+    UploadLoadedTexturesToRenderer();
     return true;
+}
+
+void MapStreamingSceneBridge::UploadLoadedTexturesToRenderer() {
+    stats_.uploaded_gstex_count = 0;
+    if (renderer_ == nullptr || !renderer_->IsInitialized() || loaded_textures_.empty()) {
+        return;
+    }
+
+    // Deterministic order across platforms/hash tables.
+    std::vector<std::string> keys;
+    keys.reserve(loaded_textures_.size());
+    for (const auto& kv : loaded_textures_) {
+        keys.push_back(kv.first);
+    }
+    std::sort(keys.begin(), keys.end());
+
+    // Track which (channel_kind, slot) pairs have been assigned in this batch so distinct
+    // bundled textures don't unnecessarily overwrite one another when slots are free.
+    std::array<uint32_t, 3> used_mask{0u, 0u, 0u};
+
+    for (const std::string& rel : keys) {
+        const GsTexImage& img = loaded_textures_.at(rel);
+        if (!img.IsValid()) continue;
+
+        const std::string lower = ToLowerAscii(rel);
+        int channel_kind = 0;
+        bool is_orm = false;
+        if (img.header.format == BcFormat::kBC5_UNORM ||
+            lower.find("normal") != std::string::npos ||
+            lower.find("_nrm") != std::string::npos) {
+            channel_kind = 1;
+        } else if (lower.find("orm") != std::string::npos) {
+            channel_kind = 2;
+            is_orm = true;
+        } else if (lower.find("rough") != std::string::npos ||
+                   img.header.format == BcFormat::kBC7_UNORM) {
+            channel_kind = 2;
+            is_orm = false;
+        } else {
+            channel_kind = 0;
+        }
+
+        // Map semantic texture names to PhotorealVulkanRenderer PBR slots (0..7).
+        uint32_t slot = PhotorealVulkanRenderer::kPbrTextureSlots;
+        if (lower.find("asphalt") != std::string::npos || lower.find("road") != std::string::npos) {
+            slot = 0u;
+        } else if (lower.find("concrete") != std::string::npos ||
+                   lower.find("sidewalk") != std::string::npos ||
+                   lower.find("curb") != std::string::npos ||
+                   lower.find("pavement") != std::string::npos) {
+            slot = 2u;
+        } else if (lower.find("brick") != std::string::npos) {
+            slot = 4u;
+        } else if (lower.find("plaster") != std::string::npos ||
+                   lower.find("wall") != std::string::npos ||
+                   lower.find("building") != std::string::npos ||
+                   lower.find("facade") != std::string::npos) {
+            slot = 5u;
+        }
+
+        if (slot >= PhotorealVulkanRenderer::kPbrTextureSlots ||
+            (used_mask[static_cast<size_t>(channel_kind)] & (1u << slot)) != 0u) {
+            // Pick first unused slot for this channel kind if preferred slot is unset or taken.
+            slot = PhotorealVulkanRenderer::kPbrTextureSlots;
+            for (uint32_t s = 0; s < PhotorealVulkanRenderer::kPbrTextureSlots; ++s) {
+                if ((used_mask[static_cast<size_t>(channel_kind)] & (1u << s)) == 0u) {
+                    slot = s;
+                    break;
+                }
+            }
+        }
+        if (slot >= PhotorealVulkanRenderer::kPbrTextureSlots) {
+            continue;  // All 8 slots occupied for this channel.
+        }
+
+        VkFormat vk_fmt = VK_FORMAT_BC7_UNORM_BLOCK;
+        if (img.header.format == BcFormat::kBC7_SRGB) {
+            vk_fmt = VK_FORMAT_BC7_SRGB_BLOCK;
+        } else if (img.header.format == BcFormat::kBC5_UNORM) {
+            vk_fmt = VK_FORMAT_BC5_UNORM_BLOCK;
+        }
+
+        std::vector<size_t> mip_offsets;
+        mip_offsets.reserve(img.mips.size());
+        for (const auto& m : img.mips) {
+            mip_offsets.push_back(static_cast<size_t>(m.offset));
+        }
+
+        if (renderer_->UploadCompressedPbrSlot(slot, vk_fmt, img.header.width, img.header.height,
+                                               img.header.mip_levels, img.payload, mip_offsets,
+                                               channel_kind, nullptr)) {
+            if (channel_kind == 2) {
+                renderer_->SetPbrSlotOrmPacked(slot, is_orm);
+            }
+            used_mask[static_cast<size_t>(channel_kind)] |= (1u << slot);
+            ++stats_.uploaded_gstex_count;
+        }
+    }
 }
 
 std::optional<MeshGeometry> MapStreamingSceneBridge::LoadChunkGeometry(const ChunkAssetSpec& spec,
@@ -380,6 +502,17 @@ StreamingBridgeStepReport MapStreamingSceneBridge::Update(
         std::vector<PhotorealInstanceInput> all_instances = ActiveChunkInstances();
         all_instances.insert(all_instances.end(), dynamic_instances.begin(), dynamic_instances.end());
 
+        // Preserve BOTH active map chunk mesh IDs AND all active dynamic actor (vehicle/pedestrian)
+        // mesh IDs so UnloadUnusedMeshes() NEVER destroys a BLAS referenced by tlas_!
+        std::set<uint32_t> keep_id_set;
+        for (uint32_t id : ActiveMeshIds()) {
+            keep_id_set.insert(id);
+        }
+        for (const auto& dyn : dynamic_instances) {
+            keep_id_set.insert(dyn.mesh_id);
+        }
+        std::vector<uint32_t> keep_mesh_ids(keep_id_set.begin(), keep_id_set.end());
+
         if (!all_instances.empty()) {
             std::string vk_err;
             bool ok = true;
@@ -403,9 +536,18 @@ StreamingBridgeStepReport MapStreamingSceneBridge::Update(
                 RefreshStats();
                 return step;
             }
-        }
-        if (any_evicted) {
-            renderer_->UnloadUnusedMeshes(ActiveMeshIds());
+            if (any_evicted) {
+                renderer_->UnloadUnusedMeshes(keep_mesh_ids);
+            }
+        } else {
+            // Last map tile evicted and no dynamic instances remain: explicitly clear TLAS FIRST
+            // so tlas_ never holds dangling BLAS device addresses before unloading BLASes!
+            if (any_evicted || renderer_->ActiveInstanceCount() > 0 ||
+                renderer_->TlasHandle() != VK_NULL_HANDLE) {
+                renderer_->ClearInstances();
+                renderer_->UnloadUnusedMeshes(keep_mesh_ids);
+                step.renderer_synced = true;
+            }
         }
     }
 

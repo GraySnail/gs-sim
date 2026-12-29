@@ -210,6 +210,6 @@ void main() {
     out_hdr_color = vec4(max(radiance, vec3(0.0)), 1.0);
     out_linear_depth = max(in_linear_depth, 0.0);
     out_normal_roughness = vec4(EncodeOctahedral(N), roughness, clearcoat);
-    out_instance_material = uvec2(in_ids.x, in_ids.z);
+    out_instance_material = uvec2(in_ids.x, (in_ids.z & 0xFFFFu) | ((in_ids.w & 0xFFFFu) << 16u));
     out_motion_vector = motion_px;
 }

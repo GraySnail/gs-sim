@@ -73,6 +73,53 @@ constexpr uint32_t ToMaterialId(PhotorealMaterialSlot slot) {
     return static_cast<uint32_t>(slot);
 }
 
+// Canonical mapping from PhotorealMaterialSlot (1..23) to physical BuiltinMaterialId (1..8)
+// shared by PhotorealVulkanRenderer and GPU ranging sensors (LiDAR / Radar) so all domains
+// resolve identical material physics without ID collisions.
+// BuiltinMaterialId values (engine/materials/material_database.hpp):
+//   1=kAsphalt, 2=kConcrete, 3=kCarPaint, 4=kAutomotiveGlass,
+//   5=kRetroreflectiveSign, 6=kPedestrianRubber, 7=kVegetation, 8=kRoadMarkingPaint.
+constexpr uint32_t PhotorealSlotToBuiltinMaterialId(uint32_t slot) {
+    switch (slot) {
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kAsphalt):
+            return 1u;  // BuiltinMaterialId::kAsphalt
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kConcrete):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kBuildingWall):
+            return 2u;  // BuiltinMaterialId::kConcrete
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kPaintRed):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kPaintSilver):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kChromeAlloy):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kPaintBlue):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kPaintWhite):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kPaintDark):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kMetalDark):
+            return 3u;  // BuiltinMaterialId::kCarPaint (painted/metallic vehicle & poles)
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kCarGlass):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kEmissiveHeadlight):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kEmissiveTaillight):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kBuildingGlass):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kEmissiveGreen):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kEmissiveRed):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kEmissiveYellow):
+            return 4u;  // BuiltinMaterialId::kAutomotiveGlass (glass & optical lenses)
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kSignReflective):
+            return 5u;  // BuiltinMaterialId::kRetroreflectiveSign
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kCarInterior):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kTireRubber):
+            return 6u;  // BuiltinMaterialId::kPedestrianRubber (rubber / matte polymer)
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kTreeBark):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kTreeFoliage):
+        case static_cast<uint32_t>(PhotorealMaterialSlot::kUrbanGround):
+            return 7u;  // BuiltinMaterialId::kVegetation
+        default:
+            return 2u;  // BuiltinMaterialId::kConcrete fallback
+    }
+}
+
+constexpr uint32_t PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot slot) {
+    return PhotorealSlotToBuiltinMaterialId(static_cast<uint32_t>(slot));
+}
+
 const char* PhotorealMaterialSlotName(PhotorealMaterialSlot slot);
 
 enum class AssetCategory : uint8_t {

@@ -42,6 +42,7 @@ struct StreamingBridgeStats {
 
     // .gstex BC5/BC7 compressed texture telemetry
     size_t loaded_gstex_count = 0;
+    size_t uploaded_gstex_count = 0;
     uint64_t compressed_texture_bytes = 0;
     uint64_t uncompressed_equivalent_bytes = 0;
 
@@ -131,6 +132,7 @@ private:
     };
 
     bool LoadBundledGsTexTextures(std::string* error_out);
+    void UploadLoadedTexturesToRenderer();
     std::optional<MeshGeometry> LoadChunkGeometry(const ChunkAssetSpec& spec,
                                                   ResidencyTier tier,
                                                   uint32_t& out_lod_level,

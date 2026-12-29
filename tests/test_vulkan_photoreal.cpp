@@ -497,6 +497,60 @@ TEST(VulkanPhotorealTest, EndToEndPhotorealPathTracerDdgiDenoiserAndFisheye) {
     ASSERT_TRUE(renderer.RenderCamera(persp_view, out_rgba, &err)) << err;
     EXPECT_EQ(out_rgba.encoded_color.size(), 320u * 180u * 4u);
     EXPECT_EQ(out_rgba.encoded_color[3], 255u);
+
+    // Verify GPU timing stages report real hardware pass durations (zero fabricated sub-splits,
+    // and TLAS time is not redundantly re-billed on subsequent cameras without a TLAS rebuild).
+    EXPECT_DOUBLE_EQ(out_rgba.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k02_BlasTlas)], 0.0);
+    EXPECT_DOUBLE_EQ(out_rgba.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k03_Shadows)], 0.0);
+    EXPECT_DOUBLE_EQ(out_rgba.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k06_PbrDirectLighting)], 0.0);
+    EXPECT_DOUBLE_EQ(out_rgba.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k08_RtReflections)], 0.0);
+    EXPECT_GT(out_rgba.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k04_PerspectiveGeometry)], 0.0);
+}
+
+// ============================================================================
+// 3. Canonical PhotorealSlotToBuiltinMaterialId Mapping Sanity (Zero 3-Way Collision)
+// ============================================================================
+
+TEST(VulkanPhotorealTest, PhotorealSlotToBuiltinMaterialIdCoversAllSlots) {
+    // 1 = Asphalt, 2 = Concrete, 3 = CarPaint/Metal, 4 = Glass/Lens,
+    // 5 = RetroreflectiveSign, 6 = Rubber/Polymer, 7 = Vegetation.
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kAsphalt), 1u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kConcrete), 2u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kBuildingWall), 2u);
+
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kPaintRed), 3u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kPaintSilver), 3u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kChromeAlloy), 3u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kPaintBlue), 3u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kPaintWhite), 3u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kPaintDark), 3u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kMetalDark), 3u);
+
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kCarGlass), 4u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kBuildingGlass), 4u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kEmissiveHeadlight), 4u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kEmissiveTaillight), 4u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kEmissiveGreen), 4u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kEmissiveRed), 4u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kEmissiveYellow), 4u);
+
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kSignReflective), 5u);
+
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kCarInterior), 6u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kTireRubber), 6u);
+
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kTreeBark), 7u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kTreeFoliage), 7u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(PhotorealMaterialSlot::kUrbanGround), 7u);
+
+    // Every defined slot [1..23] must resolve to a valid BuiltinMaterialId in [1..7], and unknown falls back to 2.
+    for (uint32_t s = 1u; s <= 23u; ++s) {
+        uint32_t mapped = PhotorealSlotToBuiltinMaterialId(s);
+        EXPECT_GE(mapped, 1u) << "slot=" << s;
+        EXPECT_LE(mapped, 7u) << "slot=" << s;
+    }
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(0u), 2u);
+    EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(999u), 2u);
 }
 
 }  // namespace

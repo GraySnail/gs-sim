@@ -37,7 +37,8 @@ layout(set = 0, binding = 1, std140) uniform PhotorealCameraUbo {
     vec4 fisheye_k1_k4;            // k1, k2, k3, k4
     vec4 fisheye_k0_center_scale;  // x = k0, y = pixel_center, z = scale_x, w = scale_y
     vec4 fisheye_crop_fov;         // x = crop_x, y = crop_y, z = max_fov_rad, w = reserved
-    uvec4 tex_format_flags;        // x = base_srgb_mask, y = normal_bc5_mask, z = sharc_capacity, w = reserved
+    uvec4 tex_format_flags;        // x = base_srgb_mask, y = normal_bc5_mask, z = sharc_capacity, w = (rough_orm_mask & 0xFF) | (proc_road_markings << 8)
+    ivec4 ddgi_tier_scroll[3];     // xyz = toroidal integer scroll offset per DDGI tier
 } ubo;
 
 struct GpuPhotorealVertex {
@@ -75,10 +76,10 @@ layout(set = 0, binding = 6, std430) readonly buffer RayLutBuffer {
 } ray_lut;
 
 struct GpuDdgiProbe {
-    vec4 sh_dc;
-    vec4 sh_x;
-    vec4 sh_y;
-    vec4 sh_z;
+    vec4 sh_dc;  // rgb = L0, w = valid
+    vec4 sh_x;   // rgb = L1 X, w = mean hit distance
+    vec4 sh_y;   // rgb = L1 Y, w = mean squared hit distance
+    vec4 sh_z;   // rgb = L1 Z, w = backface fraction
 };
 
 layout(set = 0, binding = 7, std430) readonly buffer DdgiProbeBuffer {
@@ -94,10 +95,12 @@ layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D out_hdr_color;
 layout(set = 0, binding = 13, rgba16f) uniform writeonly image2D out_albedo;
 layout(set = 0, binding = 14, rgba32f) uniform writeonly image2D out_normal_depth;
 layout(set = 0, binding = 15, rg32ui) uniform writeonly uimage2D out_ids;
-layout(set = 0, binding = 16, rg16f) uniform writeonly image2D out_motion_vec;
+layout(set = 0, binding = 16, rgba16f) uniform writeonly image2D out_motion_vec;
 
 const float SHARC_FIXED_SCALE = 256.0;
 const uint SHARC_PROBE_LIMIT = 8u;
+const uint SHARC_EMPTY = 0u;
+const uint SHARC_TOMBSTONE = 0xFFFFFFFFu;
 
 struct GpuSharcAccumCell {
     uint key_lo;
@@ -118,7 +121,7 @@ struct GpuSharcResolvedCell {
     vec4 radiance_conf;
 };
 
-layout(set = 0, binding = 17, std430) buffer SharcAccumBuffer {
+layout(set = 0, binding = 17, std430) coherent buffer SharcAccumBuffer {
     GpuSharcAccumCell cells[];
 } sharc_accum;
 
@@ -284,17 +287,31 @@ vec3 SampleNormalTex(int slot, vec2 uv, float lod) {
     return normalize(tn);
 }
 
+vec3 SampleRoughOrmRaw(int slot, vec2 uv, float lod) {
+    vec3 s = vec3(1.0, 0.6, 0.0);
+    if (slot == 0) s = textureLod(tex_rough[0], uv, lod).rgb;
+    else if (slot == 1) s = textureLod(tex_rough[1], uv, lod).rgb;
+    else if (slot == 2) s = textureLod(tex_rough[2], uv, lod).rgb;
+    else if (slot == 3) s = textureLod(tex_rough[3], uv, lod).rgb;
+    else if (slot == 4) s = textureLod(tex_rough[4], uv, lod).rgb;
+    else if (slot == 5) s = textureLod(tex_rough[5], uv, lod).rgb;
+    else if (slot == 6) s = textureLod(tex_rough[6], uv, lod).rgb;
+    else s = textureLod(tex_rough[7], uv, lod).rgb;
+    return s;
+}
+
 float SampleRoughTex(int slot, vec2 uv, float lod) {
-    float r = 0.6;
-    if (slot == 0) r = textureLod(tex_rough[0], uv, lod).r;
-    else if (slot == 1) r = textureLod(tex_rough[1], uv, lod).r;
-    else if (slot == 2) r = textureLod(tex_rough[2], uv, lod).r;
-    else if (slot == 3) r = textureLod(tex_rough[3], uv, lod).r;
-    else if (slot == 4) r = textureLod(tex_rough[4], uv, lod).r;
-    else if (slot == 5) r = textureLod(tex_rough[5], uv, lod).r;
-    else if (slot == 6) r = textureLod(tex_rough[6], uv, lod).r;
-    else r = textureLod(tex_rough[7], uv, lod).r;
+    // Reading .g matches BOTH map_packager ORM (R=AO, G=Roughness, B=Metallic)
+    // and single-channel grayscale roughness textures (where R == G == B).
+    float r = SampleRoughOrmRaw(slot, uv, lod).g;
     return clamp(r, 0.04, 0.98);
+}
+
+float SampleOrmAo(int slot, vec2 uv, float lod) {
+    if ((ubo.tex_format_flags.w & (1u << uint(slot))) != 0u) {
+        return clamp(SampleRoughOrmRaw(slot, uv, lod).r, 0.25, 1.0);
+    }
+    return 1.0;
 }
 
 // ============================================================================
@@ -344,6 +361,7 @@ vec3 SampleDdgiIrradiance(vec3 world_pos, vec3 N) {
         if (all(greaterThanEqual(rel, vec3(0.0))) && all(lessThanEqual(rel, max_idx))) {
             ivec3 base_c = ivec3(clamp(floor(rel), vec3(0.0), max_idx - vec3(1.0)));
             vec3 f = clamp(rel - vec3(base_c), vec3(0.0), vec3(1.0));
+            ivec3 scr = ubo.ddgi_tier_scroll[tier].xyz;
 
             vec3 sum_irr = vec3(0.0);
             float sum_w = 0.0;
@@ -353,8 +371,11 @@ vec3 SampleDdgiIrradiance(vec3 world_pos, vec3 N) {
                 for (int dy = 0; dy <= 1; ++dy) {
                     for (int dx = 0; dx <= 1; ++dx) {
                         ivec3 c = base_c + ivec3(dx, dy, dz);
-                        uint idx = tier_base + uint(c.z) * (DDGI_GRID_X * DDGI_GRID_Y) +
-                                   uint(c.y) * DDGI_GRID_X + uint(c.x);
+                        uint tx = uint((c.x + scr.x) & int(DDGI_GRID_X - 1u));
+                        uint ty = uint((c.y + scr.y) & int(DDGI_GRID_Y - 1u));
+                        uint tz = uint((c.z + scr.z) & int(DDGI_GRID_Z - 1u));
+                        uint idx = tier_base + tz * (DDGI_GRID_X * DDGI_GRID_Y) +
+                                   ty * DDGI_GRID_X + tx;
                         GpuDdgiProbe p = ddgi_buf.probes[idx];
                         if (p.sh_dc.w < 0.5) continue;
 
@@ -363,9 +384,26 @@ vec3 SampleDdgiIrradiance(vec3 world_pos, vec3 N) {
 
                         // Backface & visibility weighting: prefer probes on the front side of N.
                         vec3 probe_pos = origin + vec3(c) * spacing;
-                        vec3 to_probe = normalize(probe_pos - world_pos + vec3(1e-5));
+                        vec3 to_probe_v = probe_pos - world_pos;
+                        float dist_to_probe = length(to_probe_v);
+                        vec3 to_probe = to_probe_v / max(dist_to_probe, 1e-5);
                         float front_w = max(dot(to_probe, N) * 0.5 + 0.5, 0.15);
                         w *= front_w * front_w;
+
+                        // Chebyshev variance depth visibility check (prevents tunnel / bridge light leaking).
+                        float mean_d = p.sh_x.w;
+                        float mean_d2 = p.sh_y.w;
+                        float bf_frac = p.sh_z.w;
+                        if (dist_to_probe > mean_d && mean_d > 1e-4) {
+                            float variance = max(mean_d2 - mean_d * mean_d, 1e-4);
+                            float diff = dist_to_probe - mean_d;
+                            float cheb = variance / (variance + diff * diff);
+                            cheb = max(cheb * cheb * cheb, 0.02);
+                            w *= cheb;
+                        }
+                        if (bf_frac > 0.25) {
+                            w *= clamp(1.0 - (bf_frac - 0.25) * 1.33, 0.05, 1.0);
+                        }
 
                         vec3 irr = p.sh_dc.rgb + p.sh_x.rgb * N.x + p.sh_y.rgb * N.y + p.sh_z.rgb * N.z;
                         sum_irr += max(irr, vec3(0.0)) * w;
@@ -447,6 +485,7 @@ struct SurfaceEval {
     float transmission;
     vec3 absorption;
     float translucency;
+    float retroreflectivity;
 };
 
 SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
@@ -464,10 +503,12 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
     m.transmission = 0.0;
     m.absorption = vec3(0.0);
     m.translucency = 0.0;
+    m.retroreflectivity = 0.0;
 
     float wetness = clamp(ubo.env_params.x, 0.0, 1.0);
     float boost = max(ubo.haze_color_emissive.w, 0.1);
     float mip_lod = clamp(log2(max(ray_dist * 0.06, 1.0)), 0.0, 5.0);
+    bool proc_road_markings = ((ubo.tex_format_flags.w & (1u << 8u)) != 0u);
 
     // Orthonormal tangent frame for normal mapping.
     vec3 T = world_T - smooth_N * dot(world_T, smooth_N);
@@ -482,16 +523,16 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
 
     if (mat_id == 1u) {
         // ====================================================================
-        // ASPHALT ROAD: Real CC0 Asphalt020L + ph_asphalt_02, tire wear,
-        // double-yellow centerline, dashed white lane dividers, solid edges,
-        // pedestrian crosswalk zebra bars, and wet water puddles with RT mirror!
+        // ASPHALT ROAD: Real CC0 Asphalt020L + ph_asphalt_02, optional procedural
+        // diorama markings/ruts, and wet water puddles with RT mirror!
         // ====================================================================
         vec2 road_uv = world_pos.xy / 4.6;
         vec2 macro_uv = world_pos.xy / 13.8;
         vec3 base0 = SampleBaseTex(0, road_uv, mip_lod);
         vec3 base1 = SampleBaseTex(1, macro_uv, mip_lod);
         float blend_f = Fbm2D(world_pos.xy * 0.12);
-        vec3 asphalt_col = mix(base0, base1, 0.35 * blend_f) * 0.68;
+        float ao0 = SampleOrmAo(0, road_uv, mip_lod);
+        vec3 asphalt_col = mix(base0, base1, 0.35 * blend_f) * (0.68 * ao0);
 
         // Distance-tamed aggregate micro-normals prevent grazing white sparkle on dry asphalt.
         vec3 tn0 = SampleNormalTex(0, road_uv, mip_lod);
@@ -503,41 +544,44 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         // Clean realistic matte dry aggregate roughness (no glossy plastic speckle on dry road).
         float rough = clamp(mix(r0, r1, 0.35) * 0.96 + 0.14, 0.52, 0.95);
 
-        // Realistic twin tire ruts & center oil-strip wear in lane centers (|y| ~ 1.75m and 5.25m).
-        float lane1_d = abs(abs(world_pos.y) - 1.75);
-        float lane2_d = abs(abs(world_pos.y) - 5.25);
-        float track_d = min(lane1_d, lane2_d);
-        float tire_rut = exp(-pow(abs(track_d - 0.72) / 0.26, 2.0));
-        float center_oil = exp(-pow(track_d / 0.44, 2.0));
-        float track_dark = clamp(tire_rut * 0.22 + center_oil * 0.16, 0.0, 0.34);
-        asphalt_col *= (1.0 - track_dark);
-        rough = mix(rough, max(rough * 0.76, 0.42), clamp(tire_rut * 0.85 + center_oil * 0.35, 0.0, 1.0));
+        float tire_rut = 0.0;
+        if (proc_road_markings) {
+            // Realistic twin tire ruts & center oil-strip wear in lane centers (|y| ~ 1.75m and 5.25m).
+            float lane1_d = abs(abs(world_pos.y) - 1.75);
+            float lane2_d = abs(abs(world_pos.y) - 5.25);
+            float track_d = min(lane1_d, lane2_d);
+            tire_rut = exp(-pow(abs(track_d - 0.72) / 0.26, 2.0));
+            float center_oil = exp(-pow(track_d / 0.44, 2.0));
+            float track_dark = clamp(tire_rut * 0.22 + center_oil * 0.16, 0.0, 0.34);
+            asphalt_col *= (1.0 - track_dark);
+            rough = mix(rough, max(rough * 0.76, 0.42), clamp(tire_rut * 0.85 + center_oil * 0.35, 0.0, 1.0));
 
-        // World-space crisp road markings with real asphalt grain micro-wear bleeding through.
-        float ay = abs(world_pos.y);
-        float paint_grain = clamp(0.68 + 0.45 * (base0.r + base0.g + base0.b) - 0.25 * Fbm2D(world_pos.xy * 2.8), 0.35, 1.0);
+            // World-space crisp road markings with real asphalt grain micro-wear bleeding through.
+            float ay = abs(world_pos.y);
+            float paint_grain = clamp(0.68 + 0.45 * (base0.r + base0.g + base0.b) - 0.25 * Fbm2D(world_pos.xy * 2.8), 0.35, 1.0);
 
-        // 1) Double-yellow centerline (|y| < 0.22 m).
-        float dy_mask = (ay < 0.22) ? (1.0 - smoothstep(0.038, 0.048, abs(ay - 0.105))) : 0.0;
-        // 2) Dashed white lane dividers (|y| ~ 3.5 m, 3 m dash / 6 m gap).
-        float dash_cycle = mod(world_pos.x + 1800.0, 9.0);
-        float dash_x = (1.0 - smoothstep(2.95, 3.05, dash_cycle)) * smoothstep(-0.05, 0.05, dash_cycle);
-        float dashed_white = (1.0 - smoothstep(0.055, 0.072, abs(ay - 3.5))) * dash_x;
-        // 3) Solid white edge lines (|y| ~ 6.8 m).
-        float edge_white = 1.0 - smoothstep(0.072, 0.090, abs(ay - 6.8));
-        // 4) Pedestrian crosswalk zebra bars (x in [24, 28] m).
-        float cw_x = smoothstep(23.95, 24.05, world_pos.x) * (1.0 - smoothstep(27.95, 28.05, world_pos.x));
-        float cw_y = (ay < 6.4) ? (1.0 - smoothstep(0.41, 0.46, mod(world_pos.y + 90.0, 0.90))) : 0.0;
-        float crosswalk = cw_x * cw_y;
+            // 1) Double-yellow centerline (|y| < 0.22 m).
+            float dy_mask = (ay < 0.22) ? (1.0 - smoothstep(0.038, 0.048, abs(ay - 0.105))) : 0.0;
+            // 2) Dashed white lane dividers (|y| ~ 3.5 m, 3 m dash / 6 m gap).
+            float dash_cycle = mod(world_pos.x + 1800.0, 9.0);
+            float dash_x = (1.0 - smoothstep(2.95, 3.05, dash_cycle)) * smoothstep(-0.05, 0.05, dash_cycle);
+            float dashed_white = (1.0 - smoothstep(0.055, 0.072, abs(ay - 3.5))) * dash_x;
+            // 3) Solid white edge lines (|y| ~ 6.8 m).
+            float edge_white = 1.0 - smoothstep(0.072, 0.090, abs(ay - 6.8));
+            // 4) Pedestrian crosswalk zebra bars (x in [24, 28] m).
+            float cw_x = smoothstep(23.95, 24.05, world_pos.x) * (1.0 - smoothstep(27.95, 28.05, world_pos.x));
+            float cw_y = (ay < 6.4) ? (1.0 - smoothstep(0.41, 0.46, mod(world_pos.y + 90.0, 0.90))) : 0.0;
+            float crosswalk = cw_x * cw_y;
 
-        float white_mask = clamp(max(max(dashed_white, edge_white), crosswalk) * paint_grain, 0.0, 0.92);
-        float yellow_mask = clamp(dy_mask * paint_grain * (1.0 - crosswalk), 0.0, 0.92);
+            float white_mask = clamp(max(max(dashed_white, edge_white), crosswalk) * paint_grain, 0.0, 0.92);
+            float yellow_mask = clamp(dy_mask * paint_grain * (1.0 - crosswalk), 0.0, 0.92);
 
-        vec3 yellow_paint = vec3(0.76, 0.50, 0.04);
-        vec3 white_paint = vec3(0.76, 0.77, 0.75);
-        asphalt_col = mix(asphalt_col, white_paint, white_mask);
-        asphalt_col = mix(asphalt_col, yellow_paint, yellow_mask);
-        rough = mix(rough, 0.44, max(white_mask, yellow_mask) * 0.65);
+            vec3 yellow_paint = vec3(0.76, 0.50, 0.04);
+            vec3 white_paint = vec3(0.76, 0.77, 0.75);
+            asphalt_col = mix(asphalt_col, white_paint, white_mask);
+            asphalt_col = mix(asphalt_col, yellow_paint, yellow_mask);
+            rough = mix(rough, 0.44, max(white_mask, yellow_mask) * 0.65);
+        }
 
         // World-space planar tangent frame for flat road normal mapping.
         vec3 road_T = vec3(1.0, 0.0, 0.0);
@@ -583,7 +627,8 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
             c_uv = vec2(world_pos.x + world_pos.y, world_pos.z) / 2.2;
         }
         int c_slot = ((inst_id_custom & 1u) == 0u) ? 2 : 3;
-        vec3 col = SampleBaseTex(c_slot, c_uv, mip_lod) * 0.88;
+        float c_ao = SampleOrmAo(c_slot, c_uv, mip_lod);
+        vec3 col = SampleBaseTex(c_slot, c_uv, mip_lod) * (0.88 * c_ao);
         vec3 tn = SampleNormalTex(c_slot, c_uv, mip_lod);
         float rough = SampleRoughTex(c_slot, c_uv, mip_lod);
 
@@ -609,12 +654,14 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
     } else if (mat_id == 3u || mat_id == 4u || mat_id == 14u || mat_id == 15u || mat_id == 16u) {
         // ====================================================================
         // 2-LAYER METALLIC AUTOMOTIVE CLEARCOAT PAINT
+        // Strictly aligned with PhotorealMaterialSlot:
+        //   3=kPaintRed, 4=kPaintSilver, 14=kPaintBlue, 15=kPaintWhite, 16=kPaintDark
         // ====================================================================
-        vec3 default_paint = vec3(0.72, 0.74, 0.78);  // mat 3: pearl silver
-        if (mat_id == 4u) default_paint = vec3(0.60, 0.045, 0.04);      // crimson metallic
-        else if (mat_id == 14u) default_paint = vec3(0.05, 0.16, 0.48); // sapphire blue
-        else if (mat_id == 15u) default_paint = vec3(0.11, 0.12, 0.14); // graphite metallic
-        else if (mat_id == 16u) default_paint = vec3(0.08, 0.30, 0.19); // emerald metallic
+        vec3 default_paint = vec3(0.60, 0.045, 0.04);                    // 3: kPaintRed
+        if (mat_id == 4u) default_paint = vec3(0.72, 0.74, 0.78);        // 4: kPaintSilver
+        else if (mat_id == 14u) default_paint = vec3(0.05, 0.16, 0.48);  // 14: kPaintBlue
+        else if (mat_id == 15u) default_paint = vec3(0.86, 0.87, 0.90);  // 15: kPaintWhite
+        else if (mat_id == 16u) default_paint = vec3(0.09, 0.10, 0.12);  // 16: kPaintDark
 
         vec3 base_paint = mix(default_paint, paint_tint.rgb, clamp(paint_tint.a, 0.0, 1.0));
 
@@ -633,7 +680,7 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         m.clearcoat_ior = 1.5;
     } else if (mat_id == 5u) {
         // ====================================================================
-        // AUTOMOTIVE TINTED GLASS (IOR 1.52 Fresnel + Beer-Lambert Transmission)
+        // AUTOMOTIVE TINTED GLASS (IOR 1.52 Fresnel + Snell Refraction + Thickness Beer-Lambert)
         // ====================================================================
         m.albedo = vec3(0.04, 0.06, 0.07);
         m.roughness = 0.02;
@@ -642,7 +689,8 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         m.clearcoat_rough = 0.015;
         m.clearcoat_ior = 1.52;
         m.transmission = 0.82;
-        m.absorption = vec3(1.15, 0.85, 0.90);  // subtle green-charcoal automotive tint
+        // Absorption coefficient in 1/m for ~6 mm laminated automotive glass (exp(-sigma * 0.006 / cos_t)).
+        m.absorption = vec3(86.0, 64.0, 68.0);
     } else if (mat_id == 6u) {
         // Dark cabin interior / dashboard trim.
         m.albedo = vec3(0.035, 0.035, 0.04);
@@ -680,7 +728,8 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
             w_uv = world_pos.xy / 3.2;
         }
         int wall_slot = ((inst_id_custom & 1u) == 0u) ? 4 : 5;
-        vec3 col = SampleBaseTex(wall_slot, w_uv, mip_lod);
+        float w_ao = SampleOrmAo(wall_slot, w_uv, mip_lod);
+        vec3 col = SampleBaseTex(wall_slot, w_uv, mip_lod) * w_ao;
         vec3 tn = SampleNormalTex(wall_slot, w_uv, mip_lod);
         float rough = SampleRoughTex(wall_slot, w_uv, mip_lod);
         // Subtle per-building architectural tint variation.
@@ -815,15 +864,21 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         m.emissive = vec3(16.0, 1.0, 0.6) * boost;
         m.roughness = 0.10;
     } else if (mat_id == 21u) {
-        m.albedo = vec3(0.95, 0.6, 0.08);
-        m.emissive = vec3(16.0, 8.8, 0.8) * boost;
+        // 21: kEmissiveYellow (traffic light amber / warm streetlight luminaire)
+        m.albedo = vec3(0.95, 0.65, 0.12);
+        m.emissive = vec3(16.0, 9.5, 1.6) * boost;
         m.roughness = 0.10;
     } else if (mat_id == 22u) {
-        m.albedo = vec3(1.0, 0.9, 0.7);
-        m.emissive = vec3(14.0, 11.2, 6.8) * boost;
-        m.roughness = 0.10;
+        // 22: kSignReflective (non-emissive retroreflective road sign / license plate)
+        m.albedo = vec3(0.86, 0.87, 0.88);
+        m.emissive = vec3(0.0);
+        m.roughness = 0.22;
+        m.clearcoat = 0.65;
+        m.clearcoat_rough = 0.08;
+        m.clearcoat_ior = 1.50;
+        m.retroreflectivity = 0.65;
     } else if (mat_id == 23u) {
-        // Urban ground / grass / soil.
+        // 23: kUrbanGround (grass / soil verge)
         float g_n = Fbm2D(world_pos.xy * 0.45);
         m.albedo = mix(vec3(0.09, 0.13, 0.06), vec3(0.17, 0.22, 0.10), g_n);
         m.roughness = 0.86;
@@ -837,7 +892,7 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
 }
 
 // ============================================================================
-// Direct Sun BRDF Evaluation (Diffuse + GGX + Clearcoat + Foliage Translucency)
+// Direct Sun BRDF Evaluation (Diffuse + GGX + Clearcoat + Translucency + Retroreflection)
 // ============================================================================
 
 vec3 EvaluateDirectBrdf(SurfaceEval m, vec3 V, vec3 L) {
@@ -871,6 +926,12 @@ vec3 EvaluateDirectBrdf(SurfaceEval m, vec3 V, vec3 L) {
     vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
     vec3 kD = (vec3(1.0) - F) * (1.0 - m.metallic) * (1.0 - m.transmission);
     vec3 base_brdf = (kD * m.albedo * INV_PI + spec);
+
+    // Optional directional retroreflective sheeting lobe (road signs / license plates).
+    if (m.retroreflectivity > 0.01) {
+        float retro_align = pow(max(dot(V, L), 0.0), 24.0);
+        base_brdf += m.albedo * m.retroreflectivity * retro_align * 1.6 * INV_PI;
+    }
 
     // Optional clearcoat dielectric layer (IOR 1.5 car paint / 1.333 wet puddles / 1.52 glass).
     if (m.clearcoat > 0.005) {
@@ -965,8 +1026,8 @@ void SharcComputeKey(vec3 world_pos, vec3 geom_N, uint mat_id,
 
     uint cap_mask = max(ubo.tex_format_flags.z, 1u) - 1u;
     out_slot = h0 & cap_mask;
-    out_key_lo = (h1 == 0u) ? 1u : h1;
-    out_key_hi = h2;
+    out_key_lo = (h1 == SHARC_EMPTY || h1 == SHARC_TOMBSTONE) ? 1u : h1;
+    out_key_hi = (h2 == 0u) ? 1u : h2;
 }
 
 bool SharcQuery(vec3 world_pos, vec3 geom_N, uint mat_id, out vec3 out_rad) {
@@ -982,8 +1043,11 @@ bool SharcQuery(vec3 world_pos, vec3 geom_N, uint mat_id, out vec3 out_rad) {
     for (uint p = 0u; p < SHARC_PROBE_LIMIT; ++p) {
         uint idx = (base_slot + p) & mask;
         GpuSharcResolvedCell cell = sharc_resolved.cells[idx];
-        if (cell.key_lo == 0u) {
+        if (cell.key_lo == SHARC_EMPTY) {
             return false;
+        }
+        if (cell.key_lo == SHARC_TOMBSTONE) {
+            continue;
         }
         if (cell.key_lo == key_lo && cell.key_hi == key_hi) {
             if (cell.radiance_conf.a >= min_samples) {
@@ -1009,26 +1073,67 @@ void SharcDeposit(vec3 world_pos, vec3 geom_N, uint mat_id, vec3 incoming_rad) {
     uint base_slot, key_lo, key_hi;
     SharcComputeKey(world_pos, geom_N, mat_id, base_slot, key_lo, key_hi);
 
+    // Pass 1: Look for an existing 64-bit key match and record first empty/tombstone slot.
+    uint first_free_idx = 0xFFFFFFFFu;
     for (uint p = 0u; p < SHARC_PROBE_LIMIT; ++p) {
         uint idx = (base_slot + p) & mask;
-        uint prev = atomicCompSwap(sharc_accum.cells[idx].key_lo, 0u, key_lo);
-        if (prev == 0u) {
-            sharc_accum.cells[idx].key_hi = key_hi;
-            atomicAdd(sharc_accum.cells[idx].r_q, rq);
-            atomicAdd(sharc_accum.cells[idx].g_q, gq);
-            atomicAdd(sharc_accum.cells[idx].b_q, bq);
-            atomicAdd(sharc_accum.cells[idx].sample_cnt, 1u);
-            atomicExchange(sharc_accum.cells[idx].age, 0u);
+        uint cur_lo = atomicAdd(sharc_accum.cells[idx].key_lo, 0u);
+        if (cur_lo == key_lo) {
+            memoryBarrierBuffer();
+            uint cur_hi = atomicAdd(sharc_accum.cells[idx].key_hi, 0u);
+            if (cur_hi == key_hi) {
+                uint old_cnt = atomicAdd(sharc_accum.cells[idx].sample_cnt, 1u);
+                if (old_cnt < 4096u) {
+                    atomicAdd(sharc_accum.cells[idx].r_q, rq);
+                    atomicAdd(sharc_accum.cells[idx].g_q, gq);
+                    atomicAdd(sharc_accum.cells[idx].b_q, bq);
+                } else {
+                    atomicAdd(sharc_accum.cells[idx].sample_cnt, 0xFFFFFFFFu);
+                }
+                atomicExchange(sharc_accum.cells[idx].age, 0u);
+                return;
+            }
+            // 32-bit key_lo collision with different key_hi: keep probing!
+            continue;
+        }
+        if (cur_lo == SHARC_EMPTY || cur_lo == SHARC_TOMBSTONE) {
+            if (first_free_idx == 0xFFFFFFFFu) {
+                first_free_idx = idx;
+            }
+            if (cur_lo == SHARC_EMPTY) {
+                break;
+            }
+        }
+    }
+
+    // Pass 2: Claim an empty or tombstone slot cleanly via key_hi (0 -> key_hi) BEFORE publishing key_lo.
+    if (first_free_idx != 0xFFFFFFFFu) {
+        uint prev_hi = atomicCompSwap(sharc_accum.cells[first_free_idx].key_hi, 0u, key_hi);
+        if (prev_hi == 0u) {
+            memoryBarrierBuffer();
+            atomicExchange(sharc_accum.cells[first_free_idx].key_lo, key_lo);
+            uint old_cnt = atomicAdd(sharc_accum.cells[first_free_idx].sample_cnt, 1u);
+            if (old_cnt < 4096u) {
+                atomicAdd(sharc_accum.cells[first_free_idx].r_q, rq);
+                atomicAdd(sharc_accum.cells[first_free_idx].g_q, gq);
+                atomicAdd(sharc_accum.cells[first_free_idx].b_q, bq);
+            } else {
+                atomicAdd(sharc_accum.cells[first_free_idx].sample_cnt, 0xFFFFFFFFu);
+            }
+            atomicExchange(sharc_accum.cells[first_free_idx].age, 0u);
             return;
         }
-        if (prev == key_lo) {
-            if (sharc_accum.cells[idx].sample_cnt < 4096u) {
-                atomicAdd(sharc_accum.cells[idx].r_q, rq);
-                atomicAdd(sharc_accum.cells[idx].g_q, gq);
-                atomicAdd(sharc_accum.cells[idx].b_q, bq);
-                atomicAdd(sharc_accum.cells[idx].sample_cnt, 1u);
+        memoryBarrierBuffer();
+        if (prev_hi == key_hi && atomicAdd(sharc_accum.cells[first_free_idx].key_lo, 0u) == key_lo) {
+            uint old_cnt = atomicAdd(sharc_accum.cells[first_free_idx].sample_cnt, 1u);
+            if (old_cnt < 4096u) {
+                atomicAdd(sharc_accum.cells[first_free_idx].r_q, rq);
+                atomicAdd(sharc_accum.cells[first_free_idx].g_q, gq);
+                atomicAdd(sharc_accum.cells[first_free_idx].b_q, bq);
+            } else {
+                atomicAdd(sharc_accum.cells[first_free_idx].sample_cnt, 0xFFFFFFFFu);
             }
-            atomicExchange(sharc_accum.cells[idx].age, 0u);
+            atomicExchange(sharc_accum.cells[first_free_idx].age, 0u);
             return;
         }
     }
@@ -1037,6 +1142,16 @@ void SharcDeposit(vec3 world_pos, vec3 geom_N, uint mat_id, vec3 incoming_rad) {
 // ============================================================================
 // Quaternion SLERP, Rolling Shutter / Motion Blur & Motion Vector Reprojection
 // ============================================================================
+
+vec4 QuatConj(vec4 q) {
+    return vec4(-q.xyz, q.w);
+}
+
+vec4 QuatMul(vec4 a, vec4 b) {
+    return vec4(
+        a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz),
+        a.w * b.w - dot(a.xyz, b.xyz));
+}
 
 vec4 QuatSlerp(vec4 q0, vec4 q1, float t) {
     float d = dot(q0, q1);
@@ -1063,15 +1178,30 @@ vec3 QuatRotate(vec4 q, vec3 v) {
     return v + q.w * t + cross(u, t);
 }
 
-vec2 ComputeMotionVector(uint u, uint v, vec3 prev_world_pos) {
+vec2 ComputeMotionVector(uint u, uint v, vec3 prev_world_pos, float fallback_depth, out float out_prev_depth) {
+    out_prev_depth = clamp(fallback_depth, 0.0, 65000.0);
     if (ubo.extra_flags.y == 0u) {
         return vec2(0.0, 0.0);
     }
     vec3 p_cam = (ubo.prev_world_to_cam * vec4(prev_world_pos, 1.0)).xyz;
 
+    // When rolling shutter is active, transform into row v's per-row camera pose.
+    if ((ubo.extra_flags.z & 1u) != 0u && ubo.cam_pos_start_rs.w > 1e-5) {
+        float row_frac = (float(v) + 0.5) / max(float(ubo.dims_spp.y), 1.0);
+        float t_rs = clamp(row_frac * ubo.cam_pos_start_rs.w, 0.0, 1.0);
+        vec3 d_world = (ubo.cam_pos_end_mb.xyz - ubo.cam_pos_start_rs.xyz) * t_rs;
+        vec4 q_start_inv = QuatConj(ubo.cam_quat_start);
+        vec3 d_cam = QuatRotate(q_start_inv, d_world);
+        vec4 q_row = QuatSlerp(ubo.cam_quat_start, ubo.cam_quat_end, t_rs);
+        vec4 q_rel_inv = QuatConj(QuatMul(q_start_inv, q_row));
+        p_cam = QuatRotate(q_rel_inv, p_cam - d_cam);
+    }
+
+    float p_len = length(p_cam);
+    out_prev_depth = clamp(p_len, 0.0, 65000.0);
+
     if (ubo.cam_flags.x == 1u) {
         // Fisheye equidistant / OpenCV Fisheye / Kannala-Brandt polynomial reprojection.
-        float p_len = length(p_cam);
         if (p_len <= 1e-5) {
             return vec2(-8192.0, -8192.0);
         }
@@ -1222,6 +1352,7 @@ void main() {
         float primary_depth = 0.0;
         uvec2 primary_ids = uvec2(0u, 0u);
         vec2 primary_mv = vec2(0.0, 0.0);
+        float primary_prev_depth = 0.0;
         bool valid_pixel = false;
 
         for (uint s = 0u; s < spp; ++s) {
@@ -1319,7 +1450,8 @@ void main() {
                 vec3 smooth_N = (dot(local_n, local_n) > 1e-12) ? normalize(nmat * local_n) : geom_N;
                 vec3 world_T = (dot(local_t, local_t) > 1e-12) ? normalize(mat3(inst.model_mat) * local_t) : vec3(1.0, 0.0, 0.0);
 
-                if (dot(geom_N, rd) > 0.0) {
+                bool entering = (dot(geom_N, rd) < 0.0);
+                if (!entering) {
                     geom_N = -geom_N;
                 }
                 if (dot(smooth_N, geom_N) < 0.0) {
@@ -1345,20 +1477,20 @@ void main() {
                     mat.normal = normalize(mix(mat.normal, geom_N, max(blend_g, 0.5)));
                 }
 
-                // Record exact primary G-buffer outputs + motion vector on sample 0, bounce 0.
+                // Record exact primary G-buffer outputs + motion vector + expected previous depth on sample 0, bounce 0.
                 if (s == 0u && bounce == 0u) {
                     primary_albedo = mat.albedo;
                     primary_normal = mat.normal;
                     primary_depth = t_hit;
                     primary_ids = uvec2(inst.offsets_ids.w, (mat_id & 0xFFFFu) | ((sem_id & 0xFFFFu) << 16u));
                     vec3 prev_world_pos = (prev_inst_buf.prev_model_mats[inst_idx] * vec4(local_pos, 1.0)).xyz;
-                    primary_mv = ComputeMotionVector(u, v, prev_world_pos);
+                    primary_mv = ComputeMotionVector(u, v, prev_world_pos, t_hit, primary_prev_depth);
                 }
 
-                // Atmospheric aerial perspective on primary hit.
+                // Atmospheric aerial perspective on primary AND reflected/transmitted rays.
                 vec3 fog_trans = vec3(1.0);
                 vec3 fog_inscatter = vec3(0.0);
-                if (bounce == 0u && fog_density > 1e-6) {
+                if (fog_density > 1e-6) {
                     float tr = exp(-fog_density * t_hit);
                     fog_trans = vec3(tr);
                     vec3 horizon_col = SampleHdriEnvironment(normalize(vec3(rd.x, rd.y, max(rd.z, 0.06))), false);
@@ -1376,20 +1508,18 @@ void main() {
                     }
                 }
                 vec3 hit_contrib = throughput * local_direct;
+                vec3 inscatter_contrib = throughput * fog_inscatter;
                 if (bounce >= 1u) {
                     float max_lum = last_bounce_is_mirror ? 8.0 : 4.5;
                     hit_contrib = ClampRadianceLuminance(hit_contrib, max_lum);
+                    inscatter_contrib = ClampRadianceLuminance(inscatter_contrib, max_lum);
                     if (sharc_recording) {
-                        sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * local_direct, 6.0);
+                        sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * (local_direct + fog_inscatter), 6.0);
+                        sharc_rec_tp *= fog_trans;
                     }
                 }
-                sample_rad += hit_contrib;
-
-                // Add aerial perspective inscatter once on bounce 0.
-                if (bounce == 0u) {
-                    sample_rad += throughput * fog_inscatter;
-                    throughput *= fog_trans;
-                }
+                sample_rad += hit_contrib + inscatter_contrib;
+                throughput *= fog_trans;
 
                 // If we hit the final bounce, add 3-tier DDGI diffuse indirect irradiance fallback & stop.
                 if (bounce == max_bounces) {
@@ -1408,19 +1538,24 @@ void main() {
                 }
 
                 // 3. Multi-Bounce Path Continuation:
-                //    Importance-sample Clearcoat / Glass Transmission / Specular GGX / Diffuse GI!
+                //    Importance-sample Clearcoat / Glass Refraction / Specular GGX / Diffuse GI!
                 float NdotV = max(dot(mat.normal, V), 1e-4);
 
-                // Automotive Glass (mat 5): exact Fresnel reflection vs Beer-Lambert transmission into cabin.
+                // Automotive Glass (mat 5): exact Fresnel reflection vs Snell's law refraction + thickness Beer-Lambert.
                 if (mat.transmission > 0.01) {
-                    float f0_g = pow((mat.clearcoat_ior - 1.0) / (mat.clearcoat_ior + 1.0), 2.0);
-                    float Fg = FresnelSchlick(NdotV, vec3(f0_g)).x;
-                    float p_refl = clamp(Fg, 0.08, 0.92);
-                    if (Rand01(seed) < p_refl) {
+                    float ior = max(mat.clearcoat_ior, 1.01);
+                    float eta = entering ? (1.0 / ior) : ior;
+                    vec3 refr_dir = refract(rd, mat.normal, eta);
+                    bool tir = (dot(refr_dir, refr_dir) < 1e-6);
+
+                    float f0_g = pow((ior - 1.0) / (ior + 1.0), 2.0);
+                    float Fg = tir ? 1.0 : FresnelSchlick(NdotV, vec3(f0_g)).x;
+                    float p_refl = tir ? 1.0 : clamp(Fg, 0.08, 0.92);
+                    if (tir || Rand01(seed) < p_refl) {
                         vec3 H = SampleGGXHalfVector(mat.normal, mat.clearcoat_rough, seed);
                         vec3 L_refl = reflect(-V, H);
                         if (dot(L_refl, geom_N) <= 0.0) L_refl = reflect(-V, geom_N);
-                        float step_f = min(Fg / p_refl, 4.0);
+                        float step_f = min(Fg / max(p_refl, 0.02), 4.0);
                         throughput *= step_f;
                         if (sharc_recording && bounce >= 1u) sharc_rec_tp *= step_f;
                         ro = hit_pos + geom_N * 0.015;
@@ -1428,12 +1563,16 @@ void main() {
                         primary_specular_or_cam = true;
                         last_bounce_is_mirror = true;
                     } else {
-                        vec3 beer = exp(-mat.absorption * 0.45);
-                        vec3 step_v = ((1.0 - Fg) / (1.0 - p_refl)) * beer * mat.transmission;
+                        vec3 refr_unit = normalize(refr_dir);
+                        float cos_t = max(abs(dot(refr_unit, mat.normal)), 0.15);
+                        const float kGlassPaneThicknessM = 0.006;  // 6 mm laminated automotive glass
+                        float path_len_m = kGlassPaneThicknessM / cos_t;
+                        vec3 beer = exp(-mat.absorption * path_len_m);
+                        vec3 step_v = ((1.0 - Fg) / max(1.0 - p_refl, 0.05)) * beer * mat.transmission;
                         throughput *= step_v;
                         if (sharc_recording && bounce >= 1u) sharc_rec_tp *= step_v;
                         ro = hit_pos - geom_N * 0.02;
-                        rd = normalize(rd);
+                        rd = refr_unit;
                         primary_specular_or_cam = false;
                         last_bounce_is_mirror = false;
                     }
@@ -1477,7 +1616,7 @@ void main() {
                     primary_specular_or_cam = (mat.clearcoat_rough < 0.08);
                     last_bounce_is_mirror = (mat.clearcoat_rough < 0.08);
                 } else if (xi < p_cc + p_sp && p_sp > 0.005) {
-                    // Basecoat metallic/dielectric GGX specular ray with rough microfacet firefly guard.
+                    // Basecoat metallic/dielectric GGX specular ray (excluded from isotropic diffuse SHaRC table).
                     vec3 H = SampleGGXHalfVector(mat.normal, mat.roughness, seed);
                     vec3 L_dir = reflect(-V, H);
                     if (dot(L_dir, geom_N) <= 0.0) {
@@ -1500,24 +1639,8 @@ void main() {
                         step_v = clamp(weight / max(p_sp, 0.02), vec3(0.0), vec3(4.0));
                     }
 
-                    // Query SHaRC on rough glossy bounces (roughness >= 0.35) to share indirect radiance across cameras!
-                    if (sharc_enabled && mat.roughness >= 0.35 && !sharc_recording) {
-                        vec3 cached_rad;
-                        if (SharcQuery(hit_pos, geom_N, mat_id, cached_rad)) {
-                            local_sharc_hits += 1u;
-                            vec3 sharc_contrib = ClampRadianceLuminance(throughput * step_v * cached_rad, 6.0);
-                            sample_rad += sharc_contrib;
-                            break;
-                        } else {
-                            local_sharc_misses += 1u;
-                            sharc_recording = true;
-                            sharc_rec_pos = hit_pos;
-                            sharc_rec_n = geom_N;
-                            sharc_rec_mat = mat_id;
-                            sharc_rec_tp = vec3(1.0);
-                            sharc_rec_rad = vec3(0.0);
-                        }
-                    } else if (sharc_recording && bounce >= 1u) {
+                    // Keep SHaRC strictly diffuse-only to avoid view-dependent specular contamination across cameras.
+                    if (sharc_recording && bounce >= 1u) {
                         sharc_rec_tp *= step_v;
                     }
 
@@ -1610,7 +1733,7 @@ void main() {
             imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), 1.0));
             imageStore(out_normal_depth, px, vec4(primary_normal, primary_depth));
             imageStore(out_ids, px, uvec4(primary_ids, 0u, 0u));
-            imageStore(out_motion_vec, px, vec4(primary_mv, 0.0, 0.0));
+            imageStore(out_motion_vec, px, vec4(primary_mv, primary_prev_depth, 0.0));
         }
 
         if (local_primary > 0u) atomicAdd(s_wg_primary, local_primary);

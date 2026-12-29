@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -12,6 +13,8 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_set>
+
+#include <unistd.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
@@ -38,8 +41,10 @@ struct alignas(16) GpuDdgiParamsUbo {
     std::array<float, 4> sun_color_emissive{};
     std::array<float, 4> hdri_params{};
     std::array<uint32_t, 4> config{};
+    std::array<std::array<int32_t, 4>, 3> tier_scroll{};
+    std::array<std::array<int32_t, 4>, 3> tier_scroll_delta{};
 };
-static_assert(sizeof(GpuDdgiParamsUbo) == 160, "GpuDdgiParamsUbo std140 size mismatch");
+static_assert(sizeof(GpuDdgiParamsUbo) == 256, "GpuDdgiParamsUbo std140 size mismatch");
 
 struct alignas(16) GpuPhotorealCameraUbo {
     std::array<float, 16> cam_to_world{};
@@ -66,8 +71,9 @@ struct alignas(16) GpuPhotorealCameraUbo {
     std::array<float, 4> fisheye_k0_center_scale{};
     std::array<float, 4> fisheye_crop_fov{};
     std::array<uint32_t, 4> tex_format_flags{};
+    std::array<std::array<int32_t, 4>, 3> ddgi_tier_scroll{};
 };
-static_assert(sizeof(GpuPhotorealCameraUbo) == 544, "GpuPhotorealCameraUbo std140 size mismatch");
+static_assert(sizeof(GpuPhotorealCameraUbo) == 592, "GpuPhotorealCameraUbo std140 size mismatch");
 
 struct alignas(16) GpuInstanceDesc {
     std::array<float, 16> model_mat{};
@@ -684,32 +690,37 @@ bool PhotorealVulkanRenderer::Initialize(VulkanContext* ctx,
         return false;
     }
 
-    // Create initial UBOs, DDGI probe buffer, SHaRC buffers, and placeholder SSBOs.
+    // Create initial UBOs, DEVICE_LOCAL DDGI probe buffer, SHaRC buffers, and placeholder SSBOs.
     const VkMemoryPropertyFlags host_mem =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const VkMemoryPropertyFlags dev_mem = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkDeviceSize ddgi_bytes = kDdgiTotalProbes * sizeof(DdgiProbeData);
     if (!vk_->CreateBuffer(sizeof(GpuDdgiParamsUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                            host_mem, VramCategory::kLightingDenoise, ddgi_ubo_buf_, error_out) ||
-        !vk_->CreateBuffer(kDdgiTotalProbes * sizeof(DdgiProbeData),
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                           host_mem, VramCategory::kLightingDenoise, ddgi_probe_buf_, error_out) ||
+        !vk_->CreateBuffer(ddgi_bytes,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           dev_mem, VramCategory::kLightingDenoise, ddgi_probe_buf_, error_out) ||
+        !vk_->CreateBuffer(ddgi_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           host_mem | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                           VramCategory::kLightingDenoise, ddgi_readback_stg_, error_out) ||
         !vk_->CreateBuffer(sizeof(GpuPhotorealCameraUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                            host_mem, VramCategory::kRtAs, pt_ubo_buf_, error_out) ||
-        !vk_->CreateBuffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
-                           VramCategory::kMeshes, combined_vert_buf_, error_out) ||
-        !vk_->CreateBuffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
-                           VramCategory::kMeshes, combined_idx_buf_, error_out) ||
-        !vk_->CreateBuffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
-                           VramCategory::kMeshes, combined_tri_buf_, error_out) ||
+        !vk_->CreateBuffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           dev_mem, VramCategory::kMeshes, combined_vert_buf_, error_out) ||
+        !vk_->CreateBuffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           dev_mem, VramCategory::kMeshes, combined_idx_buf_, error_out) ||
+        !vk_->CreateBuffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           dev_mem, VramCategory::kMeshes, combined_tri_buf_, error_out) ||
         !vk_->CreateBuffer(sizeof(GpuInstanceDesc), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
                            VramCategory::kRtAs, inst_desc_buf_, error_out) ||
         !vk_->CreateBuffer(sizeof(Mat4f), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
                            VramCategory::kRtAs, prev_inst_mat_buf_, error_out) ||
-        !vk_->CreateBuffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
-                           VramCategory::kRtAs, ray_lut_buf_, error_out) ||
+        !vk_->CreateBuffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           dev_mem, VramCategory::kRtAs, dummy_ray_lut_buf_, error_out) ||
         !vk_->CreateBuffer(static_cast<VkDeviceSize>(kSharcCapacity) * sizeof(GpuSharcAccumCell),
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dev_mem,
-                           VramCategory::kLightingDenoise, sharc_accum_buf_, error_out) ||
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           dev_mem, VramCategory::kLightingDenoise, sharc_accum_buf_, error_out) ||
         !vk_->CreateBuffer(static_cast<VkDeviceSize>(kSharcCapacity) * sizeof(GpuSharcResolvedCell),
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dev_mem,
                            VramCategory::kLightingDenoise, sharc_resolved_buf_, error_out) ||
@@ -719,7 +730,28 @@ bool PhotorealVulkanRenderer::Initialize(VulkanContext* ctx,
         Shutdown();
         return false;
     }
-    std::memset(ddgi_probe_buf_.mapped, 0, kDdgiTotalProbes * sizeof(DdgiProbeData));
+    // Zero-initialize DEVICE_LOCAL DDGI probe buffer and placeholder SSBOs on the GPU.
+    {
+        VkCommandBuffer cmd = vk_->BeginSingleTimeCommands();
+        vkCmdFillBuffer(cmd, ddgi_probe_buf_.buffer, 0, ddgi_bytes, 0u);
+        vkCmdFillBuffer(cmd, combined_vert_buf_.buffer, 0, 64, 0u);
+        vkCmdFillBuffer(cmd, combined_idx_buf_.buffer, 0, 64, 0u);
+        vkCmdFillBuffer(cmd, combined_tri_buf_.buffer, 0, 64, 0u);
+        vkCmdFillBuffer(cmd, dummy_ray_lut_buf_.buffer, 0, 64, 0u);
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        if (!vk_->EndSingleTimeCommands(cmd)) {
+            if (error_out) *error_out = "Failed zero-initializing DEVICE_LOCAL renderer buffers";
+            Shutdown();
+            return false;
+        }
+    }
+    active_ray_lut_vk_buf_ = dummy_ray_lut_buf_.buffer;
     Mat4f ident = Mat4f::Identity();
     std::memcpy(prev_inst_mat_buf_.mapped, ident.m.data(), sizeof(ident.m));
     std::memset(sharc_stats_buf_.mapped, 0, sizeof(GpuSharcStats));
@@ -755,15 +787,27 @@ void PhotorealVulkanRenderer::Shutdown() {
         }
         blas_map_.clear();
         last_instance_model_mats_.clear();
+        current_instance_ids_.clear();
+        current_instance_model_mats_.clear();
+        explicit_prev_instance_mats_.clear();
+        has_explicit_prev_mat_.clear();
+        camera_prev_instance_mats_.clear();
+
+        for (auto& kv : ray_lut_cache_) {
+            vk_->DestroyBuffer(kv.second.buf);
+        }
+        ray_lut_cache_.clear();
+        active_ray_lut_vk_buf_ = VK_NULL_HANDLE;
 
         vk_->DestroyBuffer(combined_vert_buf_);
         vk_->DestroyBuffer(combined_idx_buf_);
         vk_->DestroyBuffer(combined_tri_buf_);
         vk_->DestroyBuffer(inst_desc_buf_);
         vk_->DestroyBuffer(prev_inst_mat_buf_);
-        vk_->DestroyBuffer(ray_lut_buf_);
+        vk_->DestroyBuffer(dummy_ray_lut_buf_);
         vk_->DestroyBuffer(ddgi_ubo_buf_);
         vk_->DestroyBuffer(ddgi_probe_buf_);
+        vk_->DestroyBuffer(ddgi_readback_stg_);
         vk_->DestroyBuffer(pt_ubo_buf_);
         vk_->DestroyBuffer(sharc_accum_buf_);
         vk_->DestroyBuffer(sharc_resolved_buf_);
@@ -858,14 +902,26 @@ void PhotorealVulkanRenderer::Shutdown() {
     initialized_ = false;
     combined_geom_dirty_ = true;
     ddgi_valid_ = false;
+    ddgi_scroll_offset_ = {};
+    ddgi_last_updated_scene_epoch_ = UINT64_MAX;
     sharc_dirty_reset_ = true;
     base_srgb_mask_ = 0;
     normal_bc5_mask_ = 0;
+    rough_orm_mask_ = 0;
     camera_ae_exposure_.clear();
+    ray_lut_lru_tick_ = 0;
+    targets_pool_lru_tick_ = 0;
+    scene_epoch_ = 0;
+    sharc_last_aged_sim_time_ns_ = -2;
+    sharc_last_aged_scene_epoch_ = UINT64_MAX;
+    sharc_last_aged_frame_index_ = UINT32_MAX;
+    sharc_last_aged_cam_id_.clear();
     blas_build_count_ = 0;
     tlas_build_count_ = 0;
     tlas_update_count_ = 0;
     ddgi_update_count_ = 0;
+    sharc_age_dispatch_count_ = 0;
+    last_tlas_gpu_ns_ = 0;
     tex_stats_ = {};
 }
 
@@ -908,7 +964,8 @@ bool PhotorealVulkanRenderer::UploadImageRgba8Mipped(const uint8_t* rgba,
                                                      uint32_t width,
                                                      uint32_t height,
                                                      VulkanImage& out_img,
-                                                     std::string* error_out) {
+                                                     std::string* error_out,
+                                                     int channel_kind) {
     uint32_t mip_levels = 1;
     uint32_t mw = width, mh = height;
     while (mw > 1 || mh > 1) {
@@ -917,7 +974,19 @@ bool PhotorealVulkanRenderer::UploadImageRgba8Mipped(const uint8_t* rgba,
         mip_levels++;
     }
 
-    // Build CPU 2x2 box-filtered mip chain for deterministic zero-aliasing sampling across GPUs/llvmpipe.
+    auto srgb_to_lin = [](uint8_t u) -> float {
+        float c = static_cast<float>(u) / 255.0f;
+        return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    auto lin_to_srgb = [](float c) -> uint8_t {
+        c = std::clamp(c, 0.0f, 1.0f);
+        float s = (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(s * 255.0f)), 0, 255));
+    };
+
+    // Build CPU 2x2 mip chain: linear-space box filter for sRGB albedo (channel_kind==0),
+    // renormalized tangent-space averaging for normal maps (channel_kind==1),
+    // and linear box filter for roughness/ORM (channel_kind==2).
     std::vector<std::vector<uint8_t>> mips(mip_levels);
     std::vector<uint32_t> mip_w(mip_levels), mip_h(mip_levels);
     std::vector<VkDeviceSize> mip_offsets(mip_levels);
@@ -949,9 +1018,39 @@ bool PhotorealVulkanRenderer::UploadImageRgba8Mipped(const uint8_t* rgba,
                 size_t i01 = (static_cast<size_t>(y1) * pw + x0) * 4;
                 size_t i11 = (static_cast<size_t>(y1) * pw + x1) * 4;
                 size_t dst = (static_cast<size_t>(y) * cw + x) * 4;
-                for (uint32_t c = 0; c < 4; ++c) {
-                    uint32_t sum = prev[i00 + c] + prev[i10 + c] + prev[i01 + c] + prev[i11 + c];
-                    cur[dst + c] = static_cast<uint8_t>((sum + 2u) >> 2u);
+                if (channel_kind == 0) {
+                    // Linear-space box filter for sRGB base color (alpha averaged linearly).
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        float lin = 0.25f * (srgb_to_lin(prev[i00 + c]) + srgb_to_lin(prev[i10 + c]) +
+                                             srgb_to_lin(prev[i01 + c]) + srgb_to_lin(prev[i11 + c]));
+                        cur[dst + c] = lin_to_srgb(lin);
+                    }
+                    uint32_t a_sum = prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3];
+                    cur[dst + 3] = static_cast<uint8_t>((a_sum + 2u) >> 2u);
+                } else if (channel_kind == 1) {
+                    // Tangent-space normal averaging with renormalization.
+                    auto dec_n = [&](size_t idx) -> Vec3f {
+                        float nx = (static_cast<float>(prev[idx + 0]) / 255.0f) * 2.0f - 1.0f;
+                        float ny = (static_cast<float>(prev[idx + 1]) / 255.0f) * 2.0f - 1.0f;
+                        float nz = (static_cast<float>(prev[idx + 2]) / 255.0f) * 2.0f - 1.0f;
+                        return {nx, ny, nz};
+                    };
+                    Vec3f n = dec_n(i00) + dec_n(i10) + dec_n(i01) + dec_n(i11);
+                    float len = n.Length();
+                    if (len > 1e-6f) {
+                        n = n / len;
+                    } else {
+                        n = {0.0f, 0.0f, 1.0f};
+                    }
+                    cur[dst + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((n.x * 0.5f + 0.5f) * 255.0f)), 0, 255));
+                    cur[dst + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((n.y * 0.5f + 0.5f) * 255.0f)), 0, 255));
+                    cur[dst + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((n.z * 0.5f + 0.5f) * 255.0f)), 0, 255));
+                    cur[dst + 3] = 255u;
+                } else {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        uint32_t sum = prev[i00 + c] + prev[i10 + c] + prev[i01 + c] + prev[i11 + c];
+                        cur[dst + c] = static_cast<uint8_t>((sum + 2u) >> 2u);
+                    }
                 }
             }
         }
@@ -1055,6 +1154,129 @@ bool PhotorealVulkanRenderer::UploadImageRgba32f(const float* rgba,
     return ok;
 }
 
+bool PhotorealVulkanRenderer::UploadBufferDeviceLocal(const void* data,
+                                                      VkDeviceSize bytes,
+                                                      VkBufferUsageFlags usage,
+                                                      VramCategory category,
+                                                      VulkanBuffer& dst,
+                                                      std::string* error_out) {
+    if (!vk_ || !vk_->IsInitialized()) {
+        if (error_out) *error_out = "VulkanContext not initialized for DEVICE_LOCAL upload";
+        return false;
+    }
+    const VkDeviceSize alloc_bytes = std::max<VkDeviceSize>(bytes, 16);
+    const VkMemoryPropertyFlags host_mem =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    VulkanBuffer staging{};
+    if (!vk_->CreateBuffer(alloc_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_mem,
+                           category, staging, error_out)) {
+        return false;
+    }
+    if (data && bytes > 0) {
+        std::memcpy(staging.mapped, data, static_cast<size_t>(bytes));
+    } else {
+        std::memset(staging.mapped, 0, static_cast<size_t>(alloc_bytes));
+    }
+
+    VulkanBuffer new_buf{};
+    if (!vk_->CreateBuffer(alloc_bytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, category, new_buf, error_out)) {
+        vk_->DestroyBuffer(staging);
+        return false;
+    }
+
+    VkCommandBuffer cmd = vk_->BeginSingleTimeCommands();
+    VkBufferCopy region{};
+    region.srcOffset = 0;
+    region.dstOffset = 0;
+    region.size = alloc_bytes;
+    vkCmdCopyBuffer(cmd, staging.buffer, new_buf.buffer, 1, &region);
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    bool ok = vk_->EndSingleTimeCommands(cmd);
+    vk_->DestroyBuffer(staging);
+    if (!ok) {
+        vk_->DestroyBuffer(new_buf);
+        if (error_out) *error_out = "DEVICE_LOCAL buffer upload command failed";
+        return false;
+    }
+
+    vk_->DestroyBuffer(dst);
+    dst = new_buf;
+    return true;
+}
+
+bool PhotorealVulkanRenderer::EnsureCachedRayLutBuffer(
+    const std::string& cam_id,
+    const std::shared_ptr<const RayDirectionLut>& lut,
+    VkBuffer& out_vk_buf,
+    std::string* error_out) {
+    if (!lut || lut->rays.empty()) {
+        out_vk_buf = dummy_ray_lut_buf_.buffer;
+        if (error_out) *error_out = "Invalid null or empty RayDirectionLut";
+        return false;
+    }
+
+    auto it = ray_lut_cache_.find(cam_id);
+    if (it != ray_lut_cache_.end() &&
+        it->second.buf.IsValid() &&
+        it->second.lut_owner.lock() == lut &&
+        it->second.lut_key == lut->key &&
+        it->second.ray_count == lut->rays.size()) {
+        it->second.lru_tick = ++ray_lut_lru_tick_;
+        out_vk_buf = it->second.buf.buffer;
+        return true;
+    }
+
+    // Evict least-recently-used cached ray LUT when over capacity.
+    if (it == ray_lut_cache_.end() && ray_lut_cache_.size() >= kMaxCachedRayLuts) {
+        auto victim = ray_lut_cache_.begin();
+        for (auto cur = ray_lut_cache_.begin(); cur != ray_lut_cache_.end(); ++cur) {
+            if (cur->second.lru_tick < victim->second.lru_tick) {
+                victim = cur;
+            }
+        }
+        vkDeviceWaitIdle(vk_->Device());
+        if (active_ray_lut_vk_buf_ == victim->second.buf.buffer) {
+            active_ray_lut_vk_buf_ = dummy_ray_lut_buf_.buffer;
+        }
+        vk_->DestroyBuffer(victim->second.buf);
+        ray_lut_cache_.erase(victim);
+    }
+
+    CachedRayLutBuffer& entry = ray_lut_cache_[cam_id];
+    if (entry.buf.IsValid()) {
+        vkDeviceWaitIdle(vk_->Device());
+        if (active_ray_lut_vk_buf_ == entry.buf.buffer) {
+            active_ray_lut_vk_buf_ = dummy_ray_lut_buf_.buffer;
+        }
+    }
+    const VkDeviceSize lut_bytes = lut->rays.size() * sizeof(Vec4f);
+    if (!UploadBufferDeviceLocal(lut->rays.data(), lut_bytes,
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 VramCategory::kRtAs, entry.buf, error_out)) {
+        if (active_ray_lut_vk_buf_ == entry.buf.buffer) {
+            active_ray_lut_vk_buf_ = dummy_ray_lut_buf_.buffer;
+        }
+        vk_->DestroyBuffer(entry.buf);
+        ray_lut_cache_.erase(cam_id);
+        out_vk_buf = dummy_ray_lut_buf_.buffer;
+        return false;
+    }
+    entry.lut_owner = lut;
+    entry.lut_key = lut->key;
+    entry.ray_count = lut->rays.size();
+    entry.lru_tick = ++ray_lut_lru_tick_;
+    out_vk_buf = entry.buf.buffer;
+    return true;
+}
+
 bool PhotorealVulkanRenderer::LoadPbrTextureLibrary(std::string* error_out) {
     tex_stats_ = {};
     tex_stats_.pbr_slots_total = kPbrTextureSlots;
@@ -1084,6 +1306,8 @@ bool PhotorealVulkanRenderer::LoadPbrTextureLibrary(std::string* error_out) {
         std::error_code ec;
         std::filesystem::create_directories(cache_dir, ec);
     }
+
+    static std::atomic<uint64_t> s_tmp_counter{0};
 
     auto fnv1a_64 = [](const std::string& s) -> uint64_t {
         uint64_t h = 14695981039346656037ull;
@@ -1149,9 +1373,16 @@ bool PhotorealVulkanRenderer::LoadPbrTextureLibrary(std::string* error_out) {
                                                      static_cast<uint32_t>(h), bc_fmt, gstex, true);
                     stbi_image_free(pixels);
                     if (encoded) {
-                        const std::filesystem::path tmp_cache = cache_file.string() + ".tmp";
+                        const uint64_t seq = s_tmp_counter.fetch_add(1u, std::memory_order_relaxed);
+                        std::ostringstream tmp_ss;
+                        tmp_ss << cache_file.string() << ".tmp." << static_cast<long>(getpid()) << "." << seq;
+                        const std::filesystem::path tmp_cache(tmp_ss.str());
                         if (SaveGsTex(tmp_cache.string(), gstex, nullptr)) {
                             std::filesystem::rename(tmp_cache, cache_file, ec);
+                            if (ec) {
+                                std::error_code rm_ec;
+                                std::filesystem::remove(tmp_cache, rm_ec);
+                            }
                         }
                         if (!upload_gstex(slot, channel_kind, gstex)) return false;
                         loaded_counter++;
@@ -1165,7 +1396,8 @@ bool PhotorealVulkanRenderer::LoadPbrTextureLibrary(std::string* error_out) {
                 unsigned char* pixels = stbi_load(resolved.c_str(), &w, &h, &ch, 4);
                 if (pixels && w > 0 && h > 0) {
                     bool ok = UploadImageRgba8Mipped(pixels, static_cast<uint32_t>(w),
-                                                     static_cast<uint32_t>(h), dst_img, error_out);
+                                                     static_cast<uint32_t>(h), dst_img, error_out,
+                                                     channel_kind);
                     stbi_image_free(pixels);
                     if (!ok) return false;
                     loaded_counter++;
@@ -1192,7 +1424,7 @@ bool PhotorealVulkanRenderer::LoadPbrTextureLibrary(std::string* error_out) {
                 return upload_gstex(slot, channel_kind, gstex);
             }
         }
-        return UploadImageRgba8Mipped(fb.data(), kFb, kFb, dst_img, error_out);
+        return UploadImageRgba8Mipped(fb.data(), kFb, kFb, dst_img, error_out, channel_kind);
     };
 
     for (uint32_t s = 0; s < kPbrTextureSlots; ++s) {
@@ -1532,7 +1764,13 @@ bool PhotorealVulkanRenderer::SetEnvironment(const PhotorealEnvConfig& env, std:
     }
     // Environment lighting / weather changed -> invalidate DDGI, SHaRC, and per-camera SVGF temporal history.
     ddgi_valid_ = false;
+    ddgi_scroll_offset_ = {};
+    ddgi_last_updated_scene_epoch_ = UINT64_MAX;
     sharc_dirty_reset_ = true;
+    sharc_last_aged_sim_time_ns_ = -2;
+    sharc_last_aged_scene_epoch_ = UINT64_MAX;
+    sharc_last_aged_frame_index_ = UINT32_MAX;
+    sharc_last_aged_cam_id_.clear();
     TemporalResetRequest req{};
     req.event = TemporalResetEvent::kAbruptWeatherChange;
     temporal_mgr_.HandleEvent(req);
@@ -1544,6 +1782,12 @@ bool PhotorealVulkanRenderer::SetEnvironment(const PhotorealEnvConfig& env, std:
     }
     camera_ae_exposure_.clear();
     return true;
+}
+
+void PhotorealVulkanRenderer::SetPbrSlotOrmPacked(uint32_t slot, bool is_orm) {
+    if (slot >= kPbrTextureSlots) return;
+    if (is_orm) rough_orm_mask_ |= (1u << slot);
+    else rough_orm_mask_ &= ~(1u << slot);
 }
 
 bool PhotorealVulkanRenderer::BuildBlasEntry(const PhotorealMeshInput& mesh,
@@ -1758,23 +2002,21 @@ bool PhotorealVulkanRenderer::UploadCombinedSceneBuffers(std::string* error_out)
     if (all_indices.empty()) all_indices.push_back(0);
     if (all_tris.empty()) all_tris.push_back({});
 
-    const VkMemoryPropertyFlags host_mem =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkDeviceSize vb = all_verts.size() * sizeof(PackedVertex);
     VkDeviceSize ib = all_indices.size() * sizeof(uint32_t);
     VkDeviceSize tb = all_tris.size() * sizeof(PackedTriMeta);
 
-    if (!vk_->CreateBuffer(vb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
-                           VramCategory::kMeshes, combined_vert_buf_, error_out) ||
-        !vk_->CreateBuffer(ib, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
-                           VramCategory::kMeshes, combined_idx_buf_, error_out) ||
-        !vk_->CreateBuffer(tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
-                           VramCategory::kMeshes, combined_tri_buf_, error_out)) {
+    if (initialized_) {
+        vkDeviceWaitIdle(vk_->Device());
+    }
+    if (!UploadBufferDeviceLocal(all_verts.data(), vb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 VramCategory::kMeshes, combined_vert_buf_, error_out) ||
+        !UploadBufferDeviceLocal(all_indices.data(), ib, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 VramCategory::kMeshes, combined_idx_buf_, error_out) ||
+        !UploadBufferDeviceLocal(all_tris.data(), tb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 VramCategory::kMeshes, combined_tri_buf_, error_out)) {
         return false;
     }
-    std::memcpy(combined_vert_buf_.mapped, all_verts.data(), static_cast<size_t>(vb));
-    std::memcpy(combined_idx_buf_.mapped, all_indices.data(), static_cast<size_t>(ib));
-    std::memcpy(combined_tri_buf_.mapped, all_tris.data(), static_cast<size_t>(tb));
     combined_geom_dirty_ = false;
     return true;
 }
@@ -1797,6 +2039,19 @@ void PhotorealVulkanRenderer::DestroyTlas() {
     tlas_update_scratch_size_ = 0;
 }
 
+void PhotorealVulkanRenderer::ClearInstances() {
+    if (vk_ && vk_->IsInitialized()) {
+        vkDeviceWaitIdle(vk_->Device());
+    }
+    DestroyTlas();
+    current_instance_ids_.clear();
+    current_instance_model_mats_.clear();
+    explicit_prev_instance_mats_.clear();
+    has_explicit_prev_mat_.clear();
+    last_instance_model_mats_.clear();
+    scene_epoch_++;
+}
+
 bool PhotorealVulkanRenderer::UploadSceneMeshesAndInstances(
     const std::vector<PhotorealMeshInput>& meshes,
     const std::vector<PhotorealInstanceInput>& instances,
@@ -1808,7 +2063,6 @@ bool PhotorealVulkanRenderer::UploadSceneMeshesAndInstances(
 
     VkDevice dev = vk_->Device();
     const auto& fn = vk_->ExtFunctions();
-    bool meshes_changed = false;
     for (const auto& mesh : meshes) {
         uint64_t h = HashMeshGeometry(mesh.geometry);
         auto it = blas_map_.find(mesh.mesh_id);
@@ -1831,14 +2085,11 @@ bool PhotorealVulkanRenderer::UploadSceneMeshesAndInstances(
         }
         blas_map_.emplace(mesh.mesh_id, std::move(entry));
         combined_geom_dirty_ = true;
-        meshes_changed = true;
     }
 
-    if (meshes_changed) {
-        ResetTemporalHistory("");
-        last_instance_model_mats_.clear();
-    }
-
+    // Do NOT wipe all cameras' SVGF/SHaRC/AE temporal history simply because distant map tiles
+    // streamed in; temporal history resets only via explicit ResetTemporalHistory(), SetEnvironment(),
+    // or discontinuity detection (e.g. ego teleport).
     return UpdateInstances(instances, error_out);
 }
 
@@ -1999,6 +2250,7 @@ bool PhotorealVulkanRenderer::UploadCompressedPbrSlot(uint32_t slot,
         }
     } else {
         dst_slot = &tex_rough_[slot];
+        rough_orm_mask_ &= ~(1u << slot);
     }
 
     vk_->DestroyImage(*dst_slot);
@@ -2014,7 +2266,12 @@ bool PhotorealVulkanRenderer::UploadCompressedPbrSlot(uint32_t slot,
 
 void PhotorealVulkanRenderer::ResetTemporalHistory(const std::string& camera_id) {
     TemporalResetRequest req{};
-    req.event = TemporalResetEvent::kSceneReset;
+    if (camera_id.empty()) {
+        req.event = TemporalResetEvent::kSceneReset;
+    } else {
+        req.event = TemporalResetEvent::kCalibrationOrResolutionChange;
+        req.projection_params_changed = false;
+    }
     req.target_camera_id = camera_id;
     temporal_mgr_.HandleEvent(req);
 
@@ -2029,9 +2286,15 @@ void PhotorealVulkanRenderer::ResetTemporalHistory(const std::string& camera_id)
     }
     if (camera_id.empty()) {
         camera_ae_exposure_.clear();
+        camera_prev_instance_mats_.clear();
         sharc_dirty_reset_ = true;
+        sharc_last_aged_sim_time_ns_ = -2;
+        sharc_last_aged_scene_epoch_ = UINT64_MAX;
+        sharc_last_aged_frame_index_ = UINT32_MAX;
+        sharc_last_aged_cam_id_.clear();
     } else {
         camera_ae_exposure_.erase(camera_id);
+        camera_prev_instance_mats_.erase(camera_id);
     }
 }
 
@@ -2057,9 +2320,17 @@ bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanc
     std::vector<GpuInstanceDesc> descs;
     std::vector<std::array<float, 16>> prev_mats;
     std::unordered_map<uint32_t, Mat4f> next_model_mats;
+    std::vector<uint32_t> next_inst_ids;
+    std::vector<Mat4f> next_inst_models;
+    std::vector<Mat4f> next_explicit_prevs;
+    std::vector<bool> next_has_explicit;
     vk_insts.reserve(instances.size());
     descs.reserve(instances.size());
     prev_mats.reserve(instances.size());
+    next_inst_ids.reserve(instances.size());
+    next_inst_models.reserve(instances.size());
+    next_explicit_prevs.reserve(instances.size());
+    next_has_explicit.reserve(instances.size());
 
     for (const auto& inst : instances) {
         auto it = blas_map_.find(inst.mesh_id);
@@ -2081,6 +2352,10 @@ bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanc
             }
         }
         next_model_mats[inst.instance_id] = model;
+        next_inst_ids.push_back(inst.instance_id);
+        next_inst_models.push_back(model);
+        next_explicit_prevs.push_back(prev_model);
+        next_has_explicit.push_back(inst.has_prev_transform);
 
         VkAccelerationStructureInstanceKHR vi{};
         vi.transform = MakeVkTransform3x4(model);
@@ -2103,6 +2378,11 @@ bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanc
         prev_mats.push_back(prev_model.m);
     }
     last_instance_model_mats_ = std::move(next_model_mats);
+    current_instance_ids_ = std::move(next_inst_ids);
+    current_instance_model_mats_ = std::move(next_inst_models);
+    explicit_prev_instance_mats_ = std::move(next_explicit_prevs);
+    has_explicit_prev_mat_ = std::move(next_has_explicit);
+    scene_epoch_++;
 
     VkDevice dev = vk_->Device();
     const auto& fn = vk_->ExtFunctions();
@@ -2300,12 +2580,16 @@ void PhotorealVulkanRenderer::UpdatePtDescriptorSet() {
     as_w.accelerationStructureCount = 1;
     as_w.pAccelerationStructures = &tlas_;
 
+    VkBuffer lut_vk_buf = (active_ray_lut_vk_buf_ != VK_NULL_HANDLE)
+                              ? active_ray_lut_vk_buf_
+                              : dummy_ray_lut_buf_.buffer;
+
     VkDescriptorBufferInfo ubo_i{pt_ubo_buf_.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo v_i{combined_vert_buf_.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo idx_i{combined_idx_buf_.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo tri_i{combined_tri_buf_.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo inst_i{inst_desc_buf_.buffer, 0, VK_WHOLE_SIZE};
-    VkDescriptorBufferInfo lut_i{ray_lut_buf_.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo lut_i{lut_vk_buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo probe_i{ddgi_probe_buf_.buffer, 0, VK_WHOLE_SIZE};
 
     std::array<VkDescriptorImageInfo, kPbrTextureSlots> base_i{}, norm_i{}, rough_i{};
@@ -2488,6 +2772,9 @@ bool PhotorealVulkanRenderer::DispatchSharcResolve(uint32_t mode,
         if (error_out) *error_out = "SHaRC resolve compute dispatch failed";
         return false;
     }
+    if (mode == 2u) {
+        sharc_age_dispatch_count_++;
+    }
 
     double gpu_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - wall_t0).count();
@@ -2503,34 +2790,13 @@ bool PhotorealVulkanRenderer::DispatchSharcResolve(uint32_t mode,
 
 bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t height, std::string* error_out) {
     if (targets_.width == width && targets_.height == height && targets_.hdr_raw.IsValid()) {
+        targets_.lru_tick = ++targets_pool_lru_tick_;
         return true;
     }
 
     auto make_res_key = [](uint32_t w, uint32_t h) -> uint64_t {
         return (static_cast<uint64_t>(w) << 32) | static_cast<uint64_t>(h);
     };
-
-    // Stash currently active targets back into the per-resolution pool without destroying them!
-    if (targets_.width > 0 && targets_.hdr_raw.IsValid()) {
-        targets_pool_[make_res_key(targets_.width, targets_.height)] = targets_;
-        targets_ = {};
-    }
-
-    // Reuse cached RenderTargets for this resolution (eliminates per-frame VMA churn when alternating
-    // 1920x1080 perspective and 1280x1080 fisheye cameras!).
-    const uint64_t want_key = make_res_key(width, height);
-    auto pit = targets_pool_.find(want_key);
-    if (pit != targets_pool_.end()) {
-        targets_ = pit->second;
-        targets_pool_.erase(pit);
-        return true;
-    }
-
-    const VkImageUsageFlags img_usage =
-        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    const VkMemoryPropertyFlags dev_mem = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    const VkMemoryPropertyFlags host_mem =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
     auto destroy_one = [&](RenderTargets& rt) {
         if (!vk_ || !vk_->IsInitialized()) {
@@ -2549,11 +2815,52 @@ bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t heigh
         vk_->DestroyImage(rt.motion_vec);
         vk_->DestroyImage(rt.ldr_rgba8);
         vk_->DestroyBuffer(rt.stg_ldr);
+        vk_->DestroyBuffer(rt.stg_ae);
         rt.width = 0;
         rt.height = 0;
+        rt.lru_tick = 0;
     };
 
+    // Stash currently active targets back into the per-resolution pool without destroying them!
+    if (targets_.width > 0 && targets_.hdr_raw.IsValid()) {
+        targets_.lru_tick = ++targets_pool_lru_tick_;
+        targets_pool_[make_res_key(targets_.width, targets_.height)] = targets_;
+        targets_ = {};
+    }
+
+    // Reuse cached RenderTargets for this resolution (eliminates per-frame VMA churn when alternating
+    // 1920x1080 perspective and 1280x1080 fisheye cameras!).
+    const uint64_t want_key = make_res_key(width, height);
+    auto pit = targets_pool_.find(want_key);
+    if (pit != targets_pool_.end()) {
+        targets_ = pit->second;
+        targets_pool_.erase(pit);
+        targets_.lru_tick = ++targets_pool_lru_tick_;
+        return true;
+    }
+
+    // Enforce LRU cap on pooled resolution buckets so arbitrary resolutions never leak VRAM.
+    while (targets_pool_.size() >= kMaxPooledRenderTargets) {
+        auto victim = targets_pool_.begin();
+        for (auto cur = targets_pool_.begin(); cur != targets_pool_.end(); ++cur) {
+            if (cur->second.lru_tick < victim->second.lru_tick) {
+                victim = cur;
+            }
+        }
+        vkDeviceWaitIdle(vk_->Device());
+        destroy_one(victim->second);
+        targets_pool_.erase(victim);
+    }
+
+    const VkImageUsageFlags img_usage =
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const VkMemoryPropertyFlags dev_mem = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkMemoryPropertyFlags host_mem =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
     const VkDeviceSize ldr_bytes = static_cast<VkDeviceSize>(width) * height * 4u;
+    const VkDeviceSize ae_rows = static_cast<VkDeviceSize>(std::min(height, 16u));
+    const VkDeviceSize ae_bytes = std::max<VkDeviceSize>(ae_rows * width * 8u, 64u);
     if (!vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.hdr_raw, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
@@ -2572,19 +2879,23 @@ bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t heigh
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.normal_depth, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R32G32_UINT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.ids, error_out) ||
-        !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16_SFLOAT, img_usage, dev_mem,
+        !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.motion_vec, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R8G8B8A8_UNORM, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kOutputBuffers, targets_.ldr_rgba8, error_out) ||
         !vk_->CreateBuffer(ldr_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                            host_mem | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                           VramCategory::kOutputBuffers, targets_.stg_ldr, error_out)) {
+                           VramCategory::kOutputBuffers, targets_.stg_ldr, error_out) ||
+        !vk_->CreateBuffer(ae_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           host_mem | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                           VramCategory::kOutputBuffers, targets_.stg_ae, error_out)) {
         destroy_one(targets_);
         return false;
     }
 
     targets_.width = width;
     targets_.height = height;
+    targets_.lru_tick = ++targets_pool_lru_tick_;
     return true;
 }
 
@@ -2606,8 +2917,10 @@ void PhotorealVulkanRenderer::DestroyRenderTargets() {
         vk_->DestroyImage(rt.motion_vec);
         vk_->DestroyImage(rt.ldr_rgba8);
         vk_->DestroyBuffer(rt.stg_ldr);
+        vk_->DestroyBuffer(rt.stg_ae);
         rt.width = 0;
         rt.height = 0;
+        rt.lru_tick = 0;
     };
 
     destroy_one(targets_);
@@ -2701,24 +3014,36 @@ bool PhotorealVulkanRenderer::UpdateDdgiProbes(const Vec3f& ego_pos_world,
         return false;
     }
 
-    // 3-tier ego-centered cascade: 15m / 50m / 150m radii!
+    // 3-tier ego-centered toroidal cascade: 15m / 50m / 150m radii with Z elevation tracking.
     const std::array<float, 3> radii = {15.0f, 50.0f, 150.0f};
-    const std::array<float, 3> z_min = {0.6f, 1.0f, 2.0f};
-    const std::array<float, 3> z_max = {6.6f, 13.0f, 26.0f};
+    const std::array<float, 3> z_base = {0.6f, 1.0f, 2.0f};
+    const std::array<float, 3> z_span = {6.0f, 12.0f, 24.0f};
+    const bool full_reset = force_reset || !ddgi_valid_;
 
     GpuDdgiParamsUbo ubo{};
+    std::array<std::array<int32_t, 3>, 3> next_scroll{};
     for (int t = 0; t < 3; ++t) {
         float sx = (2.0f * radii[t]) / static_cast<float>(kDdgiGridX - 1);
         float sy = (2.0f * radii[t]) / static_cast<float>(kDdgiGridY - 1);
-        float sz = (z_max[t] - z_min[t]) / static_cast<float>(kDdgiGridZ - 1);
-        float snap_x = std::floor(ego_pos_world.x / sx) * sx - radii[t];
-        float snap_y = std::floor(ego_pos_world.y / sy) * sy - radii[t];
-        float snap_z = z_min[t];
+        float sz = z_span[t] / static_cast<float>(kDdgiGridZ - 1);
+        int32_t scroll_x = static_cast<int32_t>(std::floor(ego_pos_world.x / sx));
+        int32_t scroll_y = static_cast<int32_t>(std::floor(ego_pos_world.y / sy));
+        int32_t scroll_z = static_cast<int32_t>(std::floor(ego_pos_world.z / sz));
+        float snap_x = static_cast<float>(scroll_x) * sx - radii[t];
+        float snap_y = static_cast<float>(scroll_y) * sy - radii[t];
+        float snap_z = z_base[t] + static_cast<float>(scroll_z) * sz;
+
+        next_scroll[t] = {scroll_x, scroll_y, scroll_z};
+        int32_t dx = full_reset ? 0 : (scroll_x - ddgi_scroll_offset_[t][0]);
+        int32_t dy = full_reset ? 0 : (scroll_y - ddgi_scroll_offset_[t][1]);
+        int32_t dz = full_reset ? 0 : (scroll_z - ddgi_scroll_offset_[t][2]);
 
         ddgi_tier_origin_[t] = {snap_x, snap_y, snap_z, radii[t]};
         ddgi_tier_spacing_[t] = {sx, sy, sz, 1.0f};
         ubo.tier_origin_radius[t] = {snap_x, snap_y, snap_z, radii[t]};
         ubo.tier_spacing_pad[t] = {sx, sy, sz, 1.0f};
+        ubo.tier_scroll[t] = {scroll_x, scroll_y, scroll_z, 0};
+        ubo.tier_scroll_delta[t] = {dx, dy, dz, 0};
     }
 
     Vec3f sdir = env_.sun_dir.Normalized();
@@ -2728,7 +3053,7 @@ bool PhotorealVulkanRenderer::UpdateDdgiProbes(const Vec3f& ego_pos_world,
     ubo.config = {std::clamp(env_.ddgi_rays_per_probe, 8u, 64u),
                   static_cast<uint32_t>(ddgi_update_count_),
                   0xFFu,
-                  (force_reset || !ddgi_valid_) ? 1u : 0u};
+                  full_reset ? 1u : 0u};
 
     std::memcpy(ddgi_ubo_buf_.mapped, &ubo, sizeof(ubo));
     UpdateDdgiDescriptorSet();
@@ -2750,9 +3075,9 @@ bool PhotorealVulkanRenderer::UpdateDdgiProbes(const Vec3f& ego_pos_world,
     VkMemoryBarrier mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 1, &mb, 0, nullptr, 0, nullptr);
     if (use_ts) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk_->TimestampQueryPool(), 1);
@@ -2773,17 +3098,105 @@ bool PhotorealVulkanRenderer::UpdateDdgiProbes(const Vec3f& ego_pos_world,
     }
     if (out_gpu_ms) *out_gpu_ms = gpu_ms;
 
+    ddgi_scroll_offset_ = next_scroll;
     ddgi_valid_ = true;
     ddgi_last_ego_ = ego_pos_world;
+    ddgi_last_updated_scene_epoch_ = scene_epoch_;
     ddgi_update_count_++;
+    temporal_mgr_.RecordValidSharedLightingFrame();
     return true;
 }
 
 bool PhotorealVulkanRenderer::ReadbackDdgiProbes(std::vector<DdgiProbeData>& out_probes) const {
-    if (!initialized_ || !ddgi_probe_buf_.mapped) return false;
+    if (!initialized_ || !ddgi_probe_buf_.IsValid() || !ddgi_readback_stg_.mapped) return false;
+    const VkDeviceSize ddgi_bytes = kDdgiTotalProbes * sizeof(DdgiProbeData);
+    VkCommandBuffer cmd = vk_->BeginSingleTimeCommands();
+    VkBufferCopy cp{0, 0, ddgi_bytes};
+    vkCmdCopyBuffer(cmd, ddgi_probe_buf_.buffer, ddgi_readback_stg_.buffer, 1, &cp);
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    if (!vk_->EndSingleTimeCommands(cmd)) {
+        return false;
+    }
+    vk_->InvalidateBuffer(ddgi_readback_stg_);
     out_probes.resize(kDdgiTotalProbes);
-    std::memcpy(out_probes.data(), ddgi_probe_buf_.mapped, kDdgiTotalProbes * sizeof(DdgiProbeData));
+    std::memcpy(out_probes.data(), ddgi_readback_stg_.mapped, static_cast<size_t>(ddgi_bytes));
     return true;
+}
+
+bool PhotorealVulkanRenderer::ReadbackSharcDebugStats(uint32_t& out_occupied,
+                                                      uint32_t& out_tombstones) const {
+    out_occupied = 0;
+    out_tombstones = 0;
+    if (!initialized_ || !sharc_accum_buf_.IsValid()) return false;
+
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(kSharcCapacity) * sizeof(GpuSharcAccumCell);
+    const VkMemoryPropertyFlags host_mem =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    VulkanBuffer stg{};
+    if (!vk_->CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
+                           VramCategory::kLightingDenoise, stg, nullptr)) {
+        return false;
+    }
+    VkCommandBuffer cmd = vk_->BeginSingleTimeCommands();
+    VkBufferCopy cp{0, 0, bytes};
+    vkCmdCopyBuffer(cmd, sharc_accum_buf_.buffer, stg.buffer, 1, &cp);
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    bool ok = vk_->EndSingleTimeCommands(cmd);
+    if (ok) {
+        vk_->InvalidateBuffer(stg);
+        const auto* cells = static_cast<const GpuSharcAccumCell*>(stg.mapped);
+        for (uint32_t i = 0; i < kSharcCapacity; ++i) {
+            if (cells[i].key_lo == 0xFFFFFFFFu) {
+                out_tombstones++;
+            } else if (cells[i].key_lo != 0u) {
+                out_occupied++;
+            }
+        }
+    }
+    vk_->DestroyBuffer(stg);
+    return ok;
+}
+
+bool PhotorealVulkanRenderer::EvaluateCameraDiscontinuity(const PhotorealCameraView& view,
+                                                          const CameraTemporalState* st,
+                                                          const ViewHistoryKey& vhk,
+                                                          bool& out_reset_ddgi) {
+    out_reset_ddgi = false;
+    if (view.reset_temporal_history) {
+        return true;
+    }
+    const ViewTemporalHistory* vh = temporal_mgr_.FindViewHistory(vhk);
+    if (vh != nullptr && !vh->denoise_valid) {
+        return true;
+    }
+    if (st && st->has_last_pose) {
+        const Transform3f& ref_pose = view.has_prev_pose ? view.prev_t_world_cam : st->last_t_world_cam;
+        float pos_jump = (view.t_world_cam.translation - ref_pose.translation).Length();
+        Quatf q0 = ref_pose.rotation.Normalized();
+        Quatf q1 = view.t_world_cam.rotation.Normalized();
+        float dot_q = std::clamp(std::abs(q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w), 0.0f, 1.0f);
+        float rot_jump_rad = 2.0f * std::acos(dot_q);
+        if (pos_jump > 15.0f || rot_jump_rad > 0.785f) {
+            TemporalResetRequest req{};
+            req.event = TemporalResetEvent::kEgoTeleport;
+            req.target_camera_id = vhk.camera_id;
+            temporal_mgr_.HandleEvent(req);
+            out_reset_ddgi = (pos_jump > 25.0f);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool PhotorealVulkanRenderer::RenderCamera(const PhotorealCameraView& view,
@@ -2832,26 +3245,15 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         return false;
     }
 
-    // 1. Update 3-tier DDGI irradiance probes if enabled and needed (suite updates DDGI once upfront).
-    double ddgi_ms = 0.0;
-    if (!in_suite && env_.enable_ddgi) {
-        Vec3f ego_pos = view.t_world_cam.translation;
-        float move_dist = (ego_pos - ddgi_last_ego_).Length();
-        if (!ddgi_valid_ || move_dist > 2.5f) {
-            if (!UpdateDdgiProbes(ego_pos, !ddgi_valid_, &ddgi_ms, error_out)) {
-                out.message = error_out ? *error_out : "DDGI probe update failed";
-                return false;
-            }
-        }
-    }
+    const std::string cam_id = view.camera_id.empty() ? "default_camera" : view.camera_id;
+    const ViewHistoryKey vhk{1u, cam_id, static_cast<uint32_t>(view.projection_kind) + 1u, width, height};
 
-    // 2. Ensure render targets, per-camera temporal history, and upload RayDirectionLut if fisheye.
+    // 1. Ensure render targets & per-camera temporal history, and check discontinuity / teleport.
     if (!EnsureRenderTargets(width, height, error_out)) {
         out.message = error_out ? *error_out : "EnsureRenderTargets failed";
         return false;
     }
 
-    const std::string cam_id = view.camera_id.empty() ? "default_camera" : view.camera_id;
     CameraTemporalState* temp_state = nullptr;
     if (view.enable_svgf) {
         CameraTemporalKey tkey{cam_id, width, height, view.projection_kind};
@@ -2860,35 +3262,82 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
             out.message = error_out ? *error_out : "EnsureCameraTemporalState failed";
             return false;
         }
-        if (view.reset_temporal_history) {
+    }
+
+    bool reset_ddgi_on_teleport = false;
+    const bool effective_reset = EvaluateCameraDiscontinuity(view, temp_state, vhk, reset_ddgi_on_teleport);
+    if (effective_reset) {
+        if (temp_state) {
             temp_state->has_valid_history = false;
             temp_state->frame_count = 0;
             temp_state->has_last_pose = false;
         }
-    }
-
-    // Resolve per-camera auto-exposure state (disabled -> deterministic env_.exposure).
-    float active_exposure = env_.exposure;
-    if (view.shutter.enable_auto_exposure) {
-        if (view.reset_temporal_history ||
-            camera_ae_exposure_.find(cam_id) == camera_ae_exposure_.end()) {
-            camera_ae_exposure_[cam_id] = std::max(env_.exposure, 0.01f);
+        camera_prev_instance_mats_.erase(cam_id);
+        if (reset_ddgi_on_teleport) {
+            ddgi_valid_ = false;
         }
-        active_exposure = camera_ae_exposure_[cam_id];
     }
 
-    const VkMemoryPropertyFlags host_mem =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (is_fisheye) {
-        VkDeviceSize lut_bytes = view.ray_lut->rays.size() * sizeof(Vec4f);
-        if (ray_lut_buf_.size < lut_bytes) {
-            if (!vk_->CreateBuffer(lut_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
-                                   VramCategory::kRtAs, ray_lut_buf_, error_out)) {
-                out.message = error_out ? *error_out : "Failed allocating fisheye LUT buffer";
+    // 2. Update 3-tier DDGI irradiance probes if enabled and needed (suite updates DDGI once upfront;
+    //    standalone calls anchor to ego pose & avoid thrashing across cameras within the same scene_epoch_).
+    double ddgi_ms = 0.0;
+    if (!in_suite && env_.enable_ddgi) {
+        Vec3f ddgi_anchor = view.has_ego_pos ? view.ego_pos_world : view.t_world_cam.translation;
+        float move_dist = (ddgi_anchor - ddgi_last_ego_).Length();
+        const float move_thresh = view.has_ego_pos ? 2.5f : 4.5f;
+        const bool need_ddgi = !ddgi_valid_ ||
+                               (move_dist > move_thresh &&
+                                (ddgi_last_updated_scene_epoch_ != scene_epoch_ || view.has_ego_pos));
+        if (need_ddgi) {
+            if (!UpdateDdgiProbes(ddgi_anchor, !ddgi_valid_, &ddgi_ms, error_out)) {
+                out.message = error_out ? *error_out : "DDGI probe update failed";
                 return false;
             }
         }
-        std::memcpy(ray_lut_buf_.mapped, view.ray_lut->rays.data(), static_cast<size_t>(lut_bytes));
+    }
+
+    // Resolve per-camera (or synchronized AE group) auto-exposure state.
+    const std::string ae_key = view.shutter.ae_group_lock
+                                   ? (view.shutter.ae_group_id.empty() ? std::string("__ae_group__")
+                                                                       : view.shutter.ae_group_id)
+                                   : cam_id;
+    float active_exposure = env_.exposure;
+    if (view.shutter.enable_auto_exposure) {
+        if (effective_reset || camera_ae_exposure_.find(ae_key) == camera_ae_exposure_.end()) {
+            camera_ae_exposure_[ae_key] = std::max(env_.exposure, 0.01f);
+        }
+        active_exposure = camera_ae_exposure_[ae_key];
+    }
+
+    // Bind cached DEVICE_LOCAL fisheye LUT (eliminates per-frame 22 MB host memcpy!).
+    if (is_fisheye) {
+        if (!EnsureCachedRayLutBuffer(cam_id, view.ray_lut, active_ray_lut_vk_buf_, error_out)) {
+            out.message = error_out ? *error_out : "Failed caching DEVICE_LOCAL fisheye LUT buffer";
+            return false;
+        }
+    } else {
+        active_ray_lut_vk_buf_ = dummy_ray_lut_buf_.buffer;
+    }
+
+    // Populate per-camera previous instance model matrices so multi-rate cameras & GPU LiDAR
+    // never clobber each other's dynamic motion vectors.
+    if (!current_instance_ids_.empty() && prev_inst_mat_buf_.mapped) {
+        const size_t n_inst = current_instance_ids_.size();
+        const auto cam_prev_it = camera_prev_instance_mats_.find(cam_id);
+        const bool have_cam_prev = (!effective_reset && cam_prev_it != camera_prev_instance_mats_.end());
+        auto* dst_mats = static_cast<std::array<float, 16>*>(prev_inst_mat_buf_.mapped);
+        for (size_t i = 0; i < n_inst; ++i) {
+            if (i < has_explicit_prev_mat_.size() && has_explicit_prev_mat_[i]) {
+                dst_mats[i] = explicit_prev_instance_mats_[i].m;
+            } else if (have_cam_prev) {
+                auto pit = cam_prev_it->second.find(current_instance_ids_[i]);
+                dst_mats[i] = (pit != cam_prev_it->second.end())
+                                  ? pit->second.m
+                                  : current_instance_model_mats_[i].m;
+            } else {
+                dst_mats[i] = current_instance_model_mats_[i].m;
+            }
+        }
     }
 
     // 3. Populate PhotorealCameraUbo (with SHaRC, Rolling Shutter, Motion Blur, and Motion Vectors).
@@ -2924,15 +3373,17 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                                    ddgi_tier_origin_[t].z, ddgi_tier_origin_[t].w};
         ubo.ddgi_tier_spacing[t] = {ddgi_tier_spacing_[t].x, ddgi_tier_spacing_[t].y,
                                     ddgi_tier_spacing_[t].z, ddgi_tier_spacing_[t].w};
+        ubo.ddgi_tier_scroll[t] = {ddgi_scroll_offset_[t][0], ddgi_scroll_offset_[t][1],
+                                   ddgi_scroll_offset_[t][2], 0};
     }
 
     // Previous frame camera pose for exact screen-space motion vectors.
     Transform3f prev_cam = view.t_world_cam;
     bool has_prev_pose = false;
-    if (view.has_prev_pose) {
+    if (view.has_prev_pose && !effective_reset) {
         prev_cam = view.prev_t_world_cam;
         has_prev_pose = true;
-    } else if (temp_state && temp_state->has_last_pose && !view.reset_temporal_history) {
+    } else if (temp_state && temp_state->has_last_pose && !effective_reset) {
         prev_cam = temp_state->last_t_world_cam;
         has_prev_pose = true;
     }
@@ -2945,7 +3396,11 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     float rs_weight = 0.0f;
     float mb_weight = 0.0f;
     if (en_rs && !en_mb) {
-        rs_weight = 1.0f;
+        float rt = std::max(view.shutter.row_readout_time_s, 0.0f);
+        float ref_window = (view.shutter.frame_duration_s > 1e-6f)
+                               ? view.shutter.frame_duration_s
+                               : (1.0f / 30.0f);
+        rs_weight = (rt > 0.0f) ? std::clamp(rt / ref_window, 0.0f, 1.0f) : 0.0f;
     } else if (!en_rs && en_mb) {
         mb_weight = 1.0f;
     } else if (en_rs && en_mb) {
@@ -2972,7 +3427,10 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     ubo.cam_pos_end_mb = {tf_end.translation.x, tf_end.translation.y,
                           tf_end.translation.z, mb_weight};
 
-    Vec3f sharc_ego = shared_sharc_ego ? *shared_sharc_ego : view.t_world_cam.translation;
+    Vec3f sharc_ego = shared_sharc_ego
+                          ? *shared_sharc_ego
+                          : (view.has_ego_pos ? view.ego_pos_world
+                                              : (ddgi_valid_ ? ddgi_last_ego_ : view.t_world_cam.translation));
     ubo.sharc_ego_params = {sharc_ego.x, sharc_ego.y, sharc_ego.z, 2.0f};
 
     // Fisheye projection parameters for exact fisheye motion vector reprojection.
@@ -3007,7 +3465,9 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                        has_prev_pose ? 1u : 0u,
                        shutter_flags,
                        fisheye_kind};
-    ubo.tex_format_flags = {base_srgb_mask_, normal_bc5_mask_, kSharcCapacity, 0u};
+    const uint32_t flags_w = (rough_orm_mask_ & 0xFFu) |
+                             (env_.enable_procedural_road_markings ? (1u << 8u) : 0u);
+    ubo.tex_format_flags = {base_srgb_mask_, normal_bc5_mask_, kSharcCapacity, flags_w};
 
     std::memcpy(pt_ubo_buf_.mapped, &ubo, sizeof(ubo));
     std::memset(sharc_stats_buf_.mapped, 0, sizeof(GpuSharcStats));
@@ -3026,8 +3486,9 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
 
     VulkanImage& pre_atrous_img =
         (view.enable_svgf && temp_state) ? temp_state->hdr[curr_idx] : targets_.hdr_raw;
-    VkImageView variance_view =
-        (view.enable_svgf && temp_state) ? targets_.svgf_variance_hist.view : targets_.motion_vec.view;
+    // Always bind the RG16F variance image (matching layout(rg16f) in denoise_isp.comp binding 7)
+    // to satisfy Vulkan VUID-07753 even when SVGF is disabled.
+    VkImageView variance_view = targets_.svgf_variance_hist.view;
     VulkanImage& final_hdr_img = env_.enable_denoiser ? targets_.hdr_ping : pre_atrous_img;
     const bool final_hdr_is_temporal =
         (view.enable_svgf && temp_state && &final_hdr_img == &temp_state->hdr[curr_idx]);
@@ -3040,29 +3501,37 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                                targets_.hdr_ping.view, targets_.ldr_rgba8.view, variance_view, denoise_ds_[2]);
     UpdateDenoiseDescriptorSet(final_hdr_img.view, targets_.bloom_v.view,
                                targets_.bloom_h.view, targets_.ldr_rgba8.view, variance_view, denoise_ds_[3]);
-    UpdateDenoiseDescriptorSet(targets_.bloom_h.view, targets_.bloom_v.view,
+    // Pass 4 (Bloom V) reads bloom_h (binding 0) and writes bloom_v (binding 5); bind hdr_raw to
+    // unused readonly binding 4 so bloom_v is NEVER aliased as both readonly & writeonly!
+    UpdateDenoiseDescriptorSet(targets_.bloom_h.view, targets_.hdr_raw.view,
                                targets_.bloom_v.view, targets_.ldr_rgba8.view, variance_view, denoise_ds_[4]);
     UpdateDenoiseDescriptorSet(final_hdr_img.view, targets_.bloom_v.view,
                                targets_.hdr_pong.view, targets_.ldr_rgba8.view, variance_view, denoise_ds_[5]);
 
-    // 4. Reuse persistent LDR readback staging buffer & create optional diagnostic staging buffers.
+    // 4. Reuse persistent LDR & strided-AE staging buffers; allocate optional diagnostic staging only when requested.
+    const VkMemoryPropertyFlags host_mem =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const size_t px_count = static_cast<size_t>(width) * height;
-    const bool need_hdr_readback = view.readback_hdr || view.shutter.enable_auto_exposure;
+    const bool need_full_hdr_readback = view.readback_hdr;
+    const bool need_strided_ae_copy = view.shutter.enable_auto_exposure && !need_full_hdr_readback;
+    const uint32_t ae_rows = std::min(height, 16u);
     VulkanBuffer& stg_ldr = targets_.stg_ldr;
-    VulkanBuffer stg_hdr{}, stg_raw_hdr{}, stg_nd{}, stg_ids{}, stg_mv{};
+    VulkanBuffer& stg_ae = targets_.stg_ae;
+    VulkanBuffer stg_hdr{}, stg_raw_hdr{}, stg_nd{}, stg_ids{}, stg_mv{}, stg_vh{};
     auto cleanup_staging = [&]() {
         vk_->DestroyBuffer(stg_hdr);
         vk_->DestroyBuffer(stg_raw_hdr);
         vk_->DestroyBuffer(stg_nd);
         vk_->DestroyBuffer(stg_ids);
         vk_->DestroyBuffer(stg_mv);
+        vk_->DestroyBuffer(stg_vh);
     };
 
     if (!stg_ldr.IsValid()) {
         if (error_out) *error_out = "Persistent LDR staging buffer is not initialized";
         return false;
     }
-    if (need_hdr_readback &&
+    if (need_full_hdr_readback &&
         !vk_->CreateBuffer(px_count * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
                            VramCategory::kOutputBuffers, stg_hdr, error_out)) {
         cleanup_staging();
@@ -3087,17 +3556,38 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         return false;
     }
     if (view.readback_motion_vectors &&
-        !vk_->CreateBuffer(px_count * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
+        !vk_->CreateBuffer(px_count * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
                            VramCategory::kOutputBuffers, stg_mv, error_out)) {
         cleanup_staging();
         return false;
     }
+    const bool need_vh_readback = view.readback_svgf_history_len && view.enable_svgf && temp_state != nullptr;
+    if (need_vh_readback &&
+        !vk_->CreateBuffer(px_count * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
+                           VramCategory::kOutputBuffers, stg_vh, error_out)) {
+        cleanup_staging();
+        return false;
+    }
 
-    // 5. Record command buffer:
-    //    [Optional SHaRC Reset] -> TS 0 -> photoreal_pt -> [Standalone SHaRC Resolve] -> TS 1
-    //    -> [SVGF Temporal] -> A-Trous x3 -> TS 2 -> Bloom + ACES ISP -> TS 3 -> Readback -> TS 4.
+    // Determine standalone SHaRC aging vs resolve-only (prevents 11x over-aging on same timestamp).
+    bool standalone_sharc_age = false;
+    if (!in_suite && view.enable_sharc) {
+        if (view.sim_timestamp_ns >= 0) {
+            standalone_sharc_age = (view.sim_timestamp_ns != sharc_last_aged_sim_time_ns_);
+        } else {
+            standalone_sharc_age = (sharc_last_aged_scene_epoch_ == UINT64_MAX) ||
+                                   (scene_epoch_ != sharc_last_aged_scene_epoch_) ||
+                                   (cam_id == sharc_last_aged_cam_id_ &&
+                                    view.frame_index != sharc_last_aged_frame_index_);
+        }
+    }
+
+    // 5. Record command buffer with 8 real Vulkan timestamps:
+    //    TS 0 -> Pass A (photoreal_pt) -> TS 1 -> Pass A2 (SHaRC resolve) -> TS 2
+    //    -> Pass B0 (SVGF) -> TS 3 -> Pass B (A-Trous x3) -> TS 4
+    //    -> Pass C (Bloom) -> TS 5 -> Pass D (ACES ISP) -> TS 6 -> Pass E (Readback) -> TS 7.
     const bool use_ts = (vk_->TimestampQueryPool() != VK_NULL_HANDLE &&
-                         vk_->TimestampQueryCapacity() >= 6);
+                         vk_->TimestampQueryCapacity() >= 8);
     const uint32_t gx = (width + 7u) / 8u;
     const uint32_t gy = (height + 7u) / 8u;
 
@@ -3127,7 +3617,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     }
 
     if (use_ts) {
-        vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, 5);
+        vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, 8);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk_->TimestampQueryPool(), 0);
     }
 
@@ -3151,12 +3641,16 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                             0, 1, &pt_ds_, 0, nullptr);
     vkCmdDispatch(cmd, gx, gy, 1);
     compute_barrier();
+    if (use_ts) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 1);
+    }
 
-    // Pass A2: In standalone mode (outside RenderCameraSuite), resolve & age SHaRC for subsequent frames.
+    // Pass A2: In standalone mode, resolve SHaRC (Mode 2 aging at most once per unique timestamp,
+    //          Mode 1 resolve-only for additional cameras at the same timestamp).
     if (!in_suite && view.enable_sharc) {
         GpuSharcResolvePush spc{};
         spc.capacity = kSharcCapacity;
-        spc.mode = 2u;
+        spc.mode = standalone_sharc_age ? 2u : 1u;
         spc.max_age = 16;
         spc.decay_factor = 0.85f;
         spc.min_samples = 2.0f;
@@ -3170,7 +3664,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         compute_barrier();
     }
     if (use_ts) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 2);
     }
 
     // Pass B0: Per-Camera Isolated SVGF Temporal Reprojection & Variance Accumulation (svgf_temporal.comp).
@@ -3178,8 +3672,8 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         GpuSvgfPush svgf_pc{};
         svgf_pc.width = width;
         svgf_pc.height = height;
-        svgf_pc.has_prev_history = (temp_state->has_valid_history && !view.reset_temporal_history) ? 1u : 0u;
-        svgf_pc.reset_history = view.reset_temporal_history ? 1u : 0u;
+        svgf_pc.has_prev_history = (temp_state->has_valid_history && !effective_reset) ? 1u : 0u;
+        svgf_pc.reset_history = effective_reset ? 1u : 0u;
         svgf_pc.alpha_min = 0.12f;
         svgf_pc.moments_alpha_min = 0.20f;
         svgf_pc.max_rel_depth = 0.05f;
@@ -3192,6 +3686,9 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                            0, sizeof(svgf_pc), &svgf_pc);
         vkCmdDispatch(cmd, gx, gy, 1);
         compute_barrier();
+    }
+    if (use_ts) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 3);
     }
 
     // Pass B: 3-Pass Variance-Guided Edge-Avoiding A-Trous Bilateral Wavelet Denoiser (steps 1, 2, 4).
@@ -3219,7 +3716,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         }
     }
     if (use_ts) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 4);
     }
 
     // Pass C: Separable HDR Bloom (Bright-Pass + H, then V).
@@ -3242,6 +3739,9 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         vkCmdDispatch(cmd, gx, gy, 1);
         compute_barrier();
     }
+    if (use_ts) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 5);
+    }
 
     // Pass D: ACES Filmic Tone Mapping + Lens Vignette + sRGB Gamma -> RGBA8.
     pc.mode = 3u;
@@ -3252,7 +3752,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                        0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, gx, gy, 1);
     if (use_ts) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 3);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk_->TimestampQueryPool(), 6);
     }
 
     // Pass E: Copy outputs to host staging buffers.
@@ -3276,11 +3776,40 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     };
 
     copy_img_to_buf(targets_.ldr_rgba8, stg_ldr);
-    if (need_hdr_readback) {
+    bool final_hdr_transitioned_to_src = false;
+    if (need_full_hdr_readback) {
         copy_img_to_buf(final_hdr_img, stg_hdr, final_hdr_is_temporal);
+        final_hdr_transitioned_to_src = !final_hdr_is_temporal;
+    } else if (need_strided_ae_copy && stg_ae.IsValid()) {
+        TransitionImageLayout(cmd, final_hdr_img.image, 1,
+                              VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        std::vector<VkBufferImageCopy> ae_copies(ae_rows);
+        for (uint32_t r = 0; r < ae_rows; ++r) {
+            uint32_t row_y = (ae_rows == height)
+                                 ? r
+                                 : static_cast<uint32_t>((static_cast<uint64_t>(r) * height + height / 2u) / ae_rows);
+            row_y = std::min(row_y, height - 1u);
+            ae_copies[r].bufferOffset = static_cast<VkDeviceSize>(r) * width * 8u;
+            ae_copies[r].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            ae_copies[r].imageSubresource.layerCount = 1;
+            ae_copies[r].imageOffset = {0, static_cast<int32_t>(row_y), 0};
+            ae_copies[r].imageExtent = {width, 1, 1};
+        }
+        vkCmdCopyImageToBuffer(cmd, final_hdr_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               stg_ae.buffer, static_cast<uint32_t>(ae_copies.size()), ae_copies.data());
+        if (final_hdr_is_temporal) {
+            TransitionImageLayout(cmd, final_hdr_img.image, 1,
+                                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        } else {
+            final_hdr_transitioned_to_src = true;
+        }
     }
     if (view.readback_raw_hdr) {
-        if (&final_hdr_img == &targets_.hdr_raw && need_hdr_readback) {
+        if (&final_hdr_img == &targets_.hdr_raw && final_hdr_transitioned_to_src) {
             VkBufferImageCopy cp{};
             cp.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             cp.imageSubresource.layerCount = 1;
@@ -3300,8 +3829,11 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     if (view.readback_motion_vectors) {
         copy_img_to_buf(targets_.motion_vec, stg_mv);
     }
+    if (need_vh_readback) {
+        copy_img_to_buf(targets_.svgf_variance_hist, stg_vh);
+    }
     if (use_ts) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, vk_->TimestampQueryPool(), 4);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, vk_->TimestampQueryPool(), 7);
     }
 
     auto wall_t0 = std::chrono::steady_clock::now();
@@ -3315,6 +3847,16 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         return false;
     }
 
+    if (standalone_sharc_age) {
+        sharc_age_dispatch_count_++;
+        if (view.sim_timestamp_ns >= 0) {
+            sharc_last_aged_sim_time_ns_ = view.sim_timestamp_ns;
+        }
+        sharc_last_aged_scene_epoch_ = scene_epoch_;
+        sharc_last_aged_frame_index_ = view.frame_index;
+        sharc_last_aged_cam_id_ = cam_id;
+    }
+
     // Read back GPU SHaRC ray statistics.
     vk_->InvalidateBuffer(sharc_stats_buf_);
     GpuSharcStats gpu_stats{};
@@ -3323,7 +3865,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     if (out_sharc_hits) *out_sharc_hits = gpu_stats.sharc_hits;
     if (out_sharc_misses) *out_sharc_misses = gpu_stats.sharc_misses;
 
-    // Advance per-camera temporal state.
+    // Advance per-camera temporal state & record this camera's current instance matrices.
     if (view.enable_svgf && temp_state) {
         temp_state->write_idx = 1u - curr_idx;
         temp_state->has_valid_history = true;
@@ -3331,16 +3873,25 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         temp_state->last_t_world_cam = view.t_world_cam;
         temp_state->has_last_pose = true;
     }
-    ViewHistoryKey vhk{1u, cam_id, static_cast<uint32_t>(view.projection_kind) + 1u, width, height};
+    if (!current_instance_ids_.empty()) {
+        auto& cam_map = camera_prev_instance_mats_[cam_id];
+        cam_map.clear();
+        cam_map.reserve(current_instance_ids_.size());
+        for (size_t i = 0; i < current_instance_ids_.size(); ++i) {
+            cam_map[current_instance_ids_[i]] = current_instance_model_mats_[i];
+        }
+    }
     temporal_mgr_.RecordValidFrame(vhk, view.t_world_cam);
 
-    // 6. Populate output buffers, Auto-Exposure adaptation, & encode RGB24 / RGBA32 / NV12 / YUV420.
+    // 6. Populate output buffers, strided Auto-Exposure adaptation, & encode RGB24 / RGBA32 / NV12 / YUV420.
     vk_->InvalidateBuffer(stg_ldr);
-    if (need_hdr_readback) vk_->InvalidateBuffer(stg_hdr);
+    if (need_full_hdr_readback) vk_->InvalidateBuffer(stg_hdr);
+    if (need_strided_ae_copy && stg_ae.IsValid()) vk_->InvalidateBuffer(stg_ae);
     if (view.readback_raw_hdr) vk_->InvalidateBuffer(stg_raw_hdr);
     if (view.readback_depth || view.readback_normals) vk_->InvalidateBuffer(stg_nd);
     if (view.readback_ids) vk_->InvalidateBuffer(stg_ids);
     if (view.readback_motion_vectors) vk_->InvalidateBuffer(stg_mv);
+    if (need_vh_readback) vk_->InvalidateBuffer(stg_vh);
 
     out.width = width;
     out.height = height;
@@ -3354,19 +3905,36 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         return false;
     }
 
-    if (view.shutter.enable_auto_exposure && stg_hdr.mapped) {
-        const auto* hdr_fp16 = static_cast<const uint16_t*>(stg_hdr.mapped);
+    if (view.shutter.enable_auto_exposure) {
+        const uint32_t step_x = std::max(1u, width / 64u);
         double log_lum_sum = 0.0;
         uint64_t valid_lum_cnt = 0;
-        for (size_t i = 0; i < px_count; ++i) {
-            const float r = HalfToFloat(hdr_fp16[i * 4 + 0]);
-            const float g = HalfToFloat(hdr_fp16[i * 4 + 1]);
-            const float b = HalfToFloat(hdr_fp16[i * 4 + 2]);
-            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-            if (!std::isfinite(lum) || lum <= 1e-5f) continue;
-            float clamped_lum = std::clamp(lum, 1e-3f, 64.0f);
-            log_lum_sum += std::log(static_cast<double>(clamped_lum));
-            valid_lum_cnt++;
+        auto accum_ae_row = [&](const uint16_t* row_fp16) {
+            for (uint32_t x = 0; x < width; x += step_x) {
+                const float r = HalfToFloat(row_fp16[static_cast<size_t>(x) * 4u + 0u]);
+                const float g = HalfToFloat(row_fp16[static_cast<size_t>(x) * 4u + 1u]);
+                const float b = HalfToFloat(row_fp16[static_cast<size_t>(x) * 4u + 2u]);
+                float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                if (!std::isfinite(lum) || lum <= 1e-5f) continue;
+                float clamped_lum = std::clamp(lum, 1e-3f, 64.0f);
+                log_lum_sum += std::log(static_cast<double>(clamped_lum));
+                valid_lum_cnt++;
+            }
+        };
+        if (need_full_hdr_readback && stg_hdr.mapped) {
+            const auto* hdr_fp16 = static_cast<const uint16_t*>(stg_hdr.mapped);
+            for (uint32_t r = 0; r < ae_rows; ++r) {
+                uint32_t row_y = (ae_rows == height)
+                                     ? r
+                                     : static_cast<uint32_t>((static_cast<uint64_t>(r) * height + height / 2u) / ae_rows);
+                row_y = std::min(row_y, height - 1u);
+                accum_ae_row(hdr_fp16 + static_cast<size_t>(row_y) * width * 4u);
+            }
+        } else if (need_strided_ae_copy && stg_ae.mapped) {
+            const auto* ae_fp16 = static_cast<const uint16_t*>(stg_ae.mapped);
+            for (uint32_t r = 0; r < ae_rows; ++r) {
+                accum_ae_row(ae_fp16 + static_cast<size_t>(r) * width * 4u);
+            }
         }
         if (valid_lum_cnt > 0) {
             float log_avg_lum = static_cast<float>(std::exp(log_lum_sum / static_cast<double>(valid_lum_cnt)));
@@ -3376,7 +3944,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
             float log_curr = std::log(std::max(active_exposure, 1e-4f));
             float log_tgt = std::log(target_exp);
             float next_exp = std::clamp(std::exp(log_curr + speed * (log_tgt - log_curr)), 0.02f, 20.0f);
-            camera_ae_exposure_[cam_id] = next_exp;
+            camera_ae_exposure_[ae_key] = next_exp;
             if (temp_state) {
                 temp_state->adapted_exposure = next_exp;
                 temp_state->ae_initialized = true;
@@ -3387,12 +3955,13 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     if (view.readback_hdr) {
         out.hdr_color.resize(px_count);
         const auto* hdr_fp16 = static_cast<const uint16_t*>(stg_hdr.mapped);
+        const bool alpha_is_aux = final_hdr_is_temporal || env_.enable_denoiser;
         for (size_t i = 0; i < px_count; ++i) {
             out.hdr_color[i] = {
                 HalfToFloat(hdr_fp16[i * 4 + 0]),
                 HalfToFloat(hdr_fp16[i * 4 + 1]),
                 HalfToFloat(hdr_fp16[i * 4 + 2]),
-                final_hdr_is_temporal ? 1.0f : HalfToFloat(hdr_fp16[i * 4 + 3]),
+                alpha_is_aux ? 1.0f : HalfToFloat(hdr_fp16[i * 4 + 3]),
             };
         }
     }
@@ -3433,42 +4002,57 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         const auto* mv_fp16 = static_cast<const uint16_t*>(stg_mv.mapped);
         out.motion_vectors.resize(px_count);
         for (size_t i = 0; i < px_count; ++i) {
-            out.motion_vectors[i] = {HalfToFloat(mv_fp16[i * 2 + 0]),
-                                     HalfToFloat(mv_fp16[i * 2 + 1])};
+            out.motion_vectors[i] = {HalfToFloat(mv_fp16[i * 4 + 0]),
+                                     HalfToFloat(mv_fp16[i * 4 + 1])};
+        }
+    }
+    if (need_vh_readback) {
+        const auto* vh_fp16 = static_cast<const uint16_t*>(stg_vh.mapped);
+        out.svgf_history_len.resize(px_count);
+        for (size_t i = 0; i < px_count; ++i) {
+            out.svgf_history_len[i] = HalfToFloat(vh_fp16[i * 2 + 1]);
         }
     }
 
     cleanup_staging();
 
-    // 7. Populate 11-stage GPU timings from real Vulkan timestamp queries!
+    // 7. Populate GPU timings strictly from real Vulkan hardware timestamp queries (zero fabricated splits).
     out.stage_gpu_ms.fill(0.0);
-    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k02_BlasTlas)] = last_tlas_gpu_ns_ * 1e-6;
-    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k07_DdgiIndirect)] = ddgi_ms;
+    // Attribute TLAS build/update time ONCE (never multiply across cameras in a frame group).
+    double tlas_ms = 0.0;
+    if (!in_suite && last_tlas_gpu_ns_ > 0) {
+        tlas_ms = static_cast<double>(last_tlas_gpu_ns_) * 1e-6;
+        last_tlas_gpu_ns_ = 0;
+    }
+    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k02_BlasTlas)] = tlas_ms;
 
-    double pt_ms = wall_ms * 0.75;
-    double dn_ms = wall_ms * 0.15;
-    double isp_ms = wall_ms * 0.05;
-    double copy_ms = wall_ms * 0.05;
+    double pt_ms = wall_ms;
+    double sharc_ms = 0.0;
+    double svgf_ms = 0.0;
+    double atrous_ms = 0.0;
+    double bloom_ms = 0.0;
+    double isp_ms = 0.0;
+    double copy_ms = 0.0;
     if (use_ts) {
         std::vector<double> ts;
-        if (vk_->ReadTimestampsNs(0, 5, ts) && ts.size() == 5 && ts[4] >= ts[0]) {
+        if (vk_->ReadTimestampsNs(0, 8, ts) && ts.size() == 8 && ts[7] >= ts[0]) {
             pt_ms = std::max(0.0, (ts[1] - ts[0]) * 1e-6);
-            dn_ms = std::max(0.0, (ts[2] - ts[1]) * 1e-6);
-            isp_ms = std::max(0.0, (ts[3] - ts[2]) * 1e-6);
-            copy_ms = std::max(0.0, (ts[4] - ts[3]) * 1e-6);
+            sharc_ms = std::max(0.0, (ts[2] - ts[1]) * 1e-6);
+            svgf_ms = std::max(0.0, (ts[3] - ts[2]) * 1e-6);
+            atrous_ms = std::max(0.0, (ts[4] - ts[3]) * 1e-6);
+            bloom_ms = std::max(0.0, (ts[5] - ts[4]) * 1e-6);
+            isp_ms = std::max(0.0, (ts[6] - ts[5]) * 1e-6);
+            copy_ms = std::max(0.0, (ts[7] - ts[6]) * 1e-6);
         }
     }
     if (is_fisheye) {
-        out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k05_FisheyePrimaryRay)] = pt_ms * 0.40;
+        out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k05_FisheyePrimaryRay)] = pt_ms;
     } else {
-        out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k04_PerspectiveGeometry)] = pt_ms * 0.35;
+        out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k04_PerspectiveGeometry)] = pt_ms;
     }
-    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k03_Shadows)] = pt_ms * 0.20;
-    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k06_PbrDirectLighting)] = pt_ms * 0.20;
-    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k08_RtReflections)] =
-        pt_ms * (is_fisheye ? 0.20 : 0.25);
-    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k09_Denoise)] = dn_ms;
-    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k10_DistortionAndIsp)] = isp_ms;
+    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k07_DdgiIndirect)] = ddgi_ms + sharc_ms;
+    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k09_Denoise)] = svgf_ms + atrous_ms;
+    out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k10_DistortionAndIsp)] = bloom_ms + isp_ms;
     out.stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k11_OutputAndConvert)] = copy_ms;
 
     double sum = 0.0;
@@ -3501,12 +4085,18 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
     std::vector<float> densities(n, 1.0f);
     Vec3f ego_centroid{0.0f, 0.0f, 0.0f};
     bool any_sharc_enabled = false;
+    bool has_explicit_ego = false;
+    Vec3f explicit_ego{0.0f, 0.0f, 0.0f};
     for (size_t i = 0; i < n; ++i) {
         ComputeViewFovAndDensity(views[i], half_fovs[i], densities[i]);
         ego_centroid += views[i].t_world_cam.translation;
         if (views[i].enable_sharc) any_sharc_enabled = true;
+        if (views[i].has_ego_pos && !has_explicit_ego) {
+            has_explicit_ego = true;
+            explicit_ego = views[i].ego_pos_world;
+        }
     }
-    ego_centroid = ego_centroid / static_cast<float>(n);
+    ego_centroid = has_explicit_ego ? explicit_ego : (ego_centroid / static_cast<float>(n));
 
     uint32_t overlap_pairs = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -3533,8 +4123,13 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
 
     MultiCamOverlapStats stats{};
     stats.overlap_camera_pairs = overlap_pairs;
+    // Attribute TLAS update time ONCE per frame group instead of multiplying by camera count.
+    if (last_tlas_gpu_ns_ > 0) {
+        stats.total_suite_gpu_ms += static_cast<double>(last_tlas_gpu_ns_) * 1e-6;
+        last_tlas_gpu_ns_ = 0;
+    }
 
-    // 3. Update 3-tier DDGI irradiance probes once for the suite centroid.
+    // 3. Update 3-tier DDGI irradiance probes once for the suite ego anchor.
     if (env_.enable_ddgi) {
         double ddgi_ms = 0.0;
         float move_dist = (ego_centroid - ddgi_last_ego_).Length();
@@ -3546,7 +4141,7 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
         }
     }
 
-    // 4. Pre-suite SHaRC lifecycle: full reset on dirty scene/weather, or inter-frame decay/resolve.
+    // 4. Pre-suite SHaRC lifecycle: full reset on dirty scene/weather, or single inter-frame decay/resolve.
     if (sharc_dirty_reset_) {
         double reset_ms = 0.0;
         if (!DispatchSharcResolve(0u, &reset_ms, error_out)) {

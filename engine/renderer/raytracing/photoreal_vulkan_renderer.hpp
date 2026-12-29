@@ -57,6 +57,7 @@ struct PhotorealEnvConfig {
     uint32_t ddgi_rays_per_probe = 24;
     float ddgi_intensity = 0.65f;
     float ddgi_hysteresis = 0.82f;
+    bool enable_procedural_road_markings = true;  // Legacy diorama markings; false for authored map tiles
 
     static PhotorealEnvConfig FromPreset(PhotorealEnvPreset preset,
                                          const std::string& asset_library_dir = "");
@@ -89,6 +90,9 @@ struct ShutterConfig {
     bool enable_auto_exposure = false;
     float ae_target_luma = 0.22f;
     float ae_adapt_speed = 0.35f;
+    float frame_duration_s = 0.0f;         // Optional shutter window reference (0 = 1/30s default or rt+et)
+    bool ae_group_lock = false;            // Optional cross-camera synchronized AE exposure lock
+    std::string ae_group_id;               // Group key when ae_group_lock == true
 };
 
 struct MultiCamOverlapStats {
@@ -120,7 +124,8 @@ struct PhotorealCameraView {
     bool readback_depth = true;
     bool readback_normals = true;
     bool readback_ids = true;
-    bool readback_motion_vectors = false;  // Optional RG16F screen-space motion vector readback
+    bool readback_motion_vectors = false;  // Optional screen-space motion vector readback
+    bool readback_svgf_history_len = false; // Optional per-pixel SVGF temporal history length readback
 
     Transform3f prev_t_world_cam = Transform3f::Identity();
     bool has_prev_pose = false;
@@ -128,6 +133,10 @@ struct PhotorealCameraView {
     bool reset_temporal_history = false;
     bool enable_sharc = true;
     ShutterConfig shutter{};
+
+    int64_t sim_timestamp_ns = -1;         // Optional simulation timestamp (deduplicates SHaRC aging)
+    bool has_ego_pos = false;              // Optional shared ego world position for DDGI/SHaRC anchoring
+    Vec3f ego_pos_world{0.0f, 0.0f, 0.0f};
 };
 
 struct PhotorealRenderOutput {
@@ -146,6 +155,7 @@ struct PhotorealRenderOutput {
     std::vector<uint32_t> material_ids;    // Exact discrete material_id (zero filtering)
     std::vector<uint32_t> semantic_ids;    // Exact discrete semantic_id (zero filtering)
     std::vector<Vec2f> motion_vectors;     // Screen-space pixel displacement (curr_px - prev_px)
+    std::vector<float> svgf_history_len;   // Per-pixel SVGF temporal history length (when requested)
     float adapted_exposure = 0.0f;         // Effective linear exposure applied by ACES ISP
 
     std::array<double, static_cast<size_t>(GpuTimingStage::kCount)> stage_gpu_ms{};
@@ -203,6 +213,8 @@ public:
     // Configures lighting, wetness/puddles, HDRI sky, SPP, denoiser, bloom, and DDGI settings.
     bool SetEnvironment(const PhotorealEnvConfig& env, std::string* error_out = nullptr);
     const PhotorealEnvConfig& Environment() const { return env_; }
+    void SetProceduralRoadMarkings(bool enable) { env_.enable_procedural_road_markings = enable; }
+    void SetPbrSlotOrmPacked(uint32_t slot, bool is_orm);
 
     // Uploads static mesh BLASes (cached by mesh_id; unchanged meshes are not rebuilt)
     // and builds/updates the scene TLAS + per-instance descriptors.
@@ -214,6 +226,9 @@ public:
     // without touching static BLASes.
     bool UpdateInstances(const std::vector<PhotorealInstanceInput>& instances,
                          std::string* error_out = nullptr);
+
+    // Explicitly clears/destroys the active TLAS (must be called before unloading the last BLAS).
+    void ClearInstances();
 
     // Dispatches ddgi_update.comp on the real Vulkan TLAS for the ego-centered 3-tier cascade.
     bool UpdateDdgiProbes(const Vec3f& ego_pos_world,
@@ -239,6 +254,9 @@ public:
     // Reads back current 768 DDGI probes (3 tiers x 8x8x4) for telemetry & test verification.
     bool ReadbackDdgiProbes(std::vector<DdgiProbeData>& out_probes) const;
 
+    // Diagnostic readback of SHaRC table occupancy & tombstone counts for tests/telemetry.
+    bool ReadbackSharcDebugStats(uint32_t& out_occupied, uint32_t& out_tombstones) const;
+
     // Clean read-only Vulkan resource accessors for downstream streaming & ranging sensor modules.
     VulkanContext* Context() const { return vk_; }
     VkAccelerationStructureKHR TlasHandle() const { return tlas_; }
@@ -247,12 +265,14 @@ public:
     VkBuffer TriMetaBuffer() const { return combined_tri_buf_.buffer; }
     VkBuffer InstanceDescBuffer() const { return inst_desc_buf_.buffer; }
     uint32_t ActiveInstanceCount() const { return tlas_instance_count_; }
+    size_t ActiveBlasCount() const { return blas_map_.size(); }
+    bool HasBlas(uint32_t mesh_id) const { return blas_map_.find(mesh_id) != blas_map_.end(); }
 
     // Destroys stale BLAS entries not present in keep_mesh_ids cleanly via VMA.
     bool UnloadUnusedMeshes(const std::vector<uint32_t>& keep_mesh_ids);
 
     // Uploads a block-compressed PBR texture (BC7 sRGB/UNORM or BC5 UNORM) into a PBR slot.
-    // channel_kind: 0 = base color, 1 = normal, 2 = roughness.
+    // channel_kind: 0 = base color, 1 = normal, 2 = roughness/ORM.
     bool UploadCompressedPbrSlot(uint32_t slot,
                                  VkFormat format,
                                  uint32_t width,
@@ -269,6 +289,7 @@ public:
     uint64_t TlasBuildCount() const { return tlas_build_count_; }
     uint64_t TlasUpdateCount() const { return tlas_update_count_; }
     uint64_t DdgiUpdateCount() const { return ddgi_update_count_; }
+    uint64_t SharcAgeDispatchCount() const { return sharc_age_dispatch_count_; }
 
     static bool SaveRgb24AsPpm(const std::string& path,
                                uint32_t width,
@@ -277,6 +298,9 @@ public:
                                std::string* error_out = nullptr);
 
 private:
+    static constexpr size_t kMaxPooledRenderTargets = 8;
+    static constexpr size_t kMaxCachedRayLuts = 16;
+
     struct PackedVertex {
         std::array<float, 4> pos_u{};
         std::array<float, 4> norm_v{};
@@ -312,17 +336,27 @@ private:
         uint32_t width = 0;
         uint32_t height = 0;
         VulkanImage hdr_raw{};            // rgba16f (photoreal_pt output)
-        VulkanImage hdr_ping{};           // rgba16f (A-Trous ping-pong)
-        VulkanImage hdr_pong{};           // rgba16f (A-Trous ping-pong / denoised)
+        VulkanImage hdr_ping{};           // rgba16f (A-Trous ping-pong, .a = variance)
+        VulkanImage hdr_pong{};           // rgba16f (A-Trous ping-pong, .a = variance)
         VulkanImage bloom_h{};            // rgba16f (Bloom bright + H)
         VulkanImage bloom_v{};            // rgba16f (Bloom V)
         VulkanImage svgf_variance_hist{}; // rg16f   (transient per-frame SVGF variance + history_len)
         VulkanImage albedo{};             // rgba16f (denoiser guide)
         VulkanImage normal_depth{};       // rgba32f (xyz = normal, w = linear depth)
         VulkanImage ids{};                // rg32ui  (x = instance_id, y = mat | sem<<16)
-        VulkanImage motion_vec{};         // rg16f   (screen-space pixel displacement)
+        VulkanImage motion_vec{};         // rgba16f (xy = mv, z = expected_prev_depth)
         VulkanImage ldr_rgba8{};          // rgba8   (ACES ISP + Vignette + sRGB)
         VulkanBuffer stg_ldr{};           // persistent host-cached readback staging for ldr_rgba8
+        VulkanBuffer stg_ae{};            // persistent small host-cached staging for 16-row strided AE
+        uint64_t lru_tick = 0;
+    };
+
+    struct CachedRayLutBuffer {
+        VulkanBuffer buf{};
+        std::weak_ptr<const RayDirectionLut> lut_owner;
+        RayLutKey lut_key{};
+        size_t ray_count = 0;
+        uint64_t lru_tick = 0;
     };
 
     struct CameraTemporalKey {
@@ -371,12 +405,27 @@ private:
                                 uint32_t width,
                                 uint32_t height,
                                 VulkanImage& out_img,
-                                std::string* error_out);
+                                std::string* error_out,
+                                int channel_kind = 0);
     bool UploadImageRgba32f(const float* rgba,
                             uint32_t width,
                             uint32_t height,
                             VulkanImage& out_img,
                             std::string* error_out);
+    bool UploadBufferDeviceLocal(const void* data,
+                                 VkDeviceSize bytes,
+                                 VkBufferUsageFlags usage,
+                                 VramCategory category,
+                                 VulkanBuffer& dst,
+                                 std::string* error_out);
+    bool EnsureCachedRayLutBuffer(const std::string& cam_id,
+                                  const std::shared_ptr<const RayDirectionLut>& lut,
+                                  VkBuffer& out_vk_buf,
+                                  std::string* error_out);
+    bool EvaluateCameraDiscontinuity(const PhotorealCameraView& view,
+                                     const CameraTemporalState* st,
+                                     const ViewHistoryKey& vhk,
+                                     bool& out_reset_ddgi);
 
     bool CreatePipelines(const std::string& spv_dir, std::string* error_out);
     bool BuildBlasEntry(const PhotorealMeshInput& mesh, BlasEntry& out_entry, std::string* error_out);
@@ -413,6 +462,7 @@ private:
     PhotorealTextureStats tex_stats_{};
     uint32_t base_srgb_mask_ = 0;
     uint32_t normal_bc5_mask_ = 0;
+    uint32_t rough_orm_mask_ = 0;
 
     // Samplers & CC0 PBR / HDRI textures.
     VkSampler pbr_sampler_ = VK_NULL_HANDLE;
@@ -460,6 +510,11 @@ private:
     // Scene BLAS/TLAS & GPU buffers.
     std::unordered_map<uint32_t, BlasEntry> blas_map_;
     std::unordered_map<uint32_t, Mat4f> last_instance_model_mats_;
+    std::vector<uint32_t> current_instance_ids_;
+    std::vector<Mat4f> current_instance_model_mats_;
+    std::vector<Mat4f> explicit_prev_instance_mats_;
+    std::vector<bool> has_explicit_prev_mat_;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, Mat4f>> camera_prev_instance_mats_;
     bool combined_geom_dirty_ = true;
 
     VkAccelerationStructureKHR tlas_ = VK_NULL_HANDLE;
@@ -474,9 +529,14 @@ private:
     VulkanBuffer combined_tri_buf_{};
     VulkanBuffer inst_desc_buf_{};
     VulkanBuffer prev_inst_mat_buf_{};
-    VulkanBuffer ray_lut_buf_{};
+    VulkanBuffer dummy_ray_lut_buf_{};
+    VkBuffer active_ray_lut_vk_buf_ = VK_NULL_HANDLE;
+    std::unordered_map<std::string, CachedRayLutBuffer> ray_lut_cache_;
+    uint64_t ray_lut_lru_tick_ = 0;
+
     VulkanBuffer ddgi_ubo_buf_{};
     VulkanBuffer ddgi_probe_buf_{};
+    VulkanBuffer ddgi_readback_stg_{};
     VulkanBuffer pt_ubo_buf_{};
     VulkanBuffer sharc_accum_buf_{};
     VulkanBuffer sharc_resolved_buf_{};
@@ -484,6 +544,7 @@ private:
 
     RenderTargets targets_{};
     std::unordered_map<uint64_t, RenderTargets> targets_pool_;
+    uint64_t targets_pool_lru_tick_ = 0;
     std::unordered_map<CameraTemporalKey, CameraTemporalState, CameraTemporalKeyHash>
         camera_temporal_states_;
     std::unordered_map<std::string, float> camera_ae_exposure_;
@@ -495,12 +556,21 @@ private:
     Vec3f ddgi_last_ego_{0.0f, 0.0f, 0.0f};
     std::array<Vec4f, 3> ddgi_tier_origin_{};
     std::array<Vec4f, 3> ddgi_tier_spacing_{};
+    std::array<std::array<int32_t, 3>, 3> ddgi_scroll_offset_{};
+    uint64_t ddgi_last_updated_scene_epoch_ = UINT64_MAX;
 
-    // Counters.
+    // Frame / SHaRC aging deduplication & counters.
+    uint64_t scene_epoch_ = 0;
+    int64_t sharc_last_aged_sim_time_ns_ = -2;
+    uint64_t sharc_last_aged_scene_epoch_ = UINT64_MAX;
+    uint32_t sharc_last_aged_frame_index_ = UINT32_MAX;
+    std::string sharc_last_aged_cam_id_;
+
     uint64_t blas_build_count_ = 0;
     uint64_t tlas_build_count_ = 0;
     uint64_t tlas_update_count_ = 0;
     uint64_t ddgi_update_count_ = 0;
+    uint64_t sharc_age_dispatch_count_ = 0;
     uint64_t last_tlas_gpu_ns_ = 0;
 };
 

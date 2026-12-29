@@ -16,7 +16,7 @@ layout(push_constant) uniform SvgfTemporalPush {
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D img_curr_hdr;
 layout(set = 0, binding = 1, rgba32f) uniform readonly image2D img_curr_normal_depth;
 layout(set = 0, binding = 2, rg32ui) uniform readonly uimage2D img_curr_ids;
-layout(set = 0, binding = 3, rg16f) uniform readonly image2D img_curr_motion_vec;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D img_curr_motion_vec;
 
 // Compact per-camera history buffers:
 // - prev/out_temporal_hdr.a stores history_len (1..32), eliminating per-camera variance_hist ping-pong
@@ -80,7 +80,7 @@ float ComputeSpatial3x3Variance(ivec2 px, float curr_z, vec3 curr_n, uvec2 curr_
     return max(0.0, m2 - m1 * m1);
 }
 
-bool ValidatePrevTap(ivec2 q, float curr_z, vec3 curr_n, uint curr_packed_id) {
+bool ValidatePrevTap(ivec2 q, float expected_prev_z, vec3 curr_n, uint curr_packed_id) {
     if (q.x < 0 || q.y < 0 || q.x >= int(pc.width) || q.y >= int(pc.height)) {
         return false;
     }
@@ -92,7 +92,7 @@ bool ValidatePrevTap(ivec2 q, float curr_z, vec3 curr_n, uint curr_packed_id) {
     if (prev_packed_id != curr_packed_id) {
         return false;
     }
-    float rel_z = abs(prev_nd.w - curr_z) / max(curr_z, 0.05);
+    float rel_z = abs(prev_nd.w - expected_prev_z) / max(expected_prev_z, 0.05);
     if (rel_z >= pc.max_rel_depth) {
         return false;
     }
@@ -143,8 +143,10 @@ void main() {
         return;
     }
 
-    // Reproject using screen-space motion vector (mv = curr_px - prev_px).
-    vec2 mv = imageLoad(img_curr_motion_vec, px).xy;
+    // Reproject using screen-space motion vector (mv = curr_px - prev_px) and expected previous-frame depth.
+    vec4 mv4 = imageLoad(img_curr_motion_vec, px);
+    vec2 mv = mv4.xy;
+    float expected_prev_z = (mv4.z > 1e-4) ? mv4.z : curr_z;
     vec2 prev_pos = vec2(float(px.x), float(px.y)) - mv;
 
     bool in_bounds = (prev_pos.x >= -0.5 && prev_pos.y >= -0.5 &&
@@ -164,7 +166,7 @@ void main() {
         for (int dy = 0; dy <= 1; ++dy) {
             for (int dx = 0; dx <= 1; ++dx) {
                 ivec2 q = p0 + ivec2(dx, dy);
-                if (!ValidatePrevTap(q, curr_z, curr_n, curr_packed_id)) {
+                if (!ValidatePrevTap(q, expected_prev_z, curr_n, curr_packed_id)) {
                     continue;
                 }
                 float w = wx[dx] * wy[dy];

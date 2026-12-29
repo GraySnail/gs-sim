@@ -20,6 +20,8 @@ layout(set = 0, binding = 1, std140) uniform DdgiParamsUbo {
     vec4 sun_color_emissive;       // rgb = sun color, w = emissive boost
     vec4 hdri_params;              // x = hdri_exposure, y = hdri_rotation_rad, z = hysteresis, w = wetness
     uvec4 config;                  // x = rays_per_probe, y = frame_seed, z = ray_mask, w = reset_flag
+    ivec4 tier_scroll[3];          // xyz = current toroidal integer scroll offset (sx, sy, sz)
+    ivec4 tier_scroll_delta[3];    // xyz = scroll delta since previous update (reset newly exposed slices)
 } ubo;
 
 struct GpuPhotorealVertex {
@@ -56,9 +58,9 @@ layout(set = 0, binding = 6) uniform sampler2D tex_hdri;
 
 struct GpuDdgiProbe {
     vec4 sh_dc;  // rgb = SH L0 irradiance coeff, w = valid flag (1.0)
-    vec4 sh_x;   // rgb = SH L1 X coeff, w = mean hit distance
-    vec4 sh_y;   // rgb = SH L1 Y coeff, w = backfaces fraction
-    vec4 sh_z;   // rgb = SH L1 Z coeff, w = reserved
+    vec4 sh_x;   // rgb = SH L1 X coeff, w = mean hit distance (for Chebyshev visibility)
+    vec4 sh_y;   // rgb = SH L1 Y coeff, w = mean squared hit distance (for Chebyshev visibility)
+    vec4 sh_z;   // rgb = SH L1 Z coeff, w = backfaces fraction
 };
 
 layout(set = 0, binding = 7, std430) buffer DdgiProbeBuffer {
@@ -102,16 +104,17 @@ void GetFastMaterialBaseAndEmissive(uint mat_id, vec4 paint_tint, out vec3 albed
     albedo = vec3(0.35);
     emissive = vec3(0.0);
     float boost = max(ubo.sun_color_emissive.w, 0.1);
+    // Strictly aligned with PhotorealMaterialSlot (engine/assets/mesh_asset.hpp).
     if (mat_id == 1u) {
         albedo = mix(vec3(0.11, 0.115, 0.125), vec3(0.045, 0.05, 0.055), ubo.hdri_params.w);
     } else if (mat_id == 2u) {
         albedo = vec3(0.42, 0.41, 0.39);
     } else if (mat_id == 3u || mat_id == 4u || mat_id == 14u || mat_id == 15u || mat_id == 16u) {
-        vec3 def_col = vec3(0.68, 0.70, 0.74);
-        if (mat_id == 4u) def_col = vec3(0.62, 0.07, 0.06);
-        else if (mat_id == 14u) def_col = vec3(0.08, 0.22, 0.56);
-        else if (mat_id == 15u) def_col = vec3(0.16, 0.17, 0.19);
-        else if (mat_id == 16u) def_col = vec3(0.12, 0.36, 0.24);
+        vec3 def_col = vec3(0.62, 0.06, 0.05);                          // 3: kPaintRed
+        if (mat_id == 4u) def_col = vec3(0.70, 0.72, 0.76);             // 4: kPaintSilver
+        else if (mat_id == 14u) def_col = vec3(0.06, 0.18, 0.52);       // 14: kPaintBlue
+        else if (mat_id == 15u) def_col = vec3(0.86, 0.87, 0.90);       // 15: kPaintWhite
+        else if (mat_id == 16u) def_col = vec3(0.10, 0.11, 0.13);       // 16: kPaintDark
         albedo = mix(def_col, paint_tint.rgb, clamp(paint_tint.a, 0.0, 1.0));
     } else if (mat_id == 5u || mat_id == 12u) {
         albedo = vec3(0.06, 0.09, 0.12);
@@ -119,7 +122,7 @@ void GetFastMaterialBaseAndEmissive(uint mat_id, vec4 paint_tint, out vec3 albed
     } else if (mat_id == 6u || mat_id == 7u) {
         albedo = vec3(0.045, 0.045, 0.05);
     } else if (mat_id == 8u) {
-        albedo = vec3(0.70, 0.72, 0.75);
+        albedo = vec3(0.72, 0.74, 0.78);
     } else if (mat_id == 9u) {
         albedo = vec3(1.0);
         emissive = vec3(18.0, 17.0, 14.5) * boost;
@@ -132,6 +135,8 @@ void GetFastMaterialBaseAndEmissive(uint mat_id, vec4 paint_tint, out vec3 albed
         albedo = vec3(0.16, 0.11, 0.07);
     } else if (mat_id == 17u) {
         albedo = vec3(0.14, 0.28, 0.10);
+    } else if (mat_id == 18u) {
+        albedo = vec3(0.32, 0.34, 0.38);
     } else if (mat_id == 19u) {
         albedo = vec3(0.1, 0.9, 0.2);
         emissive = vec3(1.2, 16.0, 3.8) * boost;
@@ -139,12 +144,14 @@ void GetFastMaterialBaseAndEmissive(uint mat_id, vec4 paint_tint, out vec3 albed
         albedo = vec3(0.9, 0.1, 0.1);
         emissive = vec3(16.0, 1.0, 0.6) * boost;
     } else if (mat_id == 21u) {
-        albedo = vec3(0.95, 0.6, 0.1);
-        emissive = vec3(16.0, 8.8, 0.8) * boost;
+        // 21: kEmissiveYellow (traffic light amber / warm streetlight)
+        albedo = vec3(0.95, 0.65, 0.12);
+        emissive = vec3(16.0, 9.5, 1.6) * boost;
     } else if (mat_id == 22u) {
-        albedo = vec3(1.0, 0.85, 0.6);
-        emissive = vec3(14.0, 11.2, 6.8) * boost;
+        // 22: kSignReflective (non-emissive retroreflective road sign / license plate)
+        albedo = vec3(0.86, 0.87, 0.88);
     } else if (mat_id == 23u) {
+        // 23: kUrbanGround (grass verge / soil)
         albedo = vec3(0.16, 0.22, 0.11);
     }
 }
@@ -165,25 +172,46 @@ void main() {
     vec3 spacing = ubo.tier_spacing_pad[tier].xyz;
     vec3 probe_pos = origin + vec3(float(ix), float(iy), float(iz)) * spacing;
 
+    // Toroidal storage mapping: keeps surviving world-space probes anchored in place across ego movement.
+    ivec3 scr = ubo.tier_scroll[tier].xyz;
+    uint tx = uint((int(ix) + scr.x) & int(DDGI_GRID_X - 1u));
+    uint ty = uint((int(iy) + scr.y) & int(DDGI_GRID_Y - 1u));
+    uint tz = uint((int(iz) + scr.z) & int(DDGI_GRID_Z - 1u));
+    uint storage_idx = tier * DDGI_PROBES_PER_TIER + tz * (DDGI_GRID_X * DDGI_GRID_Y) + ty * DDGI_GRID_X + tx;
+
+    // Determine whether this logical cell belongs to a newly scrolled-in slice (reset its history only).
+    ivec3 dscr = ubo.tier_scroll_delta[tier].xyz;
+    bool newly_exposed = false;
+    if ((dscr.x > 0 && int(ix) >= int(DDGI_GRID_X) - dscr.x) || (dscr.x < 0 && int(ix) < -dscr.x)) {
+        newly_exposed = true;
+    }
+    if ((dscr.y > 0 && int(iy) >= int(DDGI_GRID_Y) - dscr.y) || (dscr.y < 0 && int(iy) < -dscr.y)) {
+        newly_exposed = true;
+    }
+    if ((dscr.z > 0 && int(iz) >= int(DDGI_GRID_Z) - dscr.z) || (dscr.z < 0 && int(iz) < -dscr.z)) {
+        newly_exposed = true;
+    }
+
     uint rays = clamp(ubo.config.x, 8u, 64u);
     uint ray_mask = ubo.config.z & 0xFFu;
-    uint seed = PcgHash(probe_idx * 1973u + ubo.config.y * 9277u + 1337u);
+    uint seed = PcgHash(storage_idx * 1973u + ubo.config.y * 9277u + 1337u);
     float rot_phi = Rand01(seed) * TWO_PI;
     float rot_cos = (Rand01(seed) - 0.5) * 0.35;
 
     vec3 sun_dir = normalize(ubo.sun_dir_intensity.xyz);
     vec3 sun_rad = ubo.sun_color_emissive.rgb * ubo.sun_dir_intensity.w;
     float max_dist = max(ubo.tier_origin_radius[tier].w * 2.5, 45.0);
+    // Clamp Chebyshev visibility distances to ~1.5 cell diagonals so sky misses don't explode variance.
+    float max_vis_dist = max(length(spacing) * 1.5, 2.0);
 
     vec3 sh_dc = vec3(0.0);
     vec3 sh_x = vec3(0.0);
     vec3 sh_y = vec3(0.0);
     vec3 sh_z = vec3(0.0);
     float dist_sum = 0.0;
+    float dist_sq_sum = 0.0;
     float backface_count = 0.0;
 
-    // L1 SH projection weights: irradiance from directional radiance L(w)
-    // E(N) ~ (sh_dc + dot(N, vec3(sh_x, sh_y, sh_z))) with cosine lobe factors (PI and 2*PI/3).
     float inv_rays = 1.0 / float(rays);
 
     for (uint r = 0u; r < rays; ++r) {
@@ -198,7 +226,9 @@ void main() {
         vec3 rad = vec3(0.0);
         if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
             float t_hit = rayQueryGetIntersectionTEXT(rq, true);
-            dist_sum += t_hit;
+            float d_vis = min(t_hit, max_vis_dist);
+            dist_sum += d_vis;
+            dist_sq_sum += d_vis * d_vis;
 
             uint inst_id = rayQueryGetIntersectionInstanceIdEXT(rq, true);
             uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
@@ -247,7 +277,8 @@ void main() {
             // Soft firefly clamp for stable GI probes.
             rad = min(rad, vec3(25.0));
         } else {
-            dist_sum += max_dist;
+            dist_sum += max_vis_dist;
+            dist_sq_sum += max_vis_dist * max_vis_dist;
             rad = SampleHdriSky(rd);
             // Add moderate sun contribution into sky GI.
             float sdot = max(dot(rd, sun_dir), 0.0);
@@ -255,11 +286,6 @@ void main() {
             rad = min(rad, vec3(25.0));
         }
 
-        // Accumulate irradiance SH (hemisphere cosine convolution baked in):
-        // Integral over sphere of L(w) * max(dot(N,w),0) dw
-        // ~ (4*PI/N) * sum [ (1/4) L(w) + (1/2) (w . N) L(w) ] = PI * avg(L) + 2*PI * avg(w * L) . N
-        // Normalized to radiance-equivalent irradiance / PI so shader just multiplies by albedo:
-        // E(N)/PI = avg(L) + 2.0 * (avg(w.x * L)*N.x + avg(w.y * L)*N.y + avg(w.z * L)*N.z)
         sh_dc += rad * inv_rays;
         sh_x += (rad * rd.x) * (1.65 * inv_rays);
         sh_y += (rad * rd.y) * (1.65 * inv_rays);
@@ -267,15 +293,18 @@ void main() {
     }
 
     float mean_dist = dist_sum * inv_rays;
+    float mean_dist_sq = dist_sq_sum * inv_rays;
     float bf_frac = backface_count * inv_rays;
 
-    GpuDdgiProbe prev = ddgi_buf.probes[probe_idx];
-    float h = (ubo.config.w != 0u || prev.sh_dc.w < 0.5) ? 0.0 : clamp(ubo.hdri_params.z, 0.0, 0.95);
+    GpuDdgiProbe prev = ddgi_buf.probes[storage_idx];
+    float h = (ubo.config.w != 0u || newly_exposed || prev.sh_dc.w < 0.5)
+                  ? 0.0
+                  : clamp(ubo.hdri_params.z, 0.0, 0.95);
 
     GpuDdgiProbe out_p;
     out_p.sh_dc = vec4(mix(sh_dc, prev.sh_dc.rgb, h), 1.0);
     out_p.sh_x = vec4(mix(sh_x, prev.sh_x.rgb, h), mix(mean_dist, prev.sh_x.w, h));
-    out_p.sh_y = vec4(mix(sh_y, prev.sh_y.rgb, h), bf_frac);
-    out_p.sh_z = vec4(mix(sh_z, prev.sh_z.rgb, h), 0.0);
-    ddgi_buf.probes[probe_idx] = out_p;
+    out_p.sh_y = vec4(mix(sh_y, prev.sh_y.rgb, h), mix(mean_dist_sq, prev.sh_y.w, h));
+    out_p.sh_z = vec4(mix(sh_z, prev.sh_z.rgb, h), mix(bf_frac, prev.sh_z.w, h));
+    ddgi_buf.probes[storage_idx] = out_p;
 }
