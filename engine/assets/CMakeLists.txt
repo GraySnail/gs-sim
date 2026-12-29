@@ -21,6 +21,7 @@ target_link_libraries(sim_assets PUBLIC
     sim_core
     ${_GS_YAML_CPP_TARGET}
     nlohmann_json::nlohmann_json
+    Threads::Threads
 )
 
 target_compile_features(sim_assets PUBLIC cxx_std_17)

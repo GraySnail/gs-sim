@@ -1687,6 +1687,10 @@ SimErrorCode SimEngineApp::OnResetInitialState(RunBatchId batch) {
 #ifdef GS_ENABLE_VULKAN
     photoreal_last_sync_time_.reset();
     photoreal_ddgi_initialized_ = false;
+    if (photoreal_renderer_) {
+        photoreal_renderer_->ResetTemporalHistory();
+        photoreal_renderer_->ResetSharcCache();
+    }
 #endif
 
     for (auto& [id, lr] : lidars_) {
@@ -1695,6 +1699,8 @@ SimErrorCode SimEngineApp::OnResetInitialState(RunBatchId batch) {
     }
     for (auto& [id, cam] : cameras_) {
         cam.frame_seq = 0;
+        cam.has_prev_pose = false;
+        cam.prev_t_world_cam = Transform3f::Identity();
     }
 
     // Record clean t=0 initial ego state into StateSamplingService & trajectory.
@@ -2197,11 +2203,15 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
         }
         pview.ray_lut = cam.ray_lut;
         pview.t_world_cam = t_world_cam;
+        pview.prev_t_world_cam = cam.has_prev_pose ? cam.prev_t_world_cam : t_world_cam;
+        pview.has_prev_pose = cam.has_prev_pose;
+        pview.enable_svgf = true;
+        pview.enable_sharc = true;
         pview.output_format = cam.cfg.pixel_format;
         pview.color_matrix = ColorMatrix::kBT709;
         pview.color_range = ColorRange::kFull;
         pview.frame_index = static_cast<uint32_t>(cam.frame_seq);
-        pview.readback_hdr = true;
+        pview.readback_hdr = false;
         pview.readback_raw_hdr = false;
         pview.readback_depth = false;
         pview.readback_normals = false;
@@ -2210,6 +2220,8 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
         PhotorealRenderOutput pout{};
         std::string pt_err;
         if (photoreal_renderer_->RenderCamera(pview, pout, &pt_err) && pout.ok) {
+            cam.prev_t_world_cam = t_world_cam;
+            cam.has_prev_pose = true;
             rec.width = pout.width;
             rec.height = pout.height;
             rec.payload = pout.encoded_color;
@@ -2217,9 +2229,28 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
             rendered_vk = true;
 
             uint32_t non_black = 0;
-            for (const auto& px : pout.hdr_color) {
-                if (px.x + px.y + px.z > 0.02f) {
-                    ++non_black;
+            const size_t total_px = static_cast<size_t>(pout.width) * pout.height;
+            if (cam.cfg.pixel_format == PixelFormat::kRGB24 && pout.encoded_color.size() >= total_px * 3u) {
+                const uint8_t* p = pout.encoded_color.data();
+                for (size_t i = 0; i < total_px; ++i) {
+                    if (static_cast<uint32_t>(p[i * 3 + 0]) + p[i * 3 + 1] + p[i * 3 + 2] > 15u) {
+                        ++non_black;
+                    }
+                }
+            } else if (cam.cfg.pixel_format == PixelFormat::kRGBA32 && pout.encoded_color.size() >= total_px * 4u) {
+                const uint8_t* p = pout.encoded_color.data();
+                for (size_t i = 0; i < total_px; ++i) {
+                    if (static_cast<uint32_t>(p[i * 4 + 0]) + p[i * 4 + 1] + p[i * 4 + 2] > 15u) {
+                        ++non_black;
+                    }
+                }
+            } else if (pout.encoded_color.size() >= total_px) {
+                // NV12 / YUV420: inspect full-res Y luma plane directly.
+                const uint8_t* y_plane = pout.encoded_color.data();
+                for (size_t i = 0; i < total_px; ++i) {
+                    if (y_plane[i] > 16u) {
+                        ++non_black;
+                    }
                 }
             }
             rec.non_black_pixels = non_black;

@@ -17,12 +17,12 @@ layout(push_constant) uniform DenoiseIspPush {
     uint pad2;
 } pc;
 
-layout(set = 0, binding = 0, rgba32f) uniform readonly image2D img_in_hdr;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D img_in_hdr;
 layout(set = 0, binding = 1, rgba16f) uniform readonly image2D img_albedo;
 layout(set = 0, binding = 2, rgba32f) uniform readonly image2D img_normal_depth;
 layout(set = 0, binding = 3, rg32ui) uniform readonly uimage2D img_ids;
-layout(set = 0, binding = 4, rgba32f) uniform readonly image2D img_bloom;
-layout(set = 0, binding = 5, rgba32f) uniform writeonly image2D img_out_hdr;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D img_bloom;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D img_out_hdr;
 layout(set = 0, binding = 6, rgba8) uniform writeonly image2D img_out_ldr;
 layout(set = 0, binding = 7, rg16f) uniform readonly image2D img_variance;
 

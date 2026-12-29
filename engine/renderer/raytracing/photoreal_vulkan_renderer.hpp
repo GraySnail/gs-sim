@@ -311,16 +311,17 @@ private:
     struct RenderTargets {
         uint32_t width = 0;
         uint32_t height = 0;
-        VulkanImage hdr_raw{};          // rgba32f (photoreal_pt output)
-        VulkanImage hdr_ping{};         // rgba32f (A-Trous ping-pong)
-        VulkanImage hdr_pong{};         // rgba32f (A-Trous ping-pong / denoised)
-        VulkanImage bloom_h{};          // rgba32f (Bloom bright + H)
-        VulkanImage bloom_v{};          // rgba32f (Bloom V)
+        VulkanImage hdr_raw{};          // rgba16f (photoreal_pt output)
+        VulkanImage hdr_ping{};         // rgba16f (A-Trous ping-pong)
+        VulkanImage hdr_pong{};         // rgba16f (A-Trous ping-pong / denoised)
+        VulkanImage bloom_h{};          // rgba16f (Bloom bright + H)
+        VulkanImage bloom_v{};          // rgba16f (Bloom V)
         VulkanImage albedo{};           // rgba16f (denoiser guide)
         VulkanImage normal_depth{};     // rgba32f (xyz = normal, w = linear depth)
         VulkanImage ids{};              // rg32ui  (x = instance_id, y = mat | sem<<16)
         VulkanImage motion_vec{};       // rg16f   (screen-space pixel displacement)
         VulkanImage ldr_rgba8{};        // rgba8   (ACES ISP + Vignette + sRGB)
+        VulkanBuffer stg_ldr{};         // persistent host-visible readback staging for ldr_rgba8
     };
 
     struct CameraTemporalKey {
@@ -482,6 +483,7 @@ private:
     VulkanBuffer sharc_stats_buf_{};
 
     RenderTargets targets_{};
+    std::unordered_map<uint64_t, RenderTargets> targets_pool_;
     std::unordered_map<CameraTemporalKey, CameraTemporalState, CameraTemporalKeyHash>
         camera_temporal_states_;
     std::unordered_map<std::string, float> camera_ae_exposure_;

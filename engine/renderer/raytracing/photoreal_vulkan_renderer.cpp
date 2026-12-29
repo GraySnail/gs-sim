@@ -1,4 +1,5 @@
 #include "engine/renderer/raytracing/photoreal_vulkan_renderer.hpp"
+#include "engine/assets/bc_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1057,37 +1058,128 @@ bool PhotorealVulkanRenderer::LoadPbrTextureLibrary(std::string* error_out) {
         "",  // Slot 7: procedural detail/fallback
     };
 
+    auto supports_bc = [&](VkFormat fmt) -> bool {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(vk_->PhysicalDevice(), fmt, &props);
+        return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    };
+    const bool use_bc = supports_bc(VK_FORMAT_BC7_SRGB_BLOCK) &&
+                        supports_bc(VK_FORMAT_BC7_UNORM_BLOCK) &&
+                        supports_bc(VK_FORMAT_BC5_UNORM_BLOCK);
+
+    const std::filesystem::path cache_dir = std::filesystem::temp_directory_path() / "gs_sim_gstex_cache";
+    if (use_bc) {
+        std::error_code ec;
+        std::filesystem::create_directories(cache_dir, ec);
+    }
+
+    auto fnv1a_64 = [](const std::string& s) -> uint64_t {
+        uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+
+    auto upload_gstex = [&](uint32_t slot, int channel_kind, const GsTexImage& img) -> bool {
+        VkFormat vk_fmt = VK_FORMAT_BC7_UNORM_BLOCK;
+        if (img.header.format == BcFormat::kBC7_SRGB) vk_fmt = VK_FORMAT_BC7_SRGB_BLOCK;
+        else if (img.header.format == BcFormat::kBC5_UNORM) vk_fmt = VK_FORMAT_BC5_UNORM_BLOCK;
+
+        std::vector<size_t> mip_offsets;
+        mip_offsets.reserve(img.mips.size());
+        for (const auto& m : img.mips) {
+            mip_offsets.push_back(static_cast<size_t>(m.offset));
+        }
+        return UploadCompressedPbrSlot(slot, vk_fmt, img.header.width, img.header.height,
+                                       img.header.mip_levels, img.payload, mip_offsets,
+                                       channel_kind, error_out);
+    };
+
     auto load_map = [&](uint32_t slot, const char* map_name, VulkanImage& dst_img,
-                        uint32_t& loaded_counter, int fallback_kind) -> bool {
+                        uint32_t& loaded_counter, int channel_kind) -> bool {
+        const BcFormat bc_fmt = (channel_kind == 0) ? BcFormat::kBC7_SRGB
+                              : (channel_kind == 1) ? BcFormat::kBC5_UNORM
+                                                    : BcFormat::kBC7_UNORM;
+
         std::string resolved;
         if (kSlotDirs[slot][0] != '\0') {
             resolved = ResolveTextureStem(asset_library_dir_,
                                           std::string(kSlotDirs[slot]) + "/" + map_name);
         }
         if (!resolved.empty()) {
-            int w = 0, h = 0, ch = 0;
-            unsigned char* pixels = stbi_load(resolved.c_str(), &w, &h, &ch, 4);
-            if (pixels && w > 0 && h > 0) {
-                bool ok = UploadImageRgba8Mipped(pixels, static_cast<uint32_t>(w),
-                                                 static_cast<uint32_t>(h), dst_img, error_out);
-                stbi_image_free(pixels);
-                if (!ok) return false;
-                loaded_counter++;
-                tex_stats_.max_pbr_texture_width = std::max(tex_stats_.max_pbr_texture_width,
-                                                            static_cast<uint32_t>(w));
-                tex_stats_.max_pbr_texture_height = std::max(tex_stats_.max_pbr_texture_height,
-                                                             static_cast<uint32_t>(h));
-                return true;
+            if (use_bc) {
+                std::error_code ec;
+                const std::string canon_path = std::filesystem::weakly_canonical(resolved, ec).string();
+                const auto fsize = std::filesystem::file_size(resolved, ec);
+                const auto ftime = std::filesystem::last_write_time(resolved, ec).time_since_epoch().count();
+                std::ostringstream key_ss;
+                key_ss << (canon_path.empty() ? resolved : canon_path)
+                       << "|" << fsize << "|" << ftime << "|" << static_cast<uint32_t>(bc_fmt);
+                std::ostringstream name_ss;
+                name_ss << "s" << slot << "_" << map_name << "_" << std::hex << fnv1a_64(key_ss.str()) << ".gstex";
+                const std::filesystem::path cache_file = cache_dir / name_ss.str();
+
+                GsTexImage gstex;
+                if (std::filesystem::is_regular_file(cache_file, ec) &&
+                    LoadGsTex(cache_file.string(), gstex, nullptr) &&
+                    gstex.header.format == bc_fmt) {
+                    if (!upload_gstex(slot, channel_kind, gstex)) return false;
+                    loaded_counter++;
+                    return true;
+                }
+
+                int w = 0, h = 0, ch = 0;
+                unsigned char* pixels = stbi_load(resolved.c_str(), &w, &h, &ch, 4);
+                if (pixels && w > 0 && h > 0) {
+                    bool encoded = EncodeRgbaToGsTex(pixels, static_cast<uint32_t>(w),
+                                                     static_cast<uint32_t>(h), bc_fmt, gstex, true);
+                    stbi_image_free(pixels);
+                    if (encoded) {
+                        const std::filesystem::path tmp_cache = cache_file.string() + ".tmp";
+                        if (SaveGsTex(tmp_cache.string(), gstex, nullptr)) {
+                            std::filesystem::rename(tmp_cache, cache_file, ec);
+                        }
+                        if (!upload_gstex(slot, channel_kind, gstex)) return false;
+                        loaded_counter++;
+                        return true;
+                    }
+                } else if (pixels) {
+                    stbi_image_free(pixels);
+                }
+            } else {
+                int w = 0, h = 0, ch = 0;
+                unsigned char* pixels = stbi_load(resolved.c_str(), &w, &h, &ch, 4);
+                if (pixels && w > 0 && h > 0) {
+                    bool ok = UploadImageRgba8Mipped(pixels, static_cast<uint32_t>(w),
+                                                     static_cast<uint32_t>(h), dst_img, error_out);
+                    stbi_image_free(pixels);
+                    if (!ok) return false;
+                    loaded_counter++;
+                    tex_stats_.max_pbr_texture_width = std::max(tex_stats_.max_pbr_texture_width,
+                                                                static_cast<uint32_t>(w));
+                    tex_stats_.max_pbr_texture_height = std::max(tex_stats_.max_pbr_texture_height,
+                                                                 static_cast<uint32_t>(h));
+                    return true;
+                }
+                if (pixels) stbi_image_free(pixels);
             }
-            if (pixels) stbi_image_free(pixels);
         }
 
         // Graceful procedural fallback when CC0 asset file is absent.
         constexpr uint32_t kFb = 64;
         std::vector<uint8_t> fb;
-        if (fallback_kind == 0) GenerateFallbackBaseColor(slot, kFb, kFb, fb);
-        else if (fallback_kind == 1) GenerateFallbackNormal(kFb, kFb, fb);
+        if (channel_kind == 0) GenerateFallbackBaseColor(slot, kFb, kFb, fb);
+        else if (channel_kind == 1) GenerateFallbackNormal(kFb, kFb, fb);
         else GenerateFallbackRoughness(slot, kFb, kFb, fb);
+
+        if (use_bc) {
+            GsTexImage gstex;
+            if (EncodeRgbaToGsTex(fb.data(), kFb, kFb, bc_fmt, gstex, true)) {
+                return upload_gstex(slot, channel_kind, gstex);
+            }
+        }
         return UploadImageRgba8Mipped(fb.data(), kFb, kFb, dst_img, error_out);
     };
 
@@ -1783,8 +1875,8 @@ bool PhotorealVulkanRenderer::UploadCompressedPbrSlot(uint32_t slot,
                                                       const std::vector<size_t>& mip_offsets,
                                                       int channel_kind,
                                                       std::string* error_out) {
-    if (!initialized_ || !vk_ || !vk_->IsInitialized()) {
-        if (error_out) *error_out = "PhotorealVulkanRenderer is not initialized";
+    if (!vk_ || !vk_->IsInitialized()) {
+        if (error_out) *error_out = "PhotorealVulkanRenderer VulkanContext is not initialized";
         return false;
     }
     if (slot >= kPbrTextureSlots) {
@@ -1878,7 +1970,9 @@ bool PhotorealVulkanRenderer::UploadCompressedPbrSlot(uint32_t slot,
         return false;
     }
 
-    vkDeviceWaitIdle(vk_->Device());
+    if (initialized_) {
+        vkDeviceWaitIdle(vk_->Device());
+    }
     VulkanImage* dst_slot = nullptr;
     if (channel_kind == 0) {
         dst_slot = &tex_base_[slot];
@@ -1900,7 +1994,7 @@ bool PhotorealVulkanRenderer::UploadCompressedPbrSlot(uint32_t slot,
 
     tex_stats_.max_pbr_texture_width = std::max(tex_stats_.max_pbr_texture_width, width);
     tex_stats_.max_pbr_texture_height = std::max(tex_stats_.max_pbr_texture_height, height);
-    if (targets_.width > 0 && tlas_ != VK_NULL_HANDLE) {
+    if (initialized_ && targets_.width > 0 && tlas_ != VK_NULL_HANDLE) {
         UpdatePtDescriptorSet();
     }
     return true;
@@ -2400,21 +2494,63 @@ bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t heigh
     if (targets_.width == width && targets_.height == height && targets_.hdr_raw.IsValid()) {
         return true;
     }
-    DestroyRenderTargets();
+
+    auto make_res_key = [](uint32_t w, uint32_t h) -> uint64_t {
+        return (static_cast<uint64_t>(w) << 32) | static_cast<uint64_t>(h);
+    };
+
+    // Stash currently active targets back into the per-resolution pool without destroying them!
+    if (targets_.width > 0 && targets_.hdr_raw.IsValid()) {
+        targets_pool_[make_res_key(targets_.width, targets_.height)] = targets_;
+        targets_ = {};
+    }
+
+    // Reuse cached RenderTargets for this resolution (eliminates per-frame VMA churn when alternating
+    // 1920x1080 perspective and 1280x1080 fisheye cameras!).
+    const uint64_t want_key = make_res_key(width, height);
+    auto pit = targets_pool_.find(want_key);
+    if (pit != targets_pool_.end()) {
+        targets_ = pit->second;
+        targets_pool_.erase(pit);
+        return true;
+    }
 
     const VkImageUsageFlags img_usage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const VkMemoryPropertyFlags dev_mem = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkMemoryPropertyFlags host_mem =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-    if (!vk_->CreateImage2D(width, height, VK_FORMAT_R32G32B32A32_SFLOAT, img_usage, dev_mem,
+    auto destroy_one = [&](RenderTargets& rt) {
+        if (!vk_ || !vk_->IsInitialized()) {
+            rt = {};
+            return;
+        }
+        vk_->DestroyImage(rt.hdr_raw);
+        vk_->DestroyImage(rt.hdr_ping);
+        vk_->DestroyImage(rt.hdr_pong);
+        vk_->DestroyImage(rt.bloom_h);
+        vk_->DestroyImage(rt.bloom_v);
+        vk_->DestroyImage(rt.albedo);
+        vk_->DestroyImage(rt.normal_depth);
+        vk_->DestroyImage(rt.ids);
+        vk_->DestroyImage(rt.motion_vec);
+        vk_->DestroyImage(rt.ldr_rgba8);
+        vk_->DestroyBuffer(rt.stg_ldr);
+        rt.width = 0;
+        rt.height = 0;
+    };
+
+    const VkDeviceSize ldr_bytes = static_cast<VkDeviceSize>(width) * height * 4u;
+    if (!vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.hdr_raw, error_out) ||
-        !vk_->CreateImage2D(width, height, VK_FORMAT_R32G32B32A32_SFLOAT, img_usage, dev_mem,
+        !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, targets_.hdr_ping, error_out) ||
-        !vk_->CreateImage2D(width, height, VK_FORMAT_R32G32B32A32_SFLOAT, img_usage, dev_mem,
+        !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, targets_.hdr_pong, error_out) ||
-        !vk_->CreateImage2D(width, height, VK_FORMAT_R32G32B32A32_SFLOAT, img_usage, dev_mem,
+        !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, targets_.bloom_h, error_out) ||
-        !vk_->CreateImage2D(width, height, VK_FORMAT_R32G32B32A32_SFLOAT, img_usage, dev_mem,
+        !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, targets_.bloom_v, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.albedo, error_out) ||
@@ -2425,8 +2561,10 @@ bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t heigh
         !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.motion_vec, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R8G8B8A8_UNORM, img_usage, dev_mem,
-                            VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kOutputBuffers, targets_.ldr_rgba8, error_out)) {
-        DestroyRenderTargets();
+                            VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kOutputBuffers, targets_.ldr_rgba8, error_out) ||
+        !vk_->CreateBuffer(ldr_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
+                           VramCategory::kOutputBuffers, targets_.stg_ldr, error_out)) {
+        destroy_one(targets_);
         return false;
     }
 
@@ -2436,22 +2574,31 @@ bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t heigh
 }
 
 void PhotorealVulkanRenderer::DestroyRenderTargets() {
-    if (!vk_ || !vk_->IsInitialized()) {
-        targets_ = {};
-        return;
+    auto destroy_one = [&](RenderTargets& rt) {
+        if (!vk_ || !vk_->IsInitialized()) {
+            rt = {};
+            return;
+        }
+        vk_->DestroyImage(rt.hdr_raw);
+        vk_->DestroyImage(rt.hdr_ping);
+        vk_->DestroyImage(rt.hdr_pong);
+        vk_->DestroyImage(rt.bloom_h);
+        vk_->DestroyImage(rt.bloom_v);
+        vk_->DestroyImage(rt.albedo);
+        vk_->DestroyImage(rt.normal_depth);
+        vk_->DestroyImage(rt.ids);
+        vk_->DestroyImage(rt.motion_vec);
+        vk_->DestroyImage(rt.ldr_rgba8);
+        vk_->DestroyBuffer(rt.stg_ldr);
+        rt.width = 0;
+        rt.height = 0;
+    };
+
+    destroy_one(targets_);
+    for (auto& kv : targets_pool_) {
+        destroy_one(kv.second);
     }
-    vk_->DestroyImage(targets_.hdr_raw);
-    vk_->DestroyImage(targets_.hdr_ping);
-    vk_->DestroyImage(targets_.hdr_pong);
-    vk_->DestroyImage(targets_.bloom_h);
-    vk_->DestroyImage(targets_.bloom_v);
-    vk_->DestroyImage(targets_.albedo);
-    vk_->DestroyImage(targets_.normal_depth);
-    vk_->DestroyImage(targets_.ids);
-    vk_->DestroyImage(targets_.motion_vec);
-    vk_->DestroyImage(targets_.ldr_rgba8);
-    targets_.width = 0;
-    targets_.height = 0;
+    targets_pool_.clear();
 }
 
 PhotorealVulkanRenderer::CameraTemporalState* PhotorealVulkanRenderer::EnsureCameraTemporalState(
@@ -2479,7 +2626,7 @@ PhotorealVulkanRenderer::CameraTemporalState* PhotorealVulkanRenderer::EnsureCam
     };
 
     for (int i = 0; i < 2; ++i) {
-        if (!vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R32G32B32A32_SFLOAT, hdr_usage, dev_mem,
+        if (!vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R16G16B16A16_SFLOAT, hdr_usage, dev_mem,
                                 VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.hdr[i], error_out) ||
             !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R16G16_SFLOAT, hist_usage, dev_mem,
                                 VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.moments[i], error_out) ||
@@ -2886,12 +3033,12 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     UpdateDenoiseDescriptorSet(final_hdr_img.view, targets_.bloom_v.view,
                                targets_.hdr_pong.view, targets_.ldr_rgba8.view, variance_view, denoise_ds_[5]);
 
-    // 4. Create readback staging buffers.
+    // 4. Reuse persistent LDR readback staging buffer & create optional diagnostic staging buffers.
     const size_t px_count = static_cast<size_t>(width) * height;
     const bool need_hdr_readback = view.readback_hdr || view.shutter.enable_auto_exposure;
-    VulkanBuffer stg_ldr{}, stg_hdr{}, stg_raw_hdr{}, stg_nd{}, stg_ids{}, stg_mv{};
+    VulkanBuffer& stg_ldr = targets_.stg_ldr;
+    VulkanBuffer stg_hdr{}, stg_raw_hdr{}, stg_nd{}, stg_ids{}, stg_mv{};
     auto cleanup_staging = [&]() {
-        vk_->DestroyBuffer(stg_ldr);
         vk_->DestroyBuffer(stg_hdr);
         vk_->DestroyBuffer(stg_raw_hdr);
         vk_->DestroyBuffer(stg_nd);
@@ -2899,19 +3046,18 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         vk_->DestroyBuffer(stg_mv);
     };
 
-    if (!vk_->CreateBuffer(px_count * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
-                           VramCategory::kOutputBuffers, stg_ldr, error_out)) {
-        cleanup_staging();
+    if (!stg_ldr.IsValid()) {
+        if (error_out) *error_out = "Persistent LDR staging buffer is not initialized";
         return false;
     }
     if (need_hdr_readback &&
-        !vk_->CreateBuffer(px_count * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
+        !vk_->CreateBuffer(px_count * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
                            VramCategory::kOutputBuffers, stg_hdr, error_out)) {
         cleanup_staging();
         return false;
     }
     if (view.readback_raw_hdr &&
-        !vk_->CreateBuffer(px_count * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
+        !vk_->CreateBuffer(px_count * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
                            VramCategory::kOutputBuffers, stg_raw_hdr, error_out)) {
         cleanup_staging();
         return false;
@@ -3188,11 +3334,14 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     }
 
     if (view.shutter.enable_auto_exposure && stg_hdr.mapped) {
-        const auto* hdr_px = static_cast<const Vec4f*>(stg_hdr.mapped);
+        const auto* hdr_fp16 = static_cast<const uint16_t*>(stg_hdr.mapped);
         double log_lum_sum = 0.0;
         uint64_t valid_lum_cnt = 0;
         for (size_t i = 0; i < px_count; ++i) {
-            float lum = 0.2126f * hdr_px[i].x + 0.7152f * hdr_px[i].y + 0.0722f * hdr_px[i].z;
+            const float r = HalfToFloat(hdr_fp16[i * 4 + 0]);
+            const float g = HalfToFloat(hdr_fp16[i * 4 + 1]);
+            const float b = HalfToFloat(hdr_fp16[i * 4 + 2]);
+            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
             if (!std::isfinite(lum) || lum <= 1e-5f) continue;
             float clamped_lum = std::clamp(lum, 1e-3f, 64.0f);
             log_lum_sum += std::log(static_cast<double>(clamped_lum));
@@ -3216,11 +3365,27 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
 
     if (view.readback_hdr) {
         out.hdr_color.resize(px_count);
-        std::memcpy(out.hdr_color.data(), stg_hdr.mapped, px_count * sizeof(Vec4f));
+        const auto* hdr_fp16 = static_cast<const uint16_t*>(stg_hdr.mapped);
+        for (size_t i = 0; i < px_count; ++i) {
+            out.hdr_color[i] = {
+                HalfToFloat(hdr_fp16[i * 4 + 0]),
+                HalfToFloat(hdr_fp16[i * 4 + 1]),
+                HalfToFloat(hdr_fp16[i * 4 + 2]),
+                HalfToFloat(hdr_fp16[i * 4 + 3]),
+            };
+        }
     }
     if (view.readback_raw_hdr) {
         out.raw_hdr_color.resize(px_count);
-        std::memcpy(out.raw_hdr_color.data(), stg_raw_hdr.mapped, px_count * sizeof(Vec4f));
+        const auto* raw_fp16 = static_cast<const uint16_t*>(stg_raw_hdr.mapped);
+        for (size_t i = 0; i < px_count; ++i) {
+            out.raw_hdr_color[i] = {
+                HalfToFloat(raw_fp16[i * 4 + 0]),
+                HalfToFloat(raw_fp16[i * 4 + 1]),
+                HalfToFloat(raw_fp16[i * 4 + 2]),
+                HalfToFloat(raw_fp16[i * 4 + 3]),
+            };
+        }
     }
     if (view.readback_depth || view.readback_normals) {
         const auto* nd = static_cast<const Vec4f*>(stg_nd.mapped);

@@ -13,18 +13,18 @@ layout(push_constant) uniform SvgfTemporalPush {
     float min_normal_dot;    // Min normal dot product for reprojection (default 0.90)
 } pc;
 
-layout(set = 0, binding = 0, rgba32f) uniform readonly image2D img_curr_hdr;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D img_curr_hdr;
 layout(set = 0, binding = 1, rgba32f) uniform readonly image2D img_curr_normal_depth;
 layout(set = 0, binding = 2, rg32ui) uniform readonly uimage2D img_curr_ids;
 layout(set = 0, binding = 3, rg16f) uniform readonly image2D img_curr_motion_vec;
 
-layout(set = 0, binding = 4, rgba32f) uniform readonly image2D img_prev_hdr;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D img_prev_hdr;
 layout(set = 0, binding = 5, rg16f) uniform readonly image2D img_prev_moments;
 layout(set = 0, binding = 6, rg16f) uniform readonly image2D img_prev_variance_hist;
 layout(set = 0, binding = 7, rgba32f) uniform readonly image2D img_prev_normal_depth;
 layout(set = 0, binding = 8, rg32ui) uniform readonly uimage2D img_prev_ids;
 
-layout(set = 0, binding = 9, rgba32f) uniform writeonly image2D img_out_temporal_hdr;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D img_out_temporal_hdr;
 layout(set = 0, binding = 10, rg16f) uniform writeonly image2D img_out_moments_next;
 layout(set = 0, binding = 11, rg16f) uniform writeonly image2D img_out_variance_hist;
 layout(set = 0, binding = 12, rgba32f) uniform writeonly image2D img_out_hist_normal_depth;

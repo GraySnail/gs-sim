@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <thread>
 
 #include "engine/assets/mesh_asset.hpp"
 
@@ -970,38 +971,59 @@ bool EncodeRgbaToGsTex(const uint8_t* rgba,
 
         uint8_t* dst = out.payload.data() + payload_offset;
 
-        for (uint32_t by = 0; by < blocks_y; ++by) {
-            for (uint32_t bx = 0; bx < blocks_x; ++bx) {
-                uint8_t* block_out = dst + (static_cast<size_t>(by) * blocks_x + bx) * 16u;
-                if (fmt == BcFormat::kBC5_UNORM) {
-                    uint8_t rg_block[16 * 2];
-                    for (uint32_t ly = 0; ly < 4u; ++ly) {
-                        const uint32_t py = std::min(mh - 1u, by * 4u + ly);
-                        for (uint32_t lx = 0; lx < 4u; ++lx) {
-                            const uint32_t px = std::min(mw - 1u, bx * 4u + lx);
-                            const uint8_t* src_px = cur_rgba.data() + (static_cast<size_t>(py) * mw + px) * 4u;
-                            const uint32_t bi = ly * 4u + lx;
-                            rg_block[bi * 2 + 0] = src_px[0];
-                            rg_block[bi * 2 + 1] = src_px[1];
+        auto encode_rows = [&](uint32_t by_begin, uint32_t by_end) {
+            for (uint32_t by = by_begin; by < by_end; ++by) {
+                for (uint32_t bx = 0; bx < blocks_x; ++bx) {
+                    uint8_t* block_out = dst + (static_cast<size_t>(by) * blocks_x + bx) * 16u;
+                    if (fmt == BcFormat::kBC5_UNORM) {
+                        uint8_t rg_block[16 * 2];
+                        for (uint32_t ly = 0; ly < 4u; ++ly) {
+                            const uint32_t py = std::min(mh - 1u, by * 4u + ly);
+                            for (uint32_t lx = 0; lx < 4u; ++lx) {
+                                const uint32_t px = std::min(mw - 1u, bx * 4u + lx);
+                                const uint8_t* src_px = cur_rgba.data() + (static_cast<size_t>(py) * mw + px) * 4u;
+                                const uint32_t bi = ly * 4u + lx;
+                                rg_block[bi * 2 + 0] = src_px[0];
+                                rg_block[bi * 2 + 1] = src_px[1];
+                            }
                         }
-                    }
-                    EncodeBlockBC5(rg_block, block_out);
-                } else {
-                    uint8_t rgba_block[16 * 4];
-                    for (uint32_t ly = 0; ly < 4u; ++ly) {
-                        const uint32_t py = std::min(mh - 1u, by * 4u + ly);
-                        for (uint32_t lx = 0; lx < 4u; ++lx) {
-                            const uint32_t px = std::min(mw - 1u, bx * 4u + lx);
-                            const uint8_t* src_px = cur_rgba.data() + (static_cast<size_t>(py) * mw + px) * 4u;
-                            const uint32_t bi = ly * 4u + lx;
-                            rgba_block[bi * 4 + 0] = src_px[0];
-                            rgba_block[bi * 4 + 1] = src_px[1];
-                            rgba_block[bi * 4 + 2] = src_px[2];
-                            rgba_block[bi * 4 + 3] = src_px[3];
+                        EncodeBlockBC5(rg_block, block_out);
+                    } else {
+                        uint8_t rgba_block[16 * 4];
+                        for (uint32_t ly = 0; ly < 4u; ++ly) {
+                            const uint32_t py = std::min(mh - 1u, by * 4u + ly);
+                            for (uint32_t lx = 0; lx < 4u; ++lx) {
+                                const uint32_t px = std::min(mw - 1u, bx * 4u + lx);
+                                const uint8_t* src_px = cur_rgba.data() + (static_cast<size_t>(py) * mw + px) * 4u;
+                                const uint32_t bi = ly * 4u + lx;
+                                rgba_block[bi * 4 + 0] = src_px[0];
+                                rgba_block[bi * 4 + 1] = src_px[1];
+                                rgba_block[bi * 4 + 2] = src_px[2];
+                                rgba_block[bi * 4 + 3] = src_px[3];
+                            }
                         }
+                        EncodeBlockBC7(rgba_block, block_out);
                     }
-                    EncodeBlockBC7(rgba_block, block_out);
                 }
+            }
+        };
+
+        const uint32_t hw_threads = std::max(1u, std::thread::hardware_concurrency());
+        const uint32_t num_threads = (blocks_y >= 32u && hw_threads > 1u)
+                                         ? std::min(hw_threads, blocks_y / 16u)
+                                         : 1u;
+        if (num_threads <= 1u) {
+            encode_rows(0u, blocks_y);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(num_threads);
+            for (uint32_t t = 0; t < num_threads; ++t) {
+                const uint32_t r0 = (blocks_y * t) / num_threads;
+                const uint32_t r1 = (blocks_y * (t + 1u)) / num_threads;
+                workers.emplace_back(encode_rows, r0, r1);
+            }
+            for (auto& w_thr : workers) {
+                w_thr.join();
             }
         }
 

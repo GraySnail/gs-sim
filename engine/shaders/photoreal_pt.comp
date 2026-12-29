@@ -90,7 +90,7 @@ layout(set = 0, binding = 9) uniform sampler2D tex_normal[8];
 layout(set = 0, binding = 10) uniform sampler2D tex_rough[8];
 layout(set = 0, binding = 11) uniform sampler2D tex_hdri;
 
-layout(set = 0, binding = 12, rgba32f) uniform writeonly image2D out_hdr_color;
+layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D out_hdr_color;
 layout(set = 0, binding = 13, rgba16f) uniform writeonly image2D out_albedo;
 layout(set = 0, binding = 14, rgba32f) uniform writeonly image2D out_normal_depth;
 layout(set = 0, binding = 15, rg32ui) uniform writeonly uimage2D out_ids;

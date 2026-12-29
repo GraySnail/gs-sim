@@ -280,6 +280,8 @@ private:
         std::shared_ptr<const RayDirectionLut> ray_lut;
         PixelLayoutDescriptor pixel_layout{};
         uint64_t frame_seq = 0;
+        Transform3f prev_t_world_cam = Transform3f::Identity();
+        bool has_prev_pose = false;
     };
 
     struct LidarRuntime {
