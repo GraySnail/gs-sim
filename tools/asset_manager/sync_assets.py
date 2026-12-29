@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -130,18 +131,83 @@ def _copy_verified_tree(src_root: Path, dest: Path, lock: Dict[str, object]) -> 
         os.replace(tmp, dst)
 
 
+_GITHUB_HTTPS_RE = re.compile(r"^https://github\.com/([^/@\s]+)/([^/@\s]+?)(?:\.git)?/?$")
+
+
+def _github_https_to_ssh(url: str) -> str | None:
+    m = _GITHUB_HTTPS_RE.match(url.strip())
+    if not m:
+        return None
+    owner, repo = m.group(1), m.group(2)
+    return f"git@github.com:{owner}/{repo}.git"
+
+
+def _repo_origin_uses_ssh(repo_root: Path = REPO_ROOT) -> bool:
+    try:
+        origin = subprocess.check_output(
+            ["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return origin.startswith("git@github.com:") or origin.startswith("ssh://git@github.com/")
+
+
+def _resolve_git_clone_candidates(
+    repo_url: str,
+    repo_override: str | None,
+    prefer_ssh: bool | None = None,
+) -> List[str]:
+    if repo_override:
+        return [repo_override]
+    ssh_url = _github_https_to_ssh(repo_url)
+    if not ssh_url:
+        return [repo_url]
+    if prefer_ssh is None:
+        prefer_ssh = _repo_origin_uses_ssh()
+    return [ssh_url, repo_url] if prefer_ssh else [repo_url, ssh_url]
+
+
 def sync_from_git(source: Dict[str, object], dest: Path, lock: Dict[str, object], repo_override: str | None) -> None:
-    repo_url = repo_override or str(source["repository"])
+    candidates = _resolve_git_clone_candidates(str(source["repository"]), repo_override)
     tag = str(source.get("tag", ""))
     expected_commit = str(source.get("commit", ""))
+    git_env = dict(os.environ)
+    git_env.setdefault("GIT_TERMINAL_PROMPT", "0")
 
     with tempfile.TemporaryDirectory(prefix="gs_sim_assets_sync_") as td:
         clone_dir = Path(td) / "repo"
-        cmd = ["git", "clone", "--depth", "1"]
-        if tag:
-            cmd += ["--branch", tag]
-        cmd += [repo_url, str(clone_dir)]
-        subprocess.run(cmd, check=True)
+        cloned = False
+        last_error: subprocess.CalledProcessError | None = None
+        for idx, candidate in enumerate(candidates):
+            if clone_dir.exists():
+                shutil.rmtree(clone_dir)
+            cmd = ["git", "clone", "--depth", "1"]
+            if tag:
+                cmd += ["--branch", tag]
+            cmd += [candidate, str(clone_dir)]
+            print(f"[sync_assets] Cloning from {candidate} ...")
+            try:
+                subprocess.run(cmd, check=True, env=git_env)
+                cloned = True
+                break
+            except subprocess.CalledProcessError as exc:
+                last_error = exc
+                if idx + 1 < len(candidates):
+                    print(
+                        f"[sync_assets] Clone via {candidate} failed (exit {exc.returncode}); "
+                        f"falling back to {candidates[idx + 1]} ...",
+                        file=sys.stderr,
+                    )
+        if not cloned:
+            tried = ", ".join(candidates)
+            raise RuntimeError(
+                f"Failed to clone assets repository (tried: {tried}; last exit={last_error.returncode if last_error else 'unknown'}). "
+                "GitHub does not support HTTPS password authentication for Git operations; "
+                "configure an SSH key for GitHub, configure a GitHub PAT / credential helper, "
+                "or pass --repo-override <git@github.com:.../gs-sim-assets.git or local path>."
+            )
 
         actual_commit = subprocess.check_output(
             ["git", "-C", str(clone_dir), "rev-parse", "HEAD"],
@@ -149,7 +215,11 @@ def sync_from_git(source: Dict[str, object], dest: Path, lock: Dict[str, object]
         ).strip()
         if expected_commit and actual_commit != expected_commit:
             # Fetch exact commit in case tag was moved or commit is pinned directly
-            subprocess.run(["git", "-C", str(clone_dir), "fetch", "--depth", "1", "origin", expected_commit], check=True)
+            subprocess.run(
+                ["git", "-C", str(clone_dir), "fetch", "--depth", "1", "origin", expected_commit],
+                check=True,
+                env=git_env,
+            )
             subprocess.run(["git", "-C", str(clone_dir), "checkout", "--detach", expected_commit], check=True)
             actual_commit = subprocess.check_output(
                 ["git", "-C", str(clone_dir), "rev-parse", "HEAD"],
@@ -242,12 +312,16 @@ def main() -> int:
     source = lock.get("source", {})
     src_type = source.get("type", "git")
     print(f"[sync_assets] Syncing pinned assets ({src_type}: {source.get('tag', '')} @ {str(source.get('commit', ''))[:12]}) -> {args.dest}")
-    if src_type == "git":
-        sync_from_git(source, args.dest, lock, args.repo_override)
-    elif src_type == "http_tarball":
-        sync_from_http_tarball(source, args.dest, lock)
-    else:
-        print(f"[sync_assets] ERROR: unsupported source type: {src_type}", file=sys.stderr)
+    try:
+        if src_type == "git":
+            sync_from_git(source, args.dest, lock, args.repo_override)
+        elif src_type == "http_tarball":
+            sync_from_http_tarball(source, args.dest, lock)
+        else:
+            print(f"[sync_assets] ERROR: unsupported source type: {src_type}", file=sys.stderr)
+            return 1
+    except RuntimeError as exc:
+        print(f"[sync_assets] ERROR: {exc}", file=sys.stderr)
         return 1
 
     ok, errs = verify_directory(args.dest, lock)

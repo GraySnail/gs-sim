@@ -145,6 +145,7 @@ private:
         std::string holder_id;
         size_t size_bytes = 0;
         size_t offset_bytes = 0;
+        CudaInteropBackend backend = CudaInteropBackend::kUninitialized;
         int owned_fd = -1;
         void* mmap_base = nullptr;
         size_t mmap_length = 0;
@@ -155,6 +156,7 @@ private:
 
     struct SemaphoreRecord {
         uint64_t sem_id = 0;
+        CudaInteropBackend backend = CudaInteropBackend::kUninitialized;
         int owned_fd = -1;
         bool is_timeline = false;
         uint64_t value = 0;

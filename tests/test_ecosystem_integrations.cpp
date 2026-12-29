@@ -606,6 +606,24 @@ TEST(EcosystemIntegrationsTest, CudaExternalFdInteropLeaseZeroCopyAndCpuFallback
         gs::SimErrorCode rc = strict_adapter.Initialize(strict_cfg);
         if (rc == gs::SimErrorCode::kOk) {
             EXPECT_EQ(strict_adapter.ActiveBackend(), CudaInteropBackend::kCudaDriverApi);
+            // Strict physical CUDA mode must reject non-GPU POSIX memfd handles without silent fallback.
+            int plain_fd = CudaExternalInteropAdapter::CreateMemfdBacking(4096, "gs_strict_reject");
+            ASSERT_GE(plain_fd, 0);
+            gs::BufferLeasePoolManager strict_pool(1, 4096, 4096, 1);
+            gs::WriteSlotHandle swh;
+            ASSERT_EQ(strict_pool.AcquireForWrite(&swh), gs::SimErrorCode::kOk);
+            ASSERT_EQ(strict_pool.CommitWrite(swh, 4096, false), gs::SimErrorCode::kOk);
+            gs::BufferLease slease;
+            ASSERT_EQ(strict_pool.GrantLease(swh, "strict_cuda", &slease), gs::SimErrorCode::kOk);
+            ASSERT_EQ(strict_pool.FinishPublishing(swh), gs::SimErrorCode::kOk);
+            ExternalMemoryFdHandle strict_h;
+            strict_h.fd = plain_fd;
+            strict_h.size_bytes = 4096;
+            strict_h.lease = slease;
+            strict_h.holder_id = "strict_cuda";
+            uint64_t strict_id = 0;
+            EXPECT_EQ(strict_adapter.ImportExternalMemory(strict_h, &strict_id), gs::SimErrorCode::kInvalidState);
+            ::close(plain_fd);
         } else {
             EXPECT_EQ(rc, gs::SimErrorCode::kHardwareCapabilityMissing);
             EXPECT_FALSE(strict_adapter.IsInitialized());
@@ -675,8 +693,11 @@ TEST(EcosystemIntegrationsTest, CudaExternalFdInteropLeaseZeroCopyAndCpuFallback
     ASSERT_EQ(adapter.ReadbackMemory(import_id, readback.data(), kBufSize), gs::SimErrorCode::kOk);
     EXPECT_EQ(readback, pattern);
 
-    // In host mmap fallback, verify genuine zero-copy shared visibility when producer mutates FD!
-    if (adapter.ActiveBackend() == CudaInteropBackend::kHostMmapFallback) {
+    // Verify zero-copy shared visibility whenever the imported handle uses host mmap staging
+    ImportedMemoryInfo info{};
+    ASSERT_EQ(adapter.GetImportedMemoryInfo(import_id, &info), gs::SimErrorCode::kOk);
+    EXPECT_TRUE(info.fd_valid);
+    if (info.backend == CudaInteropBackend::kHostMmapFallback) {
         const void* zc_ptr = nullptr;
         size_t zc_size = 0;
         ASSERT_EQ(adapter.GetZeroCopyHostPointer(import_id, &zc_ptr, &zc_size), gs::SimErrorCode::kOk);

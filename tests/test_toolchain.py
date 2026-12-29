@@ -60,6 +60,7 @@ from tools.asset_manager.schema import (
     make_asset_metadata_template,
     validate_asset_metadata,
 )
+from tools.asset_manager import sync_assets
 from tools.map_validator.validator import (
     compute_nonzero_lag_autocorrelation,
     validate_map_directory,
@@ -1040,6 +1041,106 @@ class TestAgentRefinerGuardrail(unittest.TestCase):
         self.assertEqual(cli_res["final_status"], "accept")
         self.assertEqual(cli_res["backend_name"], "generic_cli")
         self.assertEqual(len(seen_cmds), 1)
+
+
+class SyncAssetsTests(unittest.TestCase):
+    """Regression tests for tools/asset_manager/sync_assets.py git transport & fallback."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="gs_sim_sync_test_")
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_github_https_to_ssh_and_candidate_ordering(self) -> None:
+        self.assertEqual(
+            sync_assets._github_https_to_ssh("https://github.com/GraySnail/gs-sim-assets.git"),
+            "git@github.com:GraySnail/gs-sim-assets.git",
+        )
+        self.assertEqual(
+            sync_assets._github_https_to_ssh("https://github.com/GraySnail/gs-sim-assets"),
+            "git@github.com:GraySnail/gs-sim-assets.git",
+        )
+        self.assertIsNone(
+            sync_assets._github_https_to_ssh("https://x-access-token:tok@github.com/GraySnail/gs-sim-assets.git")
+        )
+        self.assertIsNone(
+            sync_assets._github_https_to_ssh("git@github.com:GraySnail/gs-sim-assets.git")
+        )
+        self.assertIsNone(sync_assets._github_https_to_ssh("/tmp/local_assets_repo"))
+
+        https_url = "https://github.com/GraySnail/gs-sim-assets.git"
+        ssh_url = "git@github.com:GraySnail/gs-sim-assets.git"
+        self.assertEqual(
+            sync_assets._resolve_git_clone_candidates(https_url, None, prefer_ssh=True),
+            [ssh_url, https_url],
+        )
+        self.assertEqual(
+            sync_assets._resolve_git_clone_candidates(https_url, None, prefer_ssh=False),
+            [https_url, ssh_url],
+        )
+        self.assertEqual(
+            sync_assets._resolve_git_clone_candidates(https_url, "/custom/override", prefer_ssh=True),
+            ["/custom/override"],
+        )
+
+    def test_sync_from_git_fallback_and_non_interactive_env(self) -> None:
+        # Build a minimal local git repository with tag v1.0.0
+        src_repo = self.tmp / "assets_origin"
+        src_repo.mkdir()
+        (src_repo / "README.md").write_text("demo assets\n", encoding="utf-8")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=src_repo, check=True, env=git_env)
+        subprocess.run(["git", "add", "README.md"], cwd=src_repo, check=True, env=git_env)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=src_repo, check=True, env=git_env)
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=src_repo, check=True, env=git_env)
+
+        lock_path = self.tmp / "assets.lock.json"
+        lock = sync_assets.generate_lockfile(
+            src_repo, lock_path, "https://github.com/GraySnail/gs-sim-assets.git", "v1.0.0"
+        )
+
+        # Verify fallback succeeds when first candidate fails, and GIT_TERMINAL_PROMPT=0 is passed
+        seen_envs: List[str | None] = []
+        real_run = subprocess.run
+
+        def spy_run(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+            if isinstance(cmd, list) and any(op in cmd for op in ("clone", "fetch")):
+                env = kwargs.get("env")
+                seen_envs.append(env.get("GIT_TERMINAL_PROMPT") if isinstance(env, dict) else None)
+            return real_run(cmd, *args, **kwargs)
+
+        dest = self.tmp / "asset_library"
+        bad_url = str(self.tmp / "nonexistent_repo")
+        orig_resolve = sync_assets._resolve_git_clone_candidates
+        orig_sub_run = sync_assets.subprocess.run
+        try:
+            sync_assets._resolve_git_clone_candidates = lambda repo_url, repo_override, prefer_ssh=None: [
+                bad_url,
+                str(src_repo),
+            ]
+            sync_assets.subprocess.run = spy_run
+            sync_assets.sync_from_git(lock["source"], dest, lock, None)
+        finally:
+            sync_assets._resolve_git_clone_candidates = orig_resolve
+            sync_assets.subprocess.run = orig_sub_run
+
+        self.assertGreaterEqual(len(seen_envs), 2)
+        self.assertTrue(all(v == "0" for v in seen_envs), f"Expected GIT_TERMINAL_PROMPT=0, got {seen_envs}")
+        ok, errs = sync_assets.verify_directory(dest, lock)
+        self.assertTrue(ok, f"Expected synced directory to verify cleanly: {errs}")
+
+        # Verify clear error when all candidates fail
+        with self.assertRaises(RuntimeError) as ctx:
+            sync_assets.sync_from_git(lock["source"], self.tmp / "dest_fail", lock, bad_url)
+        self.assertIn("--repo-override", str(ctx.exception))
 
 
 if __name__ == "__main__":

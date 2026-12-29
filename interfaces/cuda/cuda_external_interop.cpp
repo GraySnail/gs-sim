@@ -373,6 +373,7 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalMemory(
     rec.offset_bytes = handle.offset_bytes;
     rec.owned_fd = dup_fd;
 
+    bool imported_via_cuda = false;
     if (backend_ == CudaInteropBackend::kCudaDriverApi) {
         CuExternalMemoryHandleDesc hdesc{};
         hdesc.type = kCuExternalMemoryHandleTypeOpaqueFd;
@@ -381,26 +382,45 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalMemory(
         hdesc.flags = handle.dedicated_allocation ? kCuExternalMemoryDedicated : 0u;
 
         CUexternalMemory ext_mem = nullptr;
-        if (cuda_syms_->cuImportExternalMemory(&ext_mem, &hdesc) != kCudaSuccess) {
-            ::close(dup_fd);
-            return SimErrorCode::kInvalidState;
-        }
-        // Per CUDA spec, successful cuImportExternalMemory assumes ownership of the FD.
-        rec.owned_fd = -1;
-        rec.cuda_ext_mem = ext_mem;
+        if (cuda_syms_->cuImportExternalMemory(&ext_mem, &hdesc) == kCudaSuccess) {
+            // Per CUDA spec, successful cuImportExternalMemory assumes ownership of the FD.
+            rec.owned_fd = -1;
+            rec.cuda_ext_mem = ext_mem;
 
-        CuExternalMemoryBufferDesc bdesc{};
-        bdesc.offset = handle.offset_bytes;
-        bdesc.size = handle.size_bytes;
-        bdesc.flags = 0;
+            CuExternalMemoryBufferDesc bdesc{};
+            bdesc.offset = handle.offset_bytes;
+            bdesc.size = handle.size_bytes;
+            bdesc.flags = 0;
 
-        CUdeviceptr dev_ptr = 0;
-        if (cuda_syms_->cuExternalMemoryGetMappedBuffer(&dev_ptr, ext_mem, &bdesc) != kCudaSuccess) {
-            ReleaseMemoryRecordLocked(rec);
-            return SimErrorCode::kInvalidState;
+            CUdeviceptr dev_ptr = 0;
+            if (cuda_syms_->cuExternalMemoryGetMappedBuffer(&dev_ptr, ext_mem, &bdesc) != kCudaSuccess) {
+                ReleaseMemoryRecordLocked(rec);
+                return SimErrorCode::kInvalidState;
+            }
+            rec.cuda_dev_ptr = dev_ptr;
+            rec.backend = CudaInteropBackend::kCudaDriverApi;
+            imported_via_cuda = true;
+        } else {
+            // Non-GPU FDs (e.g., POSIX memfd / SHM) are rejected by cuImportExternalMemory;
+            // fall back per-handle to host mmap staging only when explicitly permitted.
+            if (config_.require_physical_cuda || !config_.allow_host_mmap_fallback) {
+                if (IsFdOpen(dup_fd)) {
+                    ::close(dup_fd);
+                }
+                return SimErrorCode::kInvalidState;
+            }
+            if (IsFdOpen(dup_fd)) {
+                ::close(dup_fd);
+            }
+            dup_fd = ::fcntl(handle.fd, F_DUPFD_CLOEXEC, 0);
+            if (dup_fd < 0) {
+                return SimErrorCode::kInvalidState;
+            }
+            rec.owned_fd = dup_fd;
         }
-        rec.cuda_dev_ptr = dev_ptr;
-    } else {
+    }
+
+    if (!imported_via_cuda) {
         // Host mmap zero-copy staging fallback (page-aligned offset).
         long page_sz = ::sysconf(_SC_PAGESIZE);
         size_t page = page_sz > 0 ? static_cast<size_t>(page_sz) : 4096u;
@@ -421,6 +441,7 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalMemory(
         rec.mmap_base = mapped;
         rec.mmap_length = map_len;
         rec.host_ptr = static_cast<uint8_t*>(mapped) + delta;
+        rec.backend = CudaInteropBackend::kHostMmapFallback;
     }
 
     uint64_t id = rec.import_id;
@@ -444,10 +465,10 @@ SimErrorCode CudaExternalInteropAdapter::GetImportedMemoryInfo(
     info_out->holder_id = r.holder_id;
     info_out->size_bytes = r.size_bytes;
     info_out->offset_bytes = r.offset_bytes;
-    info_out->backend = backend_;
+    info_out->backend = r.backend;
     info_out->cuda_device_ptr = r.cuda_dev_ptr;
     info_out->host_mapped_ptr = r.host_ptr;
-    info_out->fd_valid = (backend_ == CudaInteropBackend::kCudaDriverApi)
+    info_out->fd_valid = (r.backend == CudaInteropBackend::kCudaDriverApi)
                              ? (r.cuda_ext_mem != nullptr)
                              : IsFdOpen(r.owned_fd);
     return SimErrorCode::kOk;
@@ -475,7 +496,7 @@ SimErrorCode CudaExternalInteropAdapter::ReadbackMemory(
     const auto& r = it->second;
     if (offset + bytes > r.size_bytes) return SimErrorCode::kInvalidArgument;
 
-    if (backend_ == CudaInteropBackend::kCudaDriverApi) {
+    if (r.backend == CudaInteropBackend::kCudaDriverApi) {
         if (!cuda_syms_ || r.cuda_dev_ptr == 0) return SimErrorCode::kInvalidState;
         if (cuda_syms_->cuMemcpyDtoH_v2(dst, r.cuda_dev_ptr + offset, bytes) != kCudaSuccess) {
             return SimErrorCode::kInvalidState;
@@ -498,7 +519,7 @@ SimErrorCode CudaExternalInteropAdapter::WriteMemory(
     auto& r = it->second;
     if (offset + bytes > r.size_bytes) return SimErrorCode::kInvalidArgument;
 
-    if (backend_ == CudaInteropBackend::kCudaDriverApi) {
+    if (r.backend == CudaInteropBackend::kCudaDriverApi) {
         if (!cuda_syms_ || r.cuda_dev_ptr == 0) return SimErrorCode::kInvalidState;
         if (cuda_syms_->cuMemcpyHtoD_v2(r.cuda_dev_ptr + offset, src, bytes) != kCudaSuccess) {
             return SimErrorCode::kInvalidState;
@@ -574,6 +595,7 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalSemaphore(
     rec.is_timeline = handle.is_timeline;
     rec.value = handle.initial_value;
 
+    bool imported_via_cuda = false;
     if (backend_ == CudaInteropBackend::kCudaDriverApi) {
         CuExternalSemaphoreHandleDesc desc{};
         desc.type = handle.is_timeline ? kCuExternalSemaphoreHandleTypeTimelineSemaphoreFd
@@ -582,12 +604,30 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalSemaphore(
         desc.flags = 0;
 
         CUexternalSemaphore sem = nullptr;
-        if (cuda_syms_->cuImportExternalSemaphore(&sem, &desc) != kCudaSuccess) {
-            ::close(dup_fd);
-            return SimErrorCode::kInvalidState;
+        if (cuda_syms_->cuImportExternalSemaphore(&sem, &desc) == kCudaSuccess) {
+            rec.owned_fd = -1;
+            rec.cuda_ext_sem = sem;
+            rec.backend = CudaInteropBackend::kCudaDriverApi;
+            imported_via_cuda = true;
+        } else {
+            if (config_.require_physical_cuda || !config_.allow_host_mmap_fallback) {
+                if (IsFdOpen(dup_fd)) {
+                    ::close(dup_fd);
+                }
+                return SimErrorCode::kInvalidState;
+            }
+            if (IsFdOpen(dup_fd)) {
+                ::close(dup_fd);
+            }
+            dup_fd = ::fcntl(handle.fd, F_DUPFD_CLOEXEC, 0);
+            if (dup_fd < 0) {
+                return SimErrorCode::kInvalidState;
+            }
+            rec.owned_fd = dup_fd;
         }
-        rec.owned_fd = -1;
-        rec.cuda_ext_sem = sem;
+    }
+    if (!imported_via_cuda) {
+        rec.backend = CudaInteropBackend::kHostMmapFallback;
     }
 
     uint64_t id = rec.sem_id;
@@ -602,7 +642,7 @@ SimErrorCode CudaExternalInteropAdapter::SignalExternalSemaphore(uint64_t sem_id
     if (it == semaphores_.end()) return SimErrorCode::kNotFound;
 
     auto& r = it->second;
-    if (backend_ == CudaInteropBackend::kCudaDriverApi) {
+    if (r.backend == CudaInteropBackend::kCudaDriverApi) {
         CuExternalSemaphoreSignalParams params{};
         if (r.is_timeline) params.params.fence.value = value;
         CUexternalSemaphore sem = r.cuda_ext_sem;
@@ -634,7 +674,7 @@ SimErrorCode CudaExternalInteropAdapter::WaitExternalSemaphore(uint64_t sem_id,
     if (it == semaphores_.end()) return SimErrorCode::kNotFound;
 
     auto& r = it->second;
-    if (backend_ == CudaInteropBackend::kCudaDriverApi) {
+    if (r.backend == CudaInteropBackend::kCudaDriverApi) {
         CuExternalSemaphoreWaitParams params{};
         if (r.is_timeline) params.params.fence.value = expected_value;
         CUexternalSemaphore sem = r.cuda_ext_sem;
