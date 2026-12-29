@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -39,6 +40,16 @@ enum class DrivetrainType : uint8_t {
     kRwd = 1,
     kAwd = 2,
 };
+
+// Per-wheel terrain/road contact query result for 3D ground height, normal, and surface friction.
+struct WheelGroundContact {
+    float height_m = 0.0f;
+    Vec3f normal_enu{0.0f, 0.0f, 1.0f};
+    float friction_scale = -1.0f;  // < 0 => inherit model's road_mu_scale_
+    bool hit = true;
+};
+
+using GroundContactQueryFn = std::function<WheelGroundContact(const Vec3f& wheel_world_pos)>;
 
 // Complete YAML-backed vehicle calibration profile for the Ego 14-DOF vehicle model.
 struct VehicleCalibrationProfile {
@@ -169,6 +180,13 @@ public:
 
     const VehicleChassisState& State() const override { return state_; }
     void SetWheelFault(size_t wheel_index, bool fault) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& ang_vel) override;
+    ChassisCapabilityManifest BuildChassisCapabilities(double rate_hz = 100.0) const override;
+
+    // Optional terrain/road contact query hook (defaults to flat z = base_z_m_ when unset).
+    void SetGroundQueryCallback(GroundContactQueryFn cb);
 
     // Dynamic road friction coupling (dry ~0.95-1.0, wet ~0.45-0.55, icy ~0.25).
     void SetRoadFrictionScale(float mu_scale);
@@ -210,6 +228,7 @@ private:
     ActuatorChannel steer_actuator_;
     ActuatorChannel throttle_actuator_;
     ActuatorChannel brake_actuator_;
+    GroundContactQueryFn ground_query_cb_;
 
     VehicleChassisState state_{};
 
@@ -232,6 +251,11 @@ private:
     double ax_body_mps2_ = 0.0;
     double ay_body_mps2_ = 0.0;
     double az_body_mps2_ = 0.0;
+
+    // Previous-substep tire forces for instantaneous geometric roll/pitch-center load transfer.
+    double prev_fx_total_n_ = 0.0;
+    double prev_fy_front_n_ = 0.0;
+    double prev_fy_rear_n_ = 0.0;
 
     // 4-DOF unsprung vertical states (relative to nominal static equilibrium)
     std::array<double, 4> z_unsprung_m_{0.0, 0.0, 0.0, 0.0};

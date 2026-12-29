@@ -6,10 +6,13 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace gs {
 
 namespace {
+
+constexpr double kTirPi = 3.14159265358979323846;
 
 std::string Trim(const std::string& s) {
     size_t start = 0;
@@ -26,6 +29,13 @@ std::string Trim(const std::string& s) {
 std::string ToUpper(std::string s) {
     for (char& c : s) {
         c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string ToLower(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return s;
 }
@@ -79,9 +89,79 @@ inline float Signum(float x) {
     return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
 }
 
+struct TirUnitScales {
+    double length_to_m = 1.0;
+    double force_to_n = 1.0;
+    double angle_to_rad = 1.0;
+    double mass_to_kg = 1.0;
+    double time_to_s = 1.0;
+};
+
+bool ResolveTirUnits(const PacejkaTirParams& params,
+                     TirUnitScales* scales,
+                     std::string* err_out) {
+    const std::string len = ToLower(Trim(params.unit_length));
+    if (len == "meter" || len == "meters" || len == "m") {
+        scales->length_to_m = 1.0;
+    } else if (len == "mm" || len == "millimeter" || len == "millimeters") {
+        scales->length_to_m = 1e-3;
+    } else if (len == "cm" || len == "centimeter" || len == "centimeters") {
+        scales->length_to_m = 1e-2;
+    } else {
+        if (err_out) *err_out = "Unsupported [UNITS] LENGTH in .tir: '" + params.unit_length + "'";
+        return false;
+    }
+
+    const std::string frc = ToLower(Trim(params.unit_force));
+    if (frc == "newton" || frc == "newtons" || frc == "n") {
+        scales->force_to_n = 1.0;
+    } else if (frc == "kn" || frc == "kilonewton" || frc == "kilonewtons") {
+        scales->force_to_n = 1e3;
+    } else {
+        if (err_out) *err_out = "Unsupported [UNITS] FORCE in .tir: '" + params.unit_force + "'";
+        return false;
+    }
+
+    const std::string ang = ToLower(Trim(params.unit_angle));
+    if (ang == "radian" || ang == "radians" || ang == "rad") {
+        scales->angle_to_rad = 1.0;
+    } else if (ang == "degree" || ang == "degrees" || ang == "deg") {
+        scales->angle_to_rad = kTirPi / 180.0;
+    } else {
+        if (err_out) *err_out = "Unsupported [UNITS] ANGLE in .tir: '" + params.unit_angle + "'";
+        return false;
+    }
+
+    const std::string mass = ToLower(Trim(params.unit_mass));
+    if (mass == "kg" || mass == "kilogram" || mass == "kilograms") {
+        scales->mass_to_kg = 1.0;
+    } else if (mass == "g" || mass == "gram" || mass == "grams") {
+        scales->mass_to_kg = 1e-3;
+    } else {
+        if (err_out) *err_out = "Unsupported [UNITS] MASS in .tir: '" + params.unit_mass + "'";
+        return false;
+    }
+
+    const std::string tm = ToLower(Trim(params.unit_time));
+    if (tm == "second" || tm == "seconds" || tm == "sec" || tm == "s") {
+        scales->time_to_s = 1.0;
+    } else if (tm == "ms" || tm == "millisecond" || tm == "milliseconds") {
+        scales->time_to_s = 1e-3;
+    } else {
+        if (err_out) *err_out = "Unsupported [UNITS] TIME in .tir: '" + params.unit_time + "'";
+        return false;
+    }
+
+    return true;
+}
+
 }  // namespace
 
 bool PacejkaTirParams::Validate(std::string* err_out) const {
+    TirUnitScales scales;
+    if (!ResolveTirUnits(*this, &scales, err_out)) {
+        return false;
+    }
     if (!(unloaded_radius_m > 0.05f && unloaded_radius_m < 2.0f)) {
         if (err_out) *err_out = "Invalid UNLOADED_RADIUS in .tir (must be in (0.05, 2.0) m)";
         return false;
@@ -238,6 +318,7 @@ bool TirTireParser::ParseString(const std::string& content,
     std::string current_section;
     size_t line_no = 0;
     size_t parsed_keys = 0;
+    std::unordered_set<std::string> parsed_float_keys;
 
     while (std::getline(iss, line)) {
         ++line_no;
@@ -278,6 +359,7 @@ bool TirTireParser::ParseString(const std::string& content,
                 return false;
             }
             *(fit->second) = parsed;
+            parsed_float_keys.insert(key);
             ++parsed_keys;
         }
     }
@@ -287,6 +369,39 @@ bool TirTireParser::ParseString(const std::string& content,
         return false;
     }
 
+    // Validate [UNITS] and convert explicitly parsed unitful fields into canonical SI
+    // (meter, newton, radians, kg, second).
+    TirUnitScales scales;
+    if (!ResolveTirUnits(params, &scales, err_out)) {
+        return false;
+    }
+
+    auto scale_if_parsed = [&](const std::string& key, float& field, double factor) {
+        if (parsed_float_keys.count(key)) {
+            field = static_cast<float>(static_cast<double>(field) * factor);
+        }
+    };
+
+    scale_if_parsed("UNLOADED_RADIUS", params.unloaded_radius_m, scales.length_to_m);
+    scale_if_parsed("WIDTH", params.width_m, scales.length_to_m);
+    scale_if_parsed("RIM_RADIUS", params.rim_radius_m, scales.length_to_m);
+
+    scale_if_parsed("FNOMIN", params.fnomin_n, scales.force_to_n);
+    scale_if_parsed("VERTICAL_STIFFNESS", params.vertical_stiffness_npm,
+                    scales.force_to_n / scales.length_to_m);
+    scale_if_parsed("VERTICAL_DAMPING", params.vertical_damping_nspm,
+                    (scales.force_to_n * scales.time_to_s) / scales.length_to_m);
+
+    // Per PAC2002 / MF-Tyre .tir specification, Magic Formula coefficients (PDX3, PDY3, PEY4,
+    // PKY3, PHY*, PVY*, RBX*, RBY*, QBZ*, etc.) are dimensionless; [UNITS] ANGLE applies only
+    // to explicit angle limits/inputs, not MF coefficients.
+
+    params.unit_length = "meter";
+    params.unit_force = "newton";
+    params.unit_angle = "radians";
+    params.unit_mass = "kg";
+    params.unit_time = "second";
+
     if (!params.Validate(err_out)) {
         return false;
     }
@@ -295,13 +410,27 @@ bool TirTireParser::ParseString(const std::string& content,
     return true;
 }
 
+float ComputeEffectiveRollingRadiusM(const PacejkaTirParams& tir, float fz_n) {
+    const float r0 = std::max(0.05f, tir.unloaded_radius_m);
+    if (fz_n <= 1.0f) return r0;
+    const float fnomin_eff = std::max(100.0f, tir.fnomin_n * tir.lfzo);
+    const float k_tire = std::max(10000.0f, tir.vertical_stiffness_npm);
+    const float rho_0 = fnomin_eff / k_tire;
+    const float fz_norm = std::clamp(fz_n / fnomin_eff, 0.0f, 3.5f);
+    const float delta_r =
+        rho_0 * (tir.dreff * std::atan(tir.breff * fz_norm) + tir.freff * fz_norm);
+    return std::clamp(r0 - delta_r, 0.5f * r0, r0);
+}
+
 PacejkaForceResult EvaluatePacejkaCombined(const PacejkaTirParams& tir,
                                            float fz_n,
                                            float kappa,
                                            float alpha_rad,
                                            float road_mu_scale,
-                                           float vx_wheel_mps) {
+                                           float vx_wheel_mps,
+                                           float gamma_rad) {
     PacejkaForceResult out;
+    out.effective_radius_m = ComputeEffectiveRollingRadiusM(tir, fz_n);
     if (fz_n <= 1.0f || road_mu_scale <= 0.0f) {
         return out;
     }
@@ -310,21 +439,26 @@ PacejkaForceResult EvaluatePacejkaCombined(const PacejkaTirParams& tir,
     const float fz = std::clamp(fz_n, 1.0f, 50000.0f);
     const float k = std::clamp(kappa, -1.0f, 1.0f);
     const float a = std::clamp(alpha_rad, -1.55f, 1.55f);
+    const float gamma = std::clamp(gamma_rad, -0.35f, 0.35f);
     const float mu_scale = std::clamp(road_mu_scale, 0.05f, 2.0f);
+
+    // Smooth zero-speed fadeout for vertical shifts SVx/SVy so stationary tires never creep.
+    const float v_fade = std::clamp(std::abs(vx_wheel_mps) / 0.5f, 0.0f, 1.0f);
 
     const float fnomin_eff = std::max(100.0f, tir.fnomin_n * tir.lfzo);
     const float dfz = std::clamp((fz - fnomin_eff) / fnomin_eff, -0.95f, 2.5f);
 
     // -----------------------------------------------------------------------
-    // 1. Pure Longitudinal Force Fx0 (Pacejka MF 5.2)
+    // 1. Pure Longitudinal Force Fx0 (Pacejka MF 5.2 with camber PDX3)
     // -----------------------------------------------------------------------
     const float cx = std::max(0.1f, tir.pcx1 * tir.lcx);
-    const float mux = std::max(0.05f, (tir.pdx1 + tir.pdx2 * dfz) * tir.lmux * mu_scale);
+    const float mux_camber = std::max(0.2f, 1.0f - tir.pdx3 * gamma * gamma);
+    const float mux = std::max(0.05f, (tir.pdx1 + tir.pdx2 * dfz) * mux_camber * tir.lmux * mu_scale);
     const float dx = mux * fz;
 
     const float shx = (tir.phx1 + tir.phx2 * dfz) * tir.lhx;
     const float kx = k + shx;
-    const float svx = fz * (tir.pvx1 + tir.pvx2 * dfz) * tir.lvx * tir.lmux * mu_scale;
+    const float svx = v_fade * fz * (tir.pvx1 + tir.pvx2 * dfz) * tir.lvx * tir.lmux * mu_scale;
 
     const float kxk =
         std::max(100.0f, fz * (tir.pkx1 + tir.pkx2 * dfz) * std::exp(tir.pkx3 * dfz) * tir.lkx);
@@ -338,26 +472,33 @@ PacejkaForceResult EvaluatePacejkaCombined(const PacejkaTirParams& tir,
     const float fx0 = dx * std::sin(cx * std::atan(bx_kx - ex * (bx_kx - std::atan(bx_kx)))) + svx;
 
     // -----------------------------------------------------------------------
-    // 2. Pure Lateral Force Fy0 (Pacejka MF 5.2, restoring sign convention)
+    // 2. Pure Lateral Force Fy0 (Pacejka MF 5.2 with camber PDY3/PEY4/PKY3/PHY3/PVY3/PVY4)
     // -----------------------------------------------------------------------
     const float cy = std::max(0.1f, tir.pcy1 * tir.lcy);
-    const float muy = std::max(0.05f, (tir.pdy1 + tir.pdy2 * dfz) * tir.lmuy * mu_scale);
+    const float muy_camber = std::max(0.2f, 1.0f - tir.pdy3 * gamma * gamma);
+    const float muy = std::max(0.05f, (tir.pdy1 + tir.pdy2 * dfz) * muy_camber * tir.lmuy * mu_scale);
     const float dy = muy * fz;
 
-    const float shy = (tir.phy1 + tir.phy2 * dfz) * tir.lhy;
+    const float shy = (tir.phy1 + tir.phy2 * dfz) * tir.lhy + tir.phy3 * gamma;
     // Restoring convention: alpha > 0 (drifting +y left) produces Fy < 0 opposing slip.
     const float ay = -a + shy;
-    const float svy = fz * (tir.pvy1 + tir.pvy2 * dfz) * tir.lvy * tir.lmuy * mu_scale;
+    const float svy =
+        v_fade * fz *
+        ((tir.pvy1 + tir.pvy2 * dfz) * tir.lvy + (tir.pvy3 + tir.pvy4 * dfz) * gamma) *
+        tir.lmuy * mu_scale;
 
     const float pky1_abs = std::abs(tir.pky1);
     const float pky2_eff = std::max(0.2f, std::abs(tir.pky2));
+    const float kya_camber = std::max(0.2f, 1.0f - tir.pky3 * std::abs(gamma));
     const float kya = std::max(
         100.0f,
-        pky1_abs * fnomin_eff * std::sin(2.0f * std::atan(fz / (pky2_eff * fnomin_eff))) * tir.lky);
+        pky1_abs * fnomin_eff * std::sin(2.0f * std::atan(fz / (pky2_eff * fnomin_eff))) *
+            kya_camber * tir.lky);
     const float by = kya / std::max(1e-3f, cy * dy);
     const float ey = std::min(
         0.99f,
-        (tir.pey1 + tir.pey2 * dfz) * (1.0f - tir.pey3 * Signum(ay)) * tir.ley);
+        (tir.pey1 + tir.pey2 * dfz) *
+            (1.0f - (tir.pey3 + tir.pey4 * gamma) * Signum(ay)) * tir.ley);
 
     const float by_ay = by * ay;
     const float fy0 = dy * std::sin(cy * std::atan(by_ay - ey * (by_ay - std::atan(by_ay)))) + svy;

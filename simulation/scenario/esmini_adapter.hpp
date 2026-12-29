@@ -127,6 +127,11 @@ public:
                                           const Vec3f& velocity);
     uint64_t GetInternalIntegrationCount(size_t idx) const;
 
+    // External physics/collision reporting for OpenSCENARIO CollisionCondition evaluation.
+    void SetActiveCollisions(std::vector<CollisionEvent> active_collisions);
+    void AddIntervalCollision(const CollisionEvent& event);
+    void ClearCollisions();
+
     // Version-locked feature manifests & diagnostics/event log.
     static std::string GetContractVersion() { return kAdapterContractVersion; }
     static std::vector<EsminiFeatureEntry> GetSupportedActionManifest();
@@ -176,6 +181,9 @@ private:
     std::vector<ObjectRecord> object_order_;
     std::map<std::string, size_t> name_to_index_;
     std::map<EntityId, size_t> entity_to_index_;
+
+    std::vector<CollisionEvent> active_collisions_;
+    std::vector<CollisionEvent> interval_collisions_;
 
     std::vector<XoscDiagnostic> diagnostics_;
     std::vector<EsminiEventLogEntry> event_log_;

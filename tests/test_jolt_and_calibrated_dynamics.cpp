@@ -1399,3 +1399,225 @@ TEST(Fmi2VehicleModelTest, ParameterVariabilityAndOutputInitialCompliance) {
         EXPECT_GT(fmu.State().speed_mps, 4.0f);
     }
 }
+
+// ===========================================================================
+// 4. Regression Tests: .tir Units/Camber, 14-DOF Low-Speed Stability, Aero,
+//    Ground Callback, Strict YAML/LUT Validation & Honest Chassis Capabilities
+// ===========================================================================
+
+TEST(CalibratedVehicleDynamicsTest, TirUnitsConversionUnknownUnitRejectionCamberAndZeroSpeedFade) {
+    // 1. Valid non-SI units (mm, kN, degree) must convert accurately into SI.
+    const std::string non_si_tir = R"TIR(
+[UNITS]
+LENGTH = 'mm'
+FORCE  = 'kN'
+ANGLE  = 'degree'
+MASS   = 'kg'
+TIME   = 'second'
+[DIMENSION]
+UNLOADED_RADIUS = 334.0
+WIDTH = 235.0
+[VERTICAL]
+FNOMIN = 4.5
+VERTICAL_STIFFNESS = 0.225
+VERTICAL_DAMPING = 0.00052
+BREFF = 8.4
+DREFF = 0.27
+FREFF = 0.07
+[LONGITUDINAL_COEFFICIENTS]
+PDX1 = 1.12
+PDX3 = 2.0
+PVX1 = 0.05
+[LATERAL_COEFFICIENTS]
+PDY1 = 1.05
+PDY3 = 2.5
+PVY3 = 0.12
+)TIR";
+    gs::PacejkaTirParams tir;
+    std::string err;
+    ASSERT_TRUE(gs::TirTireParser::ParseString(non_si_tir, &tir, &err)) << err;
+    EXPECT_NEAR(tir.unloaded_radius_m, 0.334f, 1e-4f);
+    EXPECT_NEAR(tir.width_m, 0.235f, 1e-4f);
+    EXPECT_NEAR(tir.fnomin_n, 4500.0f, 1.0f);
+    EXPECT_NEAR(tir.vertical_stiffness_npm, 225000.0f, 50.0f);
+    EXPECT_NEAR(tir.vertical_damping_nspm, 520.0f, 1.0f);
+
+    // Per PAC2002 spec, MF coefficients (PDY3, PVY3, etc.) are dimensionless and NOT angle-scaled.
+    EXPECT_NEAR(tir.pdy3, 2.5f, 1e-5f);
+    EXPECT_NEAR(tir.pvy3, 0.12f, 1e-5f);
+
+    // Effective rolling radius must deflect below unloaded radius under load.
+    float re_loaded = gs::ComputeEffectiveRollingRadiusM(tir, 4500.0f);
+    EXPECT_LT(re_loaded, tir.unloaded_radius_m);
+    EXPECT_GT(re_loaded, 0.75f * tir.unloaded_radius_m);
+
+    // Zero-speed fadeout: at vx = 0, SVx / SVy must fade to 0 so stationary vehicle doesn't creep.
+    auto still_res = gs::EvaluatePacejkaCombined(tir, 4500.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.05f);
+    EXPECT_NEAR(still_res.fx_n, 0.0f, 1e-3f);
+    EXPECT_NEAR(still_res.fy_n, 0.0f, 1e-3f);
+
+    // Camber gamma = 0.10 rad with PDY3 = 2.5 & PVY3 = 0.12 produces physically sensible cornering force.
+    auto flat_lat = gs::EvaluatePacejkaCombined(tir, 4500.0f, 0.0f, -0.10f, 1.0f, 15.0f, 0.0f);
+    auto cambered_lat = gs::EvaluatePacejkaCombined(tir, 4500.0f, 0.0f, -0.10f, 1.0f, 15.0f, 0.10f);
+    EXPECT_GT(cambered_lat.fy_n, 2500.0f);
+    EXPECT_NE(flat_lat.fy_n, cambered_lat.fy_n);
+
+    // 2. Unknown [UNITS] must be explicitly rejected.
+    const std::string bad_units_tir = R"TIR(
+[UNITS]
+LENGTH = 'furlongs'
+FORCE  = 'newton'
+)TIR";
+    gs::PacejkaTirParams bad_tir;
+    std::string bad_err;
+    EXPECT_FALSE(gs::TirTireParser::ParseString(bad_units_tir, &bad_tir, &bad_err));
+    EXPECT_FALSE(bad_err.empty());
+}
+
+TEST(CalibratedVehicleDynamicsTest, LowSpeedWheelSpinStabilityAndAeroNoDoubleCount) {
+    fs::path yaml_path =
+        fs::path(SourceDir()) / "examples" / "calibration" / "sedan_calibration.yaml";
+    ASSERT_TRUE(fs::exists(yaml_path));
+
+    // A. Low-speed stability (|vx| < 10 m/s at 400 Hz internal substeps): zero wheel chatter!
+    std::string err;
+    auto low_v = gs::CalibratedFourWheelModel::CreateFromYaml(
+        gs::EntityId{201, 1}, yaml_path.string(), gs::Transform3f::Identity(), 2.0f, &err);
+    ASSERT_NE(low_v, nullptr) << err;
+
+    gs::RationalTime t(0, 1);
+    const gs::RationalTime dt = gs::RationalTime::FromMilliseconds(10);
+    int sign_flips = 0;
+    float prev_dw = 0.0f;
+    float prev_w = low_v->State().wheels[0].angular_vel_radps;
+    for (int step = 0; step < 100; ++step) {  // 1.0 s coasting / gentle creep at ~2 m/s
+        auto lv = MakePedalControl(0.02f, 0.0f, 0.0f, 1, gs::RationalTime(0, 1));
+        low_v->Step(t, t + dt, lv);
+        t = t + dt;
+        float w = low_v->State().wheels[0].angular_vel_radps;
+        EXPECT_TRUE(std::isfinite(w));
+        EXPECT_GT(w, -1.0f);
+        EXPECT_LT(w, 20.0f);
+        float dw = w - prev_w;
+        if (step > 5 && std::abs(dw) > 0.5f && std::abs(prev_dw) > 0.5f && (dw * prev_dw < 0.0f)) {
+            ++sign_flips;
+        }
+        prev_dw = dw;
+        prev_w = w;
+    }
+    EXPECT_EQ(sign_flips, 0) << "Semi-implicit wheel-spin must not exhibit low-speed bang-bang chatter";
+
+    // B. Aero downforce must NOT be double-counted in sum(Fz):
+    // Steady sum(Fz) at high speed ~ m_total * g + 0.5 * rho * A * Cl * v^2 (NOT + 2 * f_aero_down).
+    auto aero_v = gs::CalibratedFourWheelModel::CreateFromYaml(
+        gs::EntityId{202, 1}, yaml_path.string(), gs::Transform3f::Identity(), 30.0f, &err);
+    ASSERT_NE(aero_v, nullptr) << err;
+    gs::RationalTime ta(0, 1);
+    for (int step = 0; step < 100; ++step) {
+        auto lv = MakePedalControl(0.15f, 0.0f, 0.0f, 2, gs::RationalTime(0, 1));
+        aero_v->Step(ta, ta + dt, lv);
+        ta = ta + dt;
+    }
+    const auto& fz = aero_v->WheelVerticalLoadsN();
+    const float sum_fz = fz[0] + fz[1] + fz[2] + fz[3];
+    const auto& cfg = aero_v->Profile();
+    const float m_total = cfg.TotalMassKg();
+    const float v = aero_v->State().speed_mps;
+    const float f_down = 0.5f * cfg.air_density_kgm3 * cfg.frontal_area_m2 * cfg.downforce_coeff_cl * v * v;
+    const float expected_fz = m_total * 9.81f + f_down;
+    EXPECT_NEAR(sum_fz, expected_fz, 120.0f)
+        << "Steady sum(Fz) should match m_total*g + f_aero_down without double-counting";
+}
+
+TEST(CalibratedVehicleDynamicsTest, GroundQueryCallbackStrictYamlErrorsCommitAndCapabilities) {
+    fs::path yaml_path =
+        fs::path(SourceDir()) / "examples" / "calibration" / "sedan_calibration.yaml";
+    ASSERT_TRUE(fs::exists(yaml_path));
+
+    // 1. Ground contact callback shifts chassis elevation to match elevated terrain z = 5.0 m.
+    std::string err;
+    auto model = gs::CalibratedFourWheelModel::CreateFromYaml(
+        gs::EntityId{203, 1}, yaml_path.string(),
+        gs::Transform3f{{0.0f, 0.0f, 5.0f}, gs::Quatf::Identity()}, 10.0f, &err);
+    ASSERT_NE(model, nullptr) << err;
+
+    int callback_hits = 0;
+    model->SetGroundQueryCallback([&](const gs::Vec3f& /*wheel_pos*/) {
+        ++callback_hits;
+        gs::WheelGroundContact c;
+        c.hit = true;
+        c.height_m = 5.0f;
+        c.normal_enu = {0.0f, 0.0f, 1.0f};
+        c.friction_scale = 0.85f;
+        return c;
+    });
+
+    gs::RationalTime t(0, 1);
+    const gs::RationalTime dt = gs::RationalTime::FromMilliseconds(20);
+    auto lv = MakePedalControl(0.1f, 0.0f, 0.0f, 3, gs::RationalTime(0, 1));
+    model->Step(t, t + dt, lv);
+    EXPECT_GT(callback_hits, 0);
+    EXPECT_NEAR(model->State().pose_enu.translation.z, 5.0f, 0.15f);
+
+    // 2. CommitSolvedState updates authoritative pose & speed immediately.
+    gs::Transform3f solved_pose;
+    solved_pose.translation = {42.0f, -3.5f, 5.0f};
+    solved_pose.rotation = gs::Quatf::FromEulerZYX(0.0f, 0.0f, 0.25f);
+    model->CommitSolvedState(solved_pose, {8.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.1f});
+    EXPECT_NEAR(model->State().pose_enu.translation.x, 42.0f, 1e-4f);
+    EXPECT_NEAR(model->State().pose_enu.translation.y, -3.5f, 1e-4f);
+    EXPECT_NEAR(model->BodyYawRad(), 0.25f, 1e-3f);
+
+    // 3. Honest ChassisCapabilityManifest: 14-DOF supports slip/suspension, kinematic does NOT!
+    auto cap_14dof = model->BuildChassisCapabilities(100.0);
+    EXPECT_TRUE(cap_14dof.IsSupported("slip_ratio"));
+    EXPECT_TRUE(cap_14dof.IsSupported("suspension_travel_m"));
+    EXPECT_FALSE(cap_14dof.IsSupported("regen_torque_nm"));
+    EXPECT_FALSE(cap_14dof.IsSupported("tire_pressure_pa"));
+
+    gs::KinematicBicycleModel kin(gs::EntityId{204, 1}, gs::Transform3f::Identity(), 10.0f);
+    auto cap_kin = kin.BuildChassisCapabilities(100.0);
+    EXPECT_FALSE(cap_kin.IsSupported("slip_ratio"));
+    EXPECT_FALSE(cap_kin.IsSupported("suspension_travel_m"));
+    EXPECT_FALSE(cap_kin.IsSupported("tire_load_n"));
+
+    gs::ChassisSensor kin_sensor(cap_kin);
+    gs::ChassisSubscriptionRequest sub;
+    sub.field_group_mask = gs::ChassisFieldGroup::kAll;
+    auto kin_sample = kin_sensor.Sample(1, 1, t, kin.State(), nullptr, sub);
+    ASSERT_EQ(kin_sample.wheels.wheels.size(), 4u);
+    EXPECT_EQ(kin_sample.wheels.wheels[0].slip_ratio.availability, gs::SignalAvailability::kUnavailable);
+    EXPECT_EQ(kin_sample.wheels.wheels[0].suspension_travel_m.availability,
+              gs::SignalAvailability::kUnavailable);
+
+    // 4. Strict YAML/LUT loading rejects non-monotonic LUT axes & missing .tir files.
+    ScopedTempDir tmp("gs_strict_yaml_test");
+    ASSERT_FALSE(tmp.path.empty());
+    fs::path bad_lut_yaml = tmp.path / "bad_lut.yaml";
+    std::ofstream(bad_lut_yaml) << R"YAML(
+vehicle:
+  name: bad_lut_car
+  tir_file: nonexistent_tire.tir
+luts:
+  brake_pedal_to_front_torque_nm:
+    x: [0.0, 0.5, 0.4, 1.0]
+    y: [0.0, 1000.0, 1500.0, 3000.0]
+)YAML";
+    gs::VehicleCalibrationProfile bad_cfg;
+    std::string lut_err;
+    EXPECT_FALSE(gs::VehicleCalibrationProfile::LoadFromYaml(bad_lut_yaml.string(), &bad_cfg, &lut_err));
+    EXPECT_FALSE(lut_err.empty());
+
+    fs::path missing_tir_yaml = tmp.path / "missing_tir.yaml";
+    std::ofstream(missing_tir_yaml) << R"YAML(
+vehicle:
+  name: missing_tir_car
+  tir_file: does_not_exist_999.tir
+)YAML";
+    std::string tir_err;
+    auto bad_model = gs::CalibratedFourWheelModel::CreateFromYaml(
+        gs::EntityId{205, 1}, missing_tir_yaml.string(), gs::Transform3f::Identity(), 0.0f, &tir_err);
+    EXPECT_EQ(bad_model, nullptr);
+    EXPECT_FALSE(tir_err.empty());
+}
+

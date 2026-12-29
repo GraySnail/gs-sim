@@ -38,6 +38,14 @@ struct SurfaceRegionOverride {
     int32_t priority = 0;
     DynamicSurfaceState state{};
     bool active = true;
+    // Optional active time window [start_time, end_time]; unset bounds mean unbounded.
+    std::optional<RationalTime> start_time;
+    std::optional<RationalTime> end_time;
+};
+
+struct SurfaceStateKeyframe {
+    RationalTime effective_time{};
+    DynamicSurfaceState state{};
 };
 
 // Manages global weather + per-region + per-instance DynamicSurfaceState.
@@ -48,6 +56,8 @@ public:
 
     void ApplyPreset(WeatherPreset preset, RationalTime effective_time = {});
     void SetGlobalSurfaceState(const DynamicSurfaceState& state, RationalTime effective_time = {});
+    void ScheduleGlobalSurfaceState(RationalTime effective_time, const DynamicSurfaceState& state);
+    void ClearGlobalSurfaceSchedule();
     void SetLightingState(const EnvironmentLightingState& lighting, RationalTime effective_time = {});
 
     const DynamicSurfaceState& GlobalSurfaceState() const { return global_surface_; }
@@ -66,26 +76,30 @@ public:
     bool RemoveRegionOverride(uint32_t region_id);
     std::vector<SurfaceRegionOverride> Regions() const;
 
-    // Resolve effective DynamicSurfaceState for an entity at a world position.
-    // Precedence: entity override > highest-priority containing region > global state.
+    // Resolve effective DynamicSurfaceState for an entity at a world position and time.
+    // Precedence: entity override > highest-priority active containing region > scheduled/global state.
     DynamicSurfaceState QuerySurfaceState(EntityId entity,
                                           const Vec3f& world_pos,
                                           RationalTime query_time = {}) const;
 
-    // Query spatial-only surface state (no entity override).
+    // Query spatial + temporal surface state (no entity override).
     DynamicSurfaceState QuerySurfaceStateAt(const Vec3f& world_pos,
                                             RationalTime query_time = {}) const;
 
     // Atmospheric transmittance T(R) = exp(-extinction * R) for LiDAR / optical attenuation.
     // Kept strictly separate from MaterialDatabase surface evaluation to prevent double counting.
     float AtmosphericTransmittance(float range_m,
-                                   const std::optional<Vec3f>& world_pos = std::nullopt) const;
+                                   const std::optional<Vec3f>& world_pos = std::nullopt,
+                                   RationalTime query_time = {}) const;
 
     void Reset();
 
 private:
+    DynamicSurfaceState EvaluateGlobalSurfaceAt(RationalTime query_time) const;
+
     WeatherPreset preset_ = WeatherPreset::kClear;
     DynamicSurfaceState global_surface_{};
+    std::vector<SurfaceStateKeyframe> global_timeline_;
     EnvironmentLightingState lighting_{};
     uint64_t version_ = 1;
     RationalTime last_change_time_{};

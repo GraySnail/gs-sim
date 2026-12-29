@@ -9,6 +9,7 @@
 #include "engine/assets/config_loader.hpp"
 #include "simulation/road/road_network.hpp"
 #include "simulation/sampling/state_sampling_service.hpp"
+#include "simulation/scenario/esmini_adapter.hpp"
 #include "simulation/scenario/scenario_executor.hpp"
 #include "simulation/scenario/xosc_parser.hpp"
 #include "simulation/world/ecs_world.hpp"
@@ -597,7 +598,8 @@ TEST(XoscParserTest, ParsesAndExecutesAllSupportedConditionsAndActions) {
 
     EXPECT_TRUE(brake_fired);
     EXPECT_TRUE(ped_traj_fired);
-    EXPECT_EQ(ped_fire_time, RationalTime::FromMilliseconds(60));  // 10 ms + 50 ms delay!
+    // TtcBrakeEvent fires at 10 ms with 500 ms duration -> completes at 510 ms + 50 ms delay = 560 ms!
+    EXPECT_EQ(ped_fire_time, RationalTime::FromMilliseconds(560));
     EXPECT_TRUE(lead_teleported);
 
     // Ego slowed down to ~2 m/s
@@ -797,3 +799,254 @@ TEST(XoscParserTest, LoadsMap01CutInYamlBundleCleanlyViaConfigLoader) {
     auto xosc_res = ParseXoscFile(scene_path);
     EXPECT_TRUE(xosc_res.ok);
 }
+
+// ===========================================================================
+// 7. Regression Tests: Trigger-Time Relative Targets, Relative Trajectory at t>0,
+//    Act+Event Cascade Rising Edge, and Esmini Missing LogicFile / Collisions
+// ===========================================================================
+
+TEST(XoscParserTest, EvaluatesRelativeSpeedAtTriggerTimeRelativeTrajectoryAndActEventCascade) {
+    const std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<OpenSCENARIO>
+  <FileHeader revMajor="1" revMinor="2" date="2026-12-29T00:00:00" description="Runtime semantics" author="test"/>
+  <Entities>
+    <ScenarioObject name="Ego">
+      <Vehicle name="ego" vehicleCategory="car"/>
+    </ScenarioObject>
+    <ScenarioObject name="Follower">
+      <Vehicle name="follower" vehicleCategory="car"/>
+    </ScenarioObject>
+    <ScenarioObject name="Mover">
+      <Pedestrian name="mover" pedestrianCategory="pedestrian" mass="75"/>
+    </ScenarioObject>
+  </Entities>
+  <Storyboard>
+    <Init>
+      <Actions>
+        <Private entityRef="Ego">
+          <PrivateAction>
+            <TeleportAction><Position><WorldPosition x="0.0" y="0.0" z="0.0" h="0.0"/></Position></TeleportAction>
+          </PrivateAction>
+          <PrivateAction>
+            <LongitudinalAction>
+              <SpeedAction>
+                <SpeedActionDynamics dynamicsShape="step" value="0.0" dynamicsDimension="time"/>
+                <SpeedActionTarget><AbsoluteTargetSpeed value="10.0"/></SpeedActionTarget>
+              </SpeedAction>
+            </LongitudinalAction>
+          </PrivateAction>
+        </Private>
+        <Private entityRef="Follower">
+          <PrivateAction>
+            <TeleportAction><Position><WorldPosition x="-15.0" y="0.0" z="0.0" h="0.0"/></Position></TeleportAction>
+          </PrivateAction>
+          <PrivateAction>
+            <LongitudinalAction>
+              <SpeedAction>
+                <SpeedActionDynamics dynamicsShape="step" value="0.0" dynamicsDimension="time"/>
+                <SpeedActionTarget><AbsoluteTargetSpeed value="10.0"/></SpeedActionTarget>
+              </SpeedAction>
+            </LongitudinalAction>
+          </PrivateAction>
+        </Private>
+        <Private entityRef="Mover">
+          <PrivateAction>
+            <TeleportAction><Position><WorldPosition x="20.0" y="0.0" z="0.0" h="0.0"/></Position></TeleportAction>
+          </PrivateAction>
+          <PrivateAction>
+            <LongitudinalAction>
+              <SpeedAction>
+                <SpeedActionDynamics dynamicsShape="step" value="0.0" dynamicsDimension="time"/>
+                <SpeedActionTarget><AbsoluteTargetSpeed value="0.0"/></SpeedActionTarget>
+              </SpeedAction>
+            </LongitudinalAction>
+          </PrivateAction>
+        </Private>
+      </Actions>
+    </Init>
+    <Story name="RuntimeStory">
+      <Act name="EgoAccelAct">
+        <ManeuverGroup name="EgoMG" maximumExecutionCount="1">
+          <Actors selectTriggeringEntities="false"><EntityRef entityRef="Ego"/></Actors>
+          <Maneuver name="EgoM">
+            <Event name="EgoAccelerates" priority="overwrite">
+              <Action name="AccelTo20">
+                <PrivateAction>
+                  <LongitudinalAction>
+                    <SpeedAction>
+                      <SpeedActionDynamics dynamicsShape="linear" value="0.5" dynamicsDimension="time"/>
+                      <SpeedActionTarget><AbsoluteTargetSpeed value="20.0"/></SpeedActionTarget>
+                    </SpeedAction>
+                  </LongitudinalAction>
+                </PrivateAction>
+              </Action>
+              <StartTrigger>
+                <ConditionGroup>
+                  <Condition name="At0p1" delay="0.0" conditionEdge="rising">
+                    <ByValueCondition><SimulationTimeCondition value="0.1" rule="greaterOrEqual"/></ByValueCondition>
+                  </Condition>
+                </ConditionGroup>
+              </StartTrigger>
+            </Event>
+          </Maneuver>
+        </ManeuverGroup>
+        <StartTrigger/>
+      </Act>
+      <Act name="DelayedCascadeAct">
+        <ManeuverGroup name="FollowerMG" maximumExecutionCount="1">
+          <Actors selectTriggeringEntities="false"><EntityRef entityRef="Follower"/></Actors>
+          <Maneuver name="FollowerM">
+            <Event name="MatchEgoSpeedPlus2" priority="overwrite">
+              <Action name="RelSpeed">
+                <PrivateAction>
+                  <LongitudinalAction>
+                    <SpeedAction>
+                      <SpeedActionDynamics dynamicsShape="linear" value="12.0" dynamicsDimension="rate"/>
+                      <SpeedActionTarget>
+                        <RelativeTargetSpeed entityRef="Ego" value="2.0" speedTargetValueType="delta"/>
+                      </SpeedActionTarget>
+                    </SpeedAction>
+                  </LongitudinalAction>
+                </PrivateAction>
+              </Action>
+              <StartTrigger>
+                <ConditionGroup>
+                  <Condition name="At1p0Rising" delay="0.0" conditionEdge="rising">
+                    <ByValueCondition><SimulationTimeCondition value="1.0" rule="greaterOrEqual"/></ByValueCondition>
+                  </Condition>
+                </ConditionGroup>
+              </StartTrigger>
+            </Event>
+          </Maneuver>
+        </ManeuverGroup>
+        <ManeuverGroup name="MoverMG" maximumExecutionCount="1">
+          <Actors selectTriggeringEntities="false"><EntityRef entityRef="Mover"/></Actors>
+          <Maneuver name="MoverM">
+            <Event name="RelativeTrajAt1s" priority="overwrite">
+              <Action name="RelTraj">
+                <PrivateAction>
+                  <RoutingAction>
+                    <FollowTrajectoryAction>
+                      <Trajectory name="RelCross" closed="false">
+                        <Shape>
+                          <Polyline>
+                            <Vertex time="0.0"><Position><WorldPosition x="20.0" y="0.0" z="0.0" h="1.5707963"/></Position></Vertex>
+                            <Vertex time="0.5"><Position><WorldPosition x="20.0" y="5.0" z="0.0" h="1.5707963"/></Position></Vertex>
+                          </Polyline>
+                        </Shape>
+                      </Trajectory>
+                      <TimeReference>
+                        <Timing domainAbsoluteRelative="relative" scale="1.0" offset="0.0"/>
+                      </TimeReference>
+                      <TrajectoryFollowingMode followingMode="position"/>
+                    </FollowTrajectoryAction>
+                  </RoutingAction>
+                </PrivateAction>
+              </Action>
+              <StartTrigger>
+                <ConditionGroup>
+                  <Condition name="MoverAt1p0Rising" delay="0.0" conditionEdge="rising">
+                    <ByValueCondition><SimulationTimeCondition value="1.0" rule="greaterOrEqual"/></ByValueCondition>
+                  </Condition>
+                </ConditionGroup>
+              </StartTrigger>
+            </Event>
+          </Maneuver>
+        </ManeuverGroup>
+        <StartTrigger>
+          <ConditionGroup>
+            <Condition name="ActStartsAt1p0" delay="0.0" conditionEdge="rising">
+              <ByValueCondition><SimulationTimeCondition value="1.0" rule="greaterOrEqual"/></ByValueCondition>
+            </Condition>
+          </ConditionGroup>
+        </StartTrigger>
+      </Act>
+    </Story>
+    <StopTrigger/>
+  </Storyboard>
+</OpenSCENARIO>)";
+
+    EsminiCompatibleAdapter adapter;
+    ASSERT_EQ(adapter.InitFromString(xml), SimErrorCode::kOk);
+
+    // Step to t = 2.5 s in 20 ms steps.
+    for (int i = 0; i < 125; ++i) {
+        ASSERT_EQ(adapter.Step(0.02), SimErrorCode::kOk);
+    }
+
+    // 1. Act+Event simultaneous cascade at t=1.0s preserved rising edge AND evaluated
+    //    RelativeTargetSpeed against Ego's LIVE speed (20 m/s, NOT initial 10 m/s) -> 22 m/s!
+    auto follower = adapter.GetObjectStateByName("Follower");
+    ASSERT_TRUE(follower.has_value());
+    EXPECT_NEAR(follower->speed, 22.0, 0.25)
+        << "RelativeTargetSpeed must evaluate live Ego speed (20 + 2 = 22 m/s) at t=1.0s";
+
+    // 2. Relative FollowTrajectoryAction triggered at t=1.0s shifted waypoints to [1.0s, 1.5s],
+    //    so Mover moved from y=0 to y>=5.0 (NOT dropped!).
+    auto mover = adapter.GetObjectStateByName("Mover");
+    ASSERT_TRUE(mover.has_value());
+    EXPECT_GE(mover->y, 4.9)
+        << "Relative trajectory triggered at t=1.0s must shift waypoint times by +1.0s";
+}
+
+TEST(XoscParserTest, EsminiAdapterRejectsMissingLogicFileAndEvaluatesInjectedCollisions) {
+    // 1. Missing explicit LogicFile .xodr MUST return kMapAssetMissing (no silent fallback!).
+    const std::string missing_map_xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<OpenSCENARIO>
+  <FileHeader revMajor="1" revMinor="2" date="2026-12-29T00:00:00" description="Missing map" author="test"/>
+  <RoadNetwork>
+    <LogicFile filepath="definitely_missing_road_999.xodr"/>
+  </RoadNetwork>
+  <Entities>
+    <ScenarioObject name="Ego"><Vehicle name="ego" vehicleCategory="car"/></ScenarioObject>
+  </Entities>
+  <Storyboard>
+    <Init><Actions/></Init>
+    <StopTrigger/>
+  </Storyboard>
+</OpenSCENARIO>)";
+    EsminiCompatibleAdapter bad_adapter;
+    EXPECT_EQ(bad_adapter.InitFromString(missing_map_xml), SimErrorCode::kMapAssetMissing);
+    EXPECT_FALSE(bad_adapter.GetDiagnostics().empty());
+
+    // 2. Collision injection into EsminiCompatibleAdapter triggers CollisionCondition StopTrigger.
+    const std::string col_xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<OpenSCENARIO>
+  <FileHeader revMajor="1" revMinor="2" date="2026-12-29T00:00:00" description="Collision stop" author="test"/>
+  <Entities>
+    <ScenarioObject name="Ego"><Vehicle name="ego" vehicleCategory="car"/></ScenarioObject>
+    <ScenarioObject name="Target"><Vehicle name="tgt" vehicleCategory="car"/></ScenarioObject>
+  </Entities>
+  <Storyboard>
+    <Init><Actions/></Init>
+    <StopTrigger>
+      <ConditionGroup>
+        <Condition name="StopOnHit" delay="0.0" conditionEdge="rising">
+          <ByEntityCondition>
+            <TriggeringEntities triggeringEntitiesRule="any"><EntityRef entityRef="Ego"/></TriggeringEntities>
+            <EntityCondition>
+              <CollisionCondition><EntityRef entityRef="Target"/></CollisionCondition>
+            </EntityCondition>
+          </ByEntityCondition>
+        </Condition>
+      </ConditionGroup>
+    </StopTrigger>
+  </Storyboard>
+</OpenSCENARIO>)";
+    EsminiCompatibleAdapter col_adapter;
+    ASSERT_EQ(col_adapter.InitFromString(col_xml), SimErrorCode::kOk);
+    ASSERT_EQ(col_adapter.Step(0.05), SimErrorCode::kOk);
+    EXPECT_FALSE(col_adapter.IsQuitRequested());
+
+    auto ego_st = col_adapter.GetObjectStateByName("Ego");
+    auto tgt_st = col_adapter.GetObjectStateByName("Target");
+    ASSERT_TRUE(ego_st.has_value() && tgt_st.has_value());
+    CollisionEvent ev;
+    ev.entity_a = ego_st->entity_id;
+    ev.entity_b = tgt_st->entity_id;
+    ev.phase = CollisionPhase::kBegin;
+    col_adapter.SetActiveCollisions({ev});
+    ASSERT_EQ(col_adapter.Step(0.05), SimErrorCode::kOk);
+    EXPECT_TRUE(col_adapter.IsQuitRequested());
+}
+

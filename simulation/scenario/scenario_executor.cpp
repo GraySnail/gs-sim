@@ -1,13 +1,36 @@
 #include "simulation/scenario/scenario_executor.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <sstream>
 
+#include "simulation/road/road_network.hpp"
+
 namespace gs {
 
 namespace {
+
+std::string ToLowerCopy(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+int32_t StepLaneIdRuntime(int32_t start_lane, int32_t delta) {
+    int32_t cur = start_lane;
+    if (cur == 0) cur = -1;
+    int32_t step = (delta >= 0) ? 1 : -1;
+    int32_t rem = std::abs(delta);
+    while (rem > 0) {
+        cur += step;
+        if (cur == 0) cur += step;  // Skip center lane 0 in OpenDRIVE
+        --rem;
+    }
+    return cur;
+}
 
 bool CompareDouble(double lhs, double rhs, ComparisonRule rule) {
     constexpr double kEps = 1e-9;
@@ -40,7 +63,24 @@ RationalTime PeriodFromHz(double hz) {
     return RationalTime(1000, scaled);
 }
 
-// Compute smooth S-curve 0 -> 1 on u in [0, 1] and its derivative.
+// Clamp candidate next update timestamp so it respects 1/f_min handoff cap
+// while NEVER scheduling a timestamp in the past (< handoff_time).
+RationalTime ClampHandoffNextUpdate(RationalTime handoff_time,
+                                    RationalTime last_commit_time,
+                                    RationalTime new_period,
+                                    double f_min_hz) {
+    RationalTime candidate = handoff_time + new_period;
+    RationalTime latest_allowed = last_commit_time + PeriodFromHz(f_min_hz);
+    if (candidate > latest_allowed) {
+        candidate = latest_allowed;
+    }
+    if (candidate < handoff_time) {
+        candidate = handoff_time;
+    }
+    return candidate;
+}
+
+// Compute smooth S-curve 0 -> 1 on u in [0, 1] and its derivatives.
 double SmoothStep5(double u) {
     u = std::clamp(u, 0.0, 1.0);
     return u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
@@ -49,6 +89,11 @@ double SmoothStep5(double u) {
 double SmoothStep5Deriv(double u) {
     if (u <= 0.0 || u >= 1.0) return 0.0;
     return 30.0 * u * u * (1.0 - u) * (1.0 - u);
+}
+
+double SmoothStep5SecondDeriv(double u) {
+    if (u <= 0.0 || u >= 1.0) return 0.0;
+    return 60.0 * u * (1.0 - u) * (1.0 - 2.0 * u);
 }
 
 }  // namespace
@@ -215,13 +260,20 @@ ActionApplyResult TrajectoryMotionModel::ApplyAction(const ScenarioAction& actio
 
     if (action.type == ScenarioActionType::kFollowTrajectoryAction && !action.waypoints.empty()) {
         // Trim future waypoints after t and splice new trajectory starting at exact t.
+        // If waypoint timing is relative, offset every waypoint by trigger fire time t.
         std::vector<TrajectoryWaypoint> updated;
         for (const auto& wp : waypoints_) {
             if (wp.time < t) updated.push_back(wp);
         }
         updated.push_back(TrajectoryWaypoint{t, cur_pose, cur_vel});
         for (const auto& wp : action.waypoints) {
-            if (wp.time > t) updated.push_back(wp);
+            TrajectoryWaypoint shifted = wp;
+            if (action.trajectory_timing_relative) {
+                shifted.time = wp.time + t;
+            }
+            if (shifted.time > t) {
+                updated.push_back(std::move(shifted));
+            }
         }
         waypoints_ = std::move(updated);
         res.accepted = true;
@@ -262,6 +314,19 @@ ActionApplyResult TrajectoryMotionModel::ApplyAction(const ScenarioAction& actio
     return res;
 }
 
+void TrajectoryMotionModel::CommitSolvedState(const Transform3f& pose,
+                                              const Vec3f& vel,
+                                              const Vec3f& /*ang_vel*/) {
+    last_pose_ = pose;
+    last_vel_ = vel;
+    std::vector<TrajectoryWaypoint> updated;
+    for (const auto& wp : waypoints_) {
+        if (wp.time < last_commit_time_) updated.push_back(wp);
+    }
+    updated.push_back(TrajectoryWaypoint{last_commit_time_, pose, vel});
+    waypoints_ = std::move(updated);
+}
+
 SampledActorState TrajectoryMotionModel::SampleAt(RationalTime t,
                                                   const StateSamplePolicy& /*policy*/) const {
     SampledActorState out;
@@ -282,38 +347,47 @@ bool TrajectoryMotionModel::SetUpdatePeriod(RationalTime new_period,
     double max_gap_s = 1.0 / f_min_hz;
     if (new_period.ToSecondsDouble() > max_gap_s + 1e-9) return false;
     period_ = new_period;
-    RationalTime candidate = handoff_time + period_;
-    RationalTime latest_allowed = last_commit_time_ + PeriodFromHz(f_min_hz);
-    next_update_time_ = (candidate <= latest_allowed) ? candidate : latest_allowed;
+    next_update_time_ = ClampHandoffNextUpdate(handoff_time, last_commit_time_, period_, f_min_hz);
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// 3. ParametricMotionModel
+// 3. ParametricMotionModel (independent longitudinal & lateral axes)
 // ---------------------------------------------------------------------------
 
 ParametricMotionModel::ParametricMotionModel(EntityId entity,
                                              const Transform3f& initial_pose,
                                              double initial_speed_mps,
                                              RationalTime refresh_period)
-    : entity_(entity), period_(refresh_period) {
-    ParametricSegment seg;
-    seg.t0 = RationalTime(0, 1);
-    seg.p0 = {initial_pose.translation.x, initial_pose.translation.y, initial_pose.translation.z};
-    seg.yaw0 = ExtractYawRad(initial_pose);
-    seg.v0 = initial_speed_mps;
-    seg.v_target = initial_speed_mps;
-    segments_.push_back(seg);
+    : entity_(entity),
+      base_pos_{initial_pose.translation.x, initial_pose.translation.y, initial_pose.translation.z},
+      base_yaw_(ExtractYawRad(initial_pose)),
+      period_(refresh_period) {
+    LongSegment lseg;
+    lseg.t0 = RationalTime(0, 1);
+    lseg.s0 = 0.0;
+    lseg.v0 = initial_speed_mps;
+    lseg.v_target = initial_speed_mps;
+    lseg.duration_s = 0.0;
+    long_segments_.push_back(lseg);
+
+    LatSegment dseg;
+    dseg.t0 = RationalTime(0, 1);
+    dseg.d0 = 0.0;
+    dseg.delta_m = 0.0;
+    dseg.duration_s = 0.0;
+    lat_segments_.push_back(dseg);
+
     last_commit_time_ = RationalTime(0, 1);
     next_update_time_ = period_;
 }
 
-void ParametricMotionModel::EvalParametricAt(RationalTime t,
-                                             Transform3f& pose,
-                                             Vec3f& vel,
-                                             Vec3f& accel) const {
-    const ParametricSegment* seg = &segments_.front();
-    for (const auto& s : segments_) {
+void ParametricMotionModel::EvalLongitudinalAt(RationalTime t,
+                                               double& s_pos,
+                                               double& v_long,
+                                               double& a_long) const {
+    const LongSegment* seg = &long_segments_.front();
+    for (const auto& s : long_segments_) {
         if (s.t0 <= t) {
             seg = &s;
         } else {
@@ -322,49 +396,76 @@ void ParametricMotionModel::EvalParametricAt(RationalTime t,
     }
 
     double dt = std::max(0.0, (t - seg->t0).ToSecondsDouble());
-    double s_dist = 0.0;
-    double v_cur = seg->v0;
-    double a_long = 0.0;
-
-    if (seg->speed_duration_s > 1e-9) {
-        double a = (seg->v_target - seg->v0) / seg->speed_duration_s;
-        if (dt <= seg->speed_duration_s) {
-            s_dist = seg->v0 * dt + 0.5 * a * dt * dt;
-            v_cur = seg->v0 + a * dt;
+    if (seg->duration_s > 1e-9) {
+        double a = (seg->v_target - seg->v0) / seg->duration_s;
+        if (dt <= seg->duration_s) {
+            s_pos = seg->s0 + seg->v0 * dt + 0.5 * a * dt * dt;
+            v_long = seg->v0 + a * dt;
             a_long = a;
         } else {
-            double t1 = seg->speed_duration_s;
-            s_dist = seg->v0 * t1 + 0.5 * a * t1 * t1 + seg->v_target * (dt - t1);
-            v_cur = seg->v_target;
+            double t1 = seg->duration_s;
+            s_pos = seg->s0 + seg->v0 * t1 + 0.5 * a * t1 * t1 + seg->v_target * (dt - t1);
+            v_long = seg->v_target;
             a_long = 0.0;
         }
     } else {
-        v_cur = seg->v_target;
-        s_dist = v_cur * dt;
+        v_long = seg->v_target;
+        s_pos = seg->s0 + v_long * dt;
+        a_long = 0.0;
+    }
+}
+
+void ParametricMotionModel::EvalLateralAt(RationalTime t,
+                                          double& d_lat,
+                                          double& v_lat,
+                                          double& a_lat) const {
+    const LatSegment* seg = &lat_segments_.front();
+    for (const auto& s : lat_segments_) {
+        if (s.t0 <= t) {
+            seg = &s;
+        } else {
+            break;
+        }
     }
 
-    double lat_offset = 0.0;
-    double v_lat = 0.0;
-    if (std::abs(seg->lat_delta_m) > 1e-9 && seg->lat_duration_s > 1e-9) {
-        double u = std::clamp(dt / seg->lat_duration_s, 0.0, 1.0);
-        lat_offset = seg->lat_delta_m * SmoothStep5(u);
-        v_lat = (seg->lat_delta_m / seg->lat_duration_s) * SmoothStep5Deriv(u);
+    double dt = std::max(0.0, (t - seg->t0).ToSecondsDouble());
+    if (std::abs(seg->delta_m) > 1e-9 && seg->duration_s > 1e-9) {
+        double u = std::clamp(dt / seg->duration_s, 0.0, 1.0);
+        d_lat = seg->d0 + seg->delta_m * SmoothStep5(u);
+        v_lat = (seg->delta_m / seg->duration_s) * SmoothStep5Deriv(u);
+        a_lat = (seg->delta_m / (seg->duration_s * seg->duration_s)) * SmoothStep5SecondDeriv(u);
+    } else {
+        d_lat = seg->d0 + seg->delta_m;
+        v_lat = 0.0;
+        a_lat = 0.0;
     }
+}
 
-    double c = std::cos(seg->yaw0);
-    double s = std::sin(seg->yaw0);
-    double px = seg->p0.x + s_dist * c - lat_offset * s;
-    double py = seg->p0.y + s_dist * s + lat_offset * c;
-    double pz = seg->p0.z;
+void ParametricMotionModel::EvalParametricAt(RationalTime t,
+                                             Transform3f& pose,
+                                             Vec3f& vel,
+                                             Vec3f& accel) const {
+    double s_dist = 0.0, v_long = 0.0, a_long = 0.0;
+    double lat_offset = 0.0, v_lat = 0.0, a_lat = 0.0;
+    EvalLongitudinalAt(t, s_dist, v_long, a_long);
+    EvalLateralAt(t, lat_offset, v_lat, a_lat);
 
-    double vx = v_cur * c - v_lat * s;
-    double vy = v_cur * s + v_lat * c;
-    double yaw = (std::hypot(vx, vy) > 1e-4) ? std::atan2(vy, vx) : seg->yaw0;
+    double c = std::cos(base_yaw_);
+    double s = std::sin(base_yaw_);
+    double px = base_pos_.x + s_dist * c - lat_offset * s;
+    double py = base_pos_.y + s_dist * s + lat_offset * c;
+    double pz = base_pos_.z;
+
+    double vx = v_long * c - v_lat * s;
+    double vy = v_long * s + v_lat * c;
+    double ax = a_long * c - a_lat * s;
+    double ay = a_long * s + a_lat * c;
+    double yaw = (std::hypot(vx, vy) > 1e-4) ? std::atan2(vy, vx) : base_yaw_;
 
     pose.translation = {static_cast<float>(px), static_cast<float>(py), static_cast<float>(pz)};
     pose.rotation = Quatf::FromEulerZYX(0.0f, 0.0f, static_cast<float>(yaw));
     vel = {static_cast<float>(vx), static_cast<float>(vy), 0.0f};
-    accel = {static_cast<float>(a_long * c), static_cast<float>(a_long * s), 0.0f};
+    accel = {static_cast<float>(ax), static_cast<float>(ay), 0.0f};
 }
 
 MotionSegment ParametricMotionModel::AdvanceTo(RationalTime t) {
@@ -407,29 +508,51 @@ ActionApplyResult ParametricMotionModel::ApplyAction(const ScenarioAction& actio
     res.strategy_used = ActionActivationStrategy::kAnalyticSegment;
     res.quantization_lag_ms = 0.0;
 
-    Transform3f cur_pose;
-    Vec3f cur_vel, cur_acc;
-    EvalParametricAt(t, cur_pose, cur_vel, cur_acc);
-
-    ParametricSegment next_seg;
-    next_seg.t0 = t;
-    next_seg.p0 = {cur_pose.translation.x, cur_pose.translation.y, cur_pose.translation.z};
-    next_seg.yaw0 = ExtractYawRad(cur_pose);
-    next_seg.v0 = cur_vel.Length();
-    next_seg.v_target = next_seg.v0;
-
     if (action.type == ScenarioActionType::kSpeedAction) {
-        next_seg.v_target = action.target_speed_mps;
-        next_seg.speed_duration_s = std::max(0.0, action.duration_s);
-        segments_.push_back(next_seg);
+        // Modify ONLY the longitudinal axis so any active lane change continues unimpeded.
+        double s_cur = 0.0, v_cur = 0.0, a_cur = 0.0;
+        EvalLongitudinalAt(t, s_cur, v_cur, a_cur);
+        while (!long_segments_.empty() && long_segments_.back().t0 >= t) {
+            long_segments_.pop_back();
+        }
+        LongSegment next_l;
+        next_l.t0 = t;
+        next_l.s0 = s_cur;
+        next_l.v0 = v_cur;
+        next_l.v_target = action.target_speed_mps;
+        next_l.duration_s = std::max(0.0, action.duration_s);
+        long_segments_.push_back(next_l);
         res.accepted = true;
         return res;
     }
     if (action.type == ScenarioActionType::kLaneChangeAction ||
         action.type == ScenarioActionType::kLaneOffsetAction) {
-        next_seg.lat_delta_m = action.target_lateral_offset_m;
-        next_seg.lat_duration_s = std::max(0.05, action.duration_s);
-        segments_.push_back(next_seg);
+        // Modify ONLY the lateral axis so any active speed profile continues unimpeded.
+        double d_cur = 0.0, vd_cur = 0.0, ad_cur = 0.0;
+        EvalLateralAt(t, d_cur, vd_cur, ad_cur);
+        while (!lat_segments_.empty() && lat_segments_.back().t0 >= t) {
+            lat_segments_.pop_back();
+        }
+        LatSegment next_d;
+        next_d.t0 = t;
+        next_d.d0 = d_cur;
+        next_d.delta_m = action.target_lateral_offset_m;
+        next_d.duration_s = std::max(0.05, action.duration_s);
+        lat_segments_.push_back(next_d);
+        res.accepted = true;
+        return res;
+    }
+    if (action.type == ScenarioActionType::kTeleportAction) {
+        double s_cur = 0.0, v_cur = 0.0, a_cur = 0.0;
+        EvalLongitudinalAt(t, s_cur, v_cur, a_cur);
+        base_pos_ = {action.teleport_pose.translation.x,
+                     action.teleport_pose.translation.y,
+                     action.teleport_pose.translation.z};
+        base_yaw_ = ExtractYawRad(action.teleport_pose);
+        long_segments_.clear();
+        long_segments_.push_back(LongSegment{t, 0.0, v_cur, v_cur, 0.0});
+        lat_segments_.clear();
+        lat_segments_.push_back(LatSegment{t, 0.0, 0.0, 0.0});
         res.accepted = true;
         return res;
     }
@@ -437,6 +560,18 @@ ActionApplyResult ParametricMotionModel::ApplyAction(const ScenarioAction& actio
     res.accepted = false;
     res.error = "Unsupported action for ParametricMotionModel";
     return res;
+}
+
+void ParametricMotionModel::CommitSolvedState(const Transform3f& pose,
+                                              const Vec3f& vel,
+                                              const Vec3f& /*ang_vel*/) {
+    base_pos_ = {pose.translation.x, pose.translation.y, pose.translation.z};
+    base_yaw_ = ExtractYawRad(pose);
+    double v_long = std::cos(base_yaw_) * vel.x + std::sin(base_yaw_) * vel.y;
+    long_segments_.clear();
+    long_segments_.push_back(LongSegment{last_commit_time_, 0.0, v_long, v_long, 0.0});
+    lat_segments_.clear();
+    lat_segments_.push_back(LatSegment{last_commit_time_, 0.0, 0.0, 0.0});
 }
 
 SampledActorState ParametricMotionModel::SampleAt(RationalTime t,
@@ -458,9 +593,7 @@ bool ParametricMotionModel::SetUpdatePeriod(RationalTime new_period,
     if (new_period <= RationalTime(0, 1)) return false;
     if (new_period.ToSecondsDouble() > (1.0 / f_min_hz) + 1e-9) return false;
     period_ = new_period;
-    RationalTime candidate = handoff_time + period_;
-    RationalTime latest_allowed = last_commit_time_ + PeriodFromHz(f_min_hz);
-    next_update_time_ = (candidate <= latest_allowed) ? candidate : latest_allowed;
+    next_update_time_ = ClampHandoffNextUpdate(handoff_time, last_commit_time_, period_, f_min_hz);
     return true;
 }
 
@@ -488,6 +621,32 @@ KinematicMotionModel::KinematicMotionModel(EntityId entity,
         static_cast<float>(speed_mps_ * std::sin(yaw_rad_)),
         0.0f,
     };
+}
+
+bool KinematicMotionModel::ApplyActionPayload(const ScenarioAction& action, std::string* err_out) {
+    if (action.type == ScenarioActionType::kSpeedAction) {
+        target_speed_mps_ = action.target_speed_mps;
+        return true;
+    }
+    if (action.type == ScenarioActionType::kLaneChangeAction ||
+        action.type == ScenarioActionType::kLaneOffsetAction) {
+        lateral_remaining_m_ = action.target_lateral_offset_m;
+        double dur = std::max(0.05, action.duration_s);
+        lateral_speed_mps_ = std::abs(action.target_lateral_offset_m) / dur;
+        return true;
+    }
+    if (action.type == ScenarioActionType::kTeleportAction) {
+        pose_ = action.teleport_pose;
+        yaw_rad_ = ExtractYawRad(pose_);
+        velocity_ = {
+            static_cast<float>(speed_mps_ * std::cos(yaw_rad_)),
+            static_cast<float>(speed_mps_ * std::sin(yaw_rad_)),
+            0.0f,
+        };
+        return true;
+    }
+    if (err_out) *err_out = "Unsupported action for KinematicMotionModel";
+    return false;
 }
 
 MotionSegment KinematicMotionModel::AdvanceTo(RationalTime t) {
@@ -526,6 +685,12 @@ MotionSegment KinematicMotionModel::AdvanceTo(RationalTime t) {
     };
     accel_ = {static_cast<float>(a_long * c), static_cast<float>(a_long * s), 0.0f};
 
+    // Latch any quantized pending action when its scheduled boundary arrives.
+    if (pending_action_.has_value() && pending_effective_time_ <= t) {
+        ApplyActionPayload(*pending_action_);
+        pending_action_.reset();
+    }
+
     MotionSegment seg;
     seg.entity = entity_;
     seg.t_start = last_commit_time_;
@@ -562,36 +727,55 @@ ActionApplyResult KinematicMotionModel::ApplyAction(const ScenarioAction& action
     res.target_entity = entity_;
     res.requested_time = t;
 
-    // Strategy 2: Split-step to exact t when allowed, keeping next regular grid time.
-    if (allow_split_step_ && t > last_commit_time_ && t < next_regular_grid_time_) {
-        AdvanceTo(t);
-        res.strategy_used = ActionActivationStrategy::kSplitStep;
-        res.effective_time = t;
-        res.quantization_lag_ms = 0.0;
-    } else {
-        res.strategy_used = ActionActivationStrategy::kSplitStep;
-        res.effective_time = t;
-        res.quantization_lag_ms = 0.0;
-    }
-
-    if (action.type == ScenarioActionType::kSpeedAction) {
-        target_speed_mps_ = action.target_speed_mps;
-        res.accepted = true;
-    } else if (action.type == ScenarioActionType::kLaneChangeAction ||
-               action.type == ScenarioActionType::kLaneOffsetAction) {
-        lateral_remaining_m_ = action.target_lateral_offset_m;
-        double dur = std::max(0.05, action.duration_s);
-        lateral_speed_mps_ = std::abs(action.target_lateral_offset_m) / dur;
-        res.accepted = true;
-    } else if (action.type == ScenarioActionType::kTeleportAction) {
-        pose_ = action.teleport_pose;
-        yaw_rad_ = ExtractYawRad(pose_);
-        res.accepted = true;
-    } else {
+    const bool is_supported =
+        (action.type == ScenarioActionType::kSpeedAction ||
+         action.type == ScenarioActionType::kLaneChangeAction ||
+         action.type == ScenarioActionType::kLaneOffsetAction ||
+         action.type == ScenarioActionType::kTeleportAction);
+    if (!is_supported) {
         res.accepted = false;
         res.error = "Unsupported action for KinematicMotionModel";
+        return res;
     }
+
+    const bool mid_step = (t > last_commit_time_ && t < next_regular_grid_time_);
+    if (!allow_split_step_ && mid_step) {
+        // Respect allow_split_step_ == false: quantize activation to next regular grid boundary!
+        res.strategy_used = ActionActivationStrategy::kFixedStepQuantized;
+        res.effective_time = next_regular_grid_time_;
+        res.quantization_lag_ms =
+            std::max(0.0, (next_regular_grid_time_ - t).ToSecondsDouble() * 1000.0);
+        res.exceeds_tolerance =
+            res.quantization_lag_ms > action.max_allowed_quantization_lag_ms + 1e-9;
+        if (res.exceeds_tolerance) {
+            res.error = "Fixed-step quantization lag exceeds tolerance";
+        }
+        pending_action_ = action;
+        pending_effective_time_ = next_regular_grid_time_;
+        res.accepted = true;
+        return res;
+    }
+
+    // Strategy 2: Split-step to exact t when mid-step and allowed, keeping next regular grid time.
+    if (allow_split_step_ && mid_step) {
+        AdvanceTo(t);
+    }
+    res.strategy_used =
+        allow_split_step_ ? ActionActivationStrategy::kSplitStep
+                          : ActionActivationStrategy::kFixedStepQuantized;
+    res.effective_time = t;
+    res.quantization_lag_ms = 0.0;
+    res.accepted = ApplyActionPayload(action, &res.error);
     return res;
+}
+
+void KinematicMotionModel::CommitSolvedState(const Transform3f& pose,
+                                             const Vec3f& vel,
+                                             const Vec3f& /*ang_vel*/) {
+    pose_ = pose;
+    yaw_rad_ = ExtractYawRad(pose);
+    velocity_ = vel;
+    speed_mps_ = std::cos(yaw_rad_) * vel.x + std::sin(yaw_rad_) * vel.y;
 }
 
 SampledActorState KinematicMotionModel::SampleAt(RationalTime t,
@@ -642,9 +826,8 @@ bool KinematicMotionModel::SetUpdatePeriod(RationalTime new_period,
     if (new_period <= RationalTime(0, 1)) return false;
     if (new_period.ToSecondsDouble() > (1.0 / f_min_hz) + 1e-9) return false;
     period_ = new_period;
-    RationalTime candidate = handoff_time + period_;
-    RationalTime latest_allowed = last_commit_time_ + PeriodFromHz(f_min_hz);
-    next_regular_grid_time_ = (candidate <= latest_allowed) ? candidate : latest_allowed;
+    next_regular_grid_time_ =
+        ClampHandoffNextUpdate(handoff_time, last_commit_time_, period_, f_min_hz);
     next_update_time_ = next_regular_grid_time_;
     return true;
 }
@@ -696,6 +879,14 @@ ActionApplyResult DynamicMotionModel::ApplyAction(const ScenarioAction& action, 
     return res;
 }
 
+void DynamicMotionModel::CommitSolvedState(const Transform3f& pose,
+                                           const Vec3f& vel,
+                                           const Vec3f& ang_vel) {
+    if (dynamics_) {
+        dynamics_->CommitSolvedState(pose, vel, ang_vel);
+    }
+}
+
 SampledActorState DynamicMotionModel::SampleAt(RationalTime t,
                                                const StateSamplePolicy& policy) const {
     SampledActorState out;
@@ -739,17 +930,14 @@ SampledActorState DynamicMotionModel::SampleAt(RationalTime t,
 }
 
 bool DynamicMotionModel::SetUpdatePeriod(RationalTime new_period,
-                                         RationalTime /*handoff_time*/,
+                                         RationalTime handoff_time,
                                          double f_min_hz) {
-    // Fixed-step dynamic model only allows switching if next boundary stays within 1/f_min.
+    // Fixed-step dynamic model only allows switching if next boundary stays within 1/f_min
+    // and is NEVER scheduled in the past (< handoff_time) on mid-interval LOD promotion!
     if (new_period <= RationalTime(0, 1)) return false;
     if (new_period.ToSecondsDouble() > (1.0 / f_min_hz) + 1e-9) return false;
-    if ((last_commit_time_ + new_period - last_commit_time_).ToSecondsDouble() >
-        (1.0 / f_min_hz) + 1e-9) {
-        return false;
-    }
     period_ = new_period;
-    next_update_time_ = last_commit_time_ + period_;
+    next_update_time_ = ClampHandoffNextUpdate(handoff_time, last_commit_time_, period_, f_min_hz);
     return true;
 }
 
@@ -842,6 +1030,13 @@ ActionApplyResult ExternalMotionModel::ApplyAction(const ScenarioAction& action,
     return res;
 }
 
+void ExternalMotionModel::CommitSolvedState(const Transform3f& pose,
+                                            const Vec3f& vel,
+                                            const Vec3f& /*ang_vel*/) {
+    pose_ = pose;
+    velocity_ = vel;
+}
+
 void ExternalMotionModel::PushExternalState(RationalTime t,
                                             const Transform3f& pose,
                                             const Vec3f& velocity) {
@@ -897,6 +1092,9 @@ bool ExternalMotionModel::SetUpdatePeriod(RationalTime new_period,
     RationalTime next_t = handoff_time + new_period;
     if ((next_t - last_commit_time_).ToSecondsDouble() > (1.0 / f_min_hz) + 1e-9) {
         return false;
+    }
+    if (next_t < handoff_time) {
+        next_t = handoff_time;
     }
     period_ = new_period;
     next_update_time_ = next_t;
@@ -974,9 +1172,7 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
     std::map<EntityId, IMotionModel*>* models) {
     std::vector<LodTransitionRecord> step_transitions;
 
-    auto ego_it = actors.find(ego_id);
-    if (ego_it == actors.end()) return step_transitions;
-    const auto& ego = ego_it->second;
+    if (actors.empty()) return step_transitions;
 
     for (auto& kv : actors_) {
         EntityId aid = kv.first;
@@ -988,12 +1184,60 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
         if (ait == actors.end() || ait->second.is_static) continue;
         const auto& npc = ait->second;
 
-        Vec3f rel_pos = npc.position - ego.position;
-        double dist = rel_pos.Length();
-        Vec3f rel_vel = ego.velocity - npc.velocity;  // Positive along rel_pos => closing!
-        double closing_speed = dist > 1e-4 ? (rel_vel.Dot(rel_pos) / dist) : 0.0;
-        double ttc = closing_speed > 1e-3 ? (dist / closing_speed)
-                                          : std::numeric_limits<double>::infinity();
+        double dist = std::numeric_limits<double>::infinity();
+        double closing_speed = -std::numeric_limits<double>::infinity();
+        double ttc = std::numeric_limits<double>::infinity();
+        bool cross_traffic_risk = false;
+        bool npc_npc_risk = false;
+
+        // Evaluate risk against Ego AND all other non-static NPCs (including CPA cross-traffic!).
+        for (const auto& okv : actors) {
+            EntityId oid = okv.first;
+            if (oid == aid) continue;
+            const auto& other = okv.second;
+            if (other.is_static) continue;
+
+            Vec3f dp = npc.position - other.position;
+            double pair_dist = dp.Length();
+            Vec3f dv = npc.velocity - other.velocity;
+            // Closing speed: positive when distance between actors is shrinking.
+            double pair_closing = (pair_dist > 1e-4) ? (-dp.Dot(dv) / pair_dist) : 0.0;
+            double pair_ttc = (pair_closing > 1e-3)
+                                  ? (pair_dist / pair_closing)
+                                  : std::numeric_limits<double>::infinity();
+
+            // 3D Closest Point of Approach (CPA) detects perpendicular / cross-traffic conflicts
+            // even when radial TTC overestimates time to impact.
+            double dv2 = dv.Dot(dv);
+            if (dv2 > 1e-4) {
+                double t_cpa = -dp.Dot(dv) / dv2;
+                if (t_cpa > 0.0 && t_cpa <= st.profile.ttc_demote_s) {
+                    Vec3f cpa_sep = dp + dv * static_cast<float>(t_cpa);
+                    double d_cpa = cpa_sep.Length();
+                    if (d_cpa <= 4.5 && t_cpa < pair_ttc) {
+                        pair_ttc = t_cpa;
+                        if (t_cpa <= st.profile.ttc_promote_s) {
+                            cross_traffic_risk = true;
+                        }
+                    }
+                }
+            }
+
+            if (pair_dist < dist) dist = pair_dist;
+            if (pair_closing > closing_speed) closing_speed = pair_closing;
+            if (pair_ttc < ttc) {
+                ttc = pair_ttc;
+                if (oid != ego_id && pair_ttc <= st.profile.ttc_promote_s) {
+                    npc_npc_risk = true;
+                }
+            }
+            if (oid != ego_id && pair_dist <= st.profile.distance_promote_m) {
+                npc_npc_risk = true;
+            }
+        }
+
+        if (!std::isfinite(dist)) continue;
+        if (!std::isfinite(closing_speed)) closing_speed = 0.0;
 
         double min_tier = st.profile.allowed_tiers_hz.front();
         double max_tier = st.profile.allowed_tiers_hz.back();
@@ -1002,18 +1246,24 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
         double desired_hz = st.current_rate_hz;
         std::string reason;
 
-        // Risk-based promotion (TTC / closing speed / proximity).
+        // Risk-based promotion (TTC / cross-traffic CPA / NPC-NPC / closing speed / proximity).
         bool high_risk = (ttc <= st.profile.ttc_promote_s) ||
                          (closing_speed >= st.profile.closing_speed_promote_mps && dist <= 120.0);
         bool med_risk = (dist <= st.profile.distance_promote_m);
 
         if (high_risk && max_tier > st.current_rate_hz + 1e-6) {
             desired_hz = max_tier;
-            reason = (ttc <= st.profile.ttc_promote_s) ? "ttc_risk_promotion"
-                                                       : "closing_speed_promotion";
+            if (npc_npc_risk) {
+                reason = "npc_npc_ttc_promotion";
+            } else if (cross_traffic_risk) {
+                reason = "cross_traffic_cpa_promotion";
+            } else {
+                reason = (ttc <= st.profile.ttc_promote_s) ? "ttc_risk_promotion"
+                                                           : "closing_speed_promotion";
+            }
         } else if (med_risk && mid_tier > st.current_rate_hz + 1e-6) {
             desired_hz = mid_tier;
-            reason = "proximity_promotion";
+            reason = npc_npc_risk ? "npc_npc_proximity_promotion" : "proximity_promotion";
         } else if (!high_risk && st.current_rate_hz > min_tier + 1e-6) {
             // Hysteresis + minimum dwell time before demotion!
             bool safe_to_demote = (ttc >= st.profile.ttc_demote_s) &&
@@ -1037,6 +1287,9 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
                     continue;  // Reject transition if model cannot meet 1/f_min handoff constraint.
                 }
                 guaranteed_next = npc.last_commit_time + max_gap_period;
+            }
+            if (guaranteed_next < current_time) {
+                guaranteed_next = current_time;
             }
 
             if (models) {
@@ -1176,8 +1429,183 @@ bool ScenarioExecutor::EvaluateRawCondition(const ScenarioCondition& cond,
     return false;
 }
 
+ScenarioAction ScenarioExecutor::ResolveActionAtTriggerTime(
+    const ScenarioAction& raw,
+    const ScenarioEvalContext& ctx,
+    const std::map<EntityId, IMotionModel*>& models) const {
+    ScenarioAction resolved = raw;
+
+    auto sample_entity = [&](EntityId eid) -> std::optional<SampledActorState> {
+        if (!eid.IsValid()) return std::nullopt;
+        if (ctx.sampling) {
+            auto s = ctx.sampling->SampleAt(eid, ctx.current_time, ctx.sample_policy);
+            if (s.IsAvailable()) return s;
+        }
+        auto mit = models.find(eid);
+        if (mit != models.end() && mit->second) {
+            auto s = mit->second->SampleAt(ctx.current_time, ctx.sample_policy);
+            if (s.IsAvailable()) return s;
+        }
+        return std::nullopt;
+    };
+
+    if (resolved.type == ScenarioActionType::kSpeedAction && resolved.resolve_speed_at_trigger) {
+        auto actor_st = sample_entity(resolved.target_entity);
+        double cur_speed = actor_st ? static_cast<double>(actor_st->velocity.Length()) : 0.0;
+        double tgt_speed = resolved.target_speed_mps;
+
+        if (resolved.speed_is_relative) {
+            if (auto ref_st = sample_entity(resolved.speed_ref_entity)) {
+                double ref_spd = static_cast<double>(ref_st->velocity.Length());
+                tgt_speed = resolved.speed_relative_is_factor
+                                ? (ref_spd * resolved.raw_speed_target_value)
+                                : (ref_spd + resolved.raw_speed_target_value);
+            }
+        } else {
+            tgt_speed = resolved.raw_speed_target_value;
+        }
+        resolved.target_speed_mps = tgt_speed;
+
+        std::string shape = ToLowerCopy(resolved.dynamics_shape);
+        std::string dim = ToLowerCopy(resolved.dynamics_dimension);
+        if (shape == "step") {
+            resolved.duration_s = 0.0;
+        } else if (dim == "time") {
+            resolved.duration_s = std::max(0.0, resolved.dynamics_value);
+        } else if (dim == "rate") {
+            double dv = std::abs(tgt_speed - cur_speed);
+            resolved.duration_s =
+                (resolved.dynamics_value > 1e-6) ? (dv / resolved.dynamics_value) : 0.0;
+        } else if (dim == "distance") {
+            double avg_v = std::max(0.5, 0.5 * (cur_speed + tgt_speed));
+            resolved.duration_s = std::max(0.0, resolved.dynamics_value / avg_v);
+        }
+    } else if (resolved.type == ScenarioActionType::kLaneChangeAction &&
+               resolved.resolve_lane_change_at_trigger) {
+        auto actor_st = sample_entity(resolved.target_entity);
+        double cur_speed = actor_st ? static_cast<double>(actor_st->velocity.Length()) : 0.0;
+        if (actor_st && ctx.road != nullptr) {
+            auto qr_actor = ctx.road->QueryPosition(actor_st->pose.translation);
+            if (qr_actor.ok && qr_actor.Best()) {
+                const auto* best = qr_actor.Best();
+                int64_t road_id = best->road_id;
+                int32_t actor_lane = best->lane_id != 0 ? best->lane_id : -1;
+                double s_now = best->s;
+                double t_from = best->t;
+
+                int32_t tgt_lane = resolved.target_lane_id;
+                if (resolved.lane_change_is_relative) {
+                    int32_t ref_lane = actor_lane;
+                    if (auto ref_st = sample_entity(resolved.lane_change_ref_entity)) {
+                        auto qr_ref = ctx.road->QueryPosition(ref_st->pose.translation);
+                        if (qr_ref.ok && qr_ref.Best() && qr_ref.Best()->lane_id != 0) {
+                            ref_lane = qr_ref.Best()->lane_id;
+                        }
+                    }
+                    tgt_lane = StepLaneIdRuntime(ref_lane, resolved.relative_lane_delta);
+                }
+
+                double t_to = t_from;
+                if (const auto* road_def = ctx.road->Geometry().FindRoad(road_id)) {
+                    int32_t sec_idx = ctx.road->Geometry().FindLaneSectionIndex(*road_def, s_now);
+                    if (auto bounds = ctx.road->Geometry().LaneLateralBounds(
+                            *road_def, sec_idx, tgt_lane, s_now)) {
+                        t_to = 0.5 * (bounds->first + bounds->second) + resolved.target_lane_offset_m;
+                    } else {
+                        // Fallback 3.5 m nominal lane width if target lane not modeled.
+                        double nominal = (tgt_lane > 0)
+                                             ? ((static_cast<double>(tgt_lane) - 0.5) * 3.5)
+                                             : ((static_cast<double>(tgt_lane) + 0.5) * 3.5);
+                        t_to = nominal + resolved.target_lane_offset_m;
+                    }
+                }
+                double delta_t = t_to - t_from;
+                resolved.target_lateral_offset_m = (actor_lane > 0) ? -delta_t : delta_t;
+            }
+        }
+
+        std::string shape = ToLowerCopy(resolved.dynamics_shape);
+        std::string dim = ToLowerCopy(resolved.dynamics_dimension);
+        if (shape == "step") {
+            resolved.duration_s = 0.05;
+        } else if (dim == "time") {
+            resolved.duration_s = std::max(0.05, resolved.dynamics_value);
+        } else if (dim == "distance") {
+            double spd = std::max(0.5, cur_speed);
+            resolved.duration_s = std::max(0.05, resolved.dynamics_value / spd);
+        } else if (dim == "rate") {
+            double rate = std::max(0.1, resolved.dynamics_value);
+            resolved.duration_s = std::max(0.05, std::abs(resolved.target_lateral_offset_m) / rate);
+        }
+    } else if (resolved.type == ScenarioActionType::kLaneOffsetAction &&
+               resolved.resolve_lane_offset_at_trigger) {
+        auto actor_st = sample_entity(resolved.target_entity);
+        if (actor_st && ctx.road != nullptr) {
+            auto qr_actor = ctx.road->QueryPosition(actor_st->pose.translation);
+            if (qr_actor.ok && qr_actor.Best()) {
+                const auto* best = qr_actor.Best();
+                int32_t actor_lane = best->lane_id != 0 ? best->lane_id : -1;
+                double actor_lane_center_t = 0.0;
+                if (const auto* road_def = ctx.road->Geometry().FindRoad(best->road_id)) {
+                    int32_t sec_idx = ctx.road->Geometry().FindLaneSectionIndex(*road_def, best->s);
+                    if (auto bounds = ctx.road->Geometry().LaneLateralBounds(
+                            *road_def, sec_idx, actor_lane, best->s)) {
+                        actor_lane_center_t = 0.5 * (bounds->first + bounds->second);
+                    }
+                }
+                double cur_offset = best->t - actor_lane_center_t;
+                double desired_offset = resolved.raw_lane_offset_value;
+                if (resolved.lane_offset_is_relative) {
+                    double ref_offset = cur_offset;
+                    if (auto ref_st = sample_entity(resolved.lane_offset_ref_entity)) {
+                        auto qr_ref = ctx.road->QueryPosition(ref_st->pose.translation);
+                        if (qr_ref.ok && qr_ref.Best()) {
+                            const auto* rbest = qr_ref.Best();
+                            double ref_center_t = 0.0;
+                            if (const auto* rdef = ctx.road->Geometry().FindRoad(rbest->road_id)) {
+                                int32_t rsec =
+                                    ctx.road->Geometry().FindLaneSectionIndex(*rdef, rbest->s);
+                                if (auto rbounds = ctx.road->Geometry().LaneLateralBounds(
+                                        *rdef, rsec, rbest->lane_id, rbest->s)) {
+                                    ref_center_t = 0.5 * (rbounds->first + rbounds->second);
+                                }
+                            }
+                            ref_offset = rbest->t - ref_center_t;
+                        }
+                    }
+                    desired_offset = ref_offset + resolved.raw_lane_offset_value;
+                }
+                double delta_t = desired_offset - cur_offset;
+                resolved.target_lateral_offset_m = (actor_lane > 0) ? -delta_t : delta_t;
+                double acc = std::max(0.2, resolved.max_lateral_acc);
+                resolved.duration_s = std::max(0.05, std::sqrt(4.0 * std::abs(delta_t) / acc));
+            }
+        }
+    } else if (resolved.type == ScenarioActionType::kFollowTrajectoryAction &&
+               resolved.trajectory_timing_relative) {
+        // Shift relative waypoint times by trigger fire time once and clear the flag
+        // so downstream motion models see exact absolute simulation timestamps.
+        for (auto& wp : resolved.waypoints) {
+            wp.time = wp.time + ctx.current_time;
+        }
+        resolved.trajectory_timing_relative = false;
+    }
+
+    return resolved;
+}
+
 bool ScenarioExecutor::EvaluateConditionWithHistory(ScenarioCondition& cond,
-                                                    const ScenarioEvalContext& ctx) {
+                                                    const ScenarioEvalContext& ctx,
+                                                    bool is_cascade_pass) {
+    // Freeze non-storyboard condition results across same-timestamp cascade passes (iter > 0)
+    // so an Act+Event simultaneous cascade does not lose a rising edge observed on iter == 0.
+    if (is_cascade_pass &&
+        cond.kind != ConditionKind::kStoryboardElementState &&
+        cond.has_cached_eval_time &&
+        cond.cached_eval_time == ctx.current_time) {
+        return cond.cached_eval_result;
+    }
+
     bool raw = EvaluateRawCondition(cond, ctx);
     bool edge_triggered = false;
 
@@ -1203,6 +1631,7 @@ bool ScenarioExecutor::EvaluateConditionWithHistory(ScenarioCondition& cond,
     cond.first_eval_flag = false;
     cond.eval_count += 1;
 
+    bool final_result = edge_triggered;
     if (cond.delay > RationalTime(0, 1)) {
         if (edge_triggered && !cond.delay_pending) {
             cond.delay_pending = true;
@@ -1210,23 +1639,28 @@ bool ScenarioExecutor::EvaluateConditionWithHistory(ScenarioCondition& cond,
         }
         if (cond.delay_pending && ctx.current_time >= cond.delay_expire_time) {
             cond.delay_pending = false;
-            return true;
+            final_result = true;
+        } else {
+            final_result = false;
         }
-        return false;
     }
 
-    return edge_triggered;
+    cond.has_cached_eval_time = true;
+    cond.cached_eval_time = ctx.current_time;
+    cond.cached_eval_result = final_result;
+    return final_result;
 }
 
 bool ScenarioExecutor::EvaluateTrigger(ScenarioTrigger& trigger,
-                                       const ScenarioEvalContext& ctx) {
+                                       const ScenarioEvalContext& ctx,
+                                       bool is_cascade_pass) {
     // CRITICAL: NEVER short-circuit condition history updates!
     // Evaluate every condition in every group so edge/delay state stays exact.
     bool any_group_true = false;
     for (auto& group : trigger.groups) {
         bool group_all_true = !group.conditions.empty();
         for (auto& cond : group.conditions) {
-            bool c_val = EvaluateConditionWithHistory(cond, ctx);
+            bool c_val = EvaluateConditionWithHistory(cond, ctx, is_cascade_pass);
             if (!c_val) group_all_true = false;
         }
         if (group_all_true) any_group_true = true;
@@ -1256,6 +1690,21 @@ ScenarioStepReport ScenarioExecutor::EvaluateStage06(const ScenarioEvalContext& 
     ScenarioStepReport report;
     report.eval_time = ctx.current_time;
 
+    // 0. Transition any running multi-second events whose action duration has now elapsed
+    //    to kComplete BEFORE evaluating triggers for this timestamp.
+    if (!pending_completions_.empty()) {
+        std::vector<PendingEventCompletion> remaining;
+        remaining.reserve(pending_completions_.size());
+        for (const auto& pc : pending_completions_) {
+            if (pc.complete_time <= ctx.current_time) {
+                SetStoryboardElementState(pc.element_name, StoryboardElementState::kComplete);
+            } else {
+                remaining.push_back(pc);
+            }
+        }
+        pending_completions_ = std::move(remaining);
+    }
+
     std::set<std::string> visited_signatures;
     visited_signatures.insert(BuildCascadeSignature());
 
@@ -1267,7 +1716,8 @@ ScenarioStepReport ScenarioExecutor::EvaluateStage06(const ScenarioEvalContext& 
             if (trig.single_shot && trig.fired_once) continue;
 
             // Always evaluate to update all condition histories on pass 0;
-            // on subsequent cascade passes, re-evaluate storyboard-dependent triggers.
+            // on subsequent cascade passes, re-evaluate storyboard-dependent triggers
+            // while freezing non-storyboard condition edges from pass 0.
             if (iter > 0) {
                 bool has_sb_cond = false;
                 for (const auto& g : trig.groups) {
@@ -1278,7 +1728,7 @@ ScenarioStepReport ScenarioExecutor::EvaluateStage06(const ScenarioEvalContext& 
                 if (!has_sb_cond) continue;
             }
 
-            if (EvaluateTrigger(trig, ctx)) {
+            if (EvaluateTrigger(trig, ctx, iter > 0)) {
                 trig.fired_once = true;
                 any_fired_this_pass = true;
 
@@ -1286,17 +1736,32 @@ ScenarioStepReport ScenarioExecutor::EvaluateStage06(const ScenarioEvalContext& 
                 log_entry.trigger_name = trig.name;
                 log_entry.eval_time = ctx.current_time;
 
-                for (const auto& act : trig.actions) {
-                    if (act.type == ScenarioActionType::kSetStoryboardState) {
-                        SetStoryboardElementState(act.target_element_name,
-                                                  ParseStoryboardState(act.target_element_state));
+                double max_action_duration_s = 0.0;
+
+                for (const auto& raw_act : trig.actions) {
+                    if (raw_act.type == ScenarioActionType::kSetStoryboardState) {
+                        SetStoryboardElementState(raw_act.target_element_name,
+                                                  ParseStoryboardState(raw_act.target_element_state));
                         ActionApplyResult sb_res;
                         sb_res.accepted = true;
-                        sb_res.action_id = act.action_id;
+                        sb_res.action_id = raw_act.action_id;
                         sb_res.requested_time = ctx.current_time;
                         sb_res.effective_time = ctx.current_time;
                         log_entry.action_results.push_back(std::move(sb_res));
                     } else {
+                        ScenarioAction act = ResolveActionAtTriggerTime(raw_act, ctx, models);
+                        if (act.type == ScenarioActionType::kSpeedAction ||
+                            act.type == ScenarioActionType::kLaneChangeAction ||
+                            act.type == ScenarioActionType::kLaneOffsetAction) {
+                            max_action_duration_s =
+                                std::max(max_action_duration_s, std::max(0.0, act.duration_s));
+                        } else if (act.type == ScenarioActionType::kFollowTrajectoryAction &&
+                                   !act.waypoints.empty()) {
+                            double traj_dur = std::max(
+                                0.0, (act.waypoints.back().time - ctx.current_time).ToSecondsDouble());
+                            max_action_duration_s = std::max(max_action_duration_s, traj_dur);
+                        }
+
                         auto mit = models.find(act.target_entity);
                         if (mit != models.end() && mit->second) {
                             log_entry.action_results.push_back(
@@ -1310,6 +1775,24 @@ ScenarioStepReport ScenarioExecutor::EvaluateStage06(const ScenarioEvalContext& 
                             miss.error = "Target motion model not registered";
                             log_entry.action_results.push_back(std::move(miss));
                         }
+                    }
+                }
+
+                // Track Event lifecycle duration (Standby -> Running -> Complete)
+                // instead of marking multi-second events complete immediately at fire time.
+                if (!trig.completion_element_name.empty()) {
+                    if (max_action_duration_s <= 1e-6) {
+                        SetStoryboardElementState(trig.completion_element_name,
+                                                  StoryboardElementState::kComplete);
+                    } else {
+                        SetStoryboardElementState(trig.completion_element_name,
+                                                  StoryboardElementState::kRunning);
+                        int64_t dur_us =
+                            static_cast<int64_t>(std::llround(max_action_duration_s * 1e6));
+                        pending_completions_.push_back(PendingEventCompletion{
+                            trig.completion_element_name,
+                            ctx.current_time + RationalTime::FromMicroseconds(dur_us),
+                        });
                     }
                 }
 

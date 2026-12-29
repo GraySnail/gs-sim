@@ -75,7 +75,22 @@ void EsminiCompatibleAdapter::Close() {
     object_order_.clear();
     name_to_index_.clear();
     entity_to_index_.clear();
+    active_collisions_.clear();
+    interval_collisions_.clear();
     event_log_.clear();
+}
+
+void EsminiCompatibleAdapter::SetActiveCollisions(std::vector<CollisionEvent> active_collisions) {
+    active_collisions_ = std::move(active_collisions);
+}
+
+void EsminiCompatibleAdapter::AddIntervalCollision(const CollisionEvent& event) {
+    interval_collisions_.push_back(event);
+}
+
+void EsminiCompatibleAdapter::ClearCollisions() {
+    active_collisions_.clear();
+    interval_collisions_.clear();
 }
 
 SimErrorCode EsminiCompatibleAdapter::Init(
@@ -126,17 +141,18 @@ SimErrorCode EsminiCompatibleAdapter::FinishInitFromParsed(const XoscParseResult
             if (p.is_relative() && !base_dir.empty()) {
                 p = fs::path(base_dir) / p;
             }
-            if (fs::exists(p)) {
-                auto lr = resolved_road.LoadFromOpenDriveFile(p.string());
-                if (!lr.ok) {
-                    diagnostics_.push_back({lr.error_code, "RoadNetwork", "LogicFile",
-                                            "Failed loading OpenDRIVE file '" + p.string() + "': " + lr.error,
-                                            "/OpenSCENARIO/RoadNetwork/LogicFile"});
-                    return lr.error_code;
-                }
-            } else {
-                // Default to builtin straight road if logic file is a logical identifier not on disk.
-                resolved_road = RoadNetwork::BuildBuiltinStraightRoadV1();
+            if (!fs::exists(p)) {
+                diagnostics_.push_back({SimErrorCode::kMapAssetMissing, "RoadNetwork", "LogicFile",
+                                        "OpenDRIVE LogicFile not found: '" + p.string() + "'",
+                                        "/OpenSCENARIO/RoadNetwork/LogicFile"});
+                return SimErrorCode::kMapAssetMissing;
+            }
+            auto lr = resolved_road.LoadFromOpenDriveFile(p.string());
+            if (!lr.ok) {
+                diagnostics_.push_back({lr.error_code, "RoadNetwork", "LogicFile",
+                                        "Failed loading OpenDRIVE file '" + p.string() + "': " + lr.error,
+                                        "/OpenSCENARIO/RoadNetwork/LogicFile"});
+                return lr.error_code;
             }
         }
     }
@@ -287,6 +303,10 @@ SimErrorCode EsminiCompatibleAdapter::StepRational(RationalTime dt) {
     ctx.current_time = next_time;
     ctx.sampling = sampling_.get();
     ctx.sample_policy = eval_policy;
+    ctx.active_collisions = active_collisions_;
+    ctx.interval_collisions = interval_collisions_;
+    ctx.road = &road_;
+    interval_collisions_.clear();
 
     ScenarioStepReport rep = executor_->EvaluateStage06(ctx, adapter_owned_models);
     if (rep.status != SimErrorCode::kOk) {

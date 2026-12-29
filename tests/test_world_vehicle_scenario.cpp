@@ -254,21 +254,26 @@ TEST(RoadNetworkTest, OpenDriveParserOverpassAmbiguitySignalsAndBrokenRoute) {
     EXPECT_EQ(net.RoadVersion(), 2u);
 
     // Overpass multi-candidate query at same XY = (100, -1.75):
-    // z = 6.0 -> selects upper deck (road 2), flags overpass_multi_level ambiguity!
+    // z = 6.0 -> clearly selects upper deck (road 2), NOT falsely flagged ambiguous!
     auto q_upper = net.QueryPosition({100.0f, -1.75f, 6.0f}, 0.0f, 15.0f, 10.0f);
     ASSERT_TRUE(q_upper.ok);
-    EXPECT_TRUE(q_upper.ambiguous);
-    EXPECT_EQ(q_upper.ambiguity_reason, "overpass_multi_level");
+    EXPECT_FALSE(q_upper.ambiguous);
     ASSERT_GE(q_upper.candidates.size(), 2u);
     EXPECT_EQ(q_upper.Best()->road_id, 2);
     EXPECT_EQ(q_upper.Best()->elevation_level, 1);
 
-    // z = 0.0 -> selects lower deck (road 1).
+    // z = 0.0 -> clearly selects lower deck (road 1), NOT falsely flagged ambiguous!
     auto q_lower = net.QueryPosition({100.0f, -1.75f, 0.0f}, 0.0f, 15.0f, 10.0f);
     ASSERT_TRUE(q_lower.ok);
-    EXPECT_TRUE(q_lower.ambiguous);
+    EXPECT_FALSE(q_lower.ambiguous);
     EXPECT_EQ(q_lower.Best()->road_id, 1);
     EXPECT_EQ(q_lower.Best()->elevation_level, 0);
+
+    // z = 3.0 (midway between 0 m and 6 m decks) -> genuinely ambiguous overpass_multi_level!
+    auto q_mid = net.QueryPosition({100.0f, -1.75f, 3.0f}, 0.0f, 15.0f, 10.0f);
+    ASSERT_TRUE(q_mid.ok);
+    EXPECT_TRUE(q_mid.ambiguous);
+    EXPECT_EQ(q_mid.ambiguity_reason, "overpass_multi_level");
 
     // Version mismatch rejection.
     auto q_bad_ver = net.QueryPosition({100.0f, -1.75f, 0.0f}, 0.0f, 15.0f, 10.0f, 99);
@@ -1358,6 +1363,324 @@ TEST(ScenarioAndNpcLodTest, SixMotionModelsMultiRateCountsAndCollisionSpeedCondi
     // Both Group 1's second condition AND Group 2's conditions must have been evaluated (no short-circuit loss!).
     EXPECT_EQ(exec.Triggers()[0].groups[0].conditions[1].eval_count, 1u);
     EXPECT_EQ(exec.Triggers()[0].groups[1].conditions[1].eval_count, 1u);
+}
+
+TEST(VehicleControlManagerTest, PerDomainAuthorityGenerationsLightingLinkLossAndNonBurnedSeq) {
+    VehicleControlCapabilities caps;
+    caps.link_loss_policy = LinkLossPolicy::kFiniteHoldThenStop;
+    caps.link_loss_timeout = RationalTime::FromMilliseconds(40);
+    caps.finite_hold_duration = RationalTime::FromMilliseconds(30);
+
+    VehicleControlManager mgr(/*run_batch=*/1, EntityId{10, 1}, caps);
+    // Grant different generations to kLateral, kLongitudinal, and kLighting.
+    uint32_t gen_lat = mgr.GrantAuthority(ControlDomain::kLateral, "ad_lat",
+                                          RationalTime::FromMilliseconds(0));
+    (void)mgr.GrantAuthority(ControlDomain::kLongitudinal, "ad_lon",
+                             RationalTime::FromMilliseconds(0));
+    uint32_t gen_light = mgr.GrantAuthority(ControlDomain::kLighting, "ad_light",
+                                            RationalTime::FromMilliseconds(0));
+
+    // Hand over kLongitudinal to ad_lat so ad_lat owns kLateral & kLongitudinal at DISTINCT generations!
+    uint32_t gen_lon = mgr.GrantAuthority(ControlDomain::kLongitudinal, "ad_lat",
+                                          RationalTime::FromMilliseconds(10));
+    ASSERT_NE(gen_lat, gen_lon);
+
+    // 1. Multi-domain command using per-domain authority_generations succeeds!
+    VehicleCommand cmd;
+    cmd.run_batch = 1;
+    cmd.vehicle_id = EntityId{10, 1};
+    cmd.source = "ad_lat";
+    cmd.seq = 1;
+    cmd.authority_generation = 0;  // Per-domain array overrides scalar generation
+    cmd.domain_authority_generations[static_cast<size_t>(ControlDomain::kLateral)] = gen_lat;
+    cmd.domain_authority_generations[static_cast<size_t>(ControlDomain::kLongitudinal)] = gen_lon;
+    cmd.field_mask = ControlDomainBit(ControlDomain::kLateral) |
+                     ControlDomainBit(ControlDomain::kLongitudinal);
+    cmd.requested_effective_time = RationalTime::FromMilliseconds(10);
+    cmd.valid_until = RationalTime::FromMilliseconds(200);
+    cmd.lateral_mode = LateralMode::kSteeringWheelAngleRad;
+    cmd.lateral_value = 0.25f;
+    cmd.longitudinal_mode = LongitudinalMode::kThrottleBrakePedal;
+    cmd.throttle = 0.4f;
+    auto rec = mgr.SubmitCommand(cmd, RationalTime::FromMilliseconds(10));
+    EXPECT_TRUE(rec.accepted_to_queue);
+
+    // 2. Rejected unauthorized command MUST NOT burn (source, seq)!
+    VehicleCommand unauth_cmd;
+    unauth_cmd.run_batch = 1;
+    unauth_cmd.vehicle_id = EntityId{10, 1};
+    unauth_cmd.source = "new_owner";
+    unauth_cmd.seq = 77;
+    unauth_cmd.authority_generation = gen_lat;
+    unauth_cmd.field_mask = ControlDomainBit(ControlDomain::kLateral);
+    unauth_cmd.requested_effective_time = RationalTime::FromMilliseconds(15);
+    unauth_cmd.valid_until = RationalTime::FromMilliseconds(200);
+    unauth_cmd.lateral_mode = LateralMode::kSteeringWheelAngleRad;
+    unauth_cmd.lateral_value = 0.1f;
+    auto rej = mgr.SubmitCommand(unauth_cmd, RationalTime::FromMilliseconds(15));
+    EXPECT_FALSE(rej.accepted_to_queue);
+    EXPECT_EQ(rej.reject_reason, CommandRejectReason::kUnauthorizedSource);
+
+    uint32_t gen_new = mgr.GrantAuthority(ControlDomain::kLateral, "new_owner",
+                                          RationalTime::FromMilliseconds(20));
+    unauth_cmd.authority_generation = gen_new;
+    unauth_cmd.requested_effective_time = RationalTime::FromMilliseconds(20);
+    auto acc_after = mgr.SubmitCommand(unauth_cmd, RationalTime::FromMilliseconds(20));
+    EXPECT_TRUE(acc_after.accepted_to_queue)
+        << "Rejected command must not burn (source, seq)";
+
+    // 3. Losing link on kLighting MUST NOT trigger emergency braking!
+    // Disconnect ad_light at 25 ms -> finite_hold_duration (30 ms) expires at 55 ms.
+    mgr.NotifyLinkDisconnected("ad_light", RationalTime::FromMilliseconds(25));
+    // Refresh motion domains so they do not time out at 60 ms.
+    cmd.seq = 2;
+    cmd.field_mask = ControlDomainBit(ControlDomain::kLongitudinal);
+    cmd.requested_effective_time = RationalTime::FromMilliseconds(50);
+    cmd.valid_until = RationalTime::FromMilliseconds(250);
+    EXPECT_TRUE(mgr.SubmitCommand(cmd, RationalTime::FromMilliseconds(50)).accepted_to_queue);
+    unauth_cmd.seq = 78;
+    unauth_cmd.requested_effective_time = RationalTime::FromMilliseconds(50);
+    unauth_cmd.valid_until = RationalTime::FromMilliseconds(250);
+    EXPECT_TRUE(mgr.SubmitCommand(unauth_cmd, RationalTime::FromMilliseconds(50)).accepted_to_queue);
+    mgr.Stage01_FilterCandidates(RationalTime::FromMilliseconds(50), SteppingMode::kSynchronous);
+    mgr.Stage07_Latch(RationalTime::FromMilliseconds(50));
+
+    mgr.EvaluateLinkLoss(RationalTime::FromMilliseconds(60));
+    EXPECT_FALSE(mgr.Latched().link_loss_stop_active)
+        << "kLighting link-loss must not trigger motion safe-stop";
+    uint32_t gen_light_after_loss = mgr.GetAuthority(ControlDomain::kLighting).authority_generation;
+    EXPECT_EQ(gen_light_after_loss, gen_light + 1u);
+
+    // Next tick at 70 ms: generation MUST NOT increment again!
+    mgr.EvaluateLinkLoss(RationalTime::FromMilliseconds(70));
+    EXPECT_EQ(mgr.GetAuthority(ControlDomain::kLighting).authority_generation, gen_light_after_loss)
+        << "kFiniteHoldThenStop must increment authority_generation only ONCE on transition";
+
+    // 4. Losing link on kLongitudinal DOES trigger safe-stop, and granting kLighting MUST NOT clear it!
+    mgr.EvaluateLinkLoss(RationalTime::FromMilliseconds(200));
+    EXPECT_TRUE(mgr.Latched().link_loss_stop_active);
+    mgr.GrantAuthority(ControlDomain::kLighting, "ad_light2",
+                       RationalTime::FromMilliseconds(210));
+    EXPECT_TRUE(mgr.Latched().link_loss_stop_active)
+        << "Granting kLighting must not cancel a kLongitudinal link-loss safe-stop";
+}
+
+TEST(VehicleDynamicsTest, ActuatorBypassBeforeDeadbandAndMidStepDelayFraction) {
+    // 1. bypass_for_external_dynamics must bypass deadband & min/max clamping.
+    ActuatorConfig bypass_cfg;
+    bypass_cfg.deadband = 0.2f;
+    bypass_cfg.min_value = -1.0f;
+    bypass_cfg.max_value = 1.0f;
+    bypass_cfg.bypass_for_external_dynamics = true;
+    ActuatorChannel bypass_ch(bypass_cfg);
+    bypass_ch.SetCommand(0.05f, RationalTime(0, 1), 1);  // Below deadband!
+    EXPECT_NEAR(bypass_ch.Advance(RationalTime::FromMilliseconds(10), 0.01), 0.05f, 1e-6f);
+    bypass_ch.SetCommand(2.5f, RationalTime::FromMilliseconds(10), 2);  // Above max_value!
+    EXPECT_NEAR(bypass_ch.Advance(RationalTime::FromMilliseconds(20), 0.01), 2.5f, 1e-6f);
+
+    // 2. Mid-step pure delay maturation (ready_time = 15 ms inside [10 ms, 20 ms]) integrates ONLY 5 ms!
+    ActuatorConfig delay_cfg;
+    delay_cfg.pure_delay_s = 0.015;
+    delay_cfg.time_constant_s = 0.0001;
+    delay_cfg.max_rate_per_s = 2.0f;  // 0.01 over 5 ms, vs 0.02 over full 10 ms
+    delay_cfg.min_value = -10.0f;
+    delay_cfg.max_value = 10.0f;
+    ActuatorChannel delay_ch(delay_cfg);
+    delay_ch.SetCommand(1.0f, RationalTime(0, 1), 10);
+    EXPECT_NEAR(delay_ch.Advance(RationalTime::FromMilliseconds(10), 0.01), 0.0f, 1e-6f);
+    float val_20 = delay_ch.Advance(RationalTime::FromMilliseconds(20), 0.01);
+    EXPECT_NEAR(val_20, 0.01f, 1e-3f)
+        << "Command maturing at 15 ms inside [10 ms, 20 ms] must integrate for 5 ms fraction";
+}
+
+TEST(RoadNetworkTest, ParamPoly3UnknownGeometryLeftLaneMinusSRoutingAndOutwardSolidMark) {
+    // 1. Unknown <geometry> child must be explicitly rejected (no silent line fallback).
+    const std::string bad_geom_xodr = R"xml(
+<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <road name="bad" length="50.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="50.0"><mysteryCurve/></geometry>
+    </planView>
+  </road>
+</OpenDRIVE>)xml";
+    RoadNetwork bad_net;
+    auto bad_res = bad_net.LoadFromOpenDriveXml(bad_geom_xodr);
+    EXPECT_FALSE(bad_res.ok);
+
+    // 2. Valid paramPoly3 + left lanes (+1, +2 traveling -s) + outward solid mark + -s signal + contactPoint="end".
+    const std::string xodr = R"xml(
+<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <road name="r1_parampoly" length="100.0" id="1" junction="-1">
+    <link><predecessor elementType="road" elementId="2" contactPoint="end"/></link>
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="100.0">
+        <paramPoly3 aU="0.0" bU="100.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="6.0" dV="-4.0" pRange="normalized"/>
+      </geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0.0">
+        <center><lane id="0" type="none"><roadMark type="solid"/></lane></center>
+        <left>
+          <lane id="1" type="driving">
+            <link><predecessor id="1"/></link>
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+            <roadMark type="broken"/>
+          </lane>
+          <lane id="2" type="driving">
+            <link><predecessor id="2"/></link>
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+            <roadMark type="solid"/>
+          </lane>
+        </left>
+        <right>
+          <lane id="-1" type="driving">
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+            <roadMark type="broken"/>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <signals>
+      <signal id="sig_west" name="g_w" s="20.0" t="2.0" orientation="-">
+        <validity fromLane="1" toLane="2"/>
+      </signal>
+      <signal id="sig_east" name="g_e" s="80.0" t="-2.0" orientation="+">
+        <validity fromLane="-1" toLane="-1"/>
+      </signal>
+    </signals>
+  </road>
+  <road name="r2_west_cont" length="100.0" id="2" junction="-1">
+    <link><successor elementType="road" elementId="1" contactPoint="start"/></link>
+    <planView>
+      <geometry s="0.0" x="-100.0" y="0.0" hdg="0.0" length="100.0"><line/></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="1" type="driving">
+            <link><successor id="1"/></link>
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+          </lane>
+          <lane id="2" type="driving">
+            <link><successor id="2"/></link>
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+          </lane>
+        </left>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>)xml";
+
+    RoadNetwork net;
+    auto lr = net.LoadFromOpenDriveXml(xodr);
+    ASSERT_TRUE(lr.ok) << lr.error;
+
+    // ParamPoly3 end point at p=1: u=100, v=6-4=2 -> non-zero lateral deflection!
+    RoadPose p_end = net.Geometry().EvaluatePose(1, 100.0, 0.0);
+    EXPECT_TRUE(p_end.valid);
+    EXPECT_NEAR(p_end.position_enu.y, 2.0, 0.15);
+
+    // Outward solid roadMark on lane +2 must still allow inward lane change (+2 -> +1)!
+    EXPECT_TRUE(net.Topology().CanLegallyChangeLane({1, 0, 2}, {1, 0, 1}));
+    EXPECT_TRUE(net.Topology().CanLegallyChangeLane({1, 0, 1}, {1, 0, 2}));
+
+    // Left lane (+1, traveling -s) on road 1 has travel successor on road 2!
+    auto route_west = net.QueryRouteByRoads({1, 2}, 1, 80.0);
+    ASSERT_TRUE(route_west.ok);
+    ASSERT_EQ(route_west.segments.size(), 2u);
+    EXPECT_NEAR(route_west.total_length_m, 180.0, 1e-3);
+
+    // Ahead signal for lane +1 at s=70 (traveling -s toward s=20) finds sig_west at dist=50 m, NOT sig_east!
+    auto ahead_w = net.Signals().QueryAheadSignal(1, 1, 70.0, RationalTime(0, 1), 100.0, 1);
+    ASSERT_TRUE(ahead_w.has_value());
+    EXPECT_EQ(ahead_w->signal_id, "sig_west");
+    EXPECT_NEAR(ahead_w->distance_to_stop_line_m, 50.0, 1e-4);
+}
+
+TEST(ScenarioAndNpcLodTest, MidIntervalLodPromotionNoPastTimeCrossTrafficParametricAxesAndWeatherTime) {
+    // 1. DynamicMotionModel mid-interval LOD promotion MUST clamp next_update_time >= current_time!
+    EntityId ego{1, 1};
+    EntityId npc_dyn{2, 1};
+    EntityId npc_cross{3, 1};
+    DynamicMotionModel dyn_mod(
+        npc_dyn,
+        std::make_unique<ConstantVelocityVehicleModel>(npc_dyn, Transform3f::Identity(), 10.0f),
+        RationalTime::FromRateHz(40));  // last_commit = 0 ms, next = 25 ms
+
+    NpcLodManager lod(40.0);
+    NpcLodProfile p_dyn;
+    p_dyn.actor_id = npc_dyn;
+    p_dyn.base_rate_hz = 40.0;
+    p_dyn.allowed_tiers_hz = {40.0, 50.0, 100.0};
+    ASSERT_EQ(lod.RegisterActor(p_dyn), SimErrorCode::kOk);
+
+    NpcLodProfile p_cross = p_dyn;
+    p_cross.actor_id = npc_cross;
+    ASSERT_EQ(lod.RegisterActor(p_cross), SimErrorCode::kOk);
+
+    // Cross-traffic CPA conflict at mid-interval t = 15 ms (after last_commit=0, before 25 ms):
+    // npc_dyn at (200, 0) moving +X at 10 m/s, npc_cross at (215, -15) moving +Y at 10 m/s -> CPA in 1.5 s!
+    std::map<EntityId, ActorKinematicSummary> actors;
+    actors[ego] = {ego, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, false, RationalTime::FromMilliseconds(15)};
+    actors[npc_dyn] = {npc_dyn, {200.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}, false, RationalTime(0, 1)};
+    actors[npc_cross] = {npc_cross, {215.0f, -15.0f, 0.0f}, {0.0f, 10.0f, 0.0f}, false, RationalTime(0, 1)};
+
+    std::map<EntityId, IMotionModel*> mods{{npc_dyn, &dyn_mod}};
+    RationalTime t_mid = RationalTime::FromMilliseconds(15);
+    auto trans = lod.EvaluateRiskAndUpdate(t_mid, ego, actors, &mods);
+    EXPECT_GE(trans.size(), 1u) << "NPC-NPC cross-traffic CPA must trigger LOD promotion";
+    ASSERT_TRUE(dyn_mod.NextUpdateTime().has_value());
+    EXPECT_GE(*dyn_mod.NextUpdateTime(), t_mid)
+        << "Mid-interval promotion must NEVER schedule next_update_time < current_time";
+
+    // 2. ParametricMotionModel: simultaneous SpeedAction + LaneChangeAction stay independent!
+    ParametricMotionModel pmod(EntityId{4, 1}, Transform3f::Identity(), 20.0);
+    ScenarioAction spd_act;
+    spd_act.type = ScenarioActionType::kSpeedAction;
+    spd_act.target_speed_mps = 10.0;
+    spd_act.duration_s = 2.0;
+    ScenarioAction lc_act;
+    lc_act.type = ScenarioActionType::kLaneChangeAction;
+    lc_act.target_lateral_offset_m = 3.5;
+    lc_act.duration_s = 2.0;
+    ASSERT_TRUE(pmod.ApplyAction(spd_act, RationalTime(0, 1)).accepted);
+    ASSERT_TRUE(pmod.ApplyAction(lc_act, RationalTime(0, 1)).accepted);
+    auto ps = pmod.SampleAt(RationalTime::FromSeconds(2), StateSamplePolicy{});
+    EXPECT_NEAR(ps.pose.translation.y, 3.5f, 1e-2f);
+    EXPECT_NEAR(ps.velocity.x, 10.0f, 1e-2f);
+
+    // 3. KinematicMotionModel respects allow_split_step == false (quantizes mid-step action).
+    KinematicMotionModel kmod(EntityId{5, 1}, Transform3f::Identity(), 10.0,
+                              RationalTime::FromMilliseconds(25), /*allow_split_step=*/false);
+    auto kres = kmod.ApplyAction(spd_act, RationalTime::FromMilliseconds(10));
+    EXPECT_TRUE(kres.accepted);
+    EXPECT_EQ(kres.strategy_used, ActionActivationStrategy::kFixedStepQuantized);
+    EXPECT_EQ(kres.effective_time, RationalTime::FromMilliseconds(25));
+    EXPECT_NEAR(kres.quantization_lag_ms, 15.0, 1e-3);
+
+    // 4. WeatherSystem query_time-aware global schedule & time-windowed region override.
+    WeatherSystem weather;
+    DynamicSurfaceState dry{};
+    dry.wetness = 0.0f;
+    DynamicSurfaceState wet{};
+    wet.wetness = 1.0f;
+    weather.ScheduleGlobalSurfaceState(RationalTime::FromSeconds(0), dry);
+    weather.ScheduleGlobalSurfaceState(RationalTime::FromSeconds(10), wet);
+    EXPECT_NEAR(weather.QuerySurfaceStateAt({0.0f, 0.0f, 0.0f}, RationalTime::FromSeconds(5)).wetness,
+                0.5f, 1e-3f);
+    SurfaceRegionOverride reg;
+    reg.region_id = 1;
+    reg.bounds = Aabb3f{{-5.0f, -5.0f, -5.0f}, {5.0f, 5.0f, 5.0f}};
+    reg.state.wetness = 0.9f;
+    reg.start_time = RationalTime::FromSeconds(2);
+    reg.end_time = RationalTime::FromSeconds(4);
+    weather.SetRegionOverride(reg);
+    EXPECT_NEAR(weather.QuerySurfaceStateAt({0.0f, 0.0f, 0.0f}, RationalTime::FromSeconds(3)).wetness,
+                0.9f, 1e-3f);
+    EXPECT_NEAR(weather.QuerySurfaceStateAt({0.0f, 0.0f, 0.0f}, RationalTime::FromSeconds(5)).wetness,
+                0.5f, 1e-3f);
 }
 
 }  // namespace

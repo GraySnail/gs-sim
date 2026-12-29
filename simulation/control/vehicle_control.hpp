@@ -5,6 +5,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -99,6 +100,7 @@ struct DomainAuthorityState {
     bool active = false;
     bool link_lost = false;
     bool requires_reauthorization = false;
+    bool link_loss_stop_triggered = false;
     RationalTime link_lost_at{};
     RationalTime last_valid_command_time{};
 };
@@ -300,6 +302,9 @@ private:
                                       CommandRejectReason* reason_out,
                                       std::string* detail_out) const;
     CommandAuditRecord* FindAuditRecordMutable(uint64_t audit_id);
+    void AppendAuditRecord(CommandAuditRecord record);
+
+    static constexpr size_t kMaxAuditLogEntries = 65536;
 
     RunBatchId run_batch_ = 1;
     EntityId vehicle_id_{};
@@ -323,6 +328,7 @@ private:
 
     std::vector<IntraStepFeedbackSpec> intra_step_registrations_;
     std::vector<CommandAuditRecord> audit_log_;
+    std::unordered_map<uint64_t, size_t> audit_index_;
 };
 
 }  // namespace gs

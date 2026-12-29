@@ -34,8 +34,25 @@ ActuatorChannel::ActuatorChannel(const ActuatorConfig& cfg) : cfg_(cfg) {}
 
 void ActuatorChannel::SetCommand(float commanded_value,
                                  RationalTime latch_time,
-                                 uint64_t audit_id) {
+                                 uint64_t audit_id,
+                                 float rate_limit_override) {
     latest_command_ = commanded_value;
+
+    // Bypass for external dynamics skips deadband, saturation, delay, and lag completely.
+    if (cfg_.bypass_for_external_dynamics) {
+        delay_line_.clear();
+        active_delayed_target_ = commanded_value;
+        active_audit_id_ = audit_id;
+        active_rate_limit_override_ = 0.0f;
+        output_ = commanded_value;
+        output_rate_ = 0.0f;
+        saturated_ = false;
+        first_response_time_ = latch_time;
+        settled_time_ = latch_time;
+        awaiting_first_response_ = false;
+        awaiting_settled_ = false;
+        return;
+    }
 
     // Apply deadband and saturation to the target setpoint.
     float target = commanded_value;
@@ -52,28 +69,32 @@ void ActuatorChannel::SetCommand(float commanded_value,
         saturated_ = false;
     }
 
-    if (cfg_.bypass_for_external_dynamics) {
-        delay_line_.clear();
-        active_delayed_target_ = target;
-        active_audit_id_ = audit_id;
-        output_ = target;
-        output_rate_ = 0.0f;
-        first_response_time_ = latch_time;
-        settled_time_ = latch_time;
-        awaiting_first_response_ = false;
-        awaiting_settled_ = false;
-        return;
-    }
-
     int64_t delay_us = static_cast<int64_t>(std::llround(std::max(0.0, cfg_.pure_delay_s) * 1e6));
     RationalTime ready_t = latch_time + RationalTime::FromMicroseconds(delay_us);
-    delay_line_.push_back(DelayedInput{ready_t, target, audit_id});
+    float eff_override = (std::isfinite(rate_limit_override) && rate_limit_override > 0.0f)
+                             ? rate_limit_override
+                             : 0.0f;
+    delay_line_.push_back(DelayedInput{ready_t, target, audit_id, eff_override});
+}
 
-    output_at_command_ = output_;
-    awaiting_first_response_ = true;
-    awaiting_settled_ = true;
-    first_response_time_.reset();
-    settled_time_.reset();
+void ActuatorChannel::IntegrateWindow(double dt_s) {
+    if (dt_s <= 0.0) return;
+    float desired = active_delayed_target_;
+
+    // First-order lag response if time_constant_s > 0.
+    if (cfg_.time_constant_s > 1e-9) {
+        double alpha = 1.0 - std::exp(-dt_s / cfg_.time_constant_s);
+        desired = static_cast<float>(output_ + alpha * (active_delayed_target_ - output_));
+    }
+
+    // Rate limit |dy/dt| <= effective_max_rate_per_s.
+    float eff_rate = cfg_.max_rate_per_s;
+    if (active_rate_limit_override_ > 0.0f) {
+        eff_rate = std::min(eff_rate, active_rate_limit_override_);
+    }
+    float max_delta = static_cast<float>(eff_rate * dt_s);
+    float delta = std::clamp(desired - output_, -max_delta, max_delta);
+    output_ = std::clamp(output_ + delta, cfg_.min_value, cfg_.max_value);
 }
 
 float ActuatorChannel::Advance(RationalTime t_now,
@@ -88,55 +109,82 @@ float ActuatorChannel::Advance(RationalTime t_now,
                 audit_sink->MarkActuatorSettled(active_audit_id_, *settled_time_);
             }
         }
+        last_advance_time_ = t_now;
+        has_last_advance_time_ = true;
         return output_;
     }
 
-    // Pop any delayed inputs that have matured by t_now.
-    while (!delay_line_.empty() && delay_line_.front().ready_time <= t_now) {
-        active_delayed_target_ = delay_line_.front().target_value;
-        active_audit_id_ = delay_line_.front().audit_id;
-        delay_line_.pop_front();
+    const int64_t step_us = static_cast<int64_t>(std::llround(std::max(0.0, dt_s) * 1e6));
+    RationalTime t_cursor =
+        has_last_advance_time_ ? last_advance_time_ : (t_now - RationalTime::FromMicroseconds(step_us));
+    if (t_cursor > t_now) {
+        t_cursor = t_now - RationalTime::FromMicroseconds(step_us);
     }
 
-    float prev_output = output_;
-    if (dt_s > 0.0) {
-        float desired = active_delayed_target_;
+    const float prev_step_output = output_;
 
-        // First-order lag response if time_constant_s > 0.
-        if (cfg_.time_constant_s > 1e-9) {
-            double alpha = 1.0 - std::exp(-dt_s / cfg_.time_constant_s);
-            desired = static_cast<float>(output_ + alpha * (active_delayed_target_ - output_));
-        }
+    auto activate_input = [&](const DelayedInput& inp) {
+        active_delayed_target_ = inp.target_value;
+        active_audit_id_ = inp.audit_id;
+        active_rate_limit_override_ = inp.rate_limit_override;
+        output_at_command_ = output_;
+        awaiting_first_response_ = (inp.audit_id != 0);
+        awaiting_settled_ = (inp.audit_id != 0);
+        first_response_time_.reset();
+        settled_time_.reset();
+    };
 
-        // Rate limit |dy/dt| <= max_rate_per_s.
-        float max_delta = static_cast<float>(cfg_.max_rate_per_s * dt_s);
-        float delta = std::clamp(desired - output_, -max_delta, max_delta);
-        output_ = std::clamp(output_ + delta, cfg_.min_value, cfg_.max_value);
-        output_rate_ = static_cast<float>((output_ - prev_output) / dt_s);
-    }
-
-    // Check first measurable response & settled timestamps for active audit_id.
-    if (active_audit_id_ != 0) {
+    auto record_response = [&](RationalTime eval_t, float before_output) {
+        if (active_audit_id_ == 0) return;
         bool target_already_matched =
             std::abs(output_at_command_ - active_delayed_target_) <= cfg_.settled_tolerance;
         if (awaiting_first_response_ &&
-            (std::abs(output_ - prev_output) > 1e-6f || target_already_matched)) {
+            (std::abs(output_ - before_output) > 1e-6f || target_already_matched)) {
             awaiting_first_response_ = false;
-            first_response_time_ = t_now;
+            first_response_time_ = eval_t;
             if (audit_sink) {
-                audit_sink->MarkActuatorFirstResponse(active_audit_id_, t_now);
+                audit_sink->MarkActuatorFirstResponse(active_audit_id_, eval_t);
             }
         }
-        if (awaiting_settled_ && delay_line_.empty() &&
+        bool no_newer_pending = delay_line_.empty();
+        if (awaiting_settled_ && no_newer_pending &&
             std::abs(output_ - active_delayed_target_) <= cfg_.settled_tolerance) {
             awaiting_settled_ = false;
-            settled_time_ = t_now;
+            settled_time_ = eval_t;
             if (audit_sink) {
-                audit_sink->MarkActuatorSettled(active_audit_id_, t_now);
+                audit_sink->MarkActuatorSettled(active_audit_id_, eval_t);
             }
         }
+    };
+
+    // Process inputs maturing strictly inside (t_cursor, t_now) with exact sub-step integration.
+    bool integrated_any = false;
+    while (!delay_line_.empty() && delay_line_.front().ready_time <= t_now) {
+        const RationalTime ready_t = delay_line_.front().ready_time;
+        if (ready_t > t_cursor && ready_t < t_now) {
+            double pre_dt = (ready_t - t_cursor).ToSecondsDouble();
+            float before_pre = output_;
+            IntegrateWindow(pre_dt);
+            record_response(ready_t, before_pre);
+            t_cursor = ready_t;
+            integrated_any = true;
+        }
+        DelayedInput inp = delay_line_.front();
+        delay_line_.pop_front();
+        activate_input(inp);
     }
 
+    // Integrate remaining sub-window [t_cursor, t_now] (or full dt_s when boundary-aligned).
+    double rem_dt = integrated_any ? std::max(0.0, (t_now - t_cursor).ToSecondsDouble()) : dt_s;
+    float before_rem = output_;
+    if (rem_dt > 0.0) {
+        IntegrateWindow(rem_dt);
+    }
+    output_rate_ = (dt_s > 0.0) ? static_cast<float>((output_ - prev_step_output) / dt_s) : 0.0f;
+    record_response(t_now, before_rem);
+
+    last_advance_time_ = t_now;
+    has_last_advance_time_ = true;
     return output_;
 }
 
@@ -145,6 +193,7 @@ void ActuatorChannel::Reset(float initial_output) {
     latest_command_ = initial_output;
     active_delayed_target_ = initial_output;
     active_audit_id_ = 0;
+    active_rate_limit_override_ = 0.0f;
     output_ = initial_output;
     output_rate_ = 0.0f;
     saturated_ = false;
@@ -152,6 +201,12 @@ void ActuatorChannel::Reset(float initial_output) {
     awaiting_settled_ = false;
     first_response_time_.reset();
     settled_time_.reset();
+    has_last_advance_time_ = false;
+    last_advance_time_ = RationalTime{};
+}
+
+ChassisCapabilityManifest IVehicleDynamicsModel::BuildChassisCapabilities(double rate_hz) const {
+    return ChassisCapabilityManifest::ForFmi2(State().vehicle_id, rate_hz);
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +294,28 @@ void ConstantVelocityVehicleModel::SetWheelFault(size_t wheel_index, bool fault)
     if (wheel_index < state_.wheels.size()) {
         state_.wheels[wheel_index].fault = fault;
     }
+}
+
+void ConstantVelocityVehicleModel::CommitSolvedState(const Transform3f& pose,
+                                                     const Vec3f& vel,
+                                                     const Vec3f& ang_vel) {
+    state_.pose_enu = pose;
+    state_.velocity_enu = vel;
+    state_.angular_velocity_radps = ang_vel;
+    Vec3f fwd_enu = pose.TransformDirection({1.0f, 0.0f, 0.0f}).Normalized();
+    speed_mps_ = vel.Dot(fwd_enu);
+    state_.body_velocity_mps = {speed_mps_, 0.0f, 0.0f};
+    state_.speed_mps = std::abs(speed_mps_);
+    state_.is_stationary = state_.speed_mps < 1e-3f;
+    for (auto& w : state_.wheels) {
+        w.linear_speed_mps = speed_mps_;
+        w.angular_vel_radps = speed_mps_ / wheel_radius_m_;
+    }
+}
+
+ChassisCapabilityManifest ConstantVelocityVehicleModel::BuildChassisCapabilities(
+    double rate_hz) const {
+    return ChassisCapabilityManifest::ForConstantVelocity(state_.vehicle_id, rate_hz);
 }
 
 // ---------------------------------------------------------------------------
@@ -329,21 +406,29 @@ MotionSegment KinematicBicycleModel::Step(RationalTime t_start,
     if (latched.has_lateral && latched.lateral_audit_id != last_lat_audit_id_) {
         last_lat_audit_id_ = latched.lateral_audit_id;
         float target_front_rad = 0.0f;
+        float front_rate_limit = 0.0f;
         switch (latched.lateral_mode) {
             case LateralMode::kSteeringWheelAngleRad:
                 target_front_rad = latched.lateral_value / params_.steering_ratio;
+                if (latched.lateral_rate_limit > 0.0f) {
+                    front_rate_limit = latched.lateral_rate_limit / std::max(1.0f, params_.steering_ratio);
+                }
                 break;
             case LateralMode::kFrontWheelAngleRad:
                 target_front_rad = latched.lateral_value;
+                front_rate_limit = latched.lateral_rate_limit;
                 break;
             case LateralMode::kCurvatureInvM:
                 target_front_rad = std::atan(params_.wheelbase_m * latched.lateral_value);
+                if (latched.lateral_rate_limit > 0.0f) {
+                    front_rate_limit = latched.lateral_rate_limit * params_.wheelbase_m;
+                }
                 break;
             case LateralMode::kNone:
                 break;
         }
         steer_actuator_.SetCommand(target_front_rad, latched.lateral_latch_time,
-                                   latched.lateral_audit_id);
+                                   latched.lateral_audit_id, front_rate_limit);
     }
 
     // 4. Feed newly latched longitudinal setpoint into longitudinal actuator.
@@ -570,12 +655,37 @@ void KinematicBicycleModel::SetWheelFault(size_t wheel_index, bool fault) {
     }
 }
 
+void KinematicBicycleModel::CommitSolvedState(const Transform3f& pose,
+                                              const Vec3f& vel,
+                                              const Vec3f& ang_vel) {
+    state_.pose_enu = pose;
+    Vec3f fwd = pose.TransformDirection({1.0f, 0.0f, 0.0f});
+    yaw_rad_ = std::atan2(static_cast<double>(fwd.y), static_cast<double>(fwd.x));
+    Vec3f fwd_norm = fwd.Normalized();
+    v_long_mps_ = static_cast<double>(vel.Dot(fwd_norm));
+
+    state_.velocity_enu = vel;
+    state_.body_velocity_mps = {static_cast<float>(v_long_mps_), 0.0f, 0.0f};
+    state_.angular_velocity_radps = ang_vel;
+    state_.speed_mps = static_cast<float>(std::abs(v_long_mps_));
+    state_.is_stationary = state_.speed_mps < 1e-3f;
+    for (auto& w : state_.wheels) {
+        w.linear_speed_mps = static_cast<float>(v_long_mps_);
+        w.angular_vel_radps = static_cast<float>(v_long_mps_ / params_.wheel_radius_m);
+    }
+}
+
+ChassisCapabilityManifest KinematicBicycleModel::BuildChassisCapabilities(double rate_hz) const {
+    return ChassisCapabilityManifest::ForKinematicBicycle(state_.vehicle_id, rate_hz);
+}
+
 // ---------------------------------------------------------------------------
 // Unified ChassisSensor
 // ---------------------------------------------------------------------------
 
-ChassisCapabilityManifest ChassisCapabilityManifest::DefaultPassengerCar(EntityId vehicle_id,
-                                                                         double rate_hz) {
+namespace {
+
+ChassisCapabilityManifest BuildManifestTemplate(EntityId vehicle_id, double rate_hz) {
     ChassisCapabilityManifest m;
     m.vehicle_id = vehicle_id;
     m.sensor_id = "chassis";
@@ -601,29 +711,38 @@ ChassisCapabilityManifest ChassisCapabilityManifest::DefaultPassengerCar(EntityI
     add("steering_wheel_rate_radps", ChassisFieldGroup::kSteering, "rad/s", "left_positive");
     add("hand_torque_nm", ChassisFieldGroup::kSteering, "N*m", "left_positive");
     add("front_axle_angle_rad", ChassisFieldGroup::kSteering, "rad", "left_positive");
-    add("rear_axle_angle_rad", ChassisFieldGroup::kSteering, "rad", "left_positive", false);  // Optional 4WS unsupported by default
+    add("rear_axle_angle_rad", ChassisFieldGroup::kSteering, "rad", "left_positive", false);
+    add("steering_assist_active", ChassisFieldGroup::kSteering, "bool", "true_active");
+    add("steering_fault", ChassisFieldGroup::kSteering, "bool", "true_faulted");
 
     // Group 3: Wheels, Suspension & Contact
     add("wheel_speed_mps", ChassisFieldGroup::kWheelsSuspensionContact, "m/s", "forward_positive");
     add("wheel_omega_radps", ChassisFieldGroup::kWheelsSuspensionContact, "rad/s", "forward_positive");
+    add("cumulative_angle_rad", ChassisFieldGroup::kWheelsSuspensionContact, "rad", "forward_positive");
     add("tire_load_n", ChassisFieldGroup::kWheelsSuspensionContact, "N", "upward_positive");
     add("slip_ratio", ChassisFieldGroup::kWheelsSuspensionContact, "ratio", "unitless");
     add("tire_pressure_pa", ChassisFieldGroup::kWheelsSuspensionContact, "Pa", "gauge_positive");
     add("suspension_travel_m", ChassisFieldGroup::kWheelsSuspensionContact, "m", "compression_positive");
+    add("grounded", ChassisFieldGroup::kWheelsSuspensionContact, "bool", "true_in_contact");
 
     // Group 4: Powertrain
     add("throttle_pedal", ChassisFieldGroup::kPowertrain, "ratio", "[0,1]");
     add("drive_torque_nm", ChassisFieldGroup::kPowertrain, "N*m", "forward_positive");
-    add("regen_torque_nm", ChassisFieldGroup::kPowertrain, "N*m", "retarding_positive");
+    add("regen_torque_nm", ChassisFieldGroup::kPowertrain, "N*m", "retarding_positive", false);
     add("motor_rpm", ChassisFieldGroup::kPowertrain, "rpm", "non_negative");
     add("actual_gear", ChassisFieldGroup::kPowertrain, "enum", "P/R/N/D");
+    add("shift_state", ChassisFieldGroup::kPowertrain, "enum", "GearShiftState");
+    add("powertrain_available", ChassisFieldGroup::kPowertrain, "bool", "true_available");
 
     // Group 5: Braking & Parking
     add("brake_pedal", ChassisFieldGroup::kBrakingParking, "ratio", "[0,1]");
     add("master_cylinder_pressure_pa", ChassisFieldGroup::kBrakingParking, "Pa", "non_negative");
     add("brake_torque_nm", ChassisFieldGroup::kBrakingParking, "N*m", "non_negative");
     add("parking_brake_engaged", ChassisFieldGroup::kBrakingParking, "bool", "true_engaged");
-    add("auto_hold_active", ChassisFieldGroup::kBrakingParking, "bool", "true_active");
+    add("auto_hold_active", ChassisFieldGroup::kBrakingParking, "bool", "true_active", false);
+    add("abs_active", ChassisFieldGroup::kBrakingParking, "bool", "true_active");
+    add("esc_active", ChassisFieldGroup::kBrakingParking, "bool", "true_active");
+    add("tcs_active", ChassisFieldGroup::kBrakingParking, "bool", "true_active");
 
     // Group 6: Body & Lighting
     add("actual_lighting_mask", ChassisFieldGroup::kBodyLighting, "bitmask", "LightingMask");
@@ -633,6 +752,113 @@ ChassisCapabilityManifest ChassisCapabilityManifest::DefaultPassengerCar(EntityI
     // Group 7: Control & Diagnostics
     add("control_diagnostics", ChassisFieldGroup::kControlDiagnostics, "struct", "per_domain");
 
+    return m;
+}
+
+void DisableSignals(ChassisCapabilityManifest& m, const std::vector<std::string>& names) {
+    for (const auto& name : names) {
+        auto it = m.signals.find(name);
+        if (it != m.signals.end()) {
+            it->second.supported = false;
+        }
+    }
+}
+
+}  // namespace
+
+ChassisCapabilityManifest ChassisCapabilityManifest::ForCalibratedFourWheel(EntityId vehicle_id,
+                                                                            double rate_hz) {
+    // 14-DOF model simulates all body/wheel/suspension/slip/ABS/ESC/TCS dynamics;
+    // unmodeled signals (4WS rear_axle, regen_torque, auto_hold, dynamic TPMS) stay unsupported.
+    ChassisCapabilityManifest m = BuildManifestTemplate(vehicle_id, rate_hz);
+    DisableSignals(m, {"rear_axle_angle_rad", "tire_pressure_pa", "regen_torque_nm",
+                       "auto_hold_active"});
+    return m;
+}
+
+ChassisCapabilityManifest ChassisCapabilityManifest::DefaultPassengerCar(EntityId vehicle_id,
+                                                                         double rate_hz) {
+    return ForCalibratedFourWheel(vehicle_id, rate_hz);
+}
+
+ChassisCapabilityManifest ChassisCapabilityManifest::ForKinematicBicycle(EntityId vehicle_id,
+                                                                         double rate_hz) {
+    // Kinematic bicycle does not simulate tire loads, wheel slip, suspension travel,
+    // contact grounding, TPMS, regen torque, auto-hold, or ABS/ESC/TCS.
+    ChassisCapabilityManifest m = BuildManifestTemplate(vehicle_id, rate_hz);
+    DisableSignals(m, {
+        "rear_axle_angle_rad",
+        "tire_load_n",
+        "slip_ratio",
+        "tire_pressure_pa",
+        "suspension_travel_m",
+        "grounded",
+        "regen_torque_nm",
+        "auto_hold_active",
+        "abs_active",
+        "esc_active",
+        "tcs_active",
+    });
+    return m;
+}
+
+ChassisCapabilityManifest ChassisCapabilityManifest::ForConstantVelocity(EntityId vehicle_id,
+                                                                         double rate_hz) {
+    // Constant-velocity analytic model only models rigid body kinematics, wheel rotation & lighting.
+    ChassisCapabilityManifest m = BuildManifestTemplate(vehicle_id, rate_hz);
+    DisableSignals(m, {
+        "steering_wheel_angle_rad",
+        "steering_wheel_rate_radps",
+        "hand_torque_nm",
+        "front_axle_angle_rad",
+        "rear_axle_angle_rad",
+        "steering_assist_active",
+        "steering_fault",
+        "tire_load_n",
+        "slip_ratio",
+        "tire_pressure_pa",
+        "suspension_travel_m",
+        "grounded",
+        "throttle_pedal",
+        "drive_torque_nm",
+        "regen_torque_nm",
+        "motor_rpm",
+        "shift_state",
+        "brake_pedal",
+        "master_cylinder_pressure_pa",
+        "brake_torque_nm",
+        "parking_brake_engaged",
+        "auto_hold_active",
+        "abs_active",
+        "esc_active",
+        "tcs_active",
+    });
+    return m;
+}
+
+ChassisCapabilityManifest ChassisCapabilityManifest::ForFmi2(EntityId vehicle_id,
+                                                             double rate_hz) {
+    // Standard FMI 2.0 FMU interface exports body pose/velocities, steer/pedals, and lighting;
+    // per-wheel dynamic loads, slip, suspension travel, regen, auto-hold, ABS/ESC/TCS are unmodeled.
+    ChassisCapabilityManifest m = BuildManifestTemplate(vehicle_id, rate_hz);
+    DisableSignals(m, {
+        "rear_axle_angle_rad",
+        "hand_torque_nm",
+        "tire_load_n",
+        "slip_ratio",
+        "tire_pressure_pa",
+        "suspension_travel_m",
+        "grounded",
+        "drive_torque_nm",
+        "regen_torque_nm",
+        "motor_rpm",
+        "master_cylinder_pressure_pa",
+        "brake_torque_nm",
+        "auto_hold_active",
+        "abs_active",
+        "esc_active",
+        "tcs_active",
+    });
     return m;
 }
 
@@ -768,9 +994,14 @@ ChassisSample ChassisSensor::Sample(RunBatchId run_batch,
             out.steering.rear_axle_angle_rad =
                 ChassisSignalValue<float>::Available(state.rear_axle_angle_rad, sample_time);
         }
-        out.steering.assist_active =
-            ChassisSignalValue<bool>::Available(state.steering_assist_active, sample_time);
-        out.steering.fault = ChassisSignalValue<bool>::Available(state.steering_fault, sample_time);
+        if (manifest_.IsSupported("steering_assist_active")) {
+            out.steering.assist_active =
+                ChassisSignalValue<bool>::Available(state.steering_assist_active, sample_time);
+        }
+        if (manifest_.IsSupported("steering_fault")) {
+            out.steering.fault =
+                ChassisSignalValue<bool>::Available(state.steering_fault, sample_time);
+        }
     }
 
     // Group 3: Wheels, Suspension & Contact
@@ -783,9 +1014,15 @@ ChassisSample ChassisSensor::Sample(RunBatchId run_batch,
             ws.side = w.side;
             ws.fault = w.fault;
             if (w.fault) {
-                ws.wheel_speed_mps = ChassisSignalValue<float>::Faulted(sample_time);
-                ws.wheel_omega_radps = ChassisSignalValue<float>::Faulted(sample_time);
-                ws.cumulative_angle_rad = ChassisSignalValue<float>::Faulted(sample_time);
+                if (manifest_.IsSupported("wheel_speed_mps")) {
+                    ws.wheel_speed_mps = ChassisSignalValue<float>::Faulted(sample_time);
+                }
+                if (manifest_.IsSupported("wheel_omega_radps")) {
+                    ws.wheel_omega_radps = ChassisSignalValue<float>::Faulted(sample_time);
+                }
+                if (manifest_.IsSupported("cumulative_angle_rad")) {
+                    ws.cumulative_angle_rad = ChassisSignalValue<float>::Faulted(sample_time);
+                }
             } else {
                 if (manifest_.IsSupported("wheel_speed_mps")) {
                     ws.wheel_speed_mps = ChassisSignalValue<float>::Available(
@@ -796,8 +1033,10 @@ ChassisSample ChassisSensor::Sample(RunBatchId run_batch,
                     ws.wheel_omega_radps =
                         ChassisSignalValue<float>::Available(w.angular_vel_radps, sample_time);
                 }
-                ws.cumulative_angle_rad =
-                    ChassisSignalValue<float>::Available(w.cumulative_angle_rad, sample_time);
+                if (manifest_.IsSupported("cumulative_angle_rad")) {
+                    ws.cumulative_angle_rad =
+                        ChassisSignalValue<float>::Available(w.cumulative_angle_rad, sample_time);
+                }
             }
             if (manifest_.IsSupported("tire_load_n")) {
                 ws.tire_load_n = ChassisSignalValue<float>::Available(w.tire_load_n, sample_time);
@@ -814,7 +1053,9 @@ ChassisSample ChassisSensor::Sample(RunBatchId run_batch,
                 ws.suspension_travel_m =
                     ChassisSignalValue<float>::Available(w.suspension_travel_m, sample_time);
             }
-            ws.grounded = ChassisSignalValue<bool>::Available(w.grounded, sample_time);
+            if (manifest_.IsSupported("grounded")) {
+                ws.grounded = ChassisSignalValue<bool>::Available(w.grounded, sample_time);
+            }
             out.wheels.wheels.push_back(std::move(ws));
         }
     }
@@ -842,10 +1083,14 @@ ChassisSample ChassisSensor::Sample(RunBatchId run_batch,
             out.powertrain.actual_gear =
                 ChassisSignalValue<GearRequest>::Available(state.actual_gear, sample_time);
         }
-        out.powertrain.shift_state =
-            ChassisSignalValue<GearShiftState>::Available(state.shift_state, sample_time);
-        out.powertrain.powertrain_available =
-            ChassisSignalValue<bool>::Available(state.powertrain_available, sample_time);
+        if (manifest_.IsSupported("shift_state")) {
+            out.powertrain.shift_state =
+                ChassisSignalValue<GearShiftState>::Available(state.shift_state, sample_time);
+        }
+        if (manifest_.IsSupported("powertrain_available")) {
+            out.powertrain.powertrain_available =
+                ChassisSignalValue<bool>::Available(state.powertrain_available, sample_time);
+        }
     }
 
     // Group 5: Braking & Parking (parking brake discrete & independent of P gear)
@@ -873,12 +1118,18 @@ ChassisSample ChassisSensor::Sample(RunBatchId run_batch,
             out.braking_parking.auto_hold_active =
                 ChassisSignalValue<bool>::Available(state.auto_hold_active, sample_time);
         }
-        out.braking_parking.abs_active =
-            ChassisSignalValue<bool>::Available(state.abs_active, sample_time);
-        out.braking_parking.esc_active =
-            ChassisSignalValue<bool>::Available(state.esc_active, sample_time);
-        out.braking_parking.tcs_active =
-            ChassisSignalValue<bool>::Available(state.tcs_active, sample_time);
+        if (manifest_.IsSupported("abs_active")) {
+            out.braking_parking.abs_active =
+                ChassisSignalValue<bool>::Available(state.abs_active, sample_time);
+        }
+        if (manifest_.IsSupported("esc_active")) {
+            out.braking_parking.esc_active =
+                ChassisSignalValue<bool>::Available(state.esc_active, sample_time);
+        }
+        if (manifest_.IsSupported("tcs_active")) {
+            out.braking_parking.tcs_active =
+                ChassisSignalValue<bool>::Available(state.tcs_active, sample_time);
+        }
     }
 
     // Group 6: Body & Lighting (discrete)

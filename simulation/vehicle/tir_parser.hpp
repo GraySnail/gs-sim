@@ -127,6 +127,7 @@ struct PacejkaForceResult {
     float effective_mu_x = 0.0f;
     float effective_mu_y = 0.0f;
     float combined_utilization = 0.0f; // sqrt((Fx/Dx)^2 + (Fy/Dy)^2) in [0, 1]
+    float effective_radius_m = 0.0f;   // Load-dependent effective rolling radius (BREFF/DREFF/FREFF)
 };
 
 class TirTireParser {
@@ -140,17 +141,22 @@ public:
                             std::string* err_out = nullptr);
 };
 
+// Computes Pacejka load-dependent effective rolling radius using BREFF/DREFF/FREFF.
+float ComputeEffectiveRollingRadiusM(const PacejkaTirParams& tir, float fz_n);
+
 // Evaluates Pacejka MF-Tyre combined-slip forces in wheel ENU frame (+x forward, +y left, +z up):
 //   - kappa: longitudinal slip ratio (omega*R - vx) / max(|vx|, v_eps); >0 traction, <0 braking.
 //   - alpha_rad: wheel slip angle atan2(vy_wheel, max(|vx_wheel|, v_eps)).
 //     Convention: alpha_rad > 0 (wheel drifting toward +y left) produces restoring Fy < 0;
 //     alpha_rad < 0 (steered left while moving +x) produces Fy > 0 pushing wheel left.
 //   - road_mu_scale: dynamic road surface friction multiplier (e.g. 1.0 dry, 0.55 wet, 0.25 ice).
+//   - gamma_rad: inclination/camber angle in radians.
 PacejkaForceResult EvaluatePacejkaCombined(const PacejkaTirParams& tir,
                                            float fz_n,
                                            float kappa,
                                            float alpha_rad,
                                            float road_mu_scale = 1.0f,
-                                           float vx_wheel_mps = 10.0f);
+                                           float vx_wheel_mps = 10.0f,
+                                           float gamma_rad = 0.0f);
 
 }  // namespace gs

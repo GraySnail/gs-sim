@@ -66,6 +66,8 @@ enum class PlanGeometryKind : uint8_t {
     kLine = 0,
     kArc = 1,
     kSpiral = 2,
+    kPoly3 = 3,
+    kParamPoly3 = 4,
 };
 
 struct PlanGeometrySegment {
@@ -77,6 +79,18 @@ struct PlanGeometrySegment {
     double length = 0.0;
     double curvature = 0.0;       // For kArc (and start curvature for kSpiral)
     double curvature_end = 0.0;   // For kSpiral
+
+    // For kPoly3: v(u) = a_v + b_v*u + c_v*u^2 + d_v*u^3
+    // For kParamPoly3: u(p) = a_u + b_u*p + c_u*p^2 + d_u*p^3, v(p) = a_v + b_v*p + c_v*p^2 + d_v*p^3
+    double a_u = 0.0;
+    double b_u = 0.0;
+    double c_u = 0.0;
+    double d_u = 0.0;
+    double a_v = 0.0;
+    double b_v = 0.0;
+    double c_v = 0.0;
+    double d_v = 0.0;
+    bool p_range_arc_length = false;  // false = "normalized" [0,1], true = "arcLength" [0,length]
 };
 
 enum class LaneType : uint8_t {
@@ -116,6 +130,7 @@ struct LaneDefinition {
 struct LaneSectionDef {
     double s_start = 0.0;
     double s_end = 0.0;
+    RoadMarkType center_mark = RoadMarkType::kNone;  // Center lane id=0 roadMark
     std::vector<LaneDefinition> left_lanes;    // lane_id > 0, sorted ascending (1, 2, ...)
     std::vector<LaneDefinition> right_lanes;   // lane_id < 0, sorted descending (-1, -2, ...)
 };
@@ -124,6 +139,11 @@ struct RoadLinkRef {
     std::string element_type;  // "road" or "junction"
     int64_t element_id = 0;
     std::string contact_point = "start";  // "start" or "end"
+};
+
+struct RoadStopLine {
+    double s = 0.0;
+    std::string orientation = "none";  // "+", "-", or "none" (both)
 };
 
 struct RoadDefinition {
@@ -139,10 +159,13 @@ struct RoadDefinition {
     std::optional<RoadLinkRef> successor;
     std::vector<PlanGeometrySegment> plan_view;
     std::vector<CubicPoly> elevations;
-    std::vector<CubicPoly> crossfalls;
+    std::vector<CubicPoly> crossfalls;       // Superelevation (global road banking)
+    std::vector<CubicPoly> crossfall_left;   // OpenDRIVE <crossfall side="left"|"both">
+    std::vector<CubicPoly> crossfall_right;  // OpenDRIVE <crossfall side="right"|"both">
     std::vector<CubicPoly> lane_offsets;
     std::vector<LaneSectionDef> lane_sections;
     std::vector<double> stop_lines_s;
+    std::vector<RoadStopLine> directional_stop_lines;
 };
 
 struct RoadPose {

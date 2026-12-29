@@ -111,6 +111,29 @@ void WeatherSystem::SetGlobalSurfaceState(const DynamicSurfaceState& state,
     ++version_;
 }
 
+void WeatherSystem::ScheduleGlobalSurfaceState(RationalTime effective_time,
+                                               const DynamicSurfaceState& state) {
+    DynamicSurfaceState cleaned = ClampSurfaceState(state);
+    for (auto& kf : global_timeline_) {
+        if (kf.effective_time == effective_time) {
+            kf.state = cleaned;
+            ++version_;
+            return;
+        }
+    }
+    global_timeline_.push_back(SurfaceStateKeyframe{effective_time, cleaned});
+    std::sort(global_timeline_.begin(), global_timeline_.end(),
+              [](const SurfaceStateKeyframe& a, const SurfaceStateKeyframe& b) {
+                  return a.effective_time < b.effective_time;
+              });
+    ++version_;
+}
+
+void WeatherSystem::ClearGlobalSurfaceSchedule() {
+    global_timeline_.clear();
+    ++version_;
+}
+
 void WeatherSystem::SetLightingState(const EnvironmentLightingState& lighting,
                                      RationalTime effective_time) {
     lighting_ = lighting;
@@ -160,6 +183,42 @@ std::vector<SurfaceRegionOverride> WeatherSystem::Regions() const {
     return out;
 }
 
+DynamicSurfaceState WeatherSystem::EvaluateGlobalSurfaceAt(RationalTime query_time) const {
+    if (global_timeline_.empty() || query_time < global_timeline_.front().effective_time) {
+        return global_surface_;
+    }
+    if (query_time >= global_timeline_.back().effective_time) {
+        return global_timeline_.back().state;
+    }
+    for (size_t i = 0; i + 1 < global_timeline_.size(); ++i) {
+        const auto& a = global_timeline_[i];
+        const auto& b = global_timeline_[i + 1];
+        if (query_time >= a.effective_time && query_time <= b.effective_time) {
+            double span = (b.effective_time - a.effective_time).ToSecondsDouble();
+            float alpha = (span > 1e-12)
+                              ? static_cast<float>(std::clamp(
+                                    (query_time - a.effective_time).ToSecondsDouble() / span,
+                                    0.0, 1.0))
+                              : 1.0f;
+            auto lerp = [alpha](float x0, float x1) { return x0 + (x1 - x0) * alpha; };
+            DynamicSurfaceState s;
+            s.water_film_thickness_mm =
+                lerp(a.state.water_film_thickness_mm, b.state.water_film_thickness_mm);
+            s.wetness = lerp(a.state.wetness, b.state.wetness);
+            s.contaminants = lerp(a.state.contaminants, b.state.contaminants);
+            s.snow_accumulation_mm =
+                lerp(a.state.snow_accumulation_mm, b.state.snow_accumulation_mm);
+            s.fog_extinction_inv_m =
+                lerp(a.state.fog_extinction_inv_m, b.state.fog_extinction_inv_m);
+            s.rain_rate_mmph = lerp(a.state.rain_rate_mmph, b.state.rain_rate_mmph);
+            s.temperature_c = lerp(a.state.temperature_c, b.state.temperature_c);
+            s.icing = (alpha < 0.5f) ? a.state.icing : b.state.icing;
+            return ClampSurfaceState(s);
+        }
+    }
+    return global_surface_;
+}
+
 DynamicSurfaceState WeatherSystem::QuerySurfaceState(EntityId entity,
                                                      const Vec3f& world_pos,
                                                      RationalTime query_time) const {
@@ -173,25 +232,28 @@ DynamicSurfaceState WeatherSystem::QuerySurfaceState(EntityId entity,
 }
 
 DynamicSurfaceState WeatherSystem::QuerySurfaceStateAt(const Vec3f& world_pos,
-                                                       RationalTime /*query_time*/) const {
+                                                       RationalTime query_time) const {
     const SurfaceRegionOverride* best = nullptr;
     for (const auto& kv : region_overrides_) {
         const auto& r = kv.second;
         if (!r.active) continue;
+        if (r.start_time.has_value() && query_time < *r.start_time) continue;
+        if (r.end_time.has_value() && query_time > *r.end_time) continue;
         if (!PointInAabb(world_pos, r.bounds)) continue;
         if (!best || r.priority > best->priority ||
             (r.priority == best->priority && r.region_id < best->region_id)) {
             best = &r;
         }
     }
-    return best ? best->state : global_surface_;
+    return best ? best->state : EvaluateGlobalSurfaceAt(query_time);
 }
 
 float WeatherSystem::AtmosphericTransmittance(float range_m,
-                                              const std::optional<Vec3f>& world_pos) const {
+                                              const std::optional<Vec3f>& world_pos,
+                                              RationalTime query_time) const {
     if (range_m <= 0.0f) return 1.0f;
-    DynamicSurfaceState s =
-        world_pos.has_value() ? QuerySurfaceStateAt(*world_pos) : global_surface_;
+    DynamicSurfaceState s = world_pos.has_value() ? QuerySurfaceStateAt(*world_pos, query_time)
+                                                  : EvaluateGlobalSurfaceAt(query_time);
     // Rain adds additional scattering extinction beyond fog.
     float rain_ext = s.rain_rate_mmph > 0.0f ? 0.0005f * std::pow(s.rain_rate_mmph, 0.63f) : 0.0f;
     float total_ext = std::max(0.0f, s.fog_extinction_inv_m + rain_ext);
@@ -201,6 +263,7 @@ float WeatherSystem::AtmosphericTransmittance(float range_m,
 void WeatherSystem::Reset() {
     entity_overrides_.clear();
     region_overrides_.clear();
+    global_timeline_.clear();
     ApplyPreset(WeatherPreset::kClear, RationalTime(0, 1));
     version_ = 1;
 }

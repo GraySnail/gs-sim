@@ -20,6 +20,19 @@ bool IsFiniteFloat(float v) {
     return std::isfinite(v);
 }
 
+bool IsMotionDomain(ControlDomain d) {
+    return d == ControlDomain::kLateral || d == ControlDomain::kLongitudinal;
+}
+
+uint32_t EffectiveAuthorityGeneration(const VehicleCommand& cmd, ControlDomain d) {
+    const uint8_t idx = static_cast<uint8_t>(d);
+    if (idx < cmd.domain_authority_generations.size() &&
+        cmd.domain_authority_generations[idx] != 0) {
+        return cmd.domain_authority_generations[idx];
+    }
+    return cmd.authority_generation;
+}
+
 }  // namespace
 
 const char* CommandRejectReasonToString(CommandRejectReason r) {
@@ -71,8 +84,19 @@ uint32_t VehicleControlManager::GrantAuthority(ControlDomain domain,
     a.active = !source.empty();
     a.link_lost = false;
     a.requires_reauthorization = false;
+    a.link_loss_stop_triggered = false;
     a.last_valid_command_time = handover_time;
-    latched_.link_loss_stop_active = false;
+
+    // Only granting a motion domain can clear motion link-loss safe-stop,
+    // and only when no motion domain remains in a triggered safe-stop state.
+    if (IsMotionDomain(domain)) {
+        bool any_motion_stop =
+            authorities_[static_cast<uint8_t>(ControlDomain::kLateral)].link_loss_stop_triggered ||
+            authorities_[static_cast<uint8_t>(ControlDomain::kLongitudinal)].link_loss_stop_triggered;
+        if (!any_motion_stop) {
+            latched_.link_loss_stop_active = false;
+        }
+    }
     return a.authority_generation;
 }
 
@@ -111,7 +135,10 @@ void VehicleControlManager::NotifyLinkDisconnected(const std::string& source,
             } else if (caps_.link_loss_policy == LinkLossPolicy::kImmediateStop) {
                 a.active = false;
                 a.authority_generation += 1;
-                latched_.link_loss_stop_active = true;
+                a.link_loss_stop_triggered = true;
+                if (IsMotionDomain(static_cast<ControlDomain>(i))) {
+                    latched_.link_loss_stop_active = true;
+                }
             }
         }
     }
@@ -122,10 +149,11 @@ void VehicleControlManager::EvaluateLinkLoss(RationalTime current_time) {
         auto& a = authorities_[i];
         if (!a.active && !a.link_lost) continue;
 
+        const ControlDomain dom = static_cast<ControlDomain>(i);
         if (!a.link_lost && caps_.link_loss_timeout > RationalTime(0, 1)) {
             if ((current_time - a.last_valid_command_time) > caps_.link_loss_timeout) {
                 a.link_lost = true;
-                a.link_lost_at = current_time;
+                a.link_lost_at = a.last_valid_command_time + caps_.link_loss_timeout;
                 a.requires_reauthorization = true;
                 if (caps_.link_loss_policy == LinkLossPolicy::kReleaseAuthority) {
                     a.active = false;
@@ -133,16 +161,23 @@ void VehicleControlManager::EvaluateLinkLoss(RationalTime current_time) {
                 } else if (caps_.link_loss_policy == LinkLossPolicy::kImmediateStop) {
                     a.active = false;
                     a.authority_generation += 1;
-                    latched_.link_loss_stop_active = true;
+                    a.link_loss_stop_triggered = true;
+                    if (IsMotionDomain(dom)) {
+                        latched_.link_loss_stop_active = true;
+                    }
                 }
             }
         }
 
-        if (a.link_lost && caps_.link_loss_policy == LinkLossPolicy::kFiniteHoldThenStop) {
+        if (a.link_lost && !a.link_loss_stop_triggered &&
+            caps_.link_loss_policy == LinkLossPolicy::kFiniteHoldThenStop) {
             if ((current_time - a.link_lost_at) >= caps_.finite_hold_duration) {
+                a.link_loss_stop_triggered = true;
                 a.active = false;
                 a.authority_generation += 1;
-                latched_.link_loss_stop_active = true;
+                if (IsMotionDomain(dom)) {
+                    latched_.link_loss_stop_active = true;
+                }
             }
         }
     }
@@ -302,12 +337,13 @@ bool VehicleControlManager::IsDomainAuthorizedForCommand(ControlDomain domain,
                                                          CommandRejectReason* reason_out,
                                                          std::string* detail_out) const {
     const auto& auth = authorities_[static_cast<uint8_t>(domain)];
+    const uint32_t cmd_gen = EffectiveAuthorityGeneration(cmd, domain);
     if (auth.requires_reauthorization) {
         if (reason_out) *reason_out = CommandRejectReason::kLinkLossReauthRequired;
         if (detail_out) *detail_out = "Domain requires explicit re-authorization after link loss";
         return false;
     }
-    if (cmd.authority_generation < auth.authority_generation) {
+    if (cmd_gen < auth.authority_generation) {
         if (reason_out) *reason_out = CommandRejectReason::kStaleAuthorityGeneration;
         if (detail_out) *detail_out = "Command authority_generation is stale";
         return false;
@@ -317,7 +353,7 @@ bool VehicleControlManager::IsDomainAuthorizedForCommand(ControlDomain domain,
         if (detail_out) *detail_out = "Source does not hold authority for domain";
         return false;
     }
-    if (cmd.authority_generation != auth.authority_generation) {
+    if (cmd_gen != auth.authority_generation) {
         if (reason_out) *reason_out = CommandRejectReason::kStaleAuthorityGeneration;
         if (detail_out) *detail_out = "Command authority_generation does not match current generation";
         return false;
@@ -357,7 +393,7 @@ CommandSubmitResult VehicleControlManager::SubmitCommand(
         audit.status = CommandStatus::kRejected;
         audit.reject_reason = reason;
         audit.reject_detail = detail;
-        audit_log_.push_back(audit);
+        AppendAuditRecord(audit);
 
         res.accepted_to_queue = false;
         res.audit_id = audit.audit_id;
@@ -367,13 +403,13 @@ CommandSubmitResult VehicleControlManager::SubmitCommand(
         return res;
     }
 
-    // 2. (source, seq) deduplication.
+    // 2. Check for duplicate (source, seq) WITHOUT burning seq before authority/link-loss checks.
     auto dedup_key = std::make_pair(cmd.source, cmd.seq);
-    if (!seen_source_seq_.insert(dedup_key).second) {
+    if (seen_source_seq_.find(dedup_key) != seen_source_seq_.end()) {
         audit.status = CommandStatus::kRejected;
         audit.reject_reason = CommandRejectReason::kDuplicateSeq;
         audit.reject_detail = "Duplicate (source, seq) packet rejected";
-        audit_log_.push_back(audit);
+        AppendAuditRecord(audit);
 
         res.accepted_to_queue = false;
         res.audit_id = audit.audit_id;
@@ -389,17 +425,18 @@ CommandSubmitResult VehicleControlManager::SubmitCommand(
         ControlDomain d = static_cast<ControlDomain>(i);
         if ((cmd.field_mask & ControlDomainBit(d)) == 0) continue;
         const auto& auth = authorities_[i];
-        if (auth.requires_reauthorization && cmd.authority_generation <= auth.authority_generation) {
+        const uint32_t cmd_gen = EffectiveAuthorityGeneration(cmd, d);
+        if (auth.requires_reauthorization && cmd_gen <= auth.authority_generation) {
             reason = CommandRejectReason::kLinkLossReauthRequired;
             detail = "Re-authorization required after link loss";
             break;
         }
-        if (cmd.authority_generation < auth.authority_generation) {
+        if (cmd_gen < auth.authority_generation) {
             reason = CommandRejectReason::kStaleAuthorityGeneration;
             detail = "Stale authority_generation at ingress";
             break;
         }
-        if (cmd.authority_generation == auth.authority_generation &&
+        if (cmd_gen == auth.authority_generation &&
             (!auth.active || auth.owner_source != cmd.source)) {
             reason = CommandRejectReason::kUnauthorizedSource;
             detail = "Unauthorized source for requested domain";
@@ -410,7 +447,7 @@ CommandSubmitResult VehicleControlManager::SubmitCommand(
         audit.status = CommandStatus::kRejected;
         audit.reject_reason = reason;
         audit.reject_detail = detail;
-        audit_log_.push_back(audit);
+        AppendAuditRecord(audit);
 
         res.accepted_to_queue = false;
         res.audit_id = audit.audit_id;
@@ -420,11 +457,14 @@ CommandSubmitResult VehicleControlManager::SubmitCommand(
         return res;
     }
 
+    // Only commit (source, seq) to dedup set after passing structural & authority checks.
+    seen_source_seq_.insert(dedup_key);
+
     // Enqueue valid command.
     uint64_t ingress = next_ingress_seq_++;
     audit.ingress_seq = ingress;
     audit.status = CommandStatus::kReceived;
-    audit_log_.push_back(audit);
+    AppendAuditRecord(audit);
 
     QueuedCommand q;
     q.audit_id = audit.audit_id;
@@ -761,6 +801,7 @@ void VehicleControlManager::Reset(RunBatchId new_run_batch, EntityId new_vehicle
     intra_step_registrations_.clear();
     seen_source_seq_.clear();
     audit_log_.clear();
+    audit_index_.clear();
     sync_frozen_ingress_seq_ = 0;
     sync_step_active_ = false;
     next_audit_id_ = 1;
@@ -771,18 +812,33 @@ void VehicleControlManager::Reset(RunBatchId new_run_batch, EntityId new_vehicle
     }
 }
 
-const CommandAuditRecord* VehicleControlManager::FindAuditRecord(uint64_t audit_id) const {
-    for (const auto& r : audit_log_) {
-        if (r.audit_id == audit_id) return &r;
+void VehicleControlManager::AppendAuditRecord(CommandAuditRecord record) {
+    if (audit_log_.size() >= kMaxAuditLogEntries) {
+        // Evict the oldest half in amortized O(1) per insert while preserving chronological order.
+        const size_t drop_count = kMaxAuditLogEntries / 2;
+        audit_log_.erase(audit_log_.begin(), audit_log_.begin() + static_cast<ptrdiff_t>(drop_count));
+        audit_index_.clear();
+        audit_index_.reserve(audit_log_.size() + 64);
+        for (size_t i = 0; i < audit_log_.size(); ++i) {
+            audit_index_[audit_log_[i].audit_id] = i;
+        }
     }
-    return nullptr;
+    const size_t idx = audit_log_.size();
+    const uint64_t id = record.audit_id;
+    audit_log_.push_back(std::move(record));
+    audit_index_[id] = idx;
+}
+
+const CommandAuditRecord* VehicleControlManager::FindAuditRecord(uint64_t audit_id) const {
+    auto it = audit_index_.find(audit_id);
+    if (it == audit_index_.end() || it->second >= audit_log_.size()) return nullptr;
+    return &audit_log_[it->second];
 }
 
 CommandAuditRecord* VehicleControlManager::FindAuditRecordMutable(uint64_t audit_id) {
-    for (auto& r : audit_log_) {
-        if (r.audit_id == audit_id) return &r;
-    }
-    return nullptr;
+    auto it = audit_index_.find(audit_id);
+    if (it == audit_index_.end() || it->second >= audit_log_.size()) return nullptr;
+    return &audit_log_[it->second];
 }
 
 }  // namespace gs

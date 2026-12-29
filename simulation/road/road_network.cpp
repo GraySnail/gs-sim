@@ -64,9 +64,96 @@ void EvalPlanSegment(const PlanGeometrySegment& seg, double ds,
         out_curv = k;
         return;
     }
-    // Spiral (Euler clothoid): composite Simpson integration over N sub-intervals.
-    const int steps = 16;
-    double dk = seg.length > 1e-9 ? (seg.curvature_end - seg.curvature) / seg.length : 0.0;
+    if (seg.kind == PlanGeometryKind::kParamPoly3 || seg.kind == PlanGeometryKind::kPoly3) {
+        const double au = (seg.kind == PlanGeometryKind::kPoly3) ? 0.0 : seg.a_u;
+        const double bu = (seg.kind == PlanGeometryKind::kPoly3) ? 1.0 : seg.b_u;
+        const double cu = (seg.kind == PlanGeometryKind::kPoly3) ? 0.0 : seg.c_u;
+        const double du_c = (seg.kind == PlanGeometryKind::kPoly3) ? 0.0 : seg.d_u;
+        const double av = seg.a_v;
+        const double bv = seg.b_v;
+        const double cv = seg.c_v;
+        const double dv_c = seg.d_v;
+
+        auto speed_at = [&](double p) {
+            double dp_u = bu + p * (2.0 * cu + 3.0 * p * du_c);
+            double dp_v = bv + p * (2.0 * cv + 3.0 * p * dv_c);
+            return std::hypot(dp_u, dp_v);
+        };
+        auto arc_len = [&](double p_end) {
+            if (p_end <= 0.0) return 0.0;
+            constexpr int kN = 16;
+            double h = p_end / kN;
+            double acc = 0.0;
+            for (int i = 0; i <= kN; ++i) {
+                double w = (i == 0 || i == kN) ? 1.0 : ((i % 2 == 1) ? 4.0 : 2.0);
+                acc += w * speed_at(h * i);
+            }
+            return acc * (h / 3.0);
+        };
+
+        double p_val = 0.0;
+        if (seg.kind == PlanGeometryKind::kPoly3) {
+            // Invert arc_len(u) = ds on u in [0, seg.length] via safeguarded Newton/bisection.
+            double lo = 0.0;
+            double hi = std::max(0.0, seg.length);
+            p_val = ds;
+            for (int it = 0; it < 14; ++it) {
+                double f = arc_len(p_val) - ds;
+                if (std::abs(f) < 1e-9) break;
+                if (f < 0.0) lo = p_val;
+                else hi = p_val;
+                double df = speed_at(p_val);
+                double next_p = (df > 1e-9) ? (p_val - f / df) : 0.5 * (lo + hi);
+                if (next_p <= lo || next_p >= hi) next_p = 0.5 * (lo + hi);
+                p_val = next_p;
+            }
+        } else {
+            // OpenDRIVE <paramPoly3>: pRange="normalized" -> p in [0,1], "arcLength" -> p in [0,length].
+            const double p_max = seg.p_range_arc_length ? seg.length : 1.0;
+            if (p_max > 1e-12 && seg.length > 1e-12) {
+                const double total_arc = arc_len(p_max);
+                const double target_arc = (total_arc > 1e-9) ? (ds * (total_arc / seg.length)) : ds;
+                double lo = 0.0;
+                double hi = p_max;
+                p_val = p_max * (ds / seg.length);
+                for (int it = 0; it < 14; ++it) {
+                    double f = arc_len(p_val) - target_arc;
+                    if (std::abs(f) < 1e-9) break;
+                    if (f < 0.0) lo = p_val;
+                    else hi = p_val;
+                    double df = speed_at(p_val);
+                    double next_p = (df > 1e-9) ? (p_val - f / df) : 0.5 * (lo + hi);
+                    if (next_p <= lo || next_p >= hi) next_p = 0.5 * (lo + hi);
+                    p_val = next_p;
+                }
+            }
+        }
+
+        const double u = au + p_val * (bu + p_val * (cu + p_val * du_c));
+        const double v = av + p_val * (bv + p_val * (cv + p_val * dv_c));
+        const double du = bu + p_val * (2.0 * cu + 3.0 * p_val * du_c);
+        const double dv = bv + p_val * (2.0 * cv + 3.0 * p_val * dv_c);
+        const double ddu = 2.0 * cu + 6.0 * p_val * du_c;
+        const double ddv = 2.0 * cv + 6.0 * p_val * dv_c;
+
+        const double ch = std::cos(seg.hdg);
+        const double sh = std::sin(seg.hdg);
+        out_x = seg.x + u * ch - v * sh;
+        out_y = seg.y + u * sh + v * ch;
+        out_hdg = seg.hdg + std::atan2(dv, du);
+        const double spd2 = du * du + dv * dv;
+        out_curv = (spd2 > 1e-12) ? ((du * ddv - dv * ddu) / std::pow(spd2, 1.5)) : 0.0;
+        return;
+    }
+
+    // Spiral (Euler clothoid): adaptive composite Simpson integration based on length & curvature delta.
+    const double dk = seg.length > 1e-9 ? (seg.curvature_end - seg.curvature) / seg.length : 0.0;
+    const double dtheta_est =
+        std::abs(seg.curvature) * ds + 0.5 * std::abs(seg.curvature_end - seg.curvature) * ds;
+    int steps = std::max(16, static_cast<int>(std::ceil(std::max(ds / 1.0, dtheta_est * 32.0))));
+    if (steps % 2 != 0) ++steps;
+    steps = std::min(steps, 1024);
+
     double h = ds / steps;
     double ix = 0.0;
     double iy = 0.0;
@@ -320,6 +407,8 @@ void RoadGeometry::AddRoad(RoadDefinition road) {
     };
     sort_poly(road.elevations);
     sort_poly(road.crossfalls);
+    sort_poly(road.crossfall_left);
+    sort_poly(road.crossfall_right);
     sort_poly(road.lane_offsets);
 
     std::sort(road.lane_sections.begin(), road.lane_sections.end(),
@@ -463,19 +552,28 @@ RoadPose RoadGeometry::EvaluatePose(int64_t road_id, double s, double t) const {
 
     double elev = EvalPolyList(road->elevations, s_clamped, 0.0);
     double delev_ds = EvalPolyListDeriv(road->elevations, s_clamped);
-    double crossfall = EvalPolyList(road->crossfalls, s_clamped, 0.0);
+    double superelev = EvalPolyList(road->crossfalls, s_clamped, 0.0);
+    double eff_cf = superelev;
+    if (t > 1e-9 && !road->crossfall_left.empty()) {
+        // Positive OpenDRIVE crossfall slopes downward away from the reference line.
+        eff_cf -= EvalPolyList(road->crossfall_left, s_clamped, 0.0);
+    } else if (t < -1e-9 && !road->crossfall_right.empty()) {
+        eff_cf += EvalPolyList(road->crossfall_right, s_clamped, 0.0);
+    }
 
     // Normal vector to reference line pointing left (+t): (-sin(hdg), cos(hdg)).
     double nx = -std::sin(hdg);
     double ny = std::cos(hdg);
-    double px = rx + t * nx;
-    double py = ry + t * ny;
-    double pz = elev + t * std::sin(crossfall);
+    double cos_cf = std::cos(eff_cf);
+    double sin_cf = std::sin(eff_cf);
+    double px = rx + t * cos_cf * nx;
+    double py = ry + t * cos_cf * ny;
+    double pz = elev + t * sin_cf;
 
     // Pitch: rising elevation along +s means positive slope -> negative pitch in right-handed ENU
     // where +Y is left and positive Ry pitches nose down.
     double pitch = -std::atan(delev_ds);
-    double roll = crossfall;
+    double roll = eff_cf;
 
     out.valid = true;
     out.road_id = road_id;
@@ -487,7 +585,7 @@ RoadPose RoadGeometry::EvaluatePose(int64_t road_id, double s, double t) const {
     out.roll_rad = roll;
     out.curvature = curv;
     out.elevation_m = elev;
-    out.crossfall_rad = crossfall;
+    out.crossfall_rad = eff_cf;
     out.pose_enu.translation = {static_cast<float>(px), static_cast<float>(py), static_cast<float>(pz)};
     out.pose_enu.rotation = Quatf::FromEulerZYX(
         static_cast<float>(roll), static_cast<float>(pitch), static_cast<float>(hdg));
@@ -531,12 +629,21 @@ void LaneTopology::Rebuild(const RoadGeometry& geometry,
                            const std::vector<JunctionDef>& junctions) {
     nodes_.clear();
 
+    auto blocks_crossing_outward = [](RoadMarkType m) {
+        return m == RoadMarkType::kSolid || m == RoadMarkType::kSolidSolid ||
+               m == RoadMarkType::kSolidBroken;
+    };
+    auto blocks_crossing_inward = [](RoadMarkType m) {
+        return m == RoadMarkType::kSolid || m == RoadMarkType::kSolidSolid ||
+               m == RoadMarkType::kBrokenSolid;
+    };
+
     // 1. Create nodes for all non-center lanes.
     for (const auto& kv : geometry.Roads()) {
         const auto& road = kv.second;
         for (size_t si = 0; si < road.lane_sections.size(); ++si) {
             const auto& sec = road.lane_sections[si];
-            auto add_lane = [&](const LaneDefinition& ld, bool is_left) {
+            auto add_lane = [&](const LaneDefinition& ld, bool is_left, RoadMarkType inner_mark) {
                 LaneTopologyNode node;
                 node.key = {road.road_id, static_cast<int32_t>(si), ld.lane_id};
                 node.type = ld.type;
@@ -547,16 +654,31 @@ void LaneTopology::Rebuild(const RoadGeometry& geometry,
                     // lane_id < 0 drives +s, lane_id > 0 drives -s.
                     node.direction = is_left ? TravelDirection::kBackwardS : TravelDirection::kForwardS;
                 }
-                node.legal_change_left = ld.allow_lane_change_left &&
-                                         ld.outer_mark != RoadMarkType::kSolid &&
-                                         ld.outer_mark != RoadMarkType::kSolidSolid;
-                node.legal_change_right = ld.allow_lane_change_right &&
-                                          ld.outer_mark != RoadMarkType::kSolid &&
-                                          ld.outer_mark != RoadMarkType::kSolidSolid;
+                if (is_left) {
+                    // In t-space: left_neighbor (+t) is outward (outer_mark),
+                    // right_neighbor (-t) is inward (inner_mark).
+                    node.legal_change_left = ld.allow_lane_change_left &&
+                                             !blocks_crossing_outward(ld.outer_mark);
+                    node.legal_change_right = ld.allow_lane_change_right &&
+                                              !blocks_crossing_inward(inner_mark);
+                } else {
+                    // In t-space: right_neighbor (-t) is outward (outer_mark),
+                    // left_neighbor (+t) is inward (inner_mark).
+                    node.legal_change_right = ld.allow_lane_change_right &&
+                                              !blocks_crossing_outward(ld.outer_mark);
+                    node.legal_change_left = ld.allow_lane_change_left &&
+                                             !blocks_crossing_inward(inner_mark);
+                }
                 nodes_[node.key] = std::move(node);
             };
-            for (const auto& l : sec.left_lanes) add_lane(l, true);
-            for (const auto& r : sec.right_lanes) add_lane(r, false);
+            for (size_t i = 0; i < sec.left_lanes.size(); ++i) {
+                RoadMarkType inner_mark = (i == 0) ? sec.center_mark : sec.left_lanes[i - 1].outer_mark;
+                add_lane(sec.left_lanes[i], true, inner_mark);
+            }
+            for (size_t i = 0; i < sec.right_lanes.size(); ++i) {
+                RoadMarkType inner_mark = (i == 0) ? sec.center_mark : sec.right_lanes[i - 1].outer_mark;
+                add_lane(sec.right_lanes[i], false, inner_mark);
+            }
         }
     }
 
@@ -597,13 +719,19 @@ void LaneTopology::Rebuild(const RoadGeometry& geometry,
                 LaneKey cur{road.road_id, static_cast<int32_t>(si), ld.lane_id};
                 auto it = nodes_.find(cur);
                 if (it == nodes_.end()) return;
+                // Left lanes (lane_id > 0) travel in the -s direction, so the s=s_start
+                // (OpenDRIVE predecessor) boundary is their travel successor and the
+                // s=s_end (OpenDRIVE successor) boundary is their travel predecessor.
+                const bool backward_s = (ld.lane_id > 0);
+                auto& s_start_target = backward_s ? it->second.successors : it->second.predecessors;
+                auto& s_end_target = backward_s ? it->second.predecessors : it->second.successors;
 
-                // Predecessor link (s = s_start side)
+                // OpenDRIVE predecessor link (s = s_start side)
                 if (ld.predecessor_lane_id.has_value()) {
                     if (si > 0) {
-                        LaneKey prev{road.road_id, static_cast<int32_t>(si - 1),
-                                     *ld.predecessor_lane_id};
-                        if (nodes_.count(prev)) add_unique(it->second.predecessors, prev);
+                        LaneKey linked{road.road_id, static_cast<int32_t>(si - 1),
+                                       *ld.predecessor_lane_id};
+                        if (nodes_.count(linked)) add_unique(s_start_target, linked);
                     } else if (road.predecessor && road.predecessor->element_type == "road") {
                         const auto* pr = geometry.FindRoad(road.predecessor->element_id);
                         if (pr && !pr->lane_sections.empty()) {
@@ -611,18 +739,18 @@ void LaneTopology::Rebuild(const RoadGeometry& geometry,
                                 (road.predecessor->contact_point == "start")
                                     ? 0
                                     : static_cast<int32_t>(pr->lane_sections.size() - 1);
-                            LaneKey prev{pr->road_id, target_sec, *ld.predecessor_lane_id};
-                            if (nodes_.count(prev)) add_unique(it->second.predecessors, prev);
+                            LaneKey linked{pr->road_id, target_sec, *ld.predecessor_lane_id};
+                            if (nodes_.count(linked)) add_unique(s_start_target, linked);
                         }
                     }
                 }
 
-                // Successor link (s = s_end side)
+                // OpenDRIVE successor link (s = s_end side)
                 if (ld.successor_lane_id.has_value()) {
                     if (si + 1 < road.lane_sections.size()) {
-                        LaneKey next{road.road_id, static_cast<int32_t>(si + 1),
-                                     *ld.successor_lane_id};
-                        if (nodes_.count(next)) add_unique(it->second.successors, next);
+                        LaneKey linked{road.road_id, static_cast<int32_t>(si + 1),
+                                       *ld.successor_lane_id};
+                        if (nodes_.count(linked)) add_unique(s_end_target, linked);
                     } else if (road.successor && road.successor->element_type == "road") {
                         const auto* sr = geometry.FindRoad(road.successor->element_id);
                         if (sr && !sr->lane_sections.empty()) {
@@ -630,8 +758,8 @@ void LaneTopology::Rebuild(const RoadGeometry& geometry,
                                 (road.successor->contact_point == "end")
                                     ? static_cast<int32_t>(sr->lane_sections.size() - 1)
                                     : 0;
-                            LaneKey next{sr->road_id, target_sec, *ld.successor_lane_id};
-                            if (nodes_.count(next)) add_unique(it->second.successors, next);
+                            LaneKey linked{sr->road_id, target_sec, *ld.successor_lane_id};
+                            if (nodes_.count(linked)) add_unique(s_end_target, linked);
                         }
                     }
                 }
@@ -642,7 +770,7 @@ void LaneTopology::Rebuild(const RoadGeometry& geometry,
         }
     }
 
-    // 3. Wire junction incoming -> connecting -> outgoing links.
+    // 3. Wire junction incoming -> connecting -> ... -> outgoing links.
     for (const auto& j : junctions) {
         for (const auto& link : j.links) {
             if (nodes_.count(link.incoming) && nodes_.count(link.connecting)) {
@@ -650,8 +778,27 @@ void LaneTopology::Rebuild(const RoadGeometry& geometry,
                 add_unique(nodes_[link.connecting].predecessors, link.incoming);
             }
             if (nodes_.count(link.connecting) && nodes_.count(link.outgoing)) {
-                add_unique(nodes_[link.connecting].successors, link.outgoing);
-                add_unique(nodes_[link.outgoing].predecessors, link.connecting);
+                // If the connecting road has multiple lane sections, follow intra-road
+                // successors from the entry connecting lane to its exit lane before
+                // attaching the outgoing link.
+                LaneKey exit_connecting = link.connecting;
+                std::set<LaneKey> visited_conn;
+                visited_conn.insert(exit_connecting);
+                while (true) {
+                    const auto& n = nodes_[exit_connecting];
+                    bool advanced = false;
+                    for (const auto& succ : n.successors) {
+                        if (succ.road_id == exit_connecting.road_id &&
+                            visited_conn.insert(succ).second) {
+                            exit_connecting = succ;
+                            advanced = true;
+                            break;
+                        }
+                    }
+                    if (!advanced) break;
+                }
+                add_unique(nodes_[exit_connecting].successors, link.outgoing);
+                add_unique(nodes_[link.outgoing].predecessors, exit_connecting);
             }
         }
     }
@@ -823,6 +970,10 @@ std::vector<const TrafficSignalDef*> TrafficSignalController::SignalsControlling
     for (const auto& kv : signals_) {
         const auto& sig = kv.second;
         if (sig.road_id != road_id) continue;
+        // OpenDRIVE signal orientation: "+" applies to +s travel (lane_id < 0),
+        // "-" applies to -s travel (lane_id > 0), "none"/empty applies to both.
+        if (lane_id < 0 && sig.orientation == "-") continue;
+        if (lane_id > 0 && sig.orientation == "+") continue;
         if (sig.controlled_lanes.empty() ||
             std::find(sig.controlled_lanes.begin(), sig.controlled_lanes.end(), lane_id) !=
                 sig.controlled_lanes.end()) {
@@ -933,7 +1084,7 @@ std::optional<TrafficSignalState> TrafficSignalController::QueryAheadSignal(
 
     for (const auto* sig : list) {
         double stop_s = sig->stop_line_s > 0.0 ? sig->stop_line_s : sig->s;
-        double dist = stop_s - current_s;
+        double dist = (lane_id > 0) ? (current_s - stop_s) : (stop_s - current_s);
         if (dist >= 0.0 && dist <= lookahead_m && dist < best_dist) {
             best_dist = dist;
             best = sig;
@@ -1037,7 +1188,8 @@ TrafficRulesQueryResult TrafficRulesEngine::QueryRules(
     // 4. Attach active signals controlling this lane.
     for (const auto* sig : signals.SignalsControllingLane(lane.road_id, lane.lane_id)) {
         auto st = signals.Evaluate(sig->signal_id, t, road_version);
-        st.distance_to_stop_line_m = st.stop_line_s - s;
+        st.distance_to_stop_line_m =
+            (lane.lane_id > 0) ? (s - st.stop_line_s) : (st.stop_line_s - s);
         res.active_signals.push_back(std::move(st));
     }
 
@@ -1075,17 +1227,34 @@ void RoadSpatialIndex::Rebuild(const RoadGeometry& geometry, float tile_size_m) 
             entry.elevation_level = road.elevation_level;
             entry.is_tunnel = road.is_tunnel;
 
-            // Sample start, mid, end across left/right width envelope (margin +/- 16 m).
+            // Sample start, mid, end across actual left/right road lane width envelope.
             double samples[3] = {s, 0.5 * (s + s_end), s_end};
+            double max_half_width = 0.0;
             for (double ss : samples) {
-                RoadPose p = geometry.EvaluatePose(road.road_id, ss, 0.0);
-                if (!p.valid) continue;
-                Vec3f pt{static_cast<float>(p.position_enu.x),
-                         static_cast<float>(p.position_enu.y),
-                         static_cast<float>(p.position_enu.z)};
-                entry.bounds.Expand(pt);
+                double offset = geometry.EvaluateLaneOffset(road, ss);
+                double t_left = offset;
+                double t_right = offset;
+                int32_t sec_idx = geometry.FindLaneSectionIndex(road, ss);
+                if (sec_idx >= 0) {
+                    const auto& sec = road.lane_sections[static_cast<size_t>(sec_idx)];
+                    double ds = std::max(0.0, ss - sec.s_start);
+                    for (const auto& l : sec.left_lanes) t_left += geometry.EvaluateLaneWidth(l, ds);
+                    for (const auto& r : sec.right_lanes) t_right -= geometry.EvaluateLaneWidth(r, ds);
+                }
+                max_half_width = std::max({max_half_width, std::abs(t_left), std::abs(t_right)});
+                const double t_samples[3] = {t_right, 0.0, t_left};
+                for (double tt : t_samples) {
+                    RoadPose p = geometry.EvaluatePose(road.road_id, ss, tt);
+                    if (!p.valid) continue;
+                    Vec3f pt{static_cast<float>(p.position_enu.x),
+                             static_cast<float>(p.position_enu.y),
+                             static_cast<float>(p.position_enu.z)};
+                    entry.bounds.Expand(pt);
+                }
             }
-            entry.bounds.ExpandMargin(16.0f);
+            // Small safety padding beyond actual road edges (or 4 m if road has no lanes).
+            float pad_m = (max_half_width > 1e-3) ? 2.0f : 4.0f;
+            entry.bounds.ExpandMargin(pad_m);
 
             Vec3f center = entry.bounds.Center();
             ChunkedEnuPos chunk = ChunkedEnuPos::FromEnuFloat(center, tile_size_m);
@@ -1285,15 +1454,40 @@ RoadLoadResult RoadNetwork::LoadFromOpenDriveXml(const std::string& xml_content,
                 seg.y = g->AttrDouble("y", 0.0);
                 seg.hdg = g->AttrDouble("hdg", 0.0);
                 seg.length = g->AttrDouble("length", 0.0);
-                if (const XmlNode* arc = g->FindChild("arc")) {
+                if (const XmlNode* line = g->FindChild("line")) {
+                    (void)line;
+                    seg.kind = PlanGeometryKind::kLine;
+                } else if (const XmlNode* arc = g->FindChild("arc")) {
                     seg.kind = PlanGeometryKind::kArc;
                     seg.curvature = arc->AttrDouble("curvature", 0.0);
                 } else if (const XmlNode* sp = g->FindChild("spiral")) {
                     seg.kind = PlanGeometryKind::kSpiral;
                     seg.curvature = sp->AttrDouble("curvStart", 0.0);
                     seg.curvature_end = sp->AttrDouble("curvEnd", 0.0);
+                } else if (const XmlNode* p3 = g->FindChild("poly3")) {
+                    seg.kind = PlanGeometryKind::kPoly3;
+                    seg.a_v = p3->AttrDouble("a", 0.0);
+                    seg.b_v = p3->AttrDouble("b", 0.0);
+                    seg.c_v = p3->AttrDouble("c", 0.0);
+                    seg.d_v = p3->AttrDouble("d", 0.0);
+                } else if (const XmlNode* pp3 = g->FindChild("paramPoly3")) {
+                    seg.kind = PlanGeometryKind::kParamPoly3;
+                    seg.a_u = pp3->AttrDouble("aU", 0.0);
+                    seg.b_u = pp3->AttrDouble("bU", 1.0);
+                    seg.c_u = pp3->AttrDouble("cU", 0.0);
+                    seg.d_u = pp3->AttrDouble("dU", 0.0);
+                    seg.a_v = pp3->AttrDouble("aV", 0.0);
+                    seg.b_v = pp3->AttrDouble("bV", 0.0);
+                    seg.c_v = pp3->AttrDouble("cV", 0.0);
+                    seg.d_v = pp3->AttrDouble("dV", 0.0);
+                    const std::string p_range = pp3->AttrStr("pRange", "normalized");
+                    seg.p_range_arc_length = (p_range == "arcLength");
                 } else {
-                    seg.kind = PlanGeometryKind::kLine;
+                    std::string unknown_tag = g->children.empty() ? "<empty>" : ("<" + g->children.front().tag + ">");
+                    return {false, SimErrorCode::kInvalidArgument,
+                            "Unsupported or missing OpenDRIVE <geometry> child " + unknown_tag +
+                                " on road " + std::to_string(road.road_id),
+                            road_version};
                 }
                 road.plan_view.push_back(seg);
             }
@@ -1321,6 +1515,18 @@ RoadLoadResult RoadNetwork::LoadFromOpenDriveXml(const std::string& xml_content,
                             se->AttrDouble("d", 0.0)};
                 road.crossfalls.push_back(p);
             }
+            for (const XmlNode* cf : lp->FindChildren("crossfall")) {
+                CubicPoly p{cf->AttrDouble("s", 0.0), cf->AttrDouble("a", 0.0),
+                            cf->AttrDouble("b", 0.0), cf->AttrDouble("c", 0.0),
+                            cf->AttrDouble("d", 0.0)};
+                std::string side = cf->AttrStr("side", "both");
+                if (side == "left" || side == "both" || side.empty()) {
+                    road.crossfall_left.push_back(p);
+                }
+                if (side == "right" || side == "both" || side.empty()) {
+                    road.crossfall_right.push_back(p);
+                }
+            }
         }
 
         if (const XmlNode* lanes_node = rnode->FindChild("lanes")) {
@@ -1334,6 +1540,18 @@ RoadLoadResult RoadNetwork::LoadFromOpenDriveXml(const std::string& xml_content,
             for (const XmlNode* ls : lanes_node->FindChildren("laneSection")) {
                 LaneSectionDef sec;
                 sec.s_start = ls->AttrDouble("s", 0.0);
+
+                // Parse center lane (id=0) roadMark for centerline marking rules.
+                if (const XmlNode* center_node = ls->FindChild("center")) {
+                    for (const XmlNode* ln : center_node->FindChildren("lane")) {
+                        if (ln->AttrInt64("id", 0) == 0) {
+                            if (const XmlNode* rm = ln->FindChild("roadMark")) {
+                                sec.center_mark = ParseRoadMarkType(rm->AttrStr("type", "solid"));
+                            }
+                            break;
+                        }
+                    }
+                }
 
                 auto parse_side = [&](const XmlNode* side_node, std::vector<LaneDefinition>& dst) {
                     if (!side_node) return;
@@ -1366,10 +1584,15 @@ RoadLoadResult RoadNetwork::LoadFromOpenDriveXml(const std::string& xml_content,
                         }
                         if (const XmlNode* rm = ln->FindChild("roadMark")) {
                             ld.outer_mark = ParseRoadMarkType(rm->AttrStr("type", "broken"));
+                            // Solid outer_mark restricts ONLY outward lane change (not inward!).
                             if (ld.outer_mark == RoadMarkType::kSolid ||
-                                ld.outer_mark == RoadMarkType::kSolidSolid) {
-                                ld.allow_lane_change_left = false;
-                                ld.allow_lane_change_right = false;
+                                ld.outer_mark == RoadMarkType::kSolidSolid ||
+                                ld.outer_mark == RoadMarkType::kSolidBroken) {
+                                if (lid < 0) {
+                                    ld.allow_lane_change_right = false;
+                                } else {
+                                    ld.allow_lane_change_left = false;
+                                }
                             }
                         }
                         dst.push_back(std::move(ld));
@@ -1408,6 +1631,7 @@ RoadLoadResult RoadNetwork::LoadFromOpenDriveXml(const std::string& xml_content,
                     {SignalPhase::kRed, 27.0},
                 };
                 road.stop_lines_s.push_back(sig.stop_line_s);
+                road.directional_stop_lines.push_back(RoadStopLine{sig.stop_line_s, sig.orientation});
                 signals_.RegisterSignal(sig);
             }
         }
@@ -1424,30 +1648,106 @@ RoadLoadResult RoadNetwork::LoadFromOpenDriveXml(const std::string& xml_content,
         for (const XmlNode* conn : jnode->FindChildren("connection")) {
             int64_t inc_road = conn->AttrInt64("incomingRoad", 0);
             int64_t conn_road = conn->AttrInt64("connectingRoad", 0);
+            std::string contact_point = conn->AttrStr("contactPoint", "start");
             const RoadDefinition* cr = geometry_.FindRoad(conn_road);
             const RoadDefinition* ir = geometry_.FindRoad(inc_road);
-            int32_t inc_sec = (ir && !ir->lane_sections.empty())
-                                  ? static_cast<int32_t>(ir->lane_sections.size() - 1)
-                                  : 0;
+
+            bool ir_pred_is_junction = ir && ir->predecessor &&
+                                       ir->predecessor->element_type == "junction" &&
+                                       ir->predecessor->element_id == jdef.junction_id;
+            bool ir_succ_is_junction = ir && ir->successor &&
+                                       ir->successor->element_type == "junction" &&
+                                       ir->successor->element_id == jdef.junction_id;
+
+            int32_t conn_entry_sec = 0;
+            if (cr && !cr->lane_sections.empty()) {
+                conn_entry_sec = (contact_point == "end")
+                                     ? static_cast<int32_t>(cr->lane_sections.size() - 1)
+                                     : 0;
+            }
+
             for (const XmlNode* ll : conn->FindChildren("laneLink")) {
                 int32_t from_l = static_cast<int32_t>(ll->AttrInt64("from", 0));
                 int32_t to_l = static_cast<int32_t>(ll->AttrInt64("to", 0));
+
+                int32_t inc_sec = 0;
+                if (ir && !ir->lane_sections.empty()) {
+                    if (ir_pred_is_junction && !ir_succ_is_junction) {
+                        inc_sec = 0;
+                    } else if (ir_succ_is_junction && !ir_pred_is_junction) {
+                        inc_sec = static_cast<int32_t>(ir->lane_sections.size() - 1);
+                    } else {
+                        // Both or neither linked explicitly: use lane travel direction.
+                        inc_sec = (from_l > 0)
+                                      ? 0
+                                      : static_cast<int32_t>(ir->lane_sections.size() - 1);
+                    }
+                }
+
                 JunctionLaneLink jlink;
                 jlink.incoming = {inc_road, inc_sec, from_l};
-                jlink.connecting = {conn_road, 0, to_l};
-                // Resolve outgoing from connecting road's successor if present.
-                if (cr && cr->successor && cr->successor->element_type == "road") {
-                    int32_t out_lane_id = to_l;
-                    if (!cr->lane_sections.empty()) {
-                        const auto& last_sec = cr->lane_sections.back();
-                        const auto& list = to_l > 0 ? last_sec.left_lanes : last_sec.right_lanes;
-                        for (const auto& ld : list) {
-                            if (ld.lane_id == to_l && ld.successor_lane_id.has_value()) {
-                                out_lane_id = *ld.successor_lane_id;
+                jlink.connecting = {conn_road, conn_entry_sec, to_l};
+
+                // Resolve outgoing from connecting road's exit boundary based on contactPoint:
+                // contactPoint="start" exits at s=length (cr->successor),
+                // contactPoint="end" exits at s=0 (cr->predecessor).
+                if (cr) {
+                    const bool enter_at_end = (contact_point == "end");
+                    const std::optional<RoadLinkRef>& exit_link =
+                        enter_at_end ? cr->predecessor : cr->successor;
+                    if (exit_link && exit_link->element_type == "road") {
+                        int32_t cur_lane_id = to_l;
+                        int32_t out_lane_id = to_l;
+                        if (!cr->lane_sections.empty()) {
+                            auto find_lane_def = [](const LaneSectionDef& sec, int32_t lid)
+                                -> const LaneDefinition* {
+                                const auto& list = lid > 0 ? sec.left_lanes : sec.right_lanes;
+                                for (const auto& ld : list) {
+                                    if (ld.lane_id == lid) return &ld;
+                                }
+                                return nullptr;
+                            };
+                            if (enter_at_end) {
+                                for (int32_t si = static_cast<int32_t>(cr->lane_sections.size()) - 1;
+                                     si >= 0; --si) {
+                                    const auto* ld = find_lane_def(
+                                        cr->lane_sections[static_cast<size_t>(si)], cur_lane_id);
+                                    if (ld && ld->predecessor_lane_id.has_value()) {
+                                        if (si > 0) {
+                                            cur_lane_id = *ld->predecessor_lane_id;
+                                        } else {
+                                            out_lane_id = *ld->predecessor_lane_id;
+                                        }
+                                    } else if (si == 0) {
+                                        out_lane_id = cur_lane_id;
+                                    }
+                                }
+                            } else {
+                                const int32_t nsec = static_cast<int32_t>(cr->lane_sections.size());
+                                for (int32_t si = 0; si < nsec; ++si) {
+                                    const auto* ld = find_lane_def(
+                                        cr->lane_sections[static_cast<size_t>(si)], cur_lane_id);
+                                    if (ld && ld->successor_lane_id.has_value()) {
+                                        if (si + 1 < nsec) {
+                                            cur_lane_id = *ld->successor_lane_id;
+                                        } else {
+                                            out_lane_id = *ld->successor_lane_id;
+                                        }
+                                    } else if (si + 1 == nsec) {
+                                        out_lane_id = cur_lane_id;
+                                    }
+                                }
                             }
                         }
+                        int32_t out_sec = 0;
+                        if (const auto* out_road = geometry_.FindRoad(exit_link->element_id);
+                            out_road && !out_road->lane_sections.empty()) {
+                            out_sec = (exit_link->contact_point == "end")
+                                          ? static_cast<int32_t>(out_road->lane_sections.size() - 1)
+                                          : 0;
+                        }
+                        jlink.outgoing = {exit_link->element_id, out_sec, out_lane_id};
                     }
-                    jlink.outgoing = {cr->successor->element_id, 0, out_lane_id};
                 }
                 jdef.incoming_lanes.push_back(jlink.incoming);
                 jdef.connecting_lanes.push_back(jlink.connecting);
@@ -1567,11 +1867,24 @@ RoadQueryResult RoadNetwork::QueryPosition(const Vec3f& enu_pos,
             }
         }
 
-        for (double sl_s : road->stop_lines_s) {
-            if (sl_s >= best_s) {
-                double d = sl_s - best_s;
-                if (!cand.forward_stop_line_dist_m || d < *cand.forward_stop_line_dist_m) {
-                    cand.forward_stop_line_dist_m = d;
+        if (!road->directional_stop_lines.empty()) {
+            for (const auto& sl : road->directional_stop_lines) {
+                if (lid < 0 && sl.orientation == "-") continue;
+                if (lid > 0 && sl.orientation == "+") continue;
+                double d = (lid > 0) ? (best_s - sl.s) : (sl.s - best_s);
+                if (d >= 0.0) {
+                    if (!cand.forward_stop_line_dist_m || d < *cand.forward_stop_line_dist_m) {
+                        cand.forward_stop_line_dist_m = d;
+                    }
+                }
+            }
+        } else {
+            for (double sl_s : road->stop_lines_s) {
+                double d = (lid > 0) ? (best_s - sl_s) : (sl_s - best_s);
+                if (d >= 0.0) {
+                    if (!cand.forward_stop_line_dist_m || d < *cand.forward_stop_line_dist_m) {
+                        cand.forward_stop_line_dist_m = d;
+                    }
                 }
             }
         }
@@ -1579,33 +1892,79 @@ RoadQueryResult RoadNetwork::QueryPosition(const Vec3f& enu_pos,
         result.candidates.push_back(std::move(cand));
     }
 
+    auto candidate_score = [](const RoadQueryCandidate& c) {
+        return c.vertical_error_m * 4.0 +
+               (c.lane_id == 0 ? 5.0 : 0.0) +
+               c.heading_error_rad * 2.0 +
+               c.lateral_distance_m * 0.25;
+    };
+
     // Sort candidates: vertical fit first, then on-lane match, then heading fit, then lateral distance.
     std::sort(result.candidates.begin(), result.candidates.end(),
-              [](const RoadQueryCandidate& a, const RoadQueryCandidate& b) {
-                  double score_a = a.vertical_error_m * 4.0 +
-                                   (a.lane_id == 0 ? 5.0 : 0.0) +
-                                   a.heading_error_rad * 2.0 +
-                                   a.lateral_distance_m * 0.25;
-                  double score_b = b.vertical_error_m * 4.0 +
-                                   (b.lane_id == 0 ? 5.0 : 0.0) +
-                                   b.heading_error_rad * 2.0 +
-                                   b.lateral_distance_m * 0.25;
+              [&](const RoadQueryCandidate& a, const RoadQueryCandidate& b) {
+                  double score_a = candidate_score(a);
+                  double score_b = candidate_score(b);
                   if (std::abs(score_a - score_b) > 1e-6) return score_a < score_b;
                   return a.road_id < b.road_id;
               });
 
     if (result.candidates.size() >= 2) {
-        // Detect multi-level overpass overlap (different elevation levels / z heights at same XY).
-        bool multi_level = false;
-        for (size_t i = 1; i < result.candidates.size(); ++i) {
-            if (result.candidates[i].elevation_level != result.candidates[0].elevation_level ||
-                std::abs(result.candidates[i].road_z_m - result.candidates[0].road_z_m) >= 2.0) {
-                multi_level = true;
-                break;
+        const auto& c0 = result.candidates[0];
+        const auto& c1 = result.candidates[1];
+        const double s0 = candidate_score(c0);
+        const double s1 = candidate_score(c1);
+
+        auto are_sequential_joint = [&](const RoadQueryCandidate& a,
+                                        const RoadQueryCandidate& b) -> bool {
+            if (a.road_id == b.road_id) return false;
+            const auto* ra = geometry_.FindRoad(a.road_id);
+            const auto* rb = geometry_.FindRoad(b.road_id);
+            if (!ra || !rb) return false;
+            const double end_tol = 2.0;
+            bool a_near_end = (a.s <= end_tol) || (a.s >= ra->length - end_tol);
+            bool b_near_end = (b.s <= end_tol) || (b.s >= rb->length - end_tol);
+            if (!a_near_end || !b_near_end) return false;
+            bool road_linked =
+                (ra->predecessor && ra->predecessor->element_type == "road" &&
+                 ra->predecessor->element_id == rb->road_id) ||
+                (ra->successor && ra->successor->element_type == "road" &&
+                 ra->successor->element_id == rb->road_id) ||
+                (rb->predecessor && rb->predecessor->element_type == "road" &&
+                 rb->predecessor->element_id == ra->road_id) ||
+                (rb->successor && rb->successor->element_type == "road" &&
+                 rb->successor->element_id == ra->road_id);
+            if (road_linked) return true;
+            LaneKey ka{a.road_id, a.lane_section_index, a.lane_id};
+            if (const auto* na = topology_.FindNode(ka)) {
+                for (const auto& s : na->successors) {
+                    if (s.road_id == b.road_id) return true;
+                }
+                for (const auto& p : na->predecessors) {
+                    if (p.road_id == b.road_id) return true;
+                }
+            }
+            return false;
+        };
+
+        const bool multi_level =
+            (c1.elevation_level != c0.elevation_level) ||
+            (std::abs(c1.road_z_m - c0.road_z_m) >= 2.0);
+        if (multi_level) {
+            // Only flag overpass ambiguity when the query z does not clearly disambiguate
+            // the decks (e.g., mid-height between decks, not cleanly on a 6 m overpass).
+            if (std::abs(c1.vertical_error_m - c0.vertical_error_m) <= 1.5 &&
+                (s1 - s0) <= 6.0) {
+                result.ambiguous = true;
+                result.ambiguity_reason = "overpass_multi_level";
+            }
+        } else if (!are_sequential_joint(c0, c1)) {
+            if ((s1 - s0) <= 1.5 &&
+                ((c0.lane_id != 0 && c1.lane_id != 0) ||
+                 (c0.lateral_distance_m <= 3.5 && c1.lateral_distance_m <= 3.5))) {
+                result.ambiguous = true;
+                result.ambiguity_reason = "junction_overlap";
             }
         }
-        result.ambiguous = true;
-        result.ambiguity_reason = multi_level ? "overpass_multi_level" : "junction_overlap";
     }
 
     result.ok = !result.candidates.empty();
@@ -1630,6 +1989,7 @@ RouteQueryResult RoadNetwork::QueryRouteByRoads(const std::vector<int64_t>& road
     }
 
     int32_t current_lane_id = initial_lane_id;
+    std::optional<int32_t> expected_entry_sec;
     double cum_dist = 0.0;
 
     for (size_t idx = 0; idx < road_sequence.size(); ++idx) {
@@ -1638,12 +1998,28 @@ RouteQueryResult RoadNetwork::QueryRouteByRoads(const std::vector<int64_t>& road
         if (!road || road->lane_sections.empty()) {
             res.has_broken_link = true;
             res.broken_links.push_back(BrokenLinkReport{
-                idx > 0 ? res.segments.back().lane : LaneKey{rid, 0, current_lane_id},
+                idx > 0 && !res.segments.empty()
+                    ? res.segments.back().lane
+                    : LaneKey{rid, 0, current_lane_id},
                 rid, "missing_road_definition"});
+            expected_entry_sec.reset();
             continue;
         }
 
-        LaneKey cur_key{rid, 0, current_lane_id};
+        int32_t entry_sec = 0;
+        if (idx == 0) {
+            entry_sec = geometry_.FindLaneSectionIndex(*road, std::clamp(start_s, 0.0, road->length));
+            if (entry_sec < 0) entry_sec = 0;
+        } else if (expected_entry_sec.has_value()) {
+            entry_sec = *expected_entry_sec;
+        } else {
+            entry_sec = (current_lane_id > 0)
+                            ? static_cast<int32_t>(road->lane_sections.size() - 1)
+                            : 0;
+        }
+        expected_entry_sec.reset();
+
+        LaneKey cur_key{rid, entry_sec, current_lane_id};
         const auto* node = topology_.FindNode(cur_key);
         if (!node) {
             res.has_broken_link = true;
@@ -1652,36 +2028,80 @@ RouteQueryResult RoadNetwork::QueryRouteByRoads(const std::vector<int64_t>& road
             continue;
         }
 
-        double s0 = (idx == 0) ? std::clamp(start_s, 0.0, road->length) : 0.0;
-        double seg_len = std::max(0.0, road->length - s0);
-        cum_dist += seg_len;
+        // Walk all intra-road lane sections in travel direction before transitioning to next_rid.
+        std::set<LaneKey> visited_on_road;
+        bool first_sec_on_road = true;
+        LaneKey exit_key = cur_key;
+        const LaneTopologyNode* exit_node = node;
 
-        RouteSegmentInfo seg_info;
-        seg_info.lane = cur_key;
-        seg_info.s_start = s0;
-        seg_info.s_end = road->length;
-        seg_info.cumulative_distance_m = cum_dist;
-        seg_info.junction_id = road->junction_id;
-        seg_info.has_bifurcation = node->successors.size() > 1;
-        auto rule = QueryTrafficRules(cur_key, s0, RationalTime(0, 1));
-        seg_info.speed_limit_mps = rule.speed_limit_mps;
-        res.segments.push_back(seg_info);
+        while (node && visited_on_road.insert(cur_key).second) {
+            const auto& sec = road->lane_sections[static_cast<size_t>(cur_key.lane_section_index)];
+            const bool backward_s = (node->direction == TravelDirection::kBackwardS) ||
+                                    (cur_key.lane_id > 0);
+            double s0 = 0.0;
+            double s1 = 0.0;
+            if (backward_s) {
+                s0 = (idx == 0 && first_sec_on_road)
+                         ? std::clamp(start_s, sec.s_start, sec.s_end)
+                         : sec.s_end;
+                s1 = sec.s_start;
+            } else {
+                s0 = (idx == 0 && first_sec_on_road)
+                         ? std::clamp(start_s, sec.s_start, sec.s_end)
+                         : sec.s_start;
+                s1 = sec.s_end;
+            }
+            double seg_len = std::abs(s1 - s0);
+            cum_dist += seg_len;
 
-        // Verify link to next road in sequence.
+            RouteSegmentInfo seg_info;
+            seg_info.lane = cur_key;
+            seg_info.s_start = s0;
+            seg_info.s_end = s1;
+            seg_info.cumulative_distance_m = cum_dist;
+            seg_info.junction_id = road->junction_id;
+            seg_info.has_bifurcation = node->successors.size() > 1;
+            auto rule = QueryTrafficRules(cur_key, s0, RationalTime(0, 1));
+            seg_info.speed_limit_mps = rule.speed_limit_mps;
+            res.segments.push_back(seg_info);
+
+            exit_key = cur_key;
+            exit_node = node;
+            first_sec_on_road = false;
+
+            // Advance along intra-road section link if present.
+            bool advanced_intra = false;
+            for (const auto& succ : node->successors) {
+                if (succ.road_id == rid &&
+                    succ.lane_section_index != cur_key.lane_section_index &&
+                    !visited_on_road.count(succ)) {
+                    cur_key = succ;
+                    node = topology_.FindNode(cur_key);
+                    advanced_intra = (node != nullptr);
+                    break;
+                }
+            }
+            if (!advanced_intra) break;
+        }
+
+        // Verify link from exit section to next road in sequence.
         if (idx + 1 < road_sequence.size()) {
             int64_t next_rid = road_sequence[idx + 1];
             bool found_link = false;
-            for (const auto& succ : node->successors) {
-                if (succ.road_id == next_rid) {
-                    current_lane_id = succ.lane_id;
-                    found_link = true;
-                    break;
+            if (exit_node) {
+                for (const auto& succ : exit_node->successors) {
+                    if (succ.road_id == next_rid) {
+                        current_lane_id = succ.lane_id;
+                        expected_entry_sec = succ.lane_section_index;
+                        found_link = true;
+                        break;
+                    }
                 }
             }
             if (!found_link) {
                 res.has_broken_link = true;
                 res.broken_links.push_back(BrokenLinkReport{
-                    cur_key, next_rid, "no_lane_successor_link_to_next_road"});
+                    exit_key, next_rid, "no_lane_successor_link_to_next_road"});
             }
         }
     }

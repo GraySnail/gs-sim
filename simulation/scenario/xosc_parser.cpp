@@ -2335,11 +2335,22 @@ XoscExecutorLoadResult LoadIntoScenarioExecutor(const XoscScenario& xosc,
         switch (xa.kind) {
             case XoscActionKind::kSpeed: {
                 sa.type = ScenarioActionType::kSpeedAction;
+                sa.resolve_speed_at_trigger = true;
+                sa.speed_is_relative = xa.is_relative_speed;
+                sa.speed_ref_entity =
+                    xa.is_relative_speed ? res.FindEntityId(xa.speed_ref_entity) : EntityId{};
+                sa.speed_relative_is_factor = (ToLower(xa.relative_speed_type) == "factor");
+                sa.raw_speed_target_value = xa.target_speed_mps;
+                sa.dynamics_shape = xa.dynamics.dynamics_shape;
+                sa.dynamics_dimension = xa.dynamics.dynamics_dimension;
+                sa.dynamics_value = xa.dynamics.value;
+
+                // Keep initial-binding estimate as fallback if invoked outside ScenarioExecutor.
                 double tgt_spd = xa.target_speed_mps;
                 if (xa.is_relative_speed) {
                     auto rit = res.bindings.find(xa.speed_ref_entity);
                     double ref_spd = (rit != res.bindings.end()) ? rit->second.initial_speed_mps : 0.0;
-                    tgt_spd = (ToLower(xa.relative_speed_type) == "factor")
+                    tgt_spd = sa.speed_relative_is_factor
                                   ? (ref_spd * xa.target_speed_mps)
                                   : (ref_spd + xa.target_speed_mps);
                 }
@@ -2363,6 +2374,18 @@ XoscExecutorLoadResult LoadIntoScenarioExecutor(const XoscScenario& xosc,
 
             case XoscActionKind::kLaneChange: {
                 sa.type = ScenarioActionType::kLaneChangeAction;
+                sa.resolve_lane_change_at_trigger = true;
+                sa.lane_change_is_relative = xa.is_relative_lane;
+                sa.lane_change_ref_entity =
+                    xa.is_relative_lane ? res.FindEntityId(xa.lane_ref_entity) : EntityId{};
+                sa.target_lane_id = xa.target_lane_id;
+                sa.relative_lane_delta = xa.relative_lane_delta;
+                sa.target_lane_offset_m = xa.target_lane_offset_m;
+                sa.dynamics_shape = xa.dynamics.dynamics_shape;
+                sa.dynamics_dimension = xa.dynamics.dynamics_dimension;
+                sa.dynamics_value = xa.dynamics.value;
+
+                // Keep initial-binding estimate as fallback when ctx.road is not provided.
                 int32_t target_lane = xa.target_lane_id;
                 if (xa.is_relative_lane) {
                     auto rit = res.bindings.find(xa.lane_ref_entity);
@@ -2400,6 +2423,14 @@ XoscExecutorLoadResult LoadIntoScenarioExecutor(const XoscScenario& xosc,
 
             case XoscActionKind::kLaneOffset: {
                 sa.type = ScenarioActionType::kLaneOffsetAction;
+                sa.resolve_lane_offset_at_trigger = true;
+                sa.lane_offset_is_relative = xa.is_relative_lane_offset;
+                sa.lane_offset_ref_entity =
+                    xa.is_relative_lane_offset ? res.FindEntityId(xa.lane_offset_ref_entity)
+                                               : EntityId{};
+                sa.raw_lane_offset_value = xa.lane_offset_m;
+                sa.max_lateral_acc = xa.max_lateral_acc;
+
                 double delta_t = xa.lane_offset_m - b.initial_lane_offset;
                 if (xa.is_relative_lane_offset) {
                     auto rit = res.bindings.find(xa.lane_offset_ref_entity);
@@ -2421,6 +2452,7 @@ XoscExecutorLoadResult LoadIntoScenarioExecutor(const XoscScenario& xosc,
 
             case XoscActionKind::kFollowTrajectory: {
                 sa.type = ScenarioActionType::kFollowTrajectoryAction;
+                sa.trajectory_timing_relative = xa.timing_relative;
                 std::vector<TrajectoryWaypoint> wps;
                 wps.reserve(xa.trajectory_vertices.size());
                 for (const auto& vtx : xa.trajectory_vertices) {
@@ -2540,14 +2572,9 @@ XoscExecutorLoadResult LoadIntoScenarioExecutor(const XoscScenario& xosc,
                             }
                         }
 
-                        // Mark event as complete upon firing so StoryboardElementStateCondition
-                        // cascades work seamlessly.
-                        ScenarioAction mark_ev_complete;
-                        mark_ev_complete.action_id = ev.name + "_complete";
-                        mark_ev_complete.type = ScenarioActionType::kSetStoryboardState;
-                        mark_ev_complete.target_element_name = ev.name;
-                        mark_ev_complete.target_element_state = "complete";
-                        ev_trig.actions.push_back(std::move(mark_ev_complete));
+                        // Track real action duration (Standby -> Running -> Complete)
+                        // instead of marking multi-second events complete immediately at fire time.
+                        ev_trig.completion_element_name = ev.name;
 
                         res.registered_trigger_names.push_back(ev_trig.name);
                         exec.AddTrigger(std::move(ev_trig));

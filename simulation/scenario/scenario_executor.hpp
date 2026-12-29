@@ -16,6 +16,8 @@
 
 namespace gs {
 
+class RoadNetwork;
+
 // ---------------------------------------------------------------------------
 // 6 Motion Models & Unified IMotionModel Interface
 // ---------------------------------------------------------------------------
@@ -67,6 +69,34 @@ struct ScenarioAction {
     // Optional storyboard target for cascade actions.
     std::string target_element_name;
     std::string target_element_state;
+
+    // Runtime trigger-time evaluation specs (resolved at fire time using live state/road):
+    bool resolve_speed_at_trigger = false;
+    bool speed_is_relative = false;
+    EntityId speed_ref_entity{};
+    bool speed_relative_is_factor = false;
+    double raw_speed_target_value = 0.0;
+
+    bool resolve_lane_change_at_trigger = false;
+    bool lane_change_is_relative = false;
+    EntityId lane_change_ref_entity{};
+    int32_t target_lane_id = 0;
+    int32_t relative_lane_delta = 0;
+    double target_lane_offset_m = 0.0;
+
+    bool resolve_lane_offset_at_trigger = false;
+    bool lane_offset_is_relative = false;
+    EntityId lane_offset_ref_entity{};
+    double raw_lane_offset_value = 0.0;
+    double max_lateral_acc = 2.0;
+
+    // OpenSCENARIO transition dynamics for runtime rate/distance duration evaluation.
+    std::string dynamics_shape;      // "step", "linear", "cubic", "sinusoidal"
+    std::string dynamics_dimension;  // "time", "distance", "rate"
+    double dynamics_value = 0.0;
+
+    // When true, FollowTrajectoryAction waypoint times are relative to trigger fire time.
+    bool trajectory_timing_relative = false;
 };
 
 struct ActionApplyResult {
@@ -98,6 +128,12 @@ public:
     // Apply a scenario action at boundary t.
     virtual ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) = 0;
 
+    // Single-owner collision/solver commit hook so post-collision state is written back
+    // directly into the authoritative motion model.
+    virtual void CommitSolvedState(const Transform3f& /*pose*/,
+                                   const Vec3f& /*vel*/,
+                                   const Vec3f& /*ang_vel*/) {}
+
     // Pure read-only const sampling (zero RNG consumption, zero state mutation).
     virtual SampledActorState SampleAt(RationalTime t,
                                        const StateSamplePolicy& policy) const = 0;
@@ -125,6 +161,9 @@ public:
     std::optional<RationalTime> NextUpdateTime() const override { return std::nullopt; }
     MotionSegment AdvanceTo(RationalTime t) override;
     ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    void CommitSolvedState(const Transform3f& pose, const Vec3f&, const Vec3f&) override {
+        pose_ = pose;
+    }
     SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
     bool SupportsSplitStep() const override { return false; }
     RationalTime UpdatePeriod() const override { return RationalTime(0, 1); }
@@ -152,6 +191,9 @@ public:
     std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
     MotionSegment AdvanceTo(RationalTime t) override;
     ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& /*ang_vel*/) override;
     SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
     bool SupportsSplitStep() const override { return true; }
     RationalTime UpdatePeriod() const override { return period_; }
@@ -175,6 +217,8 @@ private:
 };
 
 // 3. ParametricMotionModel (analytic SpeedAction / LaneChangeAction / LaneOffsetAction)
+// Longitudinal and lateral axes maintain independent segment timelines so simultaneous
+// SpeedAction and LaneChangeAction/LaneOffsetAction never clobber each other.
 class ParametricMotionModel final : public IMotionModel {
 public:
     ParametricMotionModel(EntityId entity,
@@ -187,6 +231,9 @@ public:
     std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
     MotionSegment AdvanceTo(RationalTime t) override;
     ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& /*ang_vel*/) override;
     SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
     bool SupportsSplitStep() const override { return true; }
     RationalTime UpdatePeriod() const override { return period_; }
@@ -196,21 +243,30 @@ public:
     uint64_t SplitStepCount() const override { return split_steps_; }
 
 private:
-    struct ParametricSegment {
+    struct LongSegment {
         RationalTime t0{};
-        Vec3d p0{};
-        double yaw0 = 0.0;
+        double s0 = 0.0;
         double v0 = 0.0;
         double v_target = 0.0;
-        double speed_duration_s = 0.0;
-        double lat_delta_m = 0.0;
-        double lat_duration_s = 0.0;
+        double duration_s = 0.0;
     };
 
+    struct LatSegment {
+        RationalTime t0{};
+        double d0 = 0.0;
+        double delta_m = 0.0;
+        double duration_s = 0.0;
+    };
+
+    void EvalLongitudinalAt(RationalTime t, double& s_pos, double& v_long, double& a_long) const;
+    void EvalLateralAt(RationalTime t, double& d_lat, double& v_lat, double& a_lat) const;
     void EvalParametricAt(RationalTime t, Transform3f& pose, Vec3f& vel, Vec3f& accel) const;
 
     EntityId entity_{};
-    std::vector<ParametricSegment> segments_;
+    Vec3d base_pos_{};
+    double base_yaw_ = 0.0;
+    std::vector<LongSegment> long_segments_;
+    std::vector<LatSegment> lat_segments_;
     RationalTime period_{};
     RationalTime last_commit_time_{};
     RationalTime next_update_time_{};
@@ -232,6 +288,9 @@ public:
     std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
     MotionSegment AdvanceTo(RationalTime t) override;
     ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& /*ang_vel*/) override;
     SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
     bool SupportsSplitStep() const override { return allow_split_step_; }
     RationalTime UpdatePeriod() const override { return period_; }
@@ -241,6 +300,8 @@ public:
     uint64_t SplitStepCount() const override { return split_steps_; }
 
 private:
+    bool ApplyActionPayload(const ScenarioAction& action, std::string* err_out = nullptr);
+
     EntityId entity_{};
     Transform3f pose_ = Transform3f::Identity();
     double yaw_rad_ = 0.0;
@@ -250,6 +311,9 @@ private:
     double lateral_speed_mps_ = 0.0;
     Vec3f velocity_{};
     Vec3f accel_{};
+
+    std::optional<ScenarioAction> pending_action_;
+    RationalTime pending_effective_time_{};
 
     RationalTime period_{};
     RationalTime last_commit_time_{};
@@ -272,6 +336,9 @@ public:
     std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
     MotionSegment AdvanceTo(RationalTime t) override;
     ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& ang_vel) override;
     SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
     bool SupportsSplitStep() const override { return false; }
     RationalTime UpdatePeriod() const override { return period_; }
@@ -307,6 +374,9 @@ public:
     std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
     MotionSegment AdvanceTo(RationalTime t) override;
     ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& /*ang_vel*/) override;
     SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
     bool SupportsSplitStep() const override { return false; }
     RationalTime UpdatePeriod() const override { return period_; }
@@ -392,8 +462,8 @@ public:
     bool ActivateStaticActor(EntityId actor_id, RationalTime activation_time,
                              double initial_rate_hz = 0.0);
 
-    // Evaluate TTC / closing speed / proximity risk, apply promotions & hysteresis+dwell demotions,
-    // and enforce handoff gap <= 1/f_min.
+    // Evaluate TTC / CPA cross-traffic / NPC-NPC / closing speed / proximity risk,
+    // apply promotions & hysteresis+dwell demotions, and enforce handoff gap <= 1/f_min.
     std::vector<LodTransitionRecord> EvaluateRiskAndUpdate(
         RationalTime current_time,
         EntityId ego_id,
@@ -487,11 +557,16 @@ struct ScenarioCondition {
     bool delay_pending = false;
     RationalTime delay_expire_time{};
     uint64_t eval_count = 0;
+
+    // Same-timestamp cascade freeze cache for non-storyboard conditions.
+    bool has_cached_eval_time = false;
+    RationalTime cached_eval_time{};
+    bool cached_eval_result = false;
 };
 
 struct ConditionGroup {
-    std::string name;
-    std::vector<ScenarioCondition> conditions;  // Combined with logical AND
+    std::string name{};
+    std::vector<ScenarioCondition> conditions{};  // Combined with logical AND
 };
 
 struct ScenarioTrigger {
@@ -500,14 +575,19 @@ struct ScenarioTrigger {
     bool single_shot = true;
     bool fired_once = false;
     std::vector<ScenarioAction> actions;
+
+    // Optional storyboard element whose Running -> Complete lifecycle is tracked
+    // across the duration of this trigger's active actions.
+    std::string completion_element_name;
 };
 
 struct ScenarioEvalContext {
     RationalTime current_time{};
     const StateSamplingService* sampling = nullptr;
     StateSamplePolicy sample_policy{};
-    std::vector<CollisionEvent> active_collisions;
-    std::vector<CollisionEvent> interval_collisions;
+    std::vector<CollisionEvent> active_collisions{};
+    std::vector<CollisionEvent> interval_collisions{};
+    const RoadNetwork* road = nullptr;
 };
 
 struct TriggerFireLogEntry {
@@ -535,7 +615,8 @@ public:
 
     // Stage 06 evaluation: evaluates all triggers/conditions (updating every condition's
     // history without losing edges due to short-circuiting), detects zero-progress action
-    // cascades, and executes actions on registered motion models using the configured strategy.
+    // cascades, resolves runtime action targets, tracks action durations, and executes
+    // actions on registered motion models using the configured strategy.
     ScenarioStepReport EvaluateStage06(const ScenarioEvalContext& ctx,
                                        std::map<EntityId, IMotionModel*>& models);
 
@@ -548,16 +629,29 @@ public:
     const std::vector<TriggerFireLogEntry>& FireHistory() const { return fire_history_; }
 
 private:
+    struct PendingEventCompletion {
+        std::string element_name;
+        RationalTime complete_time{};
+    };
+
+    ScenarioAction ResolveActionAtTriggerTime(
+        const ScenarioAction& raw,
+        const ScenarioEvalContext& ctx,
+        const std::map<EntityId, IMotionModel*>& models) const;
     bool EvaluateRawCondition(const ScenarioCondition& cond,
                               const ScenarioEvalContext& ctx) const;
     bool EvaluateConditionWithHistory(ScenarioCondition& cond,
-                                      const ScenarioEvalContext& ctx);
-    bool EvaluateTrigger(ScenarioTrigger& trigger, const ScenarioEvalContext& ctx);
+                                      const ScenarioEvalContext& ctx,
+                                      bool is_cascade_pass);
+    bool EvaluateTrigger(ScenarioTrigger& trigger,
+                         const ScenarioEvalContext& ctx,
+                         bool is_cascade_pass);
     std::string BuildCascadeSignature() const;
 
     uint32_t max_cascade_depth_ = 32;
     std::vector<ScenarioTrigger> triggers_;
     std::map<std::string, StoryboardElementState> storyboard_states_;
+    std::vector<PendingEventCompletion> pending_completions_;
     std::vector<TriggerFireLogEntry> fire_history_;
 };
 

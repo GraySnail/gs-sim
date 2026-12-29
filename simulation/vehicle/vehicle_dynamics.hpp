@@ -38,7 +38,10 @@ public:
     const ActuatorConfig& Config() const { return cfg_; }
 
     // Submit a newly latched command setpoint at latch_time.
-    void SetCommand(float commanded_value, RationalTime latch_time, uint64_t audit_id = 0);
+    void SetCommand(float commanded_value,
+                    RationalTime latch_time,
+                    uint64_t audit_id = 0,
+                    float rate_limit_override = 0.0f);
 
     // Advance actuator internal state from t_prev to t_now.
     float Advance(RationalTime t_now, double dt_s, VehicleControlManager* audit_sink = nullptr);
@@ -57,12 +60,16 @@ private:
         RationalTime ready_time{};
         float target_value = 0.0f;
         uint64_t audit_id = 0;
+        float rate_limit_override = 0.0f;
     };
+
+    void IntegrateWindow(double dt_s);
 
     ActuatorConfig cfg_{};
     float latest_command_ = 0.0f;
     float active_delayed_target_ = 0.0f;
     uint64_t active_audit_id_ = 0;
+    float active_rate_limit_override_ = 0.0f;
     float output_ = 0.0f;
     float output_rate_ = 0.0f;
     bool saturated_ = false;
@@ -72,6 +79,8 @@ private:
     float output_at_command_ = 0.0f;
     std::optional<RationalTime> first_response_time_;
     std::optional<RationalTime> settled_time_;
+    bool has_last_advance_time_ = false;
+    RationalTime last_advance_time_{};
 
     std::deque<DelayedInput> delay_line_;
 };
@@ -79,6 +88,8 @@ private:
 // ---------------------------------------------------------------------------
 // Vehicle Dynamics State & Models
 // ---------------------------------------------------------------------------
+
+struct ChassisCapabilityManifest;
 
 enum class GearShiftState : uint8_t {
     kIdle = 0,
@@ -177,6 +188,14 @@ public:
                                VehicleControlManager* control_mgr = nullptr) = 0;
     virtual const VehicleChassisState& State() const = 0;
     virtual void SetWheelFault(size_t wheel_index, bool fault) = 0;
+
+    // Single-owner post-collision authoritative state commit (default no-op for external models).
+    virtual void CommitSolvedState(const Transform3f& /*pose*/,
+                                   const Vec3f& /*vel*/,
+                                   const Vec3f& /*ang_vel*/) {}
+
+    // Honest capability manifest reflecting signals genuinely modeled by this dynamics backend.
+    virtual ChassisCapabilityManifest BuildChassisCapabilities(double rate_hz = 100.0) const;
 };
 
 // Builtin exact analytic constant-velocity vehicle model ("builtin/constant_velocity").
@@ -197,6 +216,10 @@ public:
 
     const VehicleChassisState& State() const override { return state_; }
     void SetWheelFault(size_t wheel_index, bool fault) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& ang_vel) override;
+    ChassisCapabilityManifest BuildChassisCapabilities(double rate_hz = 100.0) const override;
 
 private:
     float speed_mps_ = 10.0f;
@@ -241,6 +264,10 @@ public:
 
     const VehicleChassisState& State() const override { return state_; }
     void SetWheelFault(size_t wheel_index, bool fault) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& ang_vel) override;
+    ChassisCapabilityManifest BuildChassisCapabilities(double rate_hz = 100.0) const override;
 
     const ActuatorChannel& SteeringActuator() const { return steer_actuator_; }
     const ActuatorChannel& LongitudinalActuator() const { return long_actuator_; }
@@ -328,6 +355,14 @@ struct ChassisCapabilityManifest {
 
     static ChassisCapabilityManifest DefaultPassengerCar(EntityId vehicle_id,
                                                          double rate_hz = 100.0);
+    static ChassisCapabilityManifest ForCalibratedFourWheel(EntityId vehicle_id,
+                                                            double rate_hz = 100.0);
+    static ChassisCapabilityManifest ForKinematicBicycle(EntityId vehicle_id,
+                                                         double rate_hz = 100.0);
+    static ChassisCapabilityManifest ForConstantVelocity(EntityId vehicle_id,
+                                                         double rate_hz = 100.0);
+    static ChassisCapabilityManifest ForFmi2(EntityId vehicle_id,
+                                             double rate_hz = 100.0);
 };
 
 struct ChassisSubscriptionRequest {
