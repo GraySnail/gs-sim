@@ -21,7 +21,7 @@
 | [物理材质与环境响应](physical-material.md) | 光学分层、材料参数和环境影响 |
 | [仿真资产库选型、授权与自动入库](asset-library.md) | 候选素材与许可、内部目录、自动下载、预处理、验收和版本锁定 |
 | [3D 资产制作与离线编译](asset-specification.md) | [OpenDRIVE 建网、编辑与发布](asset-specification.md#地图制作与发布)、自车近场、几何代理与资源入库 |
-| [Codex 与 Blender 自动制图](codex-blender-map-pipeline.md) | Level 2 无人值守生产、路面随机化、自动精修及 Level 3 实景扩展 |
+| [AI Agent 与 Blender 自动制图](ai-agent-blender-map-pipeline.md) | Level 2 无人值守生产、路面随机化、自动精修及 Level 3 实景扩展 |
 | [场景执行与多速率 NPC](scenario-system.md) | [道路网络与交通规则](scenario-system.md#道路网络与交通规则)、NPC 档位、控制权 |
 | [主车控制、执行器与底盘传感器](vehicle-control.md) | 车辆控制输入、执行时序和统一底盘状态 |
 | [仿真服务器与客户端通信](server-client.md) | 会话权限、固定步请求、数据通道及外部评价边界 |
@@ -58,7 +58,7 @@
 
 平台划分为六个子系统。仿真运行时统一管理时间和执行顺序，世界系统维护对象的真实运动状态。渲染位于 GPU 场景和传感器之间。关闭渲染后，仍能执行场景、回放控制输入、验证车辆轨迹及输出状态真值。
 
-**地图交付。** 首版以 [Level 2 自动制图](codex-blender-map-pipeline.md)为目标。OpenDRIVE 源地图离线生成基础环境 Mesh，自动完成路面变化、环境布置与精修。手工编辑层可省略，预留 Level 3 实测约束。公共素材库仅供离线选材。每张地图拥有自包含的[独立目录](asset-specification.md#独立地图目录)，仿真通过[地图入口](operations.md#地图包加载)只读加载本图已编译资源。
+**地图交付。** 首版以 [Level 2 自动制图](ai-agent-blender-map-pipeline.md)为目标。OpenDRIVE 源地图离线生成基础环境 Mesh，自动完成路面变化、环境布置与精修。手工编辑层可省略，预留 Level 3 实测约束。公共素材库仅供离线选材。每张地图拥有自包含的[独立目录](asset-specification.md#独立地图目录)，仿真通过[地图入口](operations.md#地图包加载)只读加载本图已编译资源。
 
 ~~~mermaid
 flowchart LR

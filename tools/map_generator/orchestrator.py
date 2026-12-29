@@ -7,13 +7,13 @@ Single CLI & Python entry point chaining:
   3. surface_variation (4-scale road surface, cross-seam crack, environment & manual delta;
                         cached by auto_layer_key)
   4. map_validator   (independent geometry, seam, overpass, mask & repetition validation)
-  5. codex_refiner   (optional offline mock/proposer or frozen decision replay with L2-05 guard)
+  5. agent_refiner   (optional pluggable AI agent proposer or frozen decision replay with L2-05 guard)
   6. asset_compiler  (--package-map full_authoring + --export-slim runtime_slim + --verify-map;
                       cached by device_output_key)
   7. Atomic release pointer switch (preserving last passing release on any failure)
   8. Batch KPI report (reports/batch_kpi.json)
 
-Implements 3-tier incremental cache keys (docs/codex-blender-map-pipeline.md):
+Implements 3-tier incremental cache keys (docs/ai-agent-blender-map-pipeline.md):
   - base_key          = hash(source_content, origin, converter, geo_rules, tile_size_m)
   - auto_layer_key    = hash(base_key, segment_rules, seed, surface_variant, template_versions,
                              node_groups, edits, refinement_decisions)
@@ -40,13 +40,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.asset_manager.indexer import query_assets
-from tools.codex_refiner.refiner import (
+from tools.agent_refiner.refiner import (
+    AgentProposerBackend,
     EvaluationScore,
     TransientServiceError,
     replay_frozen_decisions,
     run_refinement_loop,
 )
+from tools.asset_manager.indexer import query_assets
 from tools.map_generator.surface_variation import (
     ALGO_VERSION,
     apply_surface_variation_to_map,
@@ -241,13 +242,14 @@ class Level2BuildConfig:
     node_groups_version: str = "gn_v1"
     target_format: str = "glb_v2_standalone_and_slim"
     max_stage_retries: int = 2
-    codex_proposer_fn: Optional[Callable[[Dict[str, Any], int], Dict[str, Any]]] = None
-    codex_task_input: Optional[Dict[str, Any]] = None
-    codex_evaluator_fn: Optional[Callable[[Path], EvaluationScore]] = None
+    agent_proposer_fn: Optional[Callable[[Dict[str, Any], int], Dict[str, Any]]] = None
+    agent_proposer_backend: Optional[AgentProposerBackend] = None
+    agent_task_input: Optional[Dict[str, Any]] = None
+    agent_evaluator_fn: Optional[Callable[[Path], EvaluationScore]] = None
     stage_hook: Optional[Callable[[str, int, Path], None]] = None
     required_checks: Tuple[str, ...] = (
         "validation_passed",
-        "codex_guardrail_ok",
+        "agent_guardrail_ok",
         "full_package_verified",
         "slim_package_verified",
     )
@@ -386,7 +388,7 @@ class Level2Orchestrator:
         cache_hits = {"base": False, "auto_layer": False, "device_output": False}
         checks: Dict[str, bool] = {
             "validation_passed": False,
-            "codex_guardrail_ok": True,
+            "agent_guardrail_ok": True,
             "full_package_verified": False,
             "slim_package_verified": False,
         }
@@ -561,7 +563,7 @@ class Level2Orchestrator:
             _exec_with_retry("surface_variation", _stage_surface)
 
             # ------------------------------------------------------------------
-            # Stage 4: Optional Codex Refinement or Frozen Decision Replay
+            # Stage 4: Optional AI Agent Refinement or Frozen Decision Replay
             # ------------------------------------------------------------------
             refinement_result: Optional[Dict[str, Any]] = None
 
@@ -574,8 +576,8 @@ class Level2Orchestrator:
                     auto_repairs += int(refinement_result.get("replayed_op_count", 0))
                     return
 
-                if cfg.codex_proposer_fn is not None:
-                    task_in = cfg.codex_task_input or {
+                if cfg.agent_proposer_fn is not None or cfg.agent_proposer_backend is not None:
+                    task_in = cfg.agent_task_input or {
                         "task_id": f"refine_{cfg.map_id}",
                         "input_version": auto_layer_key[:12],
                         "chunk_id": "tile_0_0",
@@ -593,34 +595,35 @@ class Level2Orchestrator:
                             target_metric=float(rep["measured"].get("texture_repetition_peak", 0.5)),
                         )
 
-                    eval_fn = cfg.codex_evaluator_fn or _default_eval
-                    model_calls += 1
+                    eval_fn = cfg.agent_evaluator_fn or _default_eval
                     try:
                         refinement_result = run_refinement_loop(
                             work_dir,
                             task_in,
-                            proposer_fn=cfg.codex_proposer_fn,
+                            proposer_fn=cfg.agent_proposer_fn,
+                            proposer_backend=cfg.agent_proposer_backend,
                             evaluator_fn=eval_fn,
                             max_rounds=2,
                             max_transient_retries=1,
                         )
                     except TransientServiceError as exc:
-                        raise TransientBuildError("codex_refiner", str(exc)) from exc
+                        raise TransientBuildError("agent_refiner", str(exc)) from exc
 
+                    model_calls += int(refinement_result.get("model_calls", 1))
                     status = refinement_result.get("final_status")
                     if status == "rejected_l2_05":
-                        checks["codex_guardrail_ok"] = False
+                        checks["agent_guardrail_ok"] = False
                         raise BuildStageError(
-                            category="codex_guardrail_l2_05",
-                            stage="codex_refiner",
-                            message="Codex refinement proposal rejected by L2-05 guardrail",
+                            category="agent_guardrail_l2_05",
+                            stage="agent_refiner",
+                            message="AI agent refinement proposal rejected by L2-05 guardrail",
                             details=refinement_result,
                         )
                     if status == "service_unavailable":
-                        raise TransientBuildError("codex_refiner", "Codex service unavailable")
+                        raise TransientBuildError("agent_refiner", "AI agent service unavailable")
                     auto_repairs += len(refinement_result.get("accepted_operations", []))
 
-            _exec_with_retry("codex_refiner", _stage_refinement)
+            _exec_with_retry("agent_refiner", _stage_refinement)
 
             # ------------------------------------------------------------------
             # Stage 5: Independent Map Validation (map_validator)

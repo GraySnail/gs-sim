@@ -4,8 +4,8 @@
   2. asset_compiler (standalone packaging, slim export, L2-08 relocation, negative mapping rejection)
   3. asset_manager (scaffold, import, 7-group/6-right schema, index rebuild, tamper, seeded query,
      reverse-lookup, zip-slip & script rejection, mocked ambientCG v3 & Poly Haven downloaders)
-  4. codex_refiner (improvement accept, auto-rollback, L2-05 whole-batch rejection, transient retry,
-     frozen replay, Level 3 pass-through & schema validation)
+  4. agent_refiner (vendor-agnostic AI agent backends, improvement accept, auto-rollback,
+     L2-05 whole-batch rejection, transient retry, frozen replay, Level 3 pass-through & schema)
 """
 
 from __future__ import annotations
@@ -27,6 +27,23 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.agent_refiner.refiner import (
+    ALLOWED_AGENT_ACTIONS,
+    AgentProposal,
+    AgentRefinementConfig,
+    AgentRefiner,
+    CallableProposerBackend,
+    EvaluationScore,
+    FrozenReplayProposerBackend,
+    GenericCliProposerBackend,
+    TransientServiceError,
+    get_proposal_json_schema,
+    process_level3_constraints,
+    replay_frozen_decisions,
+    run_refinement_loop,
+    validate_level3_handoff,
+    validate_refinement_proposal,
+)
 from tools.asset_manager.downloader import AmbientCGClient, HttpResponse, PolyHavenClient
 from tools.asset_manager.indexer import (
     import_local_pack,
@@ -42,15 +59,6 @@ from tools.asset_manager.schema import (
     REQUIRED_USAGE_RIGHTS,
     make_asset_metadata_template,
     validate_asset_metadata,
-)
-from tools.codex_refiner.refiner import (
-    EvaluationScore,
-    TransientServiceError,
-    process_level3_constraints,
-    replay_frozen_decisions,
-    run_refinement_loop,
-    validate_level3_handoff,
-    validate_refinement_proposal,
 )
 from tools.map_validator.validator import (
     compute_nonzero_lag_autocorrelation,
@@ -651,9 +659,9 @@ class TestAssetLibraryManager(unittest.TestCase):
         self.assertEqual(len(ph_rec["files"]), 2)
 
 
-class TestCodexRefinerGuardrail(unittest.TestCase):
+class TestAgentRefinerGuardrail(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="gs_test_codex_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="gs_test_agent_refiner_"))
         self.map_dir = self.tmp / "Map01_work"
         (self.map_dir / "editor" / "modifications").mkdir(parents=True, exist_ok=True)
         self.task_input = {
@@ -689,16 +697,24 @@ class TestCodexRefinerGuardrail(unittest.TestCase):
         return evaluator
 
     def test_01_scenario_a_successful_improvement_accept_and_frozen_replay(self) -> None:
-        def good_proposer(inp: Dict[str, Any], round_idx: int) -> Dict[str, Any]:
+        # Verify vendor-agnostic JSON Schema matches the 5-action allowlist
+        schema = get_proposal_json_schema()
+        self.assertEqual(len(ALLOWED_AGENT_ACTIONS), 5)
+        self.assertEqual(
+            set(schema["properties"]["operations"]["items"]["properties"]["action_type"]["enum"]),
+            set(ALLOWED_AGENT_ACTIONS),
+        )
+
+        def good_proposer(inp: Dict[str, Any], round_idx: int) -> AgentProposal:
             if round_idx == 1:
-                return {
-                    "task_id": inp["task_id"],
-                    "decision": "propose",
-                    "defect_id": "DEF-0001",
-                    "evidence_ref": "preview/tile_0_0_top.png",
-                    "reason": "Swap repetitive paving template to fine non-repeating asphalt",
-                    "expected_improvement": "Reduce non-zero-lag autocorrelation below 0.40",
-                    "operations": [
+                return AgentProposal(
+                    task_id=inp["task_id"],
+                    decision="propose",
+                    defect_id="DEF-0001",
+                    evidence_ref="preview/tile_0_0_top.png",
+                    reason="Swap repetitive paving template to fine non-repeating asphalt",
+                    expected_improvement="Reduce non-zero-lag autocorrelation below 0.40",
+                    operations=[
                         {
                             "op_id": "op_001",
                             "target_object_id": "paving_seg_0",
@@ -709,23 +725,22 @@ class TestCodexRefinerGuardrail(unittest.TestCase):
                             "reverify_items": ["texture_repetition"],
                         }
                     ],
-                }
-            return {
-                "task_id": inp["task_id"],
-                "decision": "accept",
-                "defect_id": "DEF-0001",
-                "reason": "Metric meets threshold",
-                "operations": [],
-            }
+                )
+            return AgentProposal(
+                task_id=inp["task_id"],
+                decision="accept",
+                defect_id="DEF-0001",
+                reason="Metric meets threshold",
+                operations=[],
+            )
 
         evaluator = self._make_evaluator({"asphalt_fine_v2": 0.31})
-        res = run_refinement_loop(
-            self.map_dir,
-            self.task_input,
-            proposer_fn=good_proposer,
+        refiner = AgentRefiner(
+            backend=CallableProposerBackend(good_proposer),
             evaluator_fn=evaluator,
-            max_rounds=2,
+            config=AgentRefinementConfig(max_rounds=2, backend_name="callable"),
         )
+        res = refiner.refine(self.map_dir, self.task_input).to_dict()
         self.assertEqual(res["final_status"], "accepted")
         self.assertAlmostEqual(res["baseline_metric"], 0.82)
         self.assertAlmostEqual(res["final_metric"], 0.31)
@@ -739,6 +754,19 @@ class TestCodexRefinerGuardrail(unittest.TestCase):
         self.assertEqual(rep["model_calls"], 0)
         self.assertEqual(rep["replayed_op_ids"], ["op_001"])
         self.assertAlmostEqual(rep["evaluation"]["target_metric"], 0.31)
+
+        # Also verify FrozenReplayProposerBackend runs through AgentRefiner with 0 model calls
+        replay_dir_2 = self.tmp / "Map01_replay_backend"
+        (replay_dir_2 / "editor").mkdir(parents=True)
+        rep2 = run_refinement_loop(
+            replay_dir_2,
+            self.task_input,
+            proposer_backend=FrozenReplayProposerBackend(frozen_path),
+            evaluator_fn=evaluator,
+        )
+        self.assertEqual(rep2["final_status"], "accepted")
+        self.assertEqual(rep2["model_calls"], 0)
+        self.assertAlmostEqual(rep2["final_metric"], 0.31)
 
     def test_02_scenario_b_no_improvement_automatic_rollback(self) -> None:
         def no_improve_proposer(inp: Dict[str, Any], _round: int) -> Dict[str, Any]:
@@ -976,6 +1004,42 @@ class TestCodexRefinerGuardrail(unittest.TestCase):
         applied_l3 = process_level3_constraints(l3_valid, l2_state)
         self.assertEqual(applied_l3["mode"], "level3_constrained")
         self.assertEqual(len(applied_l3["applied_extensions"]), 4)
+
+        # Verify GenericCliProposerBackend stages read-only evidence, --image, and --output-schema
+        dummy_img = self.tmp / "preview_crop.png"
+        dummy_img.write_bytes(b"\x89PNG\r\n\x1a\nMOCK_IMAGE")
+        seen_cmds: List[List[str]] = []
+
+        def mock_cli_runner(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            seen_cmds.append(list(cmd))
+            self.assertIn("--output-schema", cmd)
+            self.assertIn("--image", cmd)
+            schema_file = Path(cmd[cmd.index("--output-schema") + 1])
+            self.assertTrue(schema_file.is_file())
+            self.assertEqual(schema_file.stat().st_mode & 0o222, 0, "Staged schema must be read-only")
+            payload = {
+                "task_id": self.task_input["task_id"],
+                "decision": "accept",
+                "defect_id": "DEF-0001",
+                "reason": "Generic multimodal CLI verified no defect",
+                "operations": [],
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        cli_backend = GenericCliProposerBackend(
+            ["my-multimodal-agent", "exec"],
+            runner=mock_cli_runner,
+        )
+        cli_input = {**self.task_input, "evidence_images": [str(dummy_img)]}
+        cli_res = run_refinement_loop(
+            self.tmp / "Map01_cli_work",
+            cli_input,
+            proposer_backend=cli_backend,
+            evaluator_fn=self._make_evaluator({}),
+        )
+        self.assertEqual(cli_res["final_status"], "accept")
+        self.assertEqual(cli_res["backend_name"], "generic_cli")
+        self.assertEqual(len(seen_cmds), 1)
 
 
 if __name__ == "__main__":

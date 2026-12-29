@@ -7,22 +7,23 @@
 > - `[~]` 已完整实现核心架构、算法、着色器与软件/模拟闭环验证；剩余仅受限于目标物理硬件或外部云/商业环境（已在条目后精确说明）
 > - `[ ]` 尚未实现
 >
-> **最终全量验收基线（2026-12-29，Ubuntu 24.04 x86_64，GCC 13.3.0，Vulkan 1.3.275 / Mesa 25.2.8 Lavapipe `llvmpipe`，VMA 3.0.1，meshoptimizer 0.20，stb_image，Blender 4.0.2，ffmpeg）**：
-> - **CTest 全量测试**：**16/16 测试集 100% 通过**（`33.69 s`）
-> - **Python 离线工具链 + L2 流水线 + 真实 Blender 4.0.2 M3 测试**：**28/28 全部通过**（`test_toolchain.py` 14 + `test_l2_pipeline.py` 10 + `test_blender_m3.py` 4）
-> - **无 GPU / 无 CUDA 依赖边界审计 (`ldd`)**：**17/17 无 GPU 目标 100% 洁净**（`gs_sim_nogpu`、`gs_sim_client`、`gs_sim_hil_receiver`、`map_converter`、`asset_compiler` 及全部 12 个无 GPU 测试均为 0 Vulkan / CUDA / X11 / Wayland 链接依赖）
-> - **CC0 真实实拍资产库 (`asset_library/`)**：通过官方 API 拉取并校验 **16 个真实 CC0 资产**（ambientCG 2K 沥青/混凝土/砖墙 PBR、Poly Haven 2K 纯天空 HDRI 4 套 + 城市 HDRI 2 套、Poly Haven 3D glTF 路灯/护栏/消防栓），`index.json` **0 校验错误**
-> - **Vulkan 1.3 照片级光追相机实图**：`gs_sim_server --backend vulkan --quality photoreal --rt-spp 16` 已完成晴天、雨后积水反射、金黄日落与 190° 鱼眼实拍出图及目视质检（25 个静态 BLAS、动态 TLAS、3 级 DDGI、243 MB 真实 2K PBR/HDRI 纹理、A-Trous 保边双边去噪 + Bloom + ACES ISP，全部 11 阶段 GPU 时间戳非零）
+> **最终全量验收基线（2026-12-29，Ubuntu 24.04 x86_64，GCC 13.3.0，Vulkan 1.3.275 / Mesa 25.2.8 Lavapipe `llvmpipe`，VMA 3.0.1，Jolt Physics v5.2.0，meshoptimizer 0.20，stb_image，Blender 4.0.2，ffmpeg）**：
+> - **CTest 全量测试（含 Vulkan 1.3 光追）**：**21/21 测试集 100% 通过**（新增 `test_multicam_overlap_svgf`、`test_bc_codec_and_streaming`、`test_jolt_and_calibrated_dynamics`、`test_gpu_lidar_radar`、`test_viz_mcap_and_ws`）
+> - **严格无 GPU 构建（`-DGS_BUILD_GPU=OFF`）**：**15/15 无 GPU 测试集 100% 通过**（含 Jolt Physics v5.2.0、14-DOF/FMI 2.0 动力学与 `gs_sim_viz_bridge`）
+> - **Python 离线工具链 + L2 流水线 + 真实 Blender 4.0.2 M3 + ISO 车辆标定自检**：**28/28 单元测试 + `calibrate_vehicle.py --self-test` 全部通过**
+> - **无 GPU / 无 CUDA 依赖边界审计 (`ldd`) & C ABI 审计 (`nm`)**：全部无 GPU 二进制（`gs_sim_nogpu`、`gs_sim_client`、`gs_sim_hil_receiver`、`gs_sim_viz_bridge`、`map_converter`、`asset_compiler`、`libgs_sim_c_api.so` 等）**0 Vulkan / CUDA / X11 / Wayland 链接依赖**；`libgs_sim_c_api.so` **0 个 C++ `_Z*` 符号泄漏**
+> - **CC0 真实实拍资产库 (`asset_library/`)**：通过 [`assets.lock.json`](assets.lock.json) + [`sync_assets.py`](tools/asset_manager/sync_assets.py) 从私有资产仓 `GraySnail/gs-sim-assets@v1.0.0` 锁定校验 **21 组资产 / 100 文件**，`index.json` **0 校验错误**
+> - **Vulkan 1.3 照片级光追（SHaRC 多相机重叠 + SVGF 时域降噪）+ GPU LiDAR `.pcd` + MCAP 实测**：已完成晴天、湿路积水反射、金黄日落与 190° 鱼眼实拍出图目视质检，共享 TLAS GPU LiDAR 实测输出有效 `.pcd` 点云（2,738 点），`gs_sim_viz_bridge` 实测输出通过 CRC32 校验的 MCAP v1.0 录制包
 
 ---
 
 ## 0. 总体工程结构与构建边界 (`docs/project-structure.md`, `docs/sim-engine-design.md`)
 
-- [x] **0.1 CMake + Ninja C++17 构建体系**：根 [CMakeLists.txt](CMakeLists.txt) 统一设置 `CMAKE_CXX_STANDARD=17`、`CMAKE_CXX_STANDARD_REQUIRED=ON`、`CMAKE_CXX_EXTENSIONS=OFF`
-- [x] **0.2 模块化库目标与无环依赖边界**：`sim_core`、`sim_assets`、`sim_collision`、`sim_world`、`sim_runtime`、`sim_gpu`、`sim_sensors`、`sim_io`、`sim_app_lib`/`sim_app_nogpu_lib`、`gs_sim_server`、`gs_sim_nogpu`、`gs_sim_client`、`gs_sim_hil_receiver`、`map_converter`、`asset_compiler` 原生无环链接
-- [x] **0.3 无 GPU 依赖验收**：`ldd` 审计 17/17 无 GPU 可执行文件与测试均为 0 Vulkan / CUDA / X11 / Wayland 依赖
-- [x] **0.4 C ABI 与 C++14 兼容客户端**：[interfaces/c_api/gs_sim_c_api.h](interfaces/c_api/gs_sim_c_api.h)（纯 C11 校验通过）与 [interfaces/cpp/gs_sim_cpp14.hpp](interfaces/cpp/gs_sim_cpp14.hpp)，[tests/test_cpp14_client.cpp](tests/test_cpp14_client.cpp) 严格 `-std=c++14`（`__cplusplus=201402`）编译运行通过
-- [x] **0.5 离线着色器编译**：[engine/rhi/vulkan/CMakeLists.txt](engine/rhi/vulkan/CMakeLists.txt) 通过 `glslangValidator -V` 离线编译全部 9 个 SPIR-V 着色器（`perspective_pbr.vert`/`.frag`、`fisheye_raycast.comp`、`ray_query_rt.comp`、`multiview_pbr.vert`/`.frag`、`ddgi_update.comp`、`photoreal_pt.comp`、`denoise_isp.comp`）
+- [x] **0.1 CMake + Ninja C++17 构建体系**：根 [CMakeLists.txt](CMakeLists.txt) 统一设置 `CMAKE_CXX_STANDARD=17`、`CMAKE_CXX_STANDARD_REQUIRED=ON`、`CMAKE_CXX_EXTENSIONS=OFF`、`CMAKE_POSITION_INDEPENDENT_CODE=ON`
+- [x] **0.2 模块化库目标与无环依赖边界**：`sim_core`、`sim_assets`、`sim_collision`（静态私有链接 Jolt Physics v5.2.0）、`sim_world`、`sim_runtime`、`sim_gpu`、`sim_sensors`、`sim_io`、`sim_viz`、`gs_sim_c_api`（独立共享库）、`sim_app_lib`/`sim_app_nogpu_lib`、`gs_sim_server`、`gs_sim_nogpu`、`gs_sim_client`、`gs_sim_hil_receiver`、`gs_sim_viz_bridge`、`map_converter`、`asset_compiler` 原生无环链接
+- [x] **0.3 无 GPU 依赖验收**：`ldd` 审计全部无 GPU 可执行文件、共享库与测试均为 0 Vulkan / CUDA / X11 / Wayland 依赖
+- [x] **0.4 C ABI 与 C++14 兼容客户端**：[interfaces/c_api/gs_sim_c_api.h](interfaces/c_api/gs_sim_c_api.h)（纯 C11 校验通过）与 [interfaces/cpp/gs_sim_cpp14.hpp](interfaces/cpp/gs_sim_cpp14.hpp)，[tests/test_cpp14_client.cpp](tests/test_cpp14_client.cpp) 动态链接 `libgs_sim_c_api.so.1` 且严格 `-std=c++14`（`__cplusplus=201402`）编译运行通过
+- [x] **0.5 离线着色器编译**：[engine/rhi/vulkan/CMakeLists.txt](engine/rhi/vulkan/CMakeLists.txt) 通过 `glslangValidator -V` 离线编译全部 **13 个 SPIR-V 着色器**（`perspective_pbr.vert`/`.frag`、`fisheye_raycast.comp`、`ray_query_rt.comp`、`multiview_pbr.vert`/`.frag`、`ddgi_update.comp`、`sharc_resolve.comp`、`svgf_temporal.comp`、`photoreal_pt.comp`、`denoise_isp.comp`、`lidar_rt.comp`、`radar_rt.comp`）
 - [x] **0.6 公共头文件独立包含检查**：`sim_core`（[engine/core/](engine/core/)）公共契约头文件无反向业务依赖
 
 ---
@@ -145,16 +146,16 @@
 
 ---
 
-## 10. 资产库管理与离线地图工具链 (`docs/asset-library.md`, `docs/asset-specification.md`, `docs/codex-blender-map-pipeline.md`, `docs/map-toolchain-development-plan.md`)
+## 10. 资产库管理与离线地图工具链 (`docs/asset-library.md`, `docs/asset-specification.md`, `docs/ai-agent-blender-map-pipeline.md`, `docs/map-toolchain-development-plan.md`)
 
 - [x] **10.1 本地 CC0 资产管理器 CLI 与真实试点素材库 (`tools/asset_manager/`, `asset_library/`)**：纯文件系统 + 可重建 `index.json`、7 组 Schema + 6 权矩阵、SHA-256 校验、反查、ambientCG/Poly Haven 官方 API 拉取并实测入库 **16 个真实 CC0 资产（0 问题）**
 - [x] **10.2 C++17 OpenDRIVE 离线地图转换器 (`tools/map_converter/`)**：解析 `.xodr` 并自动生成/转换全部 6 张标准地图 `Map01`–`Map06`
 - [x] **10.3 C++17 资产离线编译器 + 真实 `meshoptimizer` + BC5/BC7 打包 (`tools/asset_compiler/`)**：链接真实 `libmeshoptimizer` 执行顶点缓存/过绘制/顶点抓取优化、`meshopt_simplify` LOD1/LOD2 与 `meshopt_buildMeshlets`（100% 保留图元映射表，缺映射拦截）、BC7/BC5 Mipmap 纹理描述符、独立 `maps/<MapName>/` 打包与 `--export-slim`（零 Vulkan 依赖）
 - [x] **10.4 独立地图质量验证器 (`tools/map_validator/`)**：实测 `Map01`–`Map06` 全部满足水平 `<= 1 cm`、高程 `<= 5 mm`、接缝 `<= 1 mm`、立交 6.0 m 隔离、保护掩码 0 违规与自相关重复度检测
 - [x] **10.5 真实 Blender 4.0.2 无头制图与视频交付 — Milestone M3 (`tools/blender/generate_map.py`, `tests/test_blender_m3.py`)**：实跑 **Blender 4.0.2** `--background --factory-startup` 导入 `Map01` + 真实 `Asphalt020L` 2K 贴图 + HDRI，生成可移植 `.blend`、`0.0 m` 往返误差 GLB、Cycles 驾驶视角 PNG + 256 m 接缝顶视图，并用 `ffmpeg` 生成 H.264 `.mp4` 驾驶视频（4/4 通过）
-- [~] **10.6 Level 2 无人值守编排与 Codex 自动精修护栏 (`tools/map_generator/`, `tools/codex_refiner/`)**：
-  - *已实现并验证 (`tests/test_l2_pipeline.py` 10/10 通过)*：4 尺度确定性路面与 `255.4–257.1 m` 跨缝主裂缝（256 m vs 128 m 重分块比特一致）、3 级增量缓存键、完整 `L2-01`..`L2-08` 验收、Codex 5 动作白名单与 `L2-05` 越权整批拒绝、无改善自动回滚、L3 4 项交接 Schema
-  - *受限于外部工具环境*：在线 `codex exec` 多模态大模型 CLI 未在本机登录配置，精修闭环已通过离线决策重放与护栏回归验证
+- [~] **10.6 Level 2 无人值守编排与厂商无关 AI Agent 自动精修护栏 (`tools/map_generator/`, `tools/agent_refiner/`)**：
+  - *已实现并验证 (`tests/test_toolchain.py` + `tests/test_l2_pipeline.py` 24/24 通过)*：4 尺度确定性路面与 `255.4–257.1 m` 跨缝主裂缝（256 m vs 128 m 重分块比特一致）、3 级增量缓存键、完整 `L2-01`..`L2-08` 验收、厂商无关 `AgentRefiner` + 3 类可插拔后端（`callable` / `generic_cli` / `frozen_replay`）、JSON Schema 导出、5 动作白名单与 `L2-05` 越权整批拒绝、无改善自动回滚、L3 4 项交接 Schema
+  - *受限于外部工具环境*：在线多模态 AI Agent CLI（Antigravity/Gemini CLI、Claude Code、Codex CLI 或本地 VLM）未在本机配置凭据，精修闭环已通过只读沙箱 CLI 桩、进程内回调、离线决策零模型重放与护栏回归验证
 
 ---
 

@@ -2,7 +2,7 @@
 """Deterministic 4-Scale Road Surface, Cross-Seam Crack, Environment Auto-Placement,
 and Optional Manual Delta Overlay Engine for gs-sim Level 2 map generation.
 
-Implements docs/codex-blender-map-pipeline.md & docs/map-toolchain-development-plan.md:
+Implements docs/ai-agent-blender-map-pipeline.md & docs/map-toolchain-development-plan.md:
   - Deterministic RNG strictly keyed on:
       (map_id, map_seed, paving_segment_id, effect_class, candidate_slot, variant)
     Independent streams for base, cracks, patches, marking_wear, buildings, vegetation,
@@ -56,7 +56,7 @@ NON_SURFACE_EFFECT_CLASSES = frozenset({"buildings", "vegetation", "lamps", "man
 
 ROAD_PROFILES: Tuple[str, ...] = ("New", "Normal", "Local Aging", "Resurfaced")
 
-# First-round calibration caps per single lane per 100 m (docs/codex-blender-map-pipeline.md)
+# First-round calibration caps per single lane per 100 m (docs/ai-agent-blender-map-pipeline.md)
 CALIBRATION_PROFILES: Dict[str, Dict[str, Any]] = {
     "New": {
         "min_cracks_per_100m_lane": 0,
@@ -631,7 +631,7 @@ def build_paving_segments(
 
     Supports:
       - 'benchmark_3seg': 0-180m New, 180-420m Normal, 420-600m Local Aging
-        (docs/codex-blender-map-pipeline.md exact 600 m cross-tile spec)
+        (docs/ai-agent-blender-map-pipeline.md exact 600 m cross-tile spec)
       - 'm3_6seg': 0-100 New, 100-250 Normal, 250-350 Normal (light_wear),
         350-450 Local Aging, 450-550 Resurfaced, 550-600 Normal (transition)
         (docs/map-toolchain-development-plan.md M3 spec)
@@ -1281,7 +1281,7 @@ def generate_surface_and_environment_layer(
             # --- Scale 3: Cracks (strictly obeying profile caps & marking protection masks) ---
             seg_cracks_count_by_lane: Dict[int, int] = {ln["lane_id"]: 0 for ln in lanes_mid}
 
-            # Fixed 255.4 m -> 257.1 m cross-seam benchmark crack (docs/codex-blender-map-pipeline.md)
+            # Fixed 255.4 m -> 257.1 m cross-seam benchmark crack (docs/ai-agent-blender-map-pipeline.md)
             if (
                 include_seam_benchmark_crack
                 and s0 <= 255.4

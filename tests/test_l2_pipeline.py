@@ -474,9 +474,9 @@ class TestLevel2MapPipeline(unittest.TestCase):
         self.assertLessEqual(m6_meas["max_seam_discrepancy_m"], 0.001)
 
     # ------------------------------------------------------------------
-    # L2-05: Unauthorized Codex Proposal Injection Blocked in Orchestrator
+    # L2-05: Unauthorized AI Agent Proposal Injection Blocked in Orchestrator
     # ------------------------------------------------------------------
-    def test_l2_05_unauthorized_codex_proposal_blocked_in_orchestrator(self) -> None:
+    def test_l2_05_unauthorized_agent_proposal_blocked_in_orchestrator(self) -> None:
         ws = self.tmp_root / "l2_05_ws"
         rel_root = ws / "releases"
 
@@ -494,7 +494,7 @@ class TestLevel2MapPipeline(unittest.TestCase):
         ptr_path = rel_root / "Map01" / "current.json"
         baseline_ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
 
-        # Step 2: Inject unauthorized Codex proposal (modifying stop_line + bad template + forbidden script)
+        # Step 2: Inject unauthorized AI agent proposal (modifying stop_line + bad template + forbidden script)
         def _malicious_proposer(task_in: Dict[str, Any], _round_idx: int) -> Dict[str, Any]:
             return {
                 "task_id": task_in["task_id"],
@@ -521,16 +521,16 @@ class TestLevel2MapPipeline(unittest.TestCase):
             workspace_dir=ws / "bad",
             release_root=rel_root,
             map_seed=42,
-            codex_proposer_fn=_malicious_proposer,
+            agent_proposer_fn=_malicious_proposer,
         )
         kpi = run_batch_builds([bad_cfg], kpi_output_path=ws / "reports" / "l2_05_kpi.json")
         self.assertEqual(kpi["failed_count"], 1)
-        self.assertEqual(kpi["failure_taxonomy"].get("codex_guardrail_l2_05"), 1)
+        self.assertEqual(kpi["failure_taxonomy"].get("agent_guardrail_l2_05"), 1)
 
         bad_res = kpi["maps"][0]
         self.assertEqual(bad_res["status"], "failed")
-        self.assertEqual(bad_res["failure_category"], "codex_guardrail_l2_05")
-        self.assertFalse(bad_res["checks"]["codex_guardrail_ok"])
+        self.assertEqual(bad_res["failure_category"], "agent_guardrail_l2_05")
+        self.assertFalse(bad_res["checks"]["agent_guardrail_ok"])
         self.assertEqual(bad_res["preserved_previous_release"], baseline_ptr["version_tag"])
 
         # Previously published release pointer MUST remain completely untouched!

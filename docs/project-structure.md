@@ -32,7 +32,7 @@ sim_engine/
 │   └── cpp/ c_api/ cuda/ shared_memory/ network/ hil/ server/ client/ ros/
 ├── tools/
 │   ├── asset_manager/ map_converter/ map_generator/ blender/
-│   └── codex_refiner/ map_validator/ asset_compiler/ benchmark/
+│   └── agent_refiner/ map_validator/ asset_compiler/ benchmark/
 ├── asset_library/                  可选的本地公共素材库
 ├── maps/                           每张地图一个独立目录
 └── configs/ examples/ tests/ docs/ third_party/
@@ -44,7 +44,7 @@ sim_engine/
 
 按[独立开发计划](map-toolchain-development-plan.md)优先开发 tools/ 下的离线工具。仅启用制图目标时，无需构建仿真 Server、运行时调度器、传感器或 Vulkan 后端。仿真引擎也不反向依赖 Blender 的 Python 环境。
 
-`tools/map_converter` 依据[OpenDRIVE 生成基础环境网格](asset-specification.md#从-opendrive-生成基础环境-mesh)，输出道路索引、几何和源映射。[Codex 与 Blender 自动制图](codex-blender-map-pipeline.md)在转换与编译之间产生可复建的自动编辑层。asset_compiler 统一编译地图生成资产与美术资产。Blender Python 与 Codex CLI 只用于离线生产，C++17 运行时读取版本匹配的包，不依赖离线工具。
+`tools/map_converter` 依据[OpenDRIVE 生成基础环境网格](asset-specification.md#从-opendrive-生成基础环境-mesh)，输出道路索引、几何和源映射。[AI Agent 与 Blender 自动制图](ai-agent-blender-map-pipeline.md)在转换与编译之间产生可复建的自动编辑层。asset_compiler 统一编译地图生成资产与美术资产。Blender Python 与 AI Agent CLI 只用于离线生产，C++17 运行时读取版本匹配的包，不依赖离线工具。
 
 | 候选构建目标 | 允许依赖 | 边界 |
 |---|---|---|

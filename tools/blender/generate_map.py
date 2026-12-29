@@ -20,7 +20,7 @@ Also supports pure-Python CI verification without Blender installed:
       --whitebox-glb <path/to/editor/whitebox.glb> \
       --output-dir <path/to/out_dir>
 
-Enforces docs/codex-blender-map-pipeline.md & Milestone M3:
+Enforces docs/ai-agent-blender-map-pipeline.md & Milestone M3:
   - 5 strict collections: Base_ReadOnly, Auto_Generated, Manual_Delta, Proxies, Inspection_Cameras
   - Inspection_Cameras & temporary helpers strictly excluded from runtime GLB export
   - BMesh local repair & verification policy ONLY (same-road, same-elevation-layer,
@@ -178,7 +178,7 @@ def validate_bake_safety(
 ) -> Tuple[bool, Dict[str, Any]]:
     """Verify Cycles baking configuration against the 2.62 GB full-tile trap.
 
-    Per docs/codex-blender-map-pipeline.md:
+    Per docs/ai-agent-blender-map-pipeline.md:
       A naive 256 m tile baked at 1 cm/px RGBA8 requires
       25,600 * 25,600 * 4 = 2,621,440,000 bytes (~2.62 GB) BEFORE mipmaps!
       Full-tile uniform dense baking is strictly rejected; production must use
@@ -241,7 +241,7 @@ def validate_bake_safety(
 
 
 def _validate_bmesh_policy(allow_global_weld: bool = False) -> Tuple[bool, Dict[str, Any]]:
-    """Enforce local-only BMesh geometry repair rules (docs/codex-blender-map-pipeline.md)."""
+    """Enforce local-only BMesh geometry repair rules (docs/ai-agent-blender-map-pipeline.md)."""
     policy = {
         "local_connectivity_only": True,
         "merge_scope": "same_source_road_and_same_elevation_layer_only",
@@ -650,7 +650,7 @@ def _configure_asphalt_material(
 
     # Deterministic continuous ENU cracks:
     # (a) Organic Voronoi edge cracks gated by BOTH s-age ramp AND localized 2D wear patch mask
-    #     (per docs/codex-blender-map-pipeline.md: never cover the whole road in a uniform Voronoi grid!)
+    #     (per docs/ai-agent-blender-map-pipeline.md: never cover the whole road in a uniform Voronoi grid!)
     warp_noise = nt.nodes.new("ShaderNodeTexNoise")
     warp_noise.location = (-820, -360)
     warp_noise.inputs["Scale"].default_value = 1.6
