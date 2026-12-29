@@ -33,6 +33,8 @@ struct PackedTextureDescriptor {
     std::string texture_id;
     std::string source_path;
     std::string source_sha256;
+    std::string gstex_path;             // Relative path to encoded BC5/BC7 .gstex binary
+    std::string gstex_sha256;           // SHA-256 of the saved .gstex file
     TextureSemanticRole semantic_role = TextureSemanticRole::kBaseColor;
     TextureCompressionFormat format = TextureCompressionFormat::kBC7_SRGB;
     std::string color_space = "sRGB";  // "sRGB" for color/emissive, "linear" for normal/ORM
@@ -42,6 +44,12 @@ struct PackedTextureDescriptor {
     uint64_t total_compressed_bytes = 0;
     uint64_t uncompressed_rgba8_bytes = 0;
     double compression_ratio = 1.0;
+    uint32_t gstex_width = 0;
+    uint32_t gstex_height = 0;
+    uint32_t gstex_mip_levels = 0;
+    uint64_t compressed_bytes = 0;
+    uint64_t uncompressed_bytes = 0;
+    double gstex_compression_ratio = 1.0;
     std::vector<MipLevelDescriptor> mips;
 };
 
@@ -61,6 +69,8 @@ struct MapPackageResult {
     size_t deduplicated_asset_count = 0;
     size_t total_triangles = 0;
     size_t packed_texture_count = 0;
+    size_t gstex_file_count = 0;
+    uint64_t total_gstex_compressed_bytes = 0;
 };
 
 // Pure-CPU (zero Vulkan) mipmap chain & BC7 (color/ORM) / BC5 (normal) texture compression

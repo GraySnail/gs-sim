@@ -2,6 +2,7 @@ add_library(sim_assets
     config_loader.cpp
     mesh_asset.cpp
     texture_loader.cpp
+    bc_codec.cpp
     ../materials/material_database.cpp
     ../streaming/chunk_streamer.cpp
 )

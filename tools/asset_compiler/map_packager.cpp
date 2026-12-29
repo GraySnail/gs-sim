@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -10,6 +12,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "engine/assets/bc_codec.hpp"
+#include "engine/assets/texture_loader.hpp"
 #include "tools/asset_compiler/mesh_compiler.hpp"
 #include "tools/common/glb_io.hpp"
 #include "tools/common/path_safety.hpp"
@@ -112,6 +116,7 @@ bool CheckNoEscapingSymlinksInTree(const fs::path& root, std::string* error_out)
 }
 
 std::string InferFileRole(const std::string& rel) {
+    if (rel.size() >= 6 && rel.substr(rel.size() - 6) == ".gstex") return "compressed_texture";
     if (rel.rfind("runtime/tiles/", 0) == 0) return "tile";
     if (rel.rfind("runtime/collision/", 0) == 0) return "collision";
     if (rel.rfind("runtime/sensor_proxies/", 0) == 0) return "sensor_proxy";
@@ -143,6 +148,15 @@ const char* TextureCompressionFormatToString(TextureCompressionFormat fmt) {
         case TextureCompressionFormat::kBC5_UNORM: return "BC5_UNORM";
     }
     return "BC7_SRGB";
+}
+
+gs::BcFormat ToGsBcFormat(TextureCompressionFormat fmt) {
+    switch (fmt) {
+        case TextureCompressionFormat::kBC7_SRGB: return gs::BcFormat::kBC7_SRGB;
+        case TextureCompressionFormat::kBC7_UNORM: return gs::BcFormat::kBC7_UNORM;
+        case TextureCompressionFormat::kBC5_UNORM: return gs::BcFormat::kBC5_UNORM;
+    }
+    return gs::BcFormat::kBC7_SRGB;
 }
 
 TextureSemanticRole InferTextureRoleFromPath(const std::string& path) {
@@ -178,6 +192,151 @@ bool HasTextureExtension(const std::string& path) {
     return false;
 }
 
+bool HasDecodableLdrExtension(const std::string& path) {
+    std::string lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const char* ext : {".png", ".jpg", ".jpeg", ".tga", ".bmp"}) {
+        std::string e(ext);
+        if (lower.size() >= e.size() &&
+            lower.compare(lower.size() - e.size(), e.size(), e) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string SanitizeTextureFilename(const std::string& id) {
+    std::string out;
+    out.reserve(id.size());
+    for (unsigned char c : id) {
+        if (std::isalnum(c) || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.empty()) out = "texture";
+    return out;
+}
+
+uint64_t DeterministicHash64(const std::string& s) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+float DeterministicValueNoise2D(uint32_t x, uint32_t y, uint32_t period, uint64_t seed) {
+    uint64_t k = (static_cast<uint64_t>(x % period) * 73856093ull) ^
+                 (static_cast<uint64_t>(y % period) * 19349663ull) ^ seed;
+    k ^= (k >> 33u);
+    k *= 0xff51afd7ed558ccdull;
+    k ^= (k >> 33u);
+    k *= 0xc4ceb9fe1a85ec53ull;
+    k ^= (k >> 33u);
+    return static_cast<float>(k & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+}
+
+// Synthesize a deterministic, seamlessly tileable procedural PBR RGBA8 tile
+// (default 128x128) when packaging procedural maps without external PNGs.
+std::vector<uint8_t> SynthesizeDeterministicPbrTile(const std::string& texture_id,
+                                                    TextureSemanticRole role,
+                                                    uint32_t width,
+                                                    uint32_t height) {
+    std::vector<uint8_t> rgba(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u, 255u);
+    const uint64_t seed = DeterministicHash64(texture_id);
+
+    std::string lower = texture_id;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    // Choose physically plausible base palette from material name.
+    float base_r = 68.0f, base_g = 70.0f, base_b = 74.0f;  // Asphalt default
+    float base_rough = 0.80f;
+    float base_metal = 0.0f;
+    if (lower.find("marking") != std::string::npos || lower.find("white") != std::string::npos) {
+        base_r = 228.0f; base_g = 228.0f; base_b = 220.0f;
+        base_rough = 0.58f;
+    } else if (lower.find("yellow") != std::string::npos) {
+        base_r = 224.0f; base_g = 178.0f; base_b = 38.0f;
+        base_rough = 0.56f;
+    } else if (lower.find("concrete") != std::string::npos || lower.find("curb") != std::string::npos ||
+               lower.find("sidewalk") != std::string::npos) {
+        base_r = 152.0f; base_g = 150.0f; base_b = 144.0f;
+        base_rough = 0.78f;
+    } else if (lower.find("grass") != std::string::npos || lower.find("verge") != std::string::npos ||
+               lower.find("foliage") != std::string::npos) {
+        base_r = 72.0f; base_g = 104.0f; base_b = 56.0f;
+        base_rough = 0.88f;
+    } else if (lower.find("metal") != std::string::npos || lower.find("guardrail") != std::string::npos) {
+        base_r = 162.0f; base_g = 166.0f; base_b = 172.0f;
+        base_rough = 0.35f;
+        base_metal = 0.88f;
+    }
+
+    auto height_at = [&](uint32_t x, uint32_t y) -> float {
+        const float u = static_cast<float>(x % width) / static_cast<float>(width);
+        const float v = static_cast<float>(y % height) / static_cast<float>(height);
+        constexpr float kTwoPi = 6.28318530718f;
+        const float wave = 0.5f * std::sin(kTwoPi * (2.0f * u + 1.0f * v)) +
+                           0.3f * std::cos(kTwoPi * (3.0f * v - 1.0f * u));
+        const float grain = DeterministicValueNoise2D(x, y, width, seed) - 0.5f;
+        return 0.14f * wave + 0.08f * grain;
+    };
+
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            uint8_t* px = rgba.data() + (static_cast<size_t>(y) * width + x) * 4u;
+            const float n0 = DeterministicValueNoise2D(x, y, width, seed);
+            const float n1 = DeterministicValueNoise2D(x / 2u, y / 2u, std::max(1u, width / 2u), seed ^ 0x9e3779b97f4a7c15ull);
+            const float micro = (n0 * 0.55f + n1 * 0.45f) - 0.5f;
+
+            if (role == TextureSemanticRole::kBaseColor) {
+                const float delta = micro * 26.0f;
+                px[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(base_r + delta)), 0, 255));
+                px[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(base_g + delta)), 0, 255));
+                px[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(base_b + delta)), 0, 255));
+                px[3] = 255u;
+            } else if (role == TextureSemanticRole::kEmissive) {
+                const float glow = 0.65f + 0.35f * (0.5f + micro);
+                px[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(230.0f * glow)), 0, 255));
+                px[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(196.0f * glow)), 0, 255));
+                px[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(128.0f * glow)), 0, 255));
+                px[3] = 255u;
+            } else if (role == TextureSemanticRole::kNormal) {
+                const float hx0 = height_at((x + width - 1u) % width, y);
+                const float hx1 = height_at((x + 1u) % width, y);
+                const float hy0 = height_at(x, (y + height - 1u) % height);
+                const float hy1 = height_at(x, (y + 1u) % height);
+                float nx = -(hx1 - hx0) * 1.2f;
+                float ny = -(hy1 - hy0) * 1.2f;
+                float nz = 1.0f;
+                const float inv_len = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
+                nx *= inv_len;
+                ny *= inv_len;
+                nz *= inv_len;
+                px[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((nx * 0.5f + 0.5f) * 255.0f)), 0, 255));
+                px[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((ny * 0.5f + 0.5f) * 255.0f)), 0, 255));
+                px[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((nz * 0.5f + 0.5f) * 255.0f)), 0, 255));
+                px[3] = 255u;
+            } else {
+                // ORM: R = AO, G = Roughness, B = Metallic
+                const float ao = std::clamp(0.88f + micro * 0.16f, 0.4f, 1.0f);
+                const float rough = std::clamp(base_rough + micro * 0.14f, 0.08f, 0.98f);
+                const float metal = std::clamp(base_metal, 0.0f, 1.0f);
+                px[0] = static_cast<uint8_t>(std::lround(ao * 255.0f));
+                px[1] = static_cast<uint8_t>(std::lround(rough * 255.0f));
+                px[2] = static_cast<uint8_t>(std::lround(metal * 255.0f));
+                px[3] = 255u;
+            }
+        }
+    }
+    return rgba;
+}
+
 nlohmann::json SerializePackedTextureDescriptor(const PackedTextureDescriptor& d) {
     nlohmann::json mips_j = nlohmann::json::array();
     for (const auto& m : d.mips) {
@@ -195,6 +354,8 @@ nlohmann::json SerializePackedTextureDescriptor(const PackedTextureDescriptor& d
         {"texture_id", d.texture_id},
         {"source_path", d.source_path},
         {"source_sha256", d.source_sha256},
+        {"gstex_path", d.gstex_path},
+        {"gstex_sha256", d.gstex_sha256},
         {"semantic_role", TextureSemanticRoleToString(d.semantic_role)},
         {"compression_format", TextureCompressionFormatToString(d.format)},
         {"color_space", d.color_space},
@@ -206,6 +367,12 @@ nlohmann::json SerializePackedTextureDescriptor(const PackedTextureDescriptor& d
         {"total_compressed_bytes", d.total_compressed_bytes},
         {"uncompressed_rgba8_bytes", d.uncompressed_rgba8_bytes},
         {"compression_ratio", d.compression_ratio},
+        {"gstex_width", d.gstex_width},
+        {"gstex_height", d.gstex_height},
+        {"gstex_mip_levels", d.gstex_mip_levels},
+        {"compressed_bytes", d.compressed_bytes},
+        {"uncompressed_bytes", d.uncompressed_bytes},
+        {"gstex_compression_ratio", d.gstex_compression_ratio},
         {"mips", std::move(mips_j)},
     };
 }
@@ -660,8 +827,74 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
         total_tris += compiled.lod0_triangles;
     }
 
-    // Pack pure-CPU mipmap chains & BC7 (color/ORM) / BC5 (normal) texture compression descriptors.
+    // Pack pure-CPU mipmap chains & real BC7 (color/ORM) / BC5 (normal) .gstex binary files.
+    constexpr uint32_t kSynthesizedTileDim = 128u;
     std::vector<PackedTextureDescriptor> packed_textures;
+    std::set<std::string> used_gstex_names;
+
+    auto emit_gstex_for_descriptor = [&](PackedTextureDescriptor& td) -> bool {
+        gs::BcFormat bc_fmt = ToGsBcFormat(td.format);
+        std::vector<uint8_t> src_rgba;
+        uint32_t enc_w = kSynthesizedTileDim;
+        uint32_t enc_h = kSynthesizedTileDim;
+        bool loaded_real_image = false;
+
+        if (!td.source_path.empty() && HasDecodableLdrExtension(td.source_path)) {
+            std::string resolved_src;
+            if (IsRelativePathSafeWithinRoot(in_root.string(), td.source_path, &resolved_src, nullptr) &&
+                fs::is_regular_file(resolved_src)) {
+                bool is_srgb = (td.format == TextureCompressionFormat::kBC7_SRGB);
+                auto loaded = gs::LoadLdrTexture(resolved_src, is_srgb, /*desired_max_dim=*/0, nullptr);
+                if (loaded && loaded->IsValid()) {
+                    enc_w = loaded->width;
+                    enc_h = loaded->height;
+                    src_rgba = std::move(loaded->rgba8);
+                    loaded_real_image = true;
+                }
+            }
+        }
+
+        if (!loaded_real_image) {
+            src_rgba = SynthesizeDeterministicPbrTile(td.texture_id, td.semantic_role, enc_w, enc_h);
+        } else {
+            // Update descriptor dimensions to match real decoded source image.
+            td = BuildTextureCompressionDescriptor(
+                td.texture_id, td.source_path, td.source_sha256, td.semantic_role, enc_w, enc_h);
+        }
+
+        gs::GsTexImage gstex;
+        if (!gs::EncodeRgbaToGsTex(src_rgba.data(), enc_w, enc_h, bc_fmt, gstex, /*generate_mips=*/true)) {
+            res.error = "Failed BC5/BC7 .gstex encoding for texture '" + td.texture_id + "'";
+            return false;
+        }
+
+        std::string base_name = SanitizeTextureFilename(td.texture_id);
+        std::string unique_name = base_name;
+        uint32_t suffix = 1u;
+        while (!used_gstex_names.insert(unique_name).second) {
+            unique_name = base_name + "_" + std::to_string(suffix++);
+        }
+        std::string gstex_rel = "runtime/textures/" + unique_name + ".gstex";
+        fs::path gstex_abs = staging / gstex_rel;
+        if (!gs::SaveGsTex(gstex_abs.string(), gstex, &res.error)) {
+            return false;
+        }
+        auto gsha = ComputeFileSha256Hex(gstex_abs.string(), &res.error);
+        if (!gsha) {
+            return false;
+        }
+
+        td.gstex_path = gstex_rel;
+        td.gstex_sha256 = *gsha;
+        td.gstex_width = gstex.header.width;
+        td.gstex_height = gstex.header.height;
+        td.gstex_mip_levels = gstex.header.mip_levels;
+        td.compressed_bytes = gstex.header.payload_bytes;
+        td.uncompressed_bytes = gstex.UncompressedRgba8Bytes();
+        td.gstex_compression_ratio = gstex.CompressionRatio();
+        return true;
+    };
+
     for (const auto& da : dedup_assets_json) {
         std::string canonical_path = da.value("canonical_path", std::string(""));
         std::string sha = da.value("sha256", std::string(""));
@@ -670,30 +903,47 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
              canonical_path.find("/textures/") != std::string::npos)) {
             TextureSemanticRole role = InferTextureRoleFromPath(canonical_path);
             std::string tex_id = fs::path(canonical_path).stem().string();
-            packed_textures.push_back(
-                BuildTextureCompressionDescriptor(tex_id, canonical_path, sha, role, 2048u, 2048u));
+            PackedTextureDescriptor td =
+                BuildTextureCompressionDescriptor(tex_id, canonical_path, sha, role, 2048u, 2048u);
+            if (!emit_gstex_for_descriptor(td)) {
+                cleanup_staging();
+                return res;
+            }
+            packed_textures.push_back(std::move(td));
         }
     }
     // Always synthesize material-channel BC7 (baseColor/ORM) and BC5 (normal) mipmap descriptors
-    // for discovered tile materials so downstream GPU loaders have deterministic compression specs.
+    // and real .gstex binaries for discovered tile materials so downstream GPU loaders have
+    // deterministic block-compressed textures.
     if (discovered_material_names.empty()) {
         discovered_material_names.insert("road_asphalt");
     }
     for (const auto& mat_name : discovered_material_names) {
-        packed_textures.push_back(BuildTextureCompressionDescriptor(
-            mat_name + "_base_color", "", source_map_digest,
-            TextureSemanticRole::kBaseColor, 2048u, 2048u));
-        packed_textures.push_back(BuildTextureCompressionDescriptor(
-            mat_name + "_normal", "", source_map_digest,
-            TextureSemanticRole::kNormal, 2048u, 2048u));
-        packed_textures.push_back(BuildTextureCompressionDescriptor(
-            mat_name + "_orm", "", source_map_digest,
-            TextureSemanticRole::kRoughnessMetallicAo, 2048u, 2048u));
+        struct ChannelSpec {
+            std::string suffix;
+            TextureSemanticRole role;
+        };
+        const ChannelSpec specs[3] = {
+            {"_base_color", TextureSemanticRole::kBaseColor},
+            {"_normal", TextureSemanticRole::kNormal},
+            {"_orm", TextureSemanticRole::kRoughnessMetallicAo},
+        };
+        for (const auto& sp : specs) {
+            PackedTextureDescriptor td = BuildTextureCompressionDescriptor(
+                mat_name + sp.suffix, "", source_map_digest, sp.role, 2048u, 2048u);
+            if (!emit_gstex_for_descriptor(td)) {
+                cleanup_staging();
+                return res;
+            }
+            packed_textures.push_back(std::move(td));
+        }
     }
 
     size_t bc7_count = 0;
     size_t bc5_count = 0;
     uint64_t total_compressed_tex_bytes = 0;
+    uint64_t total_gstex_compressed = 0;
+    uint64_t total_gstex_uncompressed = 0;
     nlohmann::json packed_textures_json = nlohmann::json::array();
     for (const auto& td : packed_textures) {
         if (td.format == TextureCompressionFormat::kBC5_UNORM) {
@@ -702,8 +952,15 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
             ++bc7_count;
         }
         total_compressed_tex_bytes += td.total_compressed_bytes;
+        total_gstex_compressed += td.compressed_bytes;
+        total_gstex_uncompressed += td.uncompressed_bytes;
         packed_textures_json.push_back(SerializePackedTextureDescriptor(td));
     }
+
+    const double overall_gstex_ratio =
+        total_gstex_compressed > 0
+            ? static_cast<double>(total_gstex_uncompressed) / static_cast<double>(total_gstex_compressed)
+            : 1.0;
 
     nlohmann::json tex_manifest = {
         {"schema_version", 1},
@@ -714,6 +971,10 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
         {"bc7_texture_count", bc7_count},
         {"bc5_texture_count", bc5_count},
         {"total_compressed_bytes", total_compressed_tex_bytes},
+        {"gstex_file_count", packed_textures.size()},
+        {"gstex_compressed_bytes", total_gstex_compressed},
+        {"gstex_uncompressed_bytes", total_gstex_uncompressed},
+        {"gstex_compression_ratio", overall_gstex_ratio},
         {"textures", packed_textures_json},
     };
 
@@ -775,6 +1036,10 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
             {"bc5_count", bc5_count},
             {"total_textures", packed_textures.size()},
             {"total_compressed_bytes", total_compressed_tex_bytes},
+            {"gstex_count", packed_textures.size()},
+            {"gstex_compressed_bytes", total_gstex_compressed},
+            {"gstex_uncompressed_bytes", total_gstex_uncompressed},
+            {"gstex_compression_ratio", overall_gstex_ratio},
         }},
         {"files", bundled_files},
         {"chunks", chunks_json},
@@ -807,6 +1072,8 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
     res.deduplicated_asset_count = dedup_assets_json.size();
     res.total_triangles = total_tris;
     res.packed_texture_count = packed_textures.size();
+    res.gstex_file_count = packed_textures.size();
+    res.total_gstex_compressed_bytes = total_gstex_compressed;
     return res;
 }
 
@@ -1006,10 +1273,21 @@ MapPackageResult VerifyStandaloneMapPackage(const std::string& map_dir, bool req
     if (mj.contains("files") && mj["files"].is_array()) {
         for (size_t i = 0; i < mj["files"].size(); ++i) {
             const auto& f = mj["files"][i];
-            if (!verify_ref(f.value("path", std::string("")),
+            std::string rel = f.value("path", std::string(""));
+            if (!verify_ref(rel,
                             f.value("sha256", std::string("")),
                             "files[" + std::to_string(i) + "]")) {
                 return res;
+            }
+            if (rel.size() >= 6 && rel.substr(rel.size() - 6) == ".gstex") {
+                gs::GsTexImage img;
+                std::string gstex_err;
+                if (!gs::LoadGsTex((root / rel).string(), img, &gstex_err)) {
+                    res.error = "Bundled .gstex validation failed for '" + rel + "': " + gstex_err;
+                    return res;
+                }
+                ++res.gstex_file_count;
+                res.total_gstex_compressed_bytes += img.header.payload_bytes;
             }
         }
         res.bundled_file_count = mj["files"].size();

@@ -29,6 +29,7 @@ add_executable(asset_compiler
 )
 
 target_link_libraries(asset_compiler PRIVATE
+    sim_assets
     sim_core
     nlohmann_json::nlohmann_json
     ${MESHOPT_LIB}
