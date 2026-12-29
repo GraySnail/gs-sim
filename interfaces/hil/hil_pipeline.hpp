@@ -6,6 +6,8 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "engine/core/time/rational_time.hpp"
@@ -184,6 +186,7 @@ public:
     size_t QueueSize() const { return queue_.size(); }
     bool HighWatermarkReached() const { return queue_.size() >= high_watermark_; }
     int64_t LinkFreeNs() const { return link_free_ns_; }
+    uint64_t ShedExpiredCount() const { return shed_expired_count_; }
 
     static uint32_t ComputeChecksum(const std::vector<uint8_t>& data);
     static std::vector<HilFrameFragment> FragmentPayload(const FrameGroupManifest& manifest,
@@ -203,6 +206,7 @@ private:
     size_t max_queue_size_ = 256;
     size_t high_watermark_ = 192;
     int64_t link_free_ns_ = 0;
+    uint64_t shed_expired_count_ = 0;
     std::vector<QueuedItem> queue_;
 };
 
@@ -261,12 +265,15 @@ public:
     std::vector<DeliveryAck> TakeDeliveryAcks();
 
     std::optional<int64_t> GetGroupScheduledReleaseNs(uint64_t frame_group_id) const;
+    size_t OpenGroupCount() const { return groups_.size(); }
     uint32_t CurrentPacingVersion() const { return current_pacing_version_; }
     uint64_t NextDeliverGroupId() const { return next_deliver_group_id_; }
     uint64_t RejectedLateFragments() const { return rejected_late_fragments_; }
     uint64_t DuplicateFragmentsIgnored() const { return duplicate_fragments_ignored_; }
 
 private:
+    static constexpr size_t kMaxRecentClosedGroups = 4096;
+
     struct StreamAssembly {
         uint32_t stream_id = 0;
         std::string camera_id;
@@ -283,7 +290,8 @@ private:
         bool initialized = false;
         bool complete = false;
         std::vector<uint8_t> data;
-        std::vector<uint8_t> received_mask;
+        // Sorted non-overlapping half-open received byte ranges [start, end).
+        std::vector<std::pair<uint32_t, uint32_t>> received_ranges;
     };
 
     struct GroupEntry {
@@ -300,6 +308,8 @@ private:
 
     void FailGroup(GroupEntry& g, SimErrorCode code, const std::string& reason);
     void AdvanceDeliveries(int64_t now_wall_ns);
+    void RecordClosedGroup(uint64_t group_id);
+    bool IsGroupClosed(uint64_t group_id) const;
     bool IsPtpValid() const;
 
     const HilStreamCatalog& catalog_;
@@ -312,6 +322,8 @@ private:
     uint64_t duplicate_fragments_ignored_ = 0;
 
     std::map<uint64_t, GroupEntry> groups_;
+    std::deque<uint64_t> recent_closed_order_;
+    std::unordered_set<uint64_t> recent_closed_groups_;
     std::vector<AssembledFrameGroup> delivered_groups_;
     std::vector<DeliveryAck> pending_acks_;
 };
@@ -357,7 +369,7 @@ struct HilDeadlineSummary {
 // 4-deadline monitor (compute, delivery, ack, control) + PTP validity check (P1-3).
 class HilDeadlineMonitor {
 public:
-    explicit HilDeadlineMonitor(const HilStreamCatalog& catalog);
+    explicit HilDeadlineMonitor(const HilStreamCatalog& catalog, size_t max_entries = 4096);
 
     void SetPtpStatus(const PtpClockStatus& ptp);
     void RecordGroupScheduled(const FrameGroupManifest& manifest);
@@ -373,6 +385,7 @@ public:
     std::optional<GroupDeadlineVerdict> GetVerdict(uint64_t frame_group_id) const;
     HilDeadlineSummary GetSummary() const;
     bool IsAuthorizationFrozen() const { return authorization_frozen_; }
+    size_t EntryCount() const { return entries_.size(); }
 
 private:
     struct Entry {
@@ -380,13 +393,20 @@ private:
         bool released = false;
     };
 
+    static void AccumulateVerdict(const GroupDeadlineVerdict& v,
+                                  HilDeadlineSummary* summary,
+                                  uint64_t* cur_consec);
+    void EvictOldestIfNeeded();
     bool IsPtpValid(int64_t extra_error_bound_ns = 0) const;
 
     const HilStreamCatalog& catalog_;
+    size_t max_entries_ = 4096;
     PtpClockStatus ptp_{};
     uint32_t current_pacing_version_ = 1;
     int64_t current_cumulative_offset_ns_ = 0;
     bool authorization_frozen_ = false;
+    HilDeadlineSummary evicted_summary_{};
+    uint64_t evicted_trailing_consec_misses_ = 0;
     std::map<uint64_t, Entry> entries_;
 };
 

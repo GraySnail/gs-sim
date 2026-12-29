@@ -1,12 +1,39 @@
 #include "interfaces/hil/hil_pipeline.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 
 namespace gs {
 
 namespace {
+
+struct Crc32Tables {
+    std::array<std::array<uint32_t, 256>, 4> t{};
+
+    Crc32Tables() {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[0][i] = c;
+        }
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = t[0][i];
+            for (int s = 1; s < 4; ++s) {
+                c = t[0][c & 0xFFu] ^ (c >> 8);
+                t[s][i] = c;
+            }
+        }
+    }
+};
+
+const Crc32Tables& GetCrc32Tables() {
+    static const Crc32Tables tables;
+    return tables;
+}
 
 bool ValidatePixelLayout(const HilStreamSpec& spec) {
     if (spec.width == 0 || spec.height == 0 || spec.frame_bytes == 0) return false;
@@ -173,6 +200,21 @@ SimErrorCode HilEdfSender::Enqueue(HilSendTask task, int64_t now_wall_ns) {
 bool HilEdfSender::DispatchNext(int64_t current_wall_ns, HilSendRecord* record_out) {
     if (queue_.empty()) return false;
 
+    // Shed tasks whose deadline has already expired so stale groups do not starve newer groups.
+    auto write_it = queue_.begin();
+    for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+        if (current_wall_ns > it->task.deadline_ns) {
+            ++shed_expired_count_;
+            continue;
+        }
+        if (write_it != it) {
+            *write_it = std::move(*it);
+        }
+        ++write_it;
+    }
+    queue_.erase(write_it, queue_.end());
+    if (queue_.empty()) return false;
+
     // Select among tasks ready by current_wall_ns using EDF + priority + stream_id + frame_group_id.
     size_t best_idx = queue_.size();
     for (size_t i = 0; i < queue_.size(); ++i) {
@@ -217,12 +259,28 @@ bool HilEdfSender::DispatchNext(int64_t current_wall_ns, HilSendRecord* record_o
 }
 
 uint32_t HilEdfSender::ComputeChecksum(const std::vector<uint8_t>& data) {
-    uint32_t h = 2166136261u;
-    for (uint8_t b : data) {
-        h ^= b;
-        h *= 16777619u;
+    const auto& t = GetCrc32Tables().t;
+    uint32_t crc = 0xFFFFFFFFu;
+    const uint8_t* ptr = data.data();
+    size_t len = data.size();
+
+    while (len >= 4) {
+        uint32_t word = 0;
+        std::memcpy(&word, ptr, sizeof(word));
+        crc ^= word;
+        crc = t[3][crc & 0xFFu] ^
+              t[2][(crc >> 8) & 0xFFu] ^
+              t[1][(crc >> 16) & 0xFFu] ^
+              t[0][(crc >> 24) & 0xFFu];
+        ptr += 4;
+        len -= 4;
     }
-    return h == 0 ? 1u : h;
+    while (len > 0) {
+        crc = t[0][(crc ^ *ptr++) & 0xFFu] ^ (crc >> 8);
+        --len;
+    }
+    crc ^= 0xFFFFFFFFu;
+    return crc == 0 ? 1u : crc;
 }
 
 std::vector<HilFrameFragment> HilEdfSender::FragmentPayload(
@@ -281,16 +339,34 @@ bool HilFrameAssembler::IsPtpValid() const {
     return ptp_.locked && ptp_.error_bound_ns <= catalog_.budget.max_ptp_error_bound_ns;
 }
 
+void HilFrameAssembler::RecordClosedGroup(uint64_t group_id) {
+    if (recent_closed_groups_.insert(group_id).second) {
+        recent_closed_order_.push_back(group_id);
+        while (recent_closed_order_.size() > kMaxRecentClosedGroups) {
+            uint64_t oldest = recent_closed_order_.front();
+            recent_closed_order_.pop_front();
+            recent_closed_groups_.erase(oldest);
+        }
+    }
+}
+
+bool HilFrameAssembler::IsGroupClosed(uint64_t group_id) const {
+    return group_id < next_deliver_group_id_ || recent_closed_groups_.count(group_id) > 0;
+}
+
 SimErrorCode HilFrameAssembler::RegisterExpectedGroup(const FrameGroupManifest& manifest) {
     if (manifest.key.run_batch != catalog_.run_batch ||
         manifest.key.sync_group_id != catalog_.sync_group_id) {
         return SimErrorCode::kInvalidArgument;
     }
-    if (groups_.size() >= max_open_groups_) {
-        return SimErrorCode::kBufferPoolExhausted;
+    if (IsGroupClosed(manifest.key.frame_group_id)) {
+        return SimErrorCode::kInvalidState;
     }
     if (groups_.count(manifest.key.frame_group_id) > 0) {
         return SimErrorCode::kOk;
+    }
+    if (groups_.size() >= max_open_groups_) {
+        return SimErrorCode::kBufferPoolExhausted;
     }
     GroupEntry entry;
     entry.manifest = manifest;
@@ -304,6 +380,9 @@ SimErrorCode HilFrameAssembler::RegisterExpectedGroup(const FrameGroupManifest& 
 
 SimErrorCode HilFrameAssembler::MarkGroupReleased(uint64_t frame_group_id,
                                                   int64_t scheduled_release_wall_ns) {
+    if (IsGroupClosed(frame_group_id)) {
+        return SimErrorCode::kOk;  // Idempotent; never rewrite already-released/closed T!
+    }
     auto it = groups_.find(frame_group_id);
     if (it == groups_.end()) return SimErrorCode::kNotFound;
     if (it->second.released || it->second.closed) {
@@ -369,7 +448,7 @@ SimErrorCode HilFrameAssembler::IngestFragment(const HilFrameFragment& frag, int
     }
 
     auto git = groups_.find(frag.key.frame_group_id);
-    if (git == groups_.end() || git->second.closed) {
+    if (git == groups_.end() || git->second.closed || IsGroupClosed(frag.key.frame_group_id)) {
         // Late fragment for already-closed or unknown group: strictly rejected, NEVER borrowed!
         ++rejected_late_fragments_;
         return SimErrorCode::kInvalidState;
@@ -424,35 +503,82 @@ SimErrorCode HilFrameAssembler::IngestFragment(const HilFrameFragment& frag, int
         sa.stride_bytes = frag.stride_bytes;
         sa.total_bytes = frag.total_bytes;
         sa.expected_checksum = frag.stream_checksum;
-        sa.data.assign(frag.total_bytes, 0);
-        sa.received_mask.assign(frag.total_bytes, 0);
+        sa.data.resize(frag.total_bytes);
+        sa.received_ranges.clear();
     } else if (sa.total_bytes != frag.total_bytes || sa.stream_seq != frag.stream_seq) {
         FailGroup(g, SimErrorCode::kInvalidArgument, "Conflicting stream metadata within group");
         AdvanceDeliveries(now_wall_ns);
         return SimErrorCode::kInvalidArgument;
     }
 
-    bool all_already_present = true;
-    for (uint32_t i = 0; i < frag.fragment_length; ++i) {
-        uint32_t idx = frag.fragment_offset + i;
-        if (sa.received_mask[idx] != 0) {
-            if (sa.data[idx] != frag.data[i]) {
+    const uint32_t frag_start = frag.fragment_offset;
+    const uint32_t frag_end = frag.fragment_offset + frag.fragment_length;
+
+    // Locate first existing interval whose end >= frag_start (includes adjacent left interval).
+    auto it = std::lower_bound(
+        sa.received_ranges.begin(), sa.received_ranges.end(), frag_start,
+        [](const std::pair<uint32_t, uint32_t>& r, uint32_t pos) { return r.second < pos; });
+
+    // Verify all overlapping byte spans match existing payload before mutating sa.data.
+    for (auto check_it = it; check_it != sa.received_ranges.end() && check_it->first < frag_end;
+         ++check_it) {
+        uint32_t ov_start = std::max(frag_start, check_it->first);
+        uint32_t ov_end = std::min(frag_end, check_it->second);
+        if (ov_start < ov_end) {
+            size_t ov_len = static_cast<size_t>(ov_end - ov_start);
+            if (std::memcmp(sa.data.data() + ov_start,
+                            frag.data.data() + (ov_start - frag_start), ov_len) != 0) {
                 FailGroup(g, SimErrorCode::kInvalidArgument,
                           "Conflicting byte payload in overlapping fragment");
                 AdvanceDeliveries(now_wall_ns);
                 return SimErrorCode::kInvalidArgument;
             }
-        } else {
-            all_already_present = false;
-            sa.data[idx] = frag.data[i];
-            sa.received_mask[idx] = 1;
-            sa.received_bytes += 1;
         }
     }
 
-    if (all_already_present) {
+    // Copy non-overlapping gaps via std::memcpy and count newly received bytes.
+    uint32_t copy_pos = frag_start;
+    uint32_t new_bytes = 0;
+    for (auto gap_it = it; gap_it != sa.received_ranges.end() && gap_it->first < frag_end;
+         ++gap_it) {
+        if (copy_pos < gap_it->first) {
+            uint32_t gap_len = gap_it->first - copy_pos;
+            std::memcpy(sa.data.data() + copy_pos, frag.data.data() + (copy_pos - frag_start),
+                        gap_len);
+            new_bytes += gap_len;
+        }
+        if (gap_it->second > copy_pos) {
+            copy_pos = std::min(gap_it->second, frag_end);
+        }
+    }
+    if (copy_pos < frag_end) {
+        uint32_t gap_len = frag_end - copy_pos;
+        std::memcpy(sa.data.data() + copy_pos, frag.data.data() + (copy_pos - frag_start), gap_len);
+        new_bytes += gap_len;
+    }
+
+    if (new_bytes == 0) {
         ++duplicate_fragments_ignored_;
         return SimErrorCode::kOk;
+    }
+
+    sa.received_bytes += new_bytes;
+
+    // Merge [frag_start, frag_end) with touching/overlapping sorted intervals.
+    uint32_t merged_start = frag_start;
+    uint32_t merged_end = frag_end;
+    auto merge_end_it = it;
+    while (merge_end_it != sa.received_ranges.end() && merge_end_it->first <= merged_end) {
+        merged_start = std::min(merged_start, merge_end_it->first);
+        merged_end = std::max(merged_end, merge_end_it->second);
+        ++merge_end_it;
+    }
+    if (it == merge_end_it) {
+        sa.received_ranges.insert(it, {merged_start, merged_end});
+    } else {
+        it->first = merged_start;
+        it->second = merged_end;
+        sa.received_ranges.erase(it + 1, merge_end_it);
     }
 
     if (sa.received_bytes == sa.total_bytes && !sa.complete) {
@@ -489,8 +615,11 @@ void HilFrameAssembler::AdvanceDeliveries(int64_t now_wall_ns) {
     while (true) {
         auto it = groups_.find(next_deliver_group_id_);
         if (it == groups_.end()) break;
+        const uint64_t group_id = it->first;
         GroupEntry& g = it->second;
         if (g.closed) {
+            groups_.erase(it);
+            RecordClosedGroup(group_id);
             next_deliver_group_id_ += 1;
             continue;
         }
@@ -510,7 +639,8 @@ void HilFrameAssembler::AdvanceDeliveries(int64_t now_wall_ns) {
             ack.reason = g.fail_reason;
             pending_acks_.push_back(std::move(ack));
 
-            g.closed = true;
+            groups_.erase(it);
+            RecordClosedGroup(group_id);
             next_deliver_group_id_ += 1;
             continue;
         }
@@ -569,7 +699,8 @@ void HilFrameAssembler::AdvanceDeliveries(int64_t now_wall_ns) {
         }
 
         pending_acks_.push_back(std::move(ack));
-        g.closed = true;
+        groups_.erase(it);
+        RecordClosedGroup(group_id);
         next_deliver_group_id_ += 1;
     }
 }
@@ -597,7 +728,8 @@ std::optional<int64_t> HilFrameAssembler::GetGroupScheduledReleaseNs(
 // HilDeadlineMonitor (4 deadlines + PTP validity, P1-3)
 // ============================================================================
 
-HilDeadlineMonitor::HilDeadlineMonitor(const HilStreamCatalog& catalog) : catalog_(catalog) {}
+HilDeadlineMonitor::HilDeadlineMonitor(const HilStreamCatalog& catalog, size_t max_entries)
+    : catalog_(catalog), max_entries_(max_entries > 0 ? max_entries : 1) {}
 
 void HilDeadlineMonitor::SetPtpStatus(const PtpClockStatus& ptp) {
     ptp_ = ptp;
@@ -608,6 +740,45 @@ bool HilDeadlineMonitor::IsPtpValid(int64_t extra_error_bound_ns) const {
     return ptp_.locked && err <= catalog_.budget.max_ptp_error_bound_ns;
 }
 
+void HilDeadlineMonitor::AccumulateVerdict(const GroupDeadlineVerdict& v,
+                                           HilDeadlineSummary* summary,
+                                           uint64_t* cur_consec) {
+    summary->total_groups += 1;
+    if (!v.measurement_valid) {
+        summary->invalid_measurements += 1;
+        *cur_consec += 1;
+        summary->longest_consecutive_misses =
+            std::max(summary->longest_consecutive_misses, *cur_consec);
+        return;
+    }
+    if (v.finalized && v.status == SimErrorCode::kOk) {
+        summary->passed_groups += 1;
+        *cur_consec = 0;
+    } else {
+        if (v.status == SimErrorCode::kDeliveryAckTimeout) {
+            summary->ack_timeouts += 1;
+        } else if (v.compute_recorded && !v.compute_ok) {
+            summary->compute_misses += 1;
+        } else if (v.control_recorded && !v.control_ok) {
+            summary->control_misses += 1;
+        } else {
+            summary->delivery_misses += 1;
+        }
+        *cur_consec += 1;
+        summary->longest_consecutive_misses =
+            std::max(summary->longest_consecutive_misses, *cur_consec);
+    }
+}
+
+void HilDeadlineMonitor::EvictOldestIfNeeded() {
+    while (entries_.size() > max_entries_) {
+        auto oldest = entries_.begin();
+        AccumulateVerdict(oldest->second.verdict, &evicted_summary_,
+                          &evicted_trailing_consec_misses_);
+        entries_.erase(oldest);
+    }
+}
+
 void HilDeadlineMonitor::RecordGroupScheduled(const FrameGroupManifest& manifest) {
     Entry e;
     e.verdict.frame_group_id = manifest.key.frame_group_id;
@@ -615,6 +786,7 @@ void HilDeadlineMonitor::RecordGroupScheduled(const FrameGroupManifest& manifest
     e.verdict.pacing_version = manifest.pacing_version;
     e.released = catalog_.strict_mode;
     entries_[manifest.key.frame_group_id] = e;
+    EvictOldestIfNeeded();
 }
 
 void HilDeadlineMonitor::MarkGroupReleased(uint64_t frame_group_id) {
@@ -784,33 +956,10 @@ std::optional<GroupDeadlineVerdict> HilDeadlineMonitor::GetVerdict(uint64_t fram
 }
 
 HilDeadlineSummary HilDeadlineMonitor::GetSummary() const {
-    HilDeadlineSummary s;
-    uint64_t cur_consec = 0;
+    HilDeadlineSummary s = evicted_summary_;
+    uint64_t cur_consec = evicted_trailing_consec_misses_;
     for (const auto& kv : entries_) {
-        const auto& v = kv.second.verdict;
-        s.total_groups += 1;
-        if (!v.measurement_valid) {
-            s.invalid_measurements += 1;
-            cur_consec += 1;
-            s.longest_consecutive_misses = std::max(s.longest_consecutive_misses, cur_consec);
-            continue;
-        }
-        if (v.finalized && v.status == SimErrorCode::kOk) {
-            s.passed_groups += 1;
-            cur_consec = 0;
-        } else {
-            if (v.status == SimErrorCode::kDeliveryAckTimeout) {
-                s.ack_timeouts += 1;
-            } else if (v.compute_recorded && !v.compute_ok) {
-                s.compute_misses += 1;
-            } else if (v.control_recorded && !v.control_ok) {
-                s.control_misses += 1;
-            } else {
-                s.delivery_misses += 1;
-            }
-            cur_consec += 1;
-            s.longest_consecutive_misses = std::max(s.longest_consecutive_misses, cur_consec);
-        }
+        AccumulateVerdict(kv.second.verdict, &s, &cur_consec);
     }
     return s;
 }

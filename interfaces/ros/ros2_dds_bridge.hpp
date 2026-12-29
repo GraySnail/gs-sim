@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <mutex>
 #include <string>
@@ -316,12 +317,13 @@ struct DdsTopicStats {
     uint64_t delivered_count = 0;
     uint64_t dropped_count = 0;
     size_t subscriber_count = 0;
+    uint64_t oversized_dropped = 0;
 };
 
 using DdsMessageCallback = std::function<void(const DdsMessageEnvelope&)>;
 
-// In-process + optional POSIX UDP/RTPS-framed DDS topic bridge with QoS depth enforcement
-// and strict separation of sensor data vs control command topics.
+// In-process + optional POSIX UDP/RTPS-framed DDS topic bridge with QoS depth enforcement,
+// chunked UDP framing for >60 KB payloads, and strict separation of sensor data vs control topics.
 class Ros2DdsBridge {
 public:
     Ros2DdsBridge() = default;
@@ -378,7 +380,7 @@ public:
                                     uint16_t peer_port = 0);
     void DisableUdpTransport();
     uint16_t BoundUdpPort() const;
-    // Receive and dispatch one pending UDP datagram into matching local topic subscribers.
+    // Receive and dispatch one complete UDP message (reassembling chunked frames transparently).
     SimErrorCode PollUdpOnce(DdsMessageEnvelope* received_out = nullptr);
 
 private:
@@ -396,11 +398,32 @@ private:
         std::map<std::string, SubscriberQueue> subscribers;
     };
 
+    struct UdpReassemblyKey {
+        std::string topic_name;
+        uint8_t channel = 0;
+        uint64_t sequence = 0;
+
+        bool operator<(const UdpReassemblyKey& o) const {
+            if (topic_name != o.topic_name) return topic_name < o.topic_name;
+            if (channel != o.channel) return channel < o.channel;
+            return sequence < o.sequence;
+        }
+    };
+
+    struct UdpReassemblyBuffer {
+        uint32_t total_payload_len = 0;
+        uint16_t total_chunks = 0;
+        uint16_t received_chunks = 0;
+        std::vector<uint8_t> data;
+        std::vector<uint8_t> chunk_seen;
+        std::list<UdpReassemblyKey>::iterator order_it;
+    };
+
     static bool IsTypeCompatibleWithChannel(const std::string& type_name,
                                             DdsTopicChannel channel);
     void DispatchToLocalSubscribersLocked(TopicEntry& entry, const DdsMessageEnvelope& env,
                                           std::vector<std::pair<DdsMessageCallback, DdsMessageEnvelope>>* callbacks_out);
-    void SendUdpDatagramLocked(const DdsMessageEnvelope& env);
+    void SendUdpDatagramLocked(TopicEntry& entry, const DdsMessageEnvelope& env);
 
     mutable std::mutex mu_;
     std::map<std::string, TopicEntry> topics_;
@@ -409,6 +432,8 @@ private:
     uint16_t bound_udp_port_ = 0;
     std::string udp_peer_host_;
     uint16_t udp_peer_port_ = 0;
+    std::map<UdpReassemblyKey, UdpReassemblyBuffer> udp_reassembly_;
+    std::list<UdpReassemblyKey> udp_reassembly_order_;
 };
 
 }  // namespace gs::ros

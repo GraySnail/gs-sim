@@ -4,6 +4,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <limits>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -112,6 +113,7 @@ struct CudaExternalInteropAdapter::CudaDriverSymbols {
     CUresult (*cuDeviceGetCount)(int*) = nullptr;
     CUresult (*cuDeviceGet)(CUdevice*, int) = nullptr;
     CUresult (*cuCtxCreate_v2)(CUcontext*, unsigned int, CUdevice) = nullptr;
+    CUresult (*cuCtxSetCurrent)(CUcontext) = nullptr;
     CUresult (*cuCtxDestroy_v2)(CUcontext) = nullptr;
     CUresult (*cuImportExternalMemory)(CUexternalMemory*, const CuExternalMemoryHandleDesc*) = nullptr;
     CUresult (*cuExternalMemoryGetMappedBuffer)(CUdeviceptr*, CUexternalMemory,
@@ -135,6 +137,11 @@ CudaExternalInteropAdapter::~CudaExternalInteropAdapter() {
     Shutdown();
 }
 
+bool CudaExternalInteropAdapter::EnsureCudaContextCurrentLocked() const {
+    if (!cuda_syms_ || !cuda_syms_->cuCtxSetCurrent || !cuda_context_) return false;
+    return cuda_syms_->cuCtxSetCurrent(cuda_context_) == kCudaSuccess;
+}
+
 bool CudaExternalInteropAdapter::TryLoadCudaDriverLocked(int device_ordinal,
                                                          std::string* diag_out) {
     void* handle = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
@@ -154,6 +161,7 @@ bool CudaExternalInteropAdapter::TryLoadCudaDriverLocked(int device_ordinal,
         load_sym(syms->cuDeviceGetCount, "cuDeviceGetCount") &&
         load_sym(syms->cuDeviceGet, "cuDeviceGet") &&
         load_sym(syms->cuCtxCreate_v2, "cuCtxCreate_v2") &&
+        load_sym(syms->cuCtxSetCurrent, "cuCtxSetCurrent") &&
         load_sym(syms->cuCtxDestroy_v2, "cuCtxDestroy_v2") &&
         load_sym(syms->cuImportExternalMemory, "cuImportExternalMemory") &&
         load_sym(syms->cuExternalMemoryGetMappedBuffer, "cuExternalMemoryGetMappedBuffer") &&
@@ -263,7 +271,8 @@ void CudaExternalInteropAdapter::ReleaseMemoryRecordLocked(MemoryRecord& rec) {
         rec.host_ptr = nullptr;
         rec.mmap_length = 0;
     }
-    if (cuda_syms_) {
+    if (cuda_syms_ && (rec.cuda_dev_ptr != 0 || rec.cuda_ext_mem != nullptr)) {
+        (void)EnsureCudaContextCurrentLocked();
         if (rec.cuda_dev_ptr != 0) {
             cuda_syms_->cuMemFree_v2(rec.cuda_dev_ptr);
             rec.cuda_dev_ptr = 0;
@@ -281,6 +290,7 @@ void CudaExternalInteropAdapter::ReleaseMemoryRecordLocked(MemoryRecord& rec) {
 
 void CudaExternalInteropAdapter::ReleaseSemaphoreRecordLocked(SemaphoreRecord& rec) {
     if (cuda_syms_ && rec.cuda_ext_sem != nullptr) {
+        (void)EnsureCudaContextCurrentLocked();
         cuda_syms_->cuDestroyExternalSemaphore(rec.cuda_ext_sem);
         rec.cuda_ext_sem = nullptr;
     }
@@ -292,6 +302,9 @@ void CudaExternalInteropAdapter::ReleaseSemaphoreRecordLocked(SemaphoreRecord& r
 
 void CudaExternalInteropAdapter::Shutdown() {
     std::lock_guard<std::mutex> lk(mu_);
+    if (cuda_syms_ && cuda_context_) {
+        (void)EnsureCudaContextCurrentLocked();
+    }
     for (auto& kv : memories_) {
         ReleaseMemoryRecordLocked(kv.second);
     }
@@ -336,6 +349,9 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalMemory(
     if (!import_id_out || !handle.IsValid()) {
         return SimErrorCode::kInvalidArgument;
     }
+    if (handle.offset_bytes > std::numeric_limits<size_t>::max() - handle.size_bytes) {
+        return SimErrorCode::kInvalidArgument;
+    }
     if (!IsFdOpen(handle.fd)) {
         return SimErrorCode::kInvalidArgument;
     }
@@ -348,14 +364,15 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalMemory(
         return SimErrorCode::kRoleConflict;
     }
 
-    // Validate backing size when FD refers to a regular file / memfd / shm object.
+    // Validate backing size when FD refers to a regular file / memfd / shm object (overflow-safe).
     struct stat st{};
     if (::fstat(handle.fd, &st) != 0) {
         return SimErrorCode::kInvalidArgument;
     }
     if (S_ISREG(st.st_mode)) {
         if (st.st_size < 0 ||
-            handle.offset_bytes + handle.size_bytes > static_cast<size_t>(st.st_size)) {
+            handle.offset_bytes > static_cast<size_t>(st.st_size) ||
+            handle.size_bytes > static_cast<size_t>(st.st_size) - handle.offset_bytes) {
             return SimErrorCode::kInvalidArgument;
         }
     }
@@ -375,6 +392,10 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalMemory(
 
     bool imported_via_cuda = false;
     if (backend_ == CudaInteropBackend::kCudaDriverApi) {
+        if (!EnsureCudaContextCurrentLocked()) {
+            ::close(dup_fd);
+            return SimErrorCode::kInvalidState;
+        }
         CuExternalMemoryHandleDesc hdesc{};
         hdesc.type = kCuExternalMemoryHandleTypeOpaqueFd;
         hdesc.handle.fd = dup_fd;
@@ -426,6 +447,10 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalMemory(
         size_t page = page_sz > 0 ? static_cast<size_t>(page_sz) : 4096u;
         size_t aligned_off = (handle.offset_bytes / page) * page;
         size_t delta = handle.offset_bytes - aligned_off;
+        if (delta > std::numeric_limits<size_t>::max() - handle.size_bytes) {
+            ::close(dup_fd);
+            return SimErrorCode::kInvalidArgument;
+        }
         size_t map_len = delta + handle.size_bytes;
 
         void* mapped = ::mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -494,10 +519,14 @@ SimErrorCode CudaExternalInteropAdapter::ReadbackMemory(
     if (it == memories_.end()) return SimErrorCode::kNotFound;
 
     const auto& r = it->second;
-    if (offset + bytes > r.size_bytes) return SimErrorCode::kInvalidArgument;
+    if (offset > r.size_bytes || bytes > r.size_bytes - offset) {
+        return SimErrorCode::kInvalidArgument;
+    }
 
     if (r.backend == CudaInteropBackend::kCudaDriverApi) {
-        if (!cuda_syms_ || r.cuda_dev_ptr == 0) return SimErrorCode::kInvalidState;
+        if (!cuda_syms_ || r.cuda_dev_ptr == 0 || !EnsureCudaContextCurrentLocked()) {
+            return SimErrorCode::kInvalidState;
+        }
         if (cuda_syms_->cuMemcpyDtoH_v2(dst, r.cuda_dev_ptr + offset, bytes) != kCudaSuccess) {
             return SimErrorCode::kInvalidState;
         }
@@ -517,10 +546,14 @@ SimErrorCode CudaExternalInteropAdapter::WriteMemory(
     if (it == memories_.end()) return SimErrorCode::kNotFound;
 
     auto& r = it->second;
-    if (offset + bytes > r.size_bytes) return SimErrorCode::kInvalidArgument;
+    if (offset > r.size_bytes || bytes > r.size_bytes - offset) {
+        return SimErrorCode::kInvalidArgument;
+    }
 
     if (r.backend == CudaInteropBackend::kCudaDriverApi) {
-        if (!cuda_syms_ || r.cuda_dev_ptr == 0) return SimErrorCode::kInvalidState;
+        if (!cuda_syms_ || r.cuda_dev_ptr == 0 || !EnsureCudaContextCurrentLocked()) {
+            return SimErrorCode::kInvalidState;
+        }
         if (cuda_syms_->cuMemcpyHtoD_v2(r.cuda_dev_ptr + offset, src, bytes) != kCudaSuccess) {
             return SimErrorCode::kInvalidState;
         }
@@ -597,6 +630,10 @@ SimErrorCode CudaExternalInteropAdapter::ImportExternalSemaphore(
 
     bool imported_via_cuda = false;
     if (backend_ == CudaInteropBackend::kCudaDriverApi) {
+        if (!EnsureCudaContextCurrentLocked()) {
+            ::close(dup_fd);
+            return SimErrorCode::kInvalidState;
+        }
         CuExternalSemaphoreHandleDesc desc{};
         desc.type = handle.is_timeline ? kCuExternalSemaphoreHandleTypeTimelineSemaphoreFd
                                        : kCuExternalSemaphoreHandleTypeOpaqueFd;
@@ -643,6 +680,9 @@ SimErrorCode CudaExternalInteropAdapter::SignalExternalSemaphore(uint64_t sem_id
 
     auto& r = it->second;
     if (r.backend == CudaInteropBackend::kCudaDriverApi) {
+        if (!EnsureCudaContextCurrentLocked()) {
+            return SimErrorCode::kInvalidState;
+        }
         CuExternalSemaphoreSignalParams params{};
         if (r.is_timeline) params.params.fence.value = value;
         CUexternalSemaphore sem = r.cuda_ext_sem;
@@ -675,6 +715,9 @@ SimErrorCode CudaExternalInteropAdapter::WaitExternalSemaphore(uint64_t sem_id,
 
     auto& r = it->second;
     if (r.backend == CudaInteropBackend::kCudaDriverApi) {
+        if (!EnsureCudaContextCurrentLocked()) {
+            return SimErrorCode::kInvalidState;
+        }
         CuExternalSemaphoreWaitParams params{};
         if (r.is_timeline) params.params.fence.value = expected_value;
         CUexternalSemaphore sem = r.cuda_ext_sem;

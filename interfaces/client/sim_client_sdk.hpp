@@ -25,6 +25,10 @@ struct ClientSdkConfig {
     CompletionLevel completion_level = CompletionLevel::kCallbackCompleted;
     size_t max_buffered_samples_per_stream = 64;
     uint64_t default_step_timeout_ms = 5000;
+    size_t max_tracked_seqs_per_stream = 16384;
+    size_t max_pending_manifests = 256;
+    size_t max_reorder_gap = 0;  // 0 => defaults to max_buffered_samples_per_stream
+    size_t callback_worker_threads = 4;
 };
 
 struct ManifestCheckResult {
@@ -37,7 +41,7 @@ struct ManifestCheckResult {
 
 // Client-side SDK with decoupled SampleReceived / CallbackCompleted / BufferReleased tracking,
 // bounded SDK storage for immediate transport BufferLease release, dedup + reordering,
-// asynchronous callback worker thread, and 3-level sync completion barrier (P0-4).
+// asynchronous per-subscription parallel callback worker pool, and 3-level sync completion barrier (P0-4).
 class SimClientSdk final : public IServerClientSink {
 public:
     explicit SimClientSdk(const ClientSdkConfig& config = ClientSdkConfig{});
@@ -94,6 +98,7 @@ public:
     RunBatchId RunId() const;
     bool IsConnected() const { return connected_.load(); }
     uint64_t DroppedObserverSamples() const { return dropped_observer_samples_.load(); }
+    uint64_t DroppedGapSamples() const { return dropped_gap_samples_.load(); }
     uint64_t DuplicateSamplesIgnored() const { return duplicate_samples_ignored_.load(); }
 
 private:
@@ -112,14 +117,21 @@ private:
         }
     };
 
-    struct SubState {
-        uint64_t subscription_id = 0;
-        uint32_t stream_id = 0;
-        uint32_t generation = 0;
-        uint64_t next_dispatch_seq = 1;
-        SampleCallback callback;
-        std::map<uint64_t, DeliveredSample> reorder_buffer;
-        bool active = true;
+    struct BoundedSeqWindow {
+        std::unordered_set<uint64_t> seqs;
+        std::deque<uint64_t> order;
+
+        bool Contains(uint64_t seq) const { return seqs.count(seq) > 0; }
+        bool Insert(uint64_t seq, size_t max_entries) {
+            if (!seqs.insert(seq).second) return false;
+            order.push_back(seq);
+            while (max_entries > 0 && order.size() > max_entries) {
+                uint64_t oldest = order.front();
+                order.pop_front();
+                seqs.erase(oldest);
+            }
+            return true;
+        }
     };
 
     struct CallbackJob {
@@ -127,6 +139,19 @@ private:
         uint32_t generation = 0;
         SampleCallback callback;
         DeliveredSample sample;
+    };
+
+    struct SubState {
+        uint64_t subscription_id = 0;
+        uint32_t stream_id = 0;
+        uint32_t generation = 0;
+        uint64_t next_dispatch_seq = 1;
+        SampleCallback callback;
+        std::map<uint64_t, DeliveredSample> reorder_buffer;
+        std::deque<CallbackJob> pending_jobs;
+        bool worker_running = false;
+        std::thread::id active_worker_tid{};
+        bool active = true;
     };
 
     struct PendingManifest {
@@ -139,6 +164,7 @@ private:
     void WorkerLoop();
     ManifestCheckResult EvaluateManifestLocked(const StepCompletionManifest& manifest) const;
     void TryResolvePendingManifestsLocked(std::vector<BarrierAck>* acks_to_send);
+    void PrunePendingManifestsLocked();
     void DispatchBarrierAcks(const std::vector<BarrierAck>& acks);
 
     ClientSdkConfig config_;
@@ -150,26 +176,29 @@ private:
     std::atomic<bool> connected_{false};
     std::atomic<uint64_t> next_request_id_{1};
     std::atomic<uint64_t> dropped_observer_samples_{0};
+    std::atomic<uint64_t> dropped_gap_samples_{0};
     std::atomic<uint64_t> duplicate_samples_ignored_{0};
 
     mutable std::mutex mu_;
     std::condition_variable worker_cv_;
     std::condition_variable state_cv_;
     bool stop_worker_ = false;
-    std::thread worker_thread_;
+    size_t active_workers_ = 0;
+    std::vector<std::thread> worker_threads_;
+    std::unordered_set<std::thread::id> worker_thread_ids_;
 
     RunBatchId run_id_ = 1;
     std::unordered_map<uint64_t, SubState> subscriptions_;
     std::unordered_map<uint32_t, std::vector<uint64_t>> stream_to_subs_;
+    std::deque<uint64_t> ready_sub_ids_;
 
-    // Independent decoupled tracking records (persist after buffer release!)
-    std::unordered_map<StreamKey, std::unordered_set<uint64_t>, StreamKeyHash> received_seqs_;
-    std::unordered_map<StreamKey, std::unordered_set<uint64_t>, StreamKeyHash> buffer_released_seqs_;
-    std::unordered_map<StreamKey, std::unordered_set<uint64_t>, StreamKeyHash> callback_completed_seqs_;
-    std::unordered_map<StreamKey, std::unordered_set<uint64_t>, StreamKeyHash> callback_failed_seqs_;
+    // Independent bounded decoupled tracking records (persist after buffer release!)
+    std::unordered_map<StreamKey, BoundedSeqWindow, StreamKeyHash> received_seqs_;
+    std::unordered_map<StreamKey, BoundedSeqWindow, StreamKeyHash> buffer_released_seqs_;
+    std::unordered_map<StreamKey, BoundedSeqWindow, StreamKeyHash> callback_completed_seqs_;
+    std::unordered_map<StreamKey, BoundedSeqWindow, StreamKeyHash> callback_failed_seqs_;
 
-    std::deque<CallbackJob> callback_queue_;
-    std::vector<PendingManifest> pending_manifests_;
+    std::deque<PendingManifest> pending_manifests_;
 };
 
 }  // namespace gs

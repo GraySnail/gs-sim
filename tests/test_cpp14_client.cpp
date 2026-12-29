@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -211,11 +212,98 @@ void TestCpp14WrapperEndToEnd() {
     CHECK(server.GetRunId() == old_run + 1u);
 }
 
+void TestNewCAbiFunctionsAndCpp14CallbackCleanupAndFailurePropagation() {
+    // 1. Forward-compatible struct_size validation (larger v1.x struct accepted, tiny struct rejected).
+    {
+        struct ExtendedServerConfig {
+            gs_sim_server_config_t base;
+            uint64_t future_field1;
+            uint64_t future_field2;
+        };
+        ExtendedServerConfig ext;
+        std::memset(&ext, 0, sizeof(ext));
+        ext.base.struct_size = static_cast<uint32_t>(sizeof(ext));
+        ext.base.abi_version = GS_SIM_C_ABI_VERSION;
+        ext.base.stepping_mode = GS_SIM_STEP_MODE_SYNCHRONOUS;
+        ext.base.step_period.num = 1;
+        ext.base.step_period.den = 30;
+        ext.base.default_completion_level = GS_SIM_COMPLETION_CALLBACK_COMPLETED;
+
+        gs_sim_server_t* srv = nullptr;
+        CHECK(gs_sim_server_create(&ext.base, &srv) == GS_SIM_OK);
+        CHECK(srv != nullptr);
+        gs_sim_server_destroy(srv);
+
+        gs_sim_server_config_t tiny;
+        std::memset(&tiny, 0, sizeof(tiny));
+        tiny.struct_size = 8u;
+        tiny.abi_version = GS_SIM_C_ABI_VERSION;
+        gs_sim_server_t* tiny_srv = nullptr;
+        CHECK(gs_sim_server_create(&tiny, &tiny_srv) == GS_SIM_ERR_UNSUPPORTED_VERSION);
+        CHECK(tiny_srv == nullptr);
+    }
+
+    // 2. New C ABI lifecycle/lease/endpoint functions & C++14 callback cleanup + failure propagation.
+    gs::cpp14::Server server(gs::cpp14::RationalTime(1, 30));
+    CHECK(server.IsValid());
+    gs::cpp14::StreamDesc cam;
+    cam.stream_id = 1;
+    cam.sensor_id = "front";
+    cam.rate_num = 30;
+    cam.rate_den = 1;
+    CHECK(server.RegisterStream(cam) == GS_SIM_OK);
+    CHECK(server.Start() == GS_SIM_OK);
+
+    gs::cpp14::Client client(GS_SIM_ROLE_ADVANCING_CLIENT, GS_SIM_COMPLETION_CALLBACK_COMPLETED);
+    CHECK(client.Connect(server) == GS_SIM_OK);
+
+    // Pause / Resume via client handle.
+    CHECK(client.Pause() == GS_SIM_OK);
+    CHECK(client.Resume() == GS_SIM_OK);
+
+    // ReleaseLease validates invalid lease cleanly.
+    gs::cpp14::BufferLease bad_lease;
+    CHECK(client.ReleaseLease(bad_lease) == GS_SIM_ERR_INVALID_ARGUMENT);
+
+    // Subscribe + Unsubscribe cleans up CallbackBox (no memory leak).
+    gs::cpp14::SubscriptionAck sub =
+        client.SubscribeSensor("front", [](const gs::cpp14::Sample&) {});
+    CHECK(sub.Ok());
+    CHECK(client.ActiveCallbackBoxCount() == 1u);
+    CHECK(client.Unsubscribe(sub.subscription_id) == GS_SIM_OK);
+    CHECK(client.ActiveCallbackBoxCount() == 0u);
+
+    // Callback exception is caught at C++14 trampoline and propagated as Step failure across C ABI!
+    gs::cpp14::SubscriptionAck throw_sub = client.SubscribeSensor(
+        "front", [](const gs::cpp14::Sample&) { throw std::runtime_error("sensor cb failure"); });
+    CHECK(throw_sub.Ok());
+    CHECK(client.ActiveCallbackBoxCount() == 1u);
+
+    gs::cpp14::StepResult fail_res = client.Step();
+    CHECK(!fail_res.Ok());
+    CHECK(fail_res.status == GS_SIM_ERR_INVALID_STATE);
+    CHECK(client.CallbackFailureCount() >= 1u);
+
+    // Client-triggered Reset increments server run_id.
+    uint64_t before_reset_run = server.GetRunId();
+    CHECK(client.Reset() == GS_SIM_OK);
+    CHECK(server.GetRunId() == before_reset_run + 1u);
+    CHECK(client.Disconnect() == GS_SIM_OK);
+    CHECK(client.ActiveCallbackBoxCount() == 0u);
+
+    // Endpoint validation via gs_sim_client_connect_endpoint.
+    gs::cpp14::Client ep_cli(GS_SIM_ROLE_OBSERVER);
+    CHECK(ep_cli.ConnectEndpoint("badscheme://foo") == GS_SIM_ERR_INVALID_ARGUMENT);
+    CHECK(ep_cli.ConnectEndpoint("unix:///tmp/gs_sim_nonexistent_endpoint_test.sock") ==
+          GS_SIM_ERR_NOT_FOUND);
+}
+
 }  // namespace
 
 int main() {
     TestRawCAbiVersioningAndValidation();
     TestCpp14WrapperEndToEnd();
+    TestNewCAbiFunctionsAndCpp14CallbackCleanupAndFailurePropagation();
     if (g_failures > 0) {
         std::cerr << "test_cpp14_client FAILED with " << g_failures << " failures.\n";
         return 1;

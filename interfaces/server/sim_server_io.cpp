@@ -157,9 +157,11 @@ SimErrorCode SimServerIo::Reset() {
     current_time_ = RationalTime(0, 1);
     active_step_.reset();
     completed_steps_.clear();
+    completed_step_order_.clear();
     subscriptions_.clear();
     latest_control_seq_.clear();
     command_status_.clear();
+    command_status_order_.clear();
 
     if (pool_err != SimErrorCode::kOk) {
         lifecycle_state_ = LifecycleState::kError;
@@ -246,26 +248,53 @@ SimErrorCode SimServerIo::AcquireRole(uint64_t client_id, ClientRole role) {
 }
 
 SimErrorCode SimServerIo::Disconnect(uint64_t client_id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = clients_.find(client_id);
-    if (it == clients_.end()) return SimErrorCode::kNotFound;
-    it->second.connected = false;
-    it->second.sink = nullptr;
-    if (advancing_client_id_ == client_id) {
-        advancing_client_id_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = clients_.find(client_id);
+        if (it == clients_.end()) return SimErrorCode::kNotFound;
+        it->second.connected = false;
+        it->second.sink = nullptr;
+        if (advancing_client_id_ == client_id) {
+            advancing_client_id_ = 0;
+        }
+
+        // Release any vehicle control domains owned by this disconnecting client.
+        for (auto vit = vehicle_domain_owner_.begin(); vit != vehicle_domain_owner_.end();) {
+            if (vit->second == client_id) {
+                vit = vehicle_domain_owner_.erase(vit);
+            } else {
+                ++vit;
+            }
+        }
+
+        // Deactivate and remove subscriptions owned by this disconnecting client.
+        for (auto sit = subscriptions_.begin(); sit != subscriptions_.end();) {
+            if (sit->second.client_id == client_id) {
+                sit->second.active = false;
+                sit->second.pending_unsubscribe = false;
+                sit = subscriptions_.erase(sit);
+            } else {
+                ++sit;
+            }
+        }
+
+        // If a frozen barrier participant disconnects mid-step, fail the active step barrier.
+        // Observer disconnect NEVER fails or blocks the barrier!
+        if (active_step_ && !active_step_->finished &&
+            active_step_->barrier_wait_participants.count(client_id) > 0 &&
+            active_step_->received_acks.count(client_id) == 0) {
+            active_step_->finished = true;
+            active_step_->final_response.state = StepExecutionState::kFailed;
+            active_step_->final_response.error = SimErrorCode::kStepCancelled;
+            active_step_->final_response.error_detail =
+                "Participating client disconnected during barrier";
+            step_cv_.notify_all();
+        }
     }
 
-    // If a frozen barrier participant disconnects mid-step, fail the active step barrier.
-    // Observer disconnect NEVER fails or blocks the barrier!
-    if (active_step_ && !active_step_->finished &&
-        active_step_->frozen_participants.count(client_id) > 0 &&
-        active_step_->received_acks.count(client_id) == 0) {
-        active_step_->finished = true;
-        active_step_->final_response.state = StepExecutionState::kFailed;
-        active_step_->final_response.error = SimErrorCode::kStepCancelled;
-        active_step_->final_response.error_detail =
-            "Participating client disconnected during barrier";
-        step_cv_.notify_all();
+    // Reclaim any active BufferLeases held by this client (outside mu_ to keep lock ordering clean).
+    if (pool_manager_) {
+        (void)pool_manager_->ReclaimClientLeases(client_id);
     }
     return SimErrorCode::kOk;
 }
@@ -486,6 +515,40 @@ SimErrorCode SimServerIo::ReleaseControl(uint64_t client_id,
     return SimErrorCode::kOk;
 }
 
+void SimServerIo::RecordCompletedStepLocked(uint64_t request_id,
+                                            const StepRequest& req,
+                                            const StepResponse& resp) {
+    auto it = completed_steps_.find(request_id);
+    if (it != completed_steps_.end()) {
+        it->second = {req, resp};
+        return;
+    }
+    completed_steps_.emplace(request_id, std::make_pair(req, resp));
+    completed_step_order_.push_back(request_id);
+    while (config_.max_completed_steps_history > 0 &&
+           completed_step_order_.size() > config_.max_completed_steps_history) {
+        uint64_t oldest = completed_step_order_.front();
+        completed_step_order_.pop_front();
+        completed_steps_.erase(oldest);
+    }
+}
+
+void SimServerIo::RecordCommandStatusLocked(const std::string& key, CommandStatus status) {
+    auto it = command_status_.find(key);
+    if (it != command_status_.end()) {
+        it->second = status;
+        return;
+    }
+    command_status_.emplace(key, status);
+    command_status_order_.push_back(key);
+    while (config_.max_command_status_history > 0 &&
+           command_status_order_.size() > config_.max_command_status_history) {
+        std::string oldest = std::move(command_status_order_.front());
+        command_status_order_.pop_front();
+        command_status_.erase(oldest);
+    }
+}
+
 SimErrorCode SimServerIo::SubmitControl(uint64_t client_id, const VehicleCommand& cmd) {
     std::lock_guard<std::mutex> lock(mu_);
     auto cit = clients_.find(client_id);
@@ -506,7 +569,7 @@ SimErrorCode SimServerIo::SubmitControl(uint64_t client_id, const VehicleCommand
     }
     std::string ckey = MakeCommandKey(cmd.source, cmd.seq);
     if (command_status_.count(ckey) == 0) {
-        command_status_[ckey] = CommandStatus::kReceived;
+        RecordCommandStatusLocked(ckey, CommandStatus::kReceived);
     }
     auto& latest = latest_control_seq_[cmd.source];
     if (cmd.seq > latest) latest = cmd.seq;
@@ -809,12 +872,21 @@ StepResponse SimServerIo::Step(uint64_t client_id, const StepRequest& req) {
             if (csess.is_participant) {
                 step_state->frozen_participants.insert(csess.client_id);
                 step_state->frozen_sub_versions[csess.client_id] = csess.subscription_version;
+                step_state->frozen_participant_levels[csess.client_id] = csess.completion_level;
+                if (csess.completion_level != CompletionLevel::kServerCompleted) {
+                    step_state->barrier_wait_participants.insert(csess.client_id);
+                }
+                if (static_cast<uint8_t>(csess.completion_level) >
+                    static_cast<uint8_t>(step_level)) {
+                    step_level = csess.completion_level;
+                }
                 if (csess.sink) {
                     manifest_jobs.push_back(ManifestJob{csess.client_id, csess.sink, std::move(manifest)});
                 }
             }
         }
 
+        step_state->level = step_level;
         step_state->final_response.run_id = run_batch_;
         step_state->final_response.request_id = req.request_id;
         step_state->final_response.step_index = next_step_idx;
@@ -827,17 +899,21 @@ StepResponse SimServerIo::Step(uint64_t client_id, const StepRequest& req) {
 
     // Deliver samples OUTSIDE mu_ so callbacks, lease releases, and BarrierAcks never deadlock!
     bool pool_exhausted_error = false;
+    const auto pool_wait_real_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(req.step_timeout_ms);
     for (auto& pj : push_jobs) {
         if (!pj.sink) continue;
         if (pj.needs_lease_from_pool) {
             WriteSlotHandle wh;
             SimErrorCode acq = pool_manager_->AcquireForWrite(&wh);
-            // Bounded brief spin/wait if consumer thread is releasing a slot concurrently.
-            int retries = 0;
-            while (acq == SimErrorCode::kBufferPoolExhausted && retries < 200) {
+            // Bounded wait respecting req.step_timeout_ms while consumer threads release slots.
+            while (acq == SimErrorCode::kBufferPoolExhausted) {
+                if (NowNs() >= step_state->deadline_ns ||
+                    std::chrono::steady_clock::now() >= pool_wait_real_deadline) {
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 acq = pool_manager_->AcquireForWrite(&wh);
-                ++retries;
             }
             if (acq != SimErrorCode::kOk) {
                 pool_exhausted_error = true;
@@ -875,7 +951,7 @@ StepResponse SimServerIo::Step(uint64_t client_id, const StepRequest& req) {
         step_state->final_response.state = StepExecutionState::kFailed;
         step_state->final_response.error = SimErrorCode::kBufferPoolExhausted;
         step_state->final_response.error_detail = "Transport buffer pool exhausted during step";
-        completed_steps_[req.request_id] = {req, step_state->final_response};
+        RecordCompletedStepLocked(req.request_id, req, step_state->final_response);
         return step_state->final_response;
     }
 
@@ -890,22 +966,22 @@ StepResponse SimServerIo::Step(uint64_t client_id, const StepRequest& req) {
         }
     }
 
-    // ServerCompleted returns immediately after local execution & handoff!
-    if (step_level == CompletionLevel::kServerCompleted) {
+    // If every participant is configured for ServerCompleted, return immediately after handoff!
+    if (step_state->barrier_wait_participants.empty()) {
         std::lock_guard<std::mutex> lock(mu_);
         step_state->finished = true;
         step_state->final_response.state = StepExecutionState::kSucceeded;
         step_state->final_response.error = SimErrorCode::kOk;
-        completed_steps_[req.request_id] = {req, step_state->final_response};
+        RecordCompletedStepLocked(req.request_id, req, step_state->final_response);
         return step_state->final_response;
     }
 
-    // Wait for all frozen participants' BarrierAcks up to monotonic step_timeout_ms.
+    // Wait for all frozen barrier participants' BarrierAcks up to monotonic step_timeout_ms.
     std::unique_lock<std::mutex> lock(mu_);
     while (!step_state->finished) {
-        // Check if all frozen participants have acked.
+        // Check if all frozen barrier participants have acked.
         bool all_acked = true;
-        for (uint64_t pid : step_state->frozen_participants) {
+        for (uint64_t pid : step_state->barrier_wait_participants) {
             if (step_state->received_acks.count(pid) == 0) {
                 all_acked = false;
                 break;
@@ -937,7 +1013,7 @@ StepResponse SimServerIo::Step(uint64_t client_id, const StepRequest& req) {
         }
     }
 
-    completed_steps_[req.request_id] = {req, step_state->final_response};
+    RecordCompletedStepLocked(req.request_id, req, step_state->final_response);
     return step_state->final_response;
 }
 
@@ -981,15 +1057,19 @@ SimErrorCode SimServerIo::SubmitBarrierAck(const BarrierAck& ack) {
         return SimErrorCode::kOk;
     }
 
-    // Validate achieved completion level satisfies required level.
-    if (static_cast<uint8_t>(ack.achieved_level) < static_cast<uint8_t>(active_step_->level)) {
+    // Validate achieved completion level satisfies this participant's configured required level.
+    auto lv_it = active_step_->frozen_participant_levels.find(ack.participant_client_id);
+    CompletionLevel required_level =
+        (lv_it != active_step_->frozen_participant_levels.end()) ? lv_it->second
+                                                                 : active_step_->level;
+    if (static_cast<uint8_t>(ack.achieved_level) < static_cast<uint8_t>(required_level)) {
         return SimErrorCode::kInvalidArgument;
     }
 
     active_step_->received_acks[ack.participant_client_id] = ack;
 
     bool all_acked = true;
-    for (uint64_t pid : active_step_->frozen_participants) {
+    for (uint64_t pid : active_step_->barrier_wait_participants) {
         if (active_step_->received_acks.count(pid) == 0) {
             all_acked = false;
             break;

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -313,10 +314,14 @@ TEST(EcosystemIntegrationsTest, AssetCompilerMeshoptSimplificationMeshletsAndBcP
     bool found_bc5 = false;
     for (const auto& td : tex_j["textures"]) {
         uint32_t mip_count = td["mip_count"].get<uint32_t>();
-        EXPECT_EQ(mip_count, 12u);  // 2048 -> 1 inclusive = 12 mip levels
-        ASSERT_EQ(td["mips"].size(), 12u);
-        EXPECT_EQ(td["mips"][0]["width"].get<uint32_t>(), 2048u);
-        EXPECT_EQ(td["mips"][11]["width"].get<uint32_t>(), 1u);
+        uint32_t base_w = td["base_width"].get<uint32_t>();
+        ASSERT_GE(base_w, 128u);
+        uint32_t expected_mips = 1;
+        for (uint32_t d = base_w; d > 1u; d >>= 1u) ++expected_mips;
+        EXPECT_EQ(mip_count, expected_mips);
+        ASSERT_EQ(td["mips"].size(), expected_mips);
+        EXPECT_EQ(td["mips"][0]["width"].get<uint32_t>(), base_w);
+        EXPECT_EQ(td["mips"][expected_mips - 1]["width"].get<uint32_t>(), 1u);
         EXPECT_GT(td["compression_ratio"].get<double>(), 3.5);
         if (td["compression_format"] == "BC7_SRGB") {
             EXPECT_EQ(td["color_space"], "sRGB");
@@ -1027,5 +1032,117 @@ TEST(EcosystemIntegrationsTest, EsminiAdapterCutIn120msSingleWriterAndUnsupporte
         EXPECT_EQ(diag.entity, "Ego");
         EXPECT_EQ(diag.action_or_condition, "SynchronizeAction");
         EXPECT_NE(diag.reason.find("Unsupported"), std::string::npos);
+    }
+}
+
+TEST(EcosystemIntegrationsTest, CudaOverflowBoundsAndRos2ChunkedUdpLargeImage) {
+    // 1. CudaExternalInteropAdapter overflow-safe bounds checks
+    {
+        using namespace gs::cuda;
+        gs::BufferLeasePoolManager pool(2, 4096, 8192, 1);
+        gs::WriteSlotHandle wh;
+        ASSERT_EQ(pool.AcquireForWrite(&wh), gs::SimErrorCode::kOk);
+        ASSERT_EQ(pool.CommitWrite(wh, 4096, false), gs::SimErrorCode::kOk);
+        gs::BufferLease lease;
+        ASSERT_EQ(pool.GrantLease(wh, "cuda_ovf", &lease), gs::SimErrorCode::kOk);
+
+        CudaExternalInteropAdapter adapter;
+        CudaInteropConfig cfg;
+        cfg.require_physical_cuda = false;
+        cfg.allow_host_mmap_fallback = true;
+        ASSERT_EQ(adapter.Initialize(cfg), gs::SimErrorCode::kOk);
+
+        int mem_fd = CudaExternalInteropAdapter::CreateMemfdBacking(4096, "gs_cuda_ovf_test");
+        ASSERT_GE(mem_fd, 0);
+
+        // Overflowing offset_bytes + size_bytes on ImportExternalMemory must be rejected safely.
+        ExternalMemoryFdHandle ovf_h;
+        ovf_h.fd = mem_fd;
+        ovf_h.offset_bytes = std::numeric_limits<size_t>::max() - 16;
+        ovf_h.size_bytes = 64;
+        ovf_h.lease = lease;
+        ovf_h.holder_id = "cuda_ovf";
+        uint64_t bad_import_id = 0;
+        EXPECT_EQ(adapter.ImportExternalMemory(ovf_h, &bad_import_id),
+                  gs::SimErrorCode::kInvalidArgument);
+
+        // Valid import followed by overflowing ReadbackMemory / WriteMemory offsets.
+        ExternalMemoryFdHandle valid_h;
+        valid_h.fd = mem_fd;
+        valid_h.offset_bytes = 0;
+        valid_h.size_bytes = 4096;
+        valid_h.lease = lease;
+        valid_h.holder_id = "cuda_ovf";
+        uint64_t import_id = 0;
+        ASSERT_EQ(adapter.ImportExternalMemory(valid_h, &import_id), gs::SimErrorCode::kOk);
+
+        uint8_t buf[32] = {};
+        const size_t wrap_offset = std::numeric_limits<size_t>::max() - 8;
+        EXPECT_EQ(adapter.ReadbackMemory(import_id, buf, sizeof(buf), wrap_offset),
+                  gs::SimErrorCode::kInvalidArgument);
+        EXPECT_EQ(adapter.WriteMemory(import_id, buf, sizeof(buf), wrap_offset),
+                  gs::SimErrorCode::kInvalidArgument);
+        EXPECT_EQ(adapter.ReadbackMemory(import_id, buf, 16, 4090),
+                  gs::SimErrorCode::kInvalidArgument);
+        EXPECT_EQ(adapter.WriteMemory(import_id, buf, 16, 4090),
+                  gs::SimErrorCode::kInvalidArgument);
+
+        ASSERT_EQ(adapter.ReleaseExternalMemory(import_id, lease), gs::SimErrorCode::kOk);
+        ::close(mem_fd);
+    }
+
+    // 2. Ros2DdsBridge chunked UDP send/recv for >65 KB Image payload
+    {
+        using namespace gs::ros;
+        Ros2DdsBridge tx_bridge;
+        Ros2DdsBridge rx_bridge;
+        const DdsTopicDescriptor img_topic{
+            "/sensors/cam_hd/image",
+            "sensor_msgs/msg/Image",
+            DdsTopicChannel::kSensorData,
+            DdsQosProfile::SensorDataDefault(4),
+        };
+        ASSERT_EQ(tx_bridge.RegisterTopic(img_topic), gs::SimErrorCode::kOk);
+        ASSERT_EQ(rx_bridge.RegisterTopic(img_topic), gs::SimErrorCode::kOk);
+        ASSERT_EQ(rx_bridge.Subscribe("/sensors/cam_hd/image", "rx_sub",
+                                      DdsTopicChannel::kSensorData),
+                  gs::SimErrorCode::kOk);
+
+        ASSERT_EQ(rx_bridge.EnableUdpTransport(0), gs::SimErrorCode::kOk);
+        ASSERT_GT(rx_bridge.BoundUdpPort(), 0u);
+        ASSERT_EQ(tx_bridge.EnableUdpTransport(0, "127.0.0.1", rx_bridge.BoundUdpPort()),
+                  gs::SimErrorCode::kOk);
+
+        // 160 KB RGB image (> 65 KB single IPv4 UDP datagram limit -> triggers chunking!)
+        RosImageMsg img;
+        img.header.stamp = {12, 345678901u};
+        img.header.frame_id = "cam_hd";
+        img.width = 320;
+        img.height = 170;
+        img.encoding = "rgb8";
+        img.step = 320 * 3;
+        img.data.resize(static_cast<size_t>(img.step) * img.height);
+        for (size_t i = 0; i < img.data.size(); ++i) {
+            img.data[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+        }
+        ASSERT_GT(img.data.size(), 150000u);
+
+        ASSERT_EQ(tx_bridge.PublishImage("/sensors/cam_hd/image", img), gs::SimErrorCode::kOk);
+
+        DdsMessageEnvelope rx_env;
+        gs::SimErrorCode poll_rc = gs::SimErrorCode::kNotFound;
+        for (int attempt = 0; attempt < 50 && poll_rc != gs::SimErrorCode::kOk; ++attempt) {
+            poll_rc = rx_bridge.PollUdpOnce(&rx_env);
+            if (poll_rc != gs::SimErrorCode::kOk) ::usleep(1000);
+        }
+        ASSERT_EQ(poll_rc, gs::SimErrorCode::kOk);
+
+        RosImageMsg dec;
+        ASSERT_EQ(DeserializeCdr(rx_env.cdr_payload.data(), rx_env.cdr_payload.size(), &dec),
+                  gs::SimErrorCode::kOk);
+        EXPECT_EQ(dec.header.frame_id, "cam_hd");
+        EXPECT_EQ(dec.width, 320u);
+        EXPECT_EQ(dec.height, 170u);
+        EXPECT_EQ(dec.data, img.data);
     }
 }

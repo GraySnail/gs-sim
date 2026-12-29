@@ -68,6 +68,7 @@ typedef struct gs_sim_server_config_t {
     uint32_t default_completion_level;
     uint32_t buffer_pool_slots;
     uint32_t buffer_slot_bytes;
+    uint32_t reserved;
 } gs_sim_server_config_t;
 
 typedef struct gs_sim_client_config_t {
@@ -79,6 +80,7 @@ typedef struct gs_sim_client_config_t {
     uint8_t reserved[3];
     uint64_t default_step_timeout_ms;
     uint32_t max_buffered_samples;
+    uint32_t reserved2;
 } gs_sim_client_config_t;
 
 typedef struct gs_sim_stream_desc_t {
@@ -93,6 +95,7 @@ typedef struct gs_sim_stream_desc_t {
     uint8_t is_event_driven;
     uint8_t is_ground_truth;
     uint8_t reserved;
+    uint32_t reserved2;
 } gs_sim_stream_desc_t;
 
 typedef struct gs_sim_subscription_ack_t {
@@ -106,6 +109,7 @@ typedef struct gs_sim_subscription_ack_t {
     uint64_t first_expected_sequence;
     gs_sim_rational_time_t first_delivery_time;
     uint32_t status;
+    uint32_t reserved;
 } gs_sim_subscription_ack_t;
 
 typedef struct gs_sim_sample_view_t {
@@ -159,9 +163,22 @@ typedef struct gs_sim_vehicle_cmd_t {
     uint32_t field_mask;
     float steering_angle_rad;
     float target_accel_mps2;
+    uint32_t reserved;
 } gs_sim_vehicle_cmd_t;
 
+typedef struct gs_sim_buffer_lease_t {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t run_batch;
+    uint32_t pool_id;
+    uint32_t slot_index;
+    uint32_t generation;
+    uint32_t reserved;
+    uint64_t lease_id;
+} gs_sim_buffer_lease_t;
+
 typedef void (*gs_sim_sample_callback_fn)(const gs_sim_sample_view_t* sample, void* user_data);
+typedef uint32_t (*gs_sim_sample_callback_ex_fn)(const gs_sim_sample_view_t* sample, void* user_data);
 
 #ifndef GS_SIM_API
 #if defined(_WIN32) || defined(__CYGWIN__)
@@ -198,7 +215,16 @@ GS_SIM_API uint32_t gs_sim_client_connect_inproc(gs_sim_client_t* client,
                                                  gs_sim_server_t* server,
                                                  uint64_t* out_client_id,
                                                  uint64_t* out_run_id);
+GS_SIM_API uint32_t gs_sim_client_connect_endpoint(gs_sim_client_t* client,
+                                                   const char* endpoint,
+                                                   uint64_t* out_client_id,
+                                                   uint64_t* out_run_id);
 GS_SIM_API uint32_t gs_sim_client_disconnect(gs_sim_client_t* client);
+GS_SIM_API uint32_t gs_sim_client_pause(gs_sim_client_t* client);
+GS_SIM_API uint32_t gs_sim_client_resume(gs_sim_client_t* client);
+GS_SIM_API uint32_t gs_sim_client_reset(gs_sim_client_t* client);
+GS_SIM_API uint32_t gs_sim_client_release_lease(gs_sim_client_t* client,
+                                                const gs_sim_buffer_lease_t* lease);
 
 /* Subscriptions */
 GS_SIM_API uint32_t gs_sim_client_subscribe_sensor(gs_sim_client_t* client,
@@ -206,11 +232,21 @@ GS_SIM_API uint32_t gs_sim_client_subscribe_sensor(gs_sim_client_t* client,
                                                    gs_sim_sample_callback_fn callback,
                                                    void* user_data,
                                                    gs_sim_subscription_ack_t* out_ack);
+GS_SIM_API uint32_t gs_sim_client_subscribe_sensor_ex(gs_sim_client_t* client,
+                                                      const char* sensor_id,
+                                                      gs_sim_sample_callback_ex_fn callback,
+                                                      void* user_data,
+                                                      gs_sim_subscription_ack_t* out_ack);
 GS_SIM_API uint32_t gs_sim_client_subscribe_stream(gs_sim_client_t* client,
                                                    uint32_t stream_id,
                                                    gs_sim_sample_callback_fn callback,
                                                    void* user_data,
                                                    gs_sim_subscription_ack_t* out_ack);
+GS_SIM_API uint32_t gs_sim_client_subscribe_stream_ex(gs_sim_client_t* client,
+                                                      uint32_t stream_id,
+                                                      gs_sim_sample_callback_ex_fn callback,
+                                                      void* user_data,
+                                                      gs_sim_subscription_ack_t* out_ack);
 GS_SIM_API uint32_t gs_sim_client_unsubscribe(gs_sim_client_t* client, uint64_t subscription_id);
 
 /* Stepping & control */

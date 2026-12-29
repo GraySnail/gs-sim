@@ -1,10 +1,13 @@
 #include "interfaces/network/wire_protocol.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -202,7 +205,7 @@ bool WireCodec::DecodeHeader(const uint8_t in[kWireHeaderSize], WireHeader* out)
         !r.ReadU64(&hdr.run_id) || !r.ReadI64(&t_num) || !r.ReadI64(&t_den)) {
         return false;
     }
-    if (hdr.magic != kWireMagic || hdr.version != kWireProtocolVersion ||
+    if (hdr.magic != kWireMagic || !IsVersionSupported(hdr.version) ||
         hdr.payload_len > kWireMaxPayloadBytes || t_den <= 0) {
         return false;
     }
@@ -216,7 +219,9 @@ bool WireCodec::EncodeFrame(const WireFrame& frame, std::vector<uint8_t>* raw_ou
     if (!raw_out || frame.payload.size() > kWireMaxPayloadBytes) return false;
     WireHeader hdr = frame.header;
     hdr.magic = kWireMagic;
-    hdr.version = kWireProtocolVersion;
+    if (!IsVersionSupported(hdr.version)) {
+        hdr.version = kWireProtocolVersion;
+    }
     hdr.payload_len = static_cast<uint32_t>(frame.payload.size());
     raw_out->resize(kWireHeaderSize + frame.payload.size());
     if (!EncodeHeader(hdr, raw_out->data())) return false;
@@ -241,9 +246,11 @@ bool WireCodec::DecodeFrame(const uint8_t* raw, size_t raw_size, WireFrame* fram
 // ============================================================================
 
 std::pair<std::unique_ptr<InProcessPipeTransport>, std::unique_ptr<InProcessPipeTransport>>
-InProcessPipeTransport::CreatePair() {
+InProcessPipeTransport::CreatePair(size_t max_queue_depth) {
     auto a_to_b = std::make_shared<Channel>();
     auto b_to_a = std::make_shared<Channel>();
+    a_to_b->max_queue_depth = max_queue_depth;
+    b_to_a->max_queue_depth = max_queue_depth;
     std::unique_ptr<InProcessPipeTransport> ep_a(new InProcessPipeTransport(a_to_b, b_to_a));
     std::unique_ptr<InProcessPipeTransport> ep_b(new InProcessPipeTransport(b_to_a, a_to_b));
     return {std::move(ep_a), std::move(ep_b)};
@@ -256,6 +263,9 @@ SimErrorCode InProcessPipeTransport::SendFrame(const WireFrame& frame) {
     }
     std::lock_guard<std::mutex> lock(tx_->mu);
     if (tx_->closed) return SimErrorCode::kInvalidState;
+    if (tx_->max_queue_depth > 0 && tx_->queue.size() >= tx_->max_queue_depth) {
+        return SimErrorCode::kBufferPoolExhausted;
+    }
     tx_->queue.push_back(std::move(encoded));
     tx_->cv.notify_one();
     return SimErrorCode::kOk;
@@ -305,12 +315,72 @@ bool InProcessPipeTransport::IsOpen() const {
 // SocketWireTransport
 // ============================================================================
 
+SocketWireTransport::SocketWireTransport(int fd, int send_timeout_ms)
+    : fd_(fd), send_timeout_ms_(send_timeout_ms) {
+    if (fd_ >= 0) {
+        ApplySendTimeoutLocked();
+    }
+}
+
+void SocketWireTransport::SetSendTimeoutMs(int timeout_ms) {
+    std::lock_guard<std::mutex> lock(send_mu_);
+    send_timeout_ms_ = timeout_ms;
+    if (fd_ >= 0) {
+        ApplySendTimeoutLocked();
+    }
+}
+
+void SocketWireTransport::ApplySendTimeoutLocked() {
+    if (fd_ < 0) return;
+    struct timeval tv {};
+    if (send_timeout_ms_ > 0) {
+        tv.tv_sec = send_timeout_ms_ / 1000;
+        tv.tv_usec = (send_timeout_ms_ % 1000) * 1000;
+    }
+    // send_timeout_ms_ <= 0 disables SO_SNDTIMEO (tv={0,0} means no timeout).
+    (void)::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 SimErrorCode SocketWireTransport::WriteAll(const uint8_t* data, size_t len) {
     size_t sent = 0;
+    // Aligned with ApplySendTimeoutLocked(): send_timeout_ms_ <= 0 means no timeout.
+    const bool has_deadline = (send_timeout_ms_ > 0);
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(has_deadline ? send_timeout_ms_ : 0);
+
+    bool polled_once = false;
     while (sent < len) {
-        ssize_t n = ::send(fd_, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n < 0) {
+        int remaining_ms = -1;
+        if (has_deadline) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                if (polled_once) return SimErrorCode::kDeliveryAckTimeout;
+                remaining_ms = 0;
+            } else {
+                remaining_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                if (remaining_ms <= 0) remaining_ms = 1;
+            }
+        }
+        struct pollfd pfd {};
+        pfd.fd = fd_;
+        pfd.events = POLLOUT;
+        int pr = ::poll(&pfd, 1, remaining_ms);
+        if (pr < 0) {
             if (errno == EINTR) continue;
+            return SimErrorCode::kInvalidState;
+        }
+        polled_once = true;
+        if (pr == 0) {
+            return SimErrorCode::kDeliveryAckTimeout;
+        }
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLOUT) == 0) {
+            return SimErrorCode::kInvalidState;
+        }
+        ssize_t n = ::send(fd_, data + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return SimErrorCode::kInvalidState;
         }
         if (n == 0) return SimErrorCode::kInvalidState;
@@ -319,17 +389,24 @@ SimErrorCode SocketWireTransport::WriteAll(const uint8_t* data, size_t len) {
     return SimErrorCode::kOk;
 }
 
-SimErrorCode SocketWireTransport::ReadExact(uint8_t* data, size_t len, int timeout_ms) {
+SimErrorCode SocketWireTransport::ReadExactUntil(uint8_t* data,
+                                                 size_t len,
+                                                 bool has_deadline,
+                                                 std::chrono::steady_clock::time_point deadline) {
     size_t received = 0;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    bool polled_once = false;
     while (received < len) {
         int remaining_ms = -1;
-        if (timeout_ms >= 0) {
+        if (has_deadline) {
             auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return SimErrorCode::kDeliveryAckTimeout;
-            remaining_ms = static_cast<int>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-            if (remaining_ms <= 0) remaining_ms = 1;
+            if (now >= deadline) {
+                if (polled_once) return SimErrorCode::kDeliveryAckTimeout;
+                remaining_ms = 0;
+            } else {
+                remaining_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                if (remaining_ms <= 0) remaining_ms = 1;
+            }
         }
         struct pollfd pfd {};
         pfd.fd = fd_;
@@ -339,12 +416,16 @@ SimErrorCode SocketWireTransport::ReadExact(uint8_t* data, size_t len, int timeo
             if (errno == EINTR) continue;
             return SimErrorCode::kInvalidState;
         }
+        polled_once = true;
         if (pr == 0) {
             return SimErrorCode::kDeliveryAckTimeout;
         }
-        ssize_t n = ::recv(fd_, data + received, len - received, 0);
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+            return SimErrorCode::kInvalidState;
+        }
+        ssize_t n = ::recv(fd_, data + received, len - received, MSG_DONTWAIT);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return SimErrorCode::kInvalidState;
         }
         if (n == 0) {
@@ -370,8 +451,12 @@ SimErrorCode SocketWireTransport::RecvFrame(WireFrame* frame_out, int timeout_ms
     std::lock_guard<std::mutex> lock(recv_mu_);
     if (fd_ < 0) return SimErrorCode::kInvalidState;
 
+    const bool has_deadline = (timeout_ms >= 0);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(has_deadline ? timeout_ms : 0);
+
     uint8_t hdr_buf[kWireHeaderSize];
-    SimErrorCode err = ReadExact(hdr_buf, kWireHeaderSize, timeout_ms);
+    SimErrorCode err = ReadExactUntil(hdr_buf, kWireHeaderSize, has_deadline, deadline);
     if (err != SimErrorCode::kOk) return err;
 
     WireHeader hdr;
@@ -380,7 +465,7 @@ SimErrorCode SocketWireTransport::RecvFrame(WireFrame* frame_out, int timeout_ms
     }
     std::vector<uint8_t> payload(hdr.payload_len);
     if (hdr.payload_len > 0) {
-        err = ReadExact(payload.data(), hdr.payload_len, timeout_ms);
+        err = ReadExactUntil(payload.data(), hdr.payload_len, has_deadline, deadline);
         if (err != SimErrorCode::kOk) return err;
     }
     frame_out->header = hdr;
@@ -470,39 +555,64 @@ std::unique_ptr<SocketWireTransport> ConnectUnixDomainSocket(const std::string& 
 }
 
 // ============================================================================
-// TcpLoopbackServer / ConnectTcpLoopback
+// TcpLoopbackServer / ConnectTcpLoopback / ConnectTcp
 // ============================================================================
 
-SimErrorCode TcpLoopbackServer::Listen(uint16_t port, int backlog) {
+SimErrorCode TcpLoopbackServer::Listen(const std::string& host, uint16_t port, int backlog) {
+    return Listen(port, backlog, host);
+}
+
+SimErrorCode TcpLoopbackServer::Listen(uint16_t port, int backlog, const std::string& host) {
     Close();
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return SimErrorCode::kInvalidState;
+    const std::string bind_host = host.empty() ? "127.0.0.1" : host;
+    const std::string port_str = std::to_string(port);
 
-    int reuse = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct addrinfo hints {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
 
-    struct sockaddr_in addr {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return SimErrorCode::kInvalidState;
-    }
-    if (::listen(fd, backlog) != 0) {
-        ::close(fd);
-        return SimErrorCode::kInvalidState;
+    struct addrinfo* res = nullptr;
+    if (::getaddrinfo(bind_host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+        return SimErrorCode::kInvalidArgument;
     }
 
-    struct sockaddr_in bound {};
-    socklen_t len = sizeof(bound);
-    if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&bound), &len) != 0) {
-        ::close(fd);
+    int bound_fd = -1;
+    uint16_t bound_port = 0;
+    for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+        int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+
+        int reuse = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+        if (::bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 || ::listen(fd, backlog) != 0) {
+            ::close(fd);
+            continue;
+        }
+
+        struct sockaddr_storage ss {};
+        socklen_t slen = sizeof(ss);
+        if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&ss), &slen) != 0) {
+            ::close(fd);
+            continue;
+        }
+        if (ss.ss_family == AF_INET) {
+            bound_port = ntohs(reinterpret_cast<const struct sockaddr_in*>(&ss)->sin_port);
+        } else if (ss.ss_family == AF_INET6) {
+            bound_port = ntohs(reinterpret_cast<const struct sockaddr_in6*>(&ss)->sin6_port);
+        }
+        bound_fd = fd;
+        break;
+    }
+    ::freeaddrinfo(res);
+
+    if (bound_fd < 0) {
         return SimErrorCode::kInvalidState;
     }
-    listen_fd_ = fd;
-    port_ = ntohs(bound.sin_port);
+    listen_fd_ = bound_fd;
+    port_ = bound_port;
+    host_ = bind_host;
     return SimErrorCode::kOk;
 }
 
@@ -526,26 +636,79 @@ void TcpLoopbackServer::Close() {
         listen_fd_ = -1;
     }
     port_ = 0;
+    host_.clear();
 }
 
-std::unique_ptr<SocketWireTransport> ConnectTcpLoopback(uint16_t port) {
+std::unique_ptr<SocketWireTransport> ConnectTcp(const std::string& host,
+                                                uint16_t port,
+                                                int timeout_ms) {
     if (port == 0) return nullptr;
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return nullptr;
+    const std::string connect_host = host.empty() ? "127.0.0.1" : host;
+    const std::string port_str = std::to_string(port);
 
-    int nodelay = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    struct addrinfo hints {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
 
-    struct sockaddr_in addr {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
+    struct addrinfo* res = nullptr;
+    if (::getaddrinfo(connect_host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
         return nullptr;
     }
-    return std::make_unique<SocketWireTransport>(fd);
+
+    int connected_fd = -1;
+    for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+        int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+
+        int nodelay = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        if (timeout_ms >= 0) {
+            int flags = ::fcntl(fd, F_GETFL, 0);
+            if (flags >= 0) {
+                (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            }
+            int rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+            bool ok = (rc == 0);
+            if (rc < 0 && errno == EINPROGRESS) {
+                struct pollfd pfd {};
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                int pr = ::poll(&pfd, 1, timeout_ms);
+                if (pr > 0) {
+                    int so_err = 0;
+                    socklen_t err_len = sizeof(so_err);
+                    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) == 0 &&
+                        so_err == 0) {
+                        ok = true;
+                    }
+                }
+            }
+            if (!ok) {
+                ::close(fd);
+                continue;
+            }
+            if (flags >= 0) {
+                (void)::fcntl(fd, F_SETFL, flags);
+            }
+        } else {
+            if (::connect(fd, ai->ai_addr, ai->ai_addrlen) != 0) {
+                ::close(fd);
+                continue;
+            }
+        }
+
+        connected_fd = fd;
+        break;
+    }
+    ::freeaddrinfo(res);
+
+    if (connected_fd < 0) return nullptr;
+    return std::make_unique<SocketWireTransport>(connected_fd);
+}
+
+std::unique_ptr<SocketWireTransport> ConnectTcpLoopback(uint16_t port, const std::string& host) {
+    return ConnectTcp(host.empty() ? "127.0.0.1" : host, port);
 }
 
 }  // namespace gs

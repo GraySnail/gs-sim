@@ -166,6 +166,7 @@ private:
     struct CudaDriverSymbols;
 
     bool TryLoadCudaDriverLocked(int device_ordinal, std::string* diag_out);
+    bool EnsureCudaContextCurrentLocked() const;
     void ReleaseMemoryRecordLocked(MemoryRecord& rec);
     void ReleaseSemaphoreRecordLocked(SemaphoreRecord& rec);
     void UnloadCudaDriverLocked();

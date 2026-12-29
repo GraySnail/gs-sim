@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,8 @@ namespace gs {
 
 constexpr uint32_t kWireMagic = 0x4753534Du;  // "GSSM" in little-endian
 constexpr uint16_t kWireProtocolVersion = 1u;
+constexpr uint16_t kWireProtocolMinVersion = 1u;
+constexpr uint16_t kWireProtocolMaxVersion = 1u;
 constexpr size_t kWireHeaderSize = 44u;  // 4+2+2+4+8+8+8+8 bytes
 constexpr uint32_t kWireMaxPayloadBytes = 64u * 1024u * 1024u;
 
@@ -110,6 +113,15 @@ private:
 
 class WireCodec {
 public:
+    static bool IsVersionSupported(uint16_t version) {
+        return version >= kWireProtocolMinVersion && version <= kWireProtocolMaxVersion;
+    }
+    static uint16_t NegotiateVersion(uint16_t peer_min, uint16_t peer_max) {
+        uint16_t lo = peer_min > kWireProtocolMinVersion ? peer_min : kWireProtocolMinVersion;
+        uint16_t hi = peer_max < kWireProtocolMaxVersion ? peer_max : kWireProtocolMaxVersion;
+        return lo <= hi ? hi : 0u;
+    }
+
     static bool EncodeHeader(const WireHeader& hdr, uint8_t out[kWireHeaderSize]);
     static bool DecodeHeader(const uint8_t in[kWireHeaderSize], WireHeader* out);
 
@@ -127,12 +139,14 @@ public:
     virtual bool IsOpen() const = 0;
 };
 
-// Thread-safe in-process pipe transport pair.
+// Thread-safe in-process pipe transport pair with bounded queue high-water mark.
 class InProcessPipeTransport final : public IWireTransport {
 public:
+    static constexpr size_t kDefaultMaxQueueDepth = 4096;
+
     static std::pair<std::unique_ptr<InProcessPipeTransport>,
                      std::unique_ptr<InProcessPipeTransport>>
-    CreatePair();
+    CreatePair(size_t max_queue_depth = kDefaultMaxQueueDepth);
 
     ~InProcessPipeTransport() override { Close(); }
 
@@ -146,6 +160,7 @@ private:
         std::mutex mu;
         std::condition_variable cv;
         std::deque<std::vector<uint8_t>> queue;
+        size_t max_queue_depth = kDefaultMaxQueueDepth;
         bool closed = false;
     };
 
@@ -159,13 +174,14 @@ private:
 // POSIX file-descriptor framed stream transport (used by both AF_UNIX and TCP).
 class SocketWireTransport final : public IWireTransport {
 public:
-    explicit SocketWireTransport(int fd = -1) : fd_(fd) {}
+    explicit SocketWireTransport(int fd = -1, int send_timeout_ms = 5000);
     ~SocketWireTransport() override { Close(); }
 
     SocketWireTransport(const SocketWireTransport&) = delete;
     SocketWireTransport& operator=(const SocketWireTransport&) = delete;
 
-    SocketWireTransport(SocketWireTransport&& other) noexcept : fd_(other.fd_) {
+    SocketWireTransport(SocketWireTransport&& other) noexcept
+        : fd_(other.fd_), send_timeout_ms_(other.send_timeout_ms_) {
         other.fd_ = -1;
     }
 
@@ -174,12 +190,19 @@ public:
     void Close() override;
     bool IsOpen() const override { return fd_ >= 0; }
     int Fd() const { return fd_; }
+    void SetSendTimeoutMs(int timeout_ms);
+    int SendTimeoutMs() const { return send_timeout_ms_; }
 
 private:
+    void ApplySendTimeoutLocked();
     SimErrorCode WriteAll(const uint8_t* data, size_t len);
-    SimErrorCode ReadExact(uint8_t* data, size_t len, int timeout_ms);
+    SimErrorCode ReadExactUntil(uint8_t* data,
+                                size_t len,
+                                bool has_deadline,
+                                std::chrono::steady_clock::time_point deadline);
 
     int fd_ = -1;
+    int send_timeout_ms_ = 5000;
     std::mutex send_mu_;
     std::mutex recv_mu_;
 };
@@ -205,7 +228,7 @@ private:
 
 std::unique_ptr<SocketWireTransport> ConnectUnixDomainSocket(const std::string& socket_path);
 
-// TCP loopback (127.0.0.1) server & client helpers.
+// TCP server & client helpers (supports arbitrary host/IP via getaddrinfo; defaults to 127.0.0.1).
 class TcpLoopbackServer {
 public:
     TcpLoopbackServer() = default;
@@ -215,16 +238,23 @@ public:
     TcpLoopbackServer& operator=(const TcpLoopbackServer&) = delete;
 
     // Pass port = 0 to bind an ephemeral port; query BoundPort() afterwards.
-    SimErrorCode Listen(uint16_t port = 0, int backlog = 16);
+    SimErrorCode Listen(uint16_t port = 0, int backlog = 16, const std::string& host = "127.0.0.1");
+    SimErrorCode Listen(const std::string& host, uint16_t port, int backlog = 16);
     std::unique_ptr<SocketWireTransport> Accept(int timeout_ms = 1000);
     void Close();
     uint16_t BoundPort() const { return port_; }
+    const std::string& BoundHost() const { return host_; }
 
 private:
     int listen_fd_ = -1;
     uint16_t port_ = 0;
+    std::string host_;
 };
 
-std::unique_ptr<SocketWireTransport> ConnectTcpLoopback(uint16_t port);
+std::unique_ptr<SocketWireTransport> ConnectTcpLoopback(uint16_t port,
+                                                        const std::string& host = "127.0.0.1");
+std::unique_ptr<SocketWireTransport> ConnectTcp(const std::string& host,
+                                                uint16_t port,
+                                                int timeout_ms = 5000);
 
 }  // namespace gs

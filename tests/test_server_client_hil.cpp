@@ -1,4 +1,6 @@
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -1038,4 +1040,275 @@ TEST(HilPipelineTest, P1_3_FourDeadlinesDeliveryMissVsAckTimeoutAndPtpAndNonStri
     auto res_gap = ns_asm.ApplyPacingUpdate(gap_upd);
     EXPECT_TRUE(res_gap.needs_resync);
     EXPECT_NE(res_gap.status, SimErrorCode::kOk);
+}
+
+TEST(HilPipelineTest, Over100ConsecutiveGroupsWithoutDeadlockAndExpiredSheddingAndBoundedMonitor) {
+    HilStreamCatalog cat;
+    cat.run_batch = 7;
+    cat.sync_group_id = 1;
+    cat.strict_mode = true;
+    cat.budget.compute_deadline_ns = 30000000LL;
+    cat.budget.delivery_deadline_ns = 40000000LL;
+    cat.budget.ack_deadline_ns = 45000000LL;
+
+    HilStreamSpec cam;
+    cam.camera_id = "front_hd";
+    cam.stream_id = 1;
+    cam.bit_index = 0;
+    cam.rate_num = 30;
+    cam.rate_den = 1;
+    cam.width = 64;
+    cam.height = 64;
+    cam.pixel_format = PixelFormat::kRGB24;
+    cam.stride_bytes = 64 * 3;
+    cam.frame_bytes = 64 * 64 * 3;
+    ASSERT_EQ(cat.AddStream(cam), SimErrorCode::kOk);
+    ASSERT_EQ(cat.Freeze(), SimErrorCode::kOk);
+
+    // 1. Run 120 consecutive frame groups with default max_open_groups=64 (previously deadlocked at 65!)
+    HilFrameGroupScheduler sched(cat, 0);
+    HilFrameAssembler assembler(cat, /*max_open_groups=*/64);
+    HilDeadlineMonitor monitor(cat, /*max_entries=*/32);
+
+    std::vector<uint8_t> payload(4096, 0x5A);
+    uint64_t total_delivered = 0;
+    for (uint32_t idx = 1; idx <= 120; ++idx) {
+        payload[0] = static_cast<uint8_t>(idx & 0xFFu);
+        auto m = sched.NextFrameGroup();
+        ASSERT_EQ(assembler.RegisterExpectedGroup(m), SimErrorCode::kOk)
+            << "Deadlocked at group " << idx;
+        monitor.RecordGroupScheduled(m);
+
+        auto frags = HilEdfSender::FragmentPayload(m, cam, idx, idx, idx, payload, 1024);
+        ASSERT_EQ(frags.size(), 4u);
+        // Deliver out-of-order with a duplicate fragment to exercise interval merging + memcpy.
+        int64_t arrival_ns = m.release_wall_ns + 5000000LL;
+        ASSERT_EQ(assembler.IngestFragment(frags[3], arrival_ns), SimErrorCode::kOk);
+        ASSERT_EQ(assembler.IngestFragment(frags[1], arrival_ns), SimErrorCode::kOk);
+        ASSERT_EQ(assembler.IngestFragment(frags[1], arrival_ns), SimErrorCode::kOk);
+        ASSERT_EQ(assembler.IngestFragment(frags[0], arrival_ns), SimErrorCode::kOk);
+        ASSERT_EQ(assembler.IngestFragment(frags[2], arrival_ns), SimErrorCode::kOk);
+
+        auto delivered = assembler.TakeDeliveredGroups();
+        ASSERT_EQ(delivered.size(), 1u);
+        EXPECT_EQ(delivered[0].key.frame_group_id, static_cast<uint64_t>(idx));
+        EXPECT_EQ(delivered[0].streams[1].data, payload);
+        total_delivered += delivered.size();
+
+        auto acks = assembler.TakeDeliveryAcks();
+        ASSERT_EQ(acks.size(), 1u);
+        monitor.RecordDeliveryAck(acks[0], m.release_wall_ns + 10000000LL);
+    }
+    EXPECT_EQ(total_delivered, 120u);
+    EXPECT_EQ(assembler.OpenGroupCount(), 0u);
+    EXPECT_EQ(assembler.DuplicateFragmentsIgnored(), 120u);
+
+    // Bounded monitor evicts old entries past cap=32 while preserving full 120-group stats.
+    EXPECT_LE(monitor.EntryCount(), 32u);
+    auto summary = monitor.GetSummary();
+    EXPECT_EQ(summary.total_groups, 120u);
+    EXPECT_EQ(summary.passed_groups, 120u);
+
+    // 2. HilEdfSender sheds already-expired tasks instead of starving later valid tasks.
+    HilEdfSender sender;
+    HilSendTask expired_task{1, 1, "front_hd", 1, 1, /*deadline_ns=*/10000000LL, 0, 0,
+                             25000000000ULL, {}, std::vector<uint8_t>(256, 1)};
+    HilSendTask fresh_task{2, 1, "front_hd", 2, 2, /*deadline_ns=*/50000000LL, 0, 0,
+                           25000000000ULL, {}, std::vector<uint8_t>(256, 2)};
+    ASSERT_EQ(sender.Enqueue(expired_task, 0), SimErrorCode::kOk);
+    ASSERT_EQ(sender.Enqueue(fresh_task, 0), SimErrorCode::kOk);
+
+    HilSendRecord rec;
+    ASSERT_TRUE(sender.DispatchNext(/*current_wall_ns=*/20000000LL, &rec));
+    EXPECT_EQ(rec.task.sample_id, 2u);
+    EXPECT_EQ(sender.ShedExpiredCount(), 1u);
+    EXPECT_EQ(sender.QueueSize(), 0u);
+}
+
+TEST(BufferLeasePoolTest, ClientCrashReclamationTtlAndShmRingOobHeaderRejection) {
+    // 1. Client-crash reclamation frees retired pool & unblocks new run activation.
+    VirtualWallClock clock(1000000000LL);
+    BufferLeasePoolManager mgr(/*num_slots=*/2, /*slot_size_bytes=*/1024,
+                               /*retired_byte_budget=*/2048, /*initial_run_batch=*/1, &clock);
+    WriteSlotHandle wh;
+    ASSERT_EQ(mgr.AcquireForWrite(&wh), SimErrorCode::kOk);
+    ASSERT_EQ(mgr.CommitWrite(wh, 32, false), SimErrorCode::kOk);
+    BufferLease crashed_lease;
+    ASSERT_EQ(mgr.GrantLease(wh, "client_42", &crashed_lease), SimErrorCode::kOk);
+    EXPECT_EQ(mgr.ActiveLeaseCountForHolder("client_42"), 1u);
+
+    // Reset retires pool 1 -> hits budget and blocks new run until leases drain.
+    EXPECT_EQ(mgr.RetireOnReset(2), SimErrorCode::kBufferPoolExhausted);
+    EXPECT_EQ(mgr.RetiredPoolCount(), 1u);
+
+    // Crashed client disconnects -> ReclaimClientLeases destroys retired pool!
+    EXPECT_EQ(mgr.ReclaimClientLeases(42u), 1u);
+    EXPECT_EQ(mgr.ActiveLeaseCountForHolder("client_42"), 0u);
+    EXPECT_EQ(mgr.RetiredPoolCount(), 0u);
+    ASSERT_EQ(mgr.TryActivateNewBatch(2), SimErrorCode::kOk);
+
+    // 2. TTL expiration reclaims abandoned leases.
+    WriteSlotHandle wh2;
+    ASSERT_EQ(mgr.AcquireForWrite(&wh2), SimErrorCode::kOk);
+    ASSERT_EQ(mgr.CommitWrite(wh2, 16, false), SimErrorCode::kOk);
+    BufferLease ttl_lease;
+    ASSERT_EQ(mgr.GrantLease(wh2, "slow_holder", &ttl_lease), SimErrorCode::kOk);
+    EXPECT_EQ(mgr.ReclaimExpiredLeases(clock.NowNs() + 1000000LL, 5000000LL), 0u);
+    EXPECT_EQ(mgr.ReclaimExpiredLeases(clock.NowNs() + 6000000LL, 5000000LL), 1u);
+    EXPECT_EQ(mgr.FreeSlotCount(), 2u);
+
+    // 3. ShmRingChannel::Open rejects corrupted OOB header geometry.
+    const std::string bad_shm = "/gs_sim_bad_ring_" + std::to_string(::getpid());
+    ::shm_unlink(bad_shm.c_str());
+    int fd = ::shm_open(bad_shm.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    ASSERT_GE(fd, 0);
+    constexpr size_t kTinyShmBytes = 128;
+    ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(kTinyShmBytes)), 0);
+    void* mem = ::mmap(nullptr, kTinyShmBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ASSERT_NE(mem, MAP_FAILED);
+    std::memset(mem, 0, kTinyShmBytes);
+    // Write valid magic/version ("GSSH", v1) but malicious slot_count * slot_stride > 128!
+    uint32_t hdr_words[6] = {
+        0x47535348u,  // magic
+        1u,           // version
+        100000u,      // slot_count (OOB!)
+        4096u,        // slot_stride
+        4000u,        // slot_payload_bytes
+        0u,
+    };
+    std::memcpy(mem, hdr_words, sizeof(hdr_words));
+    ::munmap(mem, kTinyShmBytes);
+    ::close(fd);
+
+    ShmRingChannel ch;
+    EXPECT_EQ(ch.Open(bad_shm), SimErrorCode::kInvalidState);
+    EXPECT_FALSE(ch.IsOpen());
+    ::shm_unlink(bad_shm.c_str());
+}
+
+TEST(SyncBarrierTest, DisconnectReleasesControlAndLeasesAndSdkSurvivesSeqGapAndParallelCallbacks) {
+    // 1. SimServerIo::Disconnect releases vehicle control ownership & BufferLeases.
+    ServerConfig scfg;
+    scfg.stepping_mode = SteppingMode::kSynchronous;
+    scfg.step_period = RationalTime(1, 30);
+    scfg.buffer_pool_slots = 2;
+    SimServerIo server(scfg);
+    ASSERT_EQ(server.RegisterStream({1, "front", "rgb", 30, 1, {0, 1}, false, false, false, 1, 1}),
+              SimErrorCode::kOk);
+    ASSERT_EQ(server.Start(), SimErrorCode::kOk);
+
+    ClientSdkConfig ctrl_cfg;
+    ctrl_cfg.roles_mask = ClientRole::kAdvancingClient | ClientRole::kControlClient;
+    SimClientSdk c1(ctrl_cfg);
+    auto s1 = c1.Connect(&server);
+    ASSERT_EQ(s1.error, SimErrorCode::kOk);
+    const EntityId ego{1, 1};
+    const uint32_t lat_mask = 1u << static_cast<uint8_t>(ControlDomain::kLateral);
+    ASSERT_EQ(c1.AcquireControl(ego, lat_mask), SimErrorCode::kOk);
+
+    // Pin a lease manually for client_1 to simulate an unreleased transport slot on disconnect.
+    WriteSlotHandle wh;
+    ASSERT_EQ(server.BufferPool().AcquireForWrite(&wh), SimErrorCode::kOk);
+    ASSERT_EQ(server.BufferPool().CommitWrite(wh, 16, false), SimErrorCode::kOk);
+    BufferLease pinned;
+    ASSERT_EQ(server.BufferPool().GrantLease(wh, "client_" + std::to_string(s1.client_id), &pinned),
+              SimErrorCode::kOk);
+    EXPECT_EQ(server.BufferPool().FreeSlotCount(), 1u);
+
+    // Another control client cannot steal control while c1 is connected.
+    ClientSdkConfig ctrl2_cfg;
+    ctrl2_cfg.roles_mask = static_cast<uint32_t>(ClientRole::kControlClient);
+    SimClientSdk c2(ctrl2_cfg);
+    ASSERT_EQ(c2.Connect(&server).error, SimErrorCode::kOk);
+    EXPECT_EQ(c2.AcquireControl(ego, lat_mask), SimErrorCode::kRoleConflict);
+
+    // Disconnect c1 -> control ownership AND pinned BufferLease are immediately released!
+    ASSERT_EQ(c1.Disconnect(), SimErrorCode::kOk);
+    EXPECT_EQ(server.BufferPool().FreeSlotCount(), 2u);
+    EXPECT_EQ(c2.AcquireControl(ego, lat_mask), SimErrorCode::kOk);
+
+    // 2. SimClientSdk survives a permanently missing sequence gap without stalling forever.
+    ClientSdkConfig gap_cfg;
+    gap_cfg.max_buffered_samples_per_stream = 4;
+    gap_cfg.callback_worker_threads = 2;
+    SimClientSdk gap_sdk(gap_cfg);
+
+    std::mutex gap_mu;
+    std::condition_variable gap_cv;
+    std::vector<uint64_t> got_seqs;
+    gap_sdk.RegisterStandaloneSubscription(
+        /*stream_id=*/10, /*sub_id=*/1, /*gen=*/1, /*first_expected_seq=*/1,
+        [&](const DeliveredSample& s) {
+            std::lock_guard<std::mutex> lk(gap_mu);
+            got_seqs.push_back(s.header.sequence);
+            gap_cv.notify_all();
+        });
+
+    // Skip seq=1 permanently; push seq=2, 3, 4, 5, 6.
+    for (uint64_t seq = 2; seq <= 6; ++seq) {
+        DeliveredSample ds;
+        ds.header.run_batch = 1;
+        ds.header.sensor_id = "cam";
+        ds.header.stream_id = 10;
+        ds.header.sequence = seq;
+        ds.subscription_id = 1;
+        ds.subscription_generation = 1;
+        gap_sdk.OnSamplePushed(ds);
+    }
+    {
+        std::unique_lock<std::mutex> lk(gap_mu);
+        ASSERT_TRUE(gap_cv.wait_for(lk, std::chrono::seconds(2),
+                                    [&]() { return got_seqs.size() == 5u; }));
+    }
+    EXPECT_EQ(got_seqs, (std::vector<uint64_t>{2, 3, 4, 5, 6}));
+    EXPECT_EQ(gap_sdk.DroppedGapSamples(), 1u);
+
+    // 3. Per-subscription parallel dispatch: a blocked camera callback must NOT block chassis!
+    std::mutex par_mu;
+    std::condition_variable par_cv;
+    bool cam_entered = false;
+    bool release_cam = false;
+    bool chassis_done = false;
+
+    gap_sdk.RegisterStandaloneSubscription(
+        /*stream_id=*/20, /*sub_id=*/2, /*gen=*/1, /*first_expected_seq=*/1,
+        [&](const DeliveredSample&) {
+            std::unique_lock<std::mutex> lk(par_mu);
+            cam_entered = true;
+            par_cv.notify_all();
+            par_cv.wait(lk, [&]() { return release_cam; });
+        });
+    gap_sdk.RegisterStandaloneSubscription(
+        /*stream_id=*/21, /*sub_id=*/3, /*gen=*/1, /*first_expected_seq=*/1,
+        [&](const DeliveredSample&) {
+            std::lock_guard<std::mutex> lk(par_mu);
+            chassis_done = true;
+            par_cv.notify_all();
+        });
+
+    DeliveredSample cam_s;
+    cam_s.header.run_batch = 1;
+    cam_s.header.stream_id = 20;
+    cam_s.header.sequence = 1;
+    cam_s.subscription_id = 2;
+    gap_sdk.OnSamplePushed(cam_s);
+
+    {
+        std::unique_lock<std::mutex> lk(par_mu);
+        ASSERT_TRUE(par_cv.wait_for(lk, std::chrono::seconds(2), [&]() { return cam_entered; }));
+    }
+
+    DeliveredSample ch_s;
+    ch_s.header.run_batch = 1;
+    ch_s.header.stream_id = 21;
+    ch_s.header.sequence = 1;
+    ch_s.subscription_id = 3;
+    gap_sdk.OnSamplePushed(ch_s);
+
+    {
+        std::unique_lock<std::mutex> lk(par_mu);
+        ASSERT_TRUE(par_cv.wait_for(lk, std::chrono::seconds(2), [&]() { return chassis_done; }));
+        release_cam = true;
+    }
+    par_cv.notify_all();
 }

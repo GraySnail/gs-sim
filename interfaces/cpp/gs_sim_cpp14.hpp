@@ -4,10 +4,13 @@
 // Header-only C++14 compatible thin client wrapper around the stable C ABI.
 // Strictly avoids C++17 features so legacy C++14 codebases can link sim_io cleanly.
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -131,6 +134,17 @@ struct VehicleCommand {
           target_accel_mps2(0.0f) {}
 };
 
+struct BufferLease {
+    uint64_t run_batch;
+    uint32_t pool_id;
+    uint32_t slot_index;
+    uint32_t generation;
+    uint64_t lease_id;
+
+    BufferLease()
+        : run_batch(0), pool_id(0), slot_index(0), generation(0), lease_id(0) {}
+};
+
 class Server {
 public:
     explicit Server(RationalTime step_period = RationalTime(1, 30),
@@ -209,7 +223,7 @@ public:
                     uint32_t completion_level = GS_SIM_COMPLETION_CALLBACK_COMPLETED,
                     uint64_t step_timeout_ms = 5000,
                     uint32_t max_buffered = 64)
-        : handle_(nullptr), client_id_(0), run_id_(0) {
+        : handle_(nullptr), client_id_(0), run_id_(0), callback_failures_(0) {
         gs_sim_client_config_t cfg;
         std::memset(&cfg, 0, sizeof(cfg));
         cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
@@ -236,26 +250,59 @@ public:
     bool IsValid() const { return handle_ != nullptr; }
     uint64_t ClientId() const { return client_id_; }
     uint64_t RunId() const { return run_id_; }
+    uint64_t CallbackFailureCount() const { return callback_failures_.load(); }
+    size_t ActiveCallbackBoxCount() const {
+        std::lock_guard<std::mutex> lock(boxes_mu_);
+        return boxes_.size();
+    }
 
     uint32_t Connect(Server& server) {
         return gs_sim_client_connect_inproc(handle_, server.RawHandle(), &client_id_, &run_id_);
     }
 
+    uint32_t ConnectEndpoint(const std::string& endpoint) {
+        return gs_sim_client_connect_endpoint(handle_, endpoint.c_str(), &client_id_, &run_id_);
+    }
+
     uint32_t Disconnect() {
         if (!handle_) return GS_SIM_OK;
-        return gs_sim_client_disconnect(handle_);
+        uint32_t rc = gs_sim_client_disconnect(handle_);
+        std::lock_guard<std::mutex> lock(boxes_mu_);
+        boxes_.clear();
+        retired_boxes_.clear();
+        return rc;
+    }
+
+    uint32_t Pause() { return gs_sim_client_pause(handle_); }
+    uint32_t Resume() { return gs_sim_client_resume(handle_); }
+    uint32_t Reset() { return gs_sim_client_reset(handle_); }
+
+    uint32_t ReleaseLease(const BufferLease& lease) {
+        gs_sim_buffer_lease_t cl;
+        std::memset(&cl, 0, sizeof(cl));
+        cl.struct_size = static_cast<uint32_t>(sizeof(cl));
+        cl.abi_version = GS_SIM_C_ABI_VERSION;
+        cl.run_batch = lease.run_batch;
+        cl.pool_id = lease.pool_id;
+        cl.slot_index = lease.slot_index;
+        cl.generation = lease.generation;
+        cl.lease_id = lease.lease_id;
+        return gs_sim_client_release_lease(handle_, &cl);
     }
 
     SubscriptionAck SubscribeSensor(const std::string& sensor_id, SampleHandler handler) {
         std::unique_ptr<CallbackBox> box(new CallbackBox());
         box->handler = handler;
+        box->failure_counter = &callback_failures_;
         gs_sim_subscription_ack_t cack;
         std::memset(&cack, 0, sizeof(cack));
         cack.struct_size = static_cast<uint32_t>(sizeof(cack));
         cack.abi_version = GS_SIM_C_ABI_VERSION;
-        gs_sim_client_subscribe_sensor(handle_, sensor_id.c_str(), &Trampoline, box.get(), &cack);
+        gs_sim_client_subscribe_sensor_ex(handle_, sensor_id.c_str(), &TrampolineEx, box.get(),
+                                          &cack);
         if (cack.status == GS_SIM_OK) {
-            boxes_.push_back(std::move(box));
+            std::lock_guard<std::mutex> lock(boxes_mu_);
+            boxes_[cack.subscription_id] = std::move(box);
         }
         return ConvertAck(cack);
     }
@@ -263,19 +310,31 @@ public:
     SubscriptionAck SubscribeStream(uint32_t stream_id, SampleHandler handler) {
         std::unique_ptr<CallbackBox> box(new CallbackBox());
         box->handler = handler;
+        box->failure_counter = &callback_failures_;
         gs_sim_subscription_ack_t cack;
         std::memset(&cack, 0, sizeof(cack));
         cack.struct_size = static_cast<uint32_t>(sizeof(cack));
         cack.abi_version = GS_SIM_C_ABI_VERSION;
-        gs_sim_client_subscribe_stream(handle_, stream_id, &Trampoline, box.get(), &cack);
+        gs_sim_client_subscribe_stream_ex(handle_, stream_id, &TrampolineEx, box.get(), &cack);
         if (cack.status == GS_SIM_OK) {
-            boxes_.push_back(std::move(box));
+            std::lock_guard<std::mutex> lock(boxes_mu_);
+            boxes_[cack.subscription_id] = std::move(box);
         }
         return ConvertAck(cack);
     }
 
     uint32_t Unsubscribe(uint64_t subscription_id) {
-        return gs_sim_client_unsubscribe(handle_, subscription_id);
+        uint32_t rc = gs_sim_client_unsubscribe(handle_, subscription_id);
+        if (rc == GS_SIM_OK) {
+            std::lock_guard<std::mutex> lock(boxes_mu_);
+            std::map<uint64_t, std::unique_ptr<CallbackBox> >::iterator it =
+                boxes_.find(subscription_id);
+            if (it != boxes_.end()) {
+                retired_boxes_.push_back(std::move(it->second));
+                boxes_.erase(it);
+            }
+        }
+        return rc;
     }
 
     StepResult Step() {
@@ -331,12 +390,14 @@ public:
 private:
     struct CallbackBox {
         SampleHandler handler;
+        std::atomic<uint64_t>* failure_counter;
+        CallbackBox() : failure_counter(nullptr) {}
     };
 
-    static void Trampoline(const gs_sim_sample_view_t* view, void* user_data) {
-        if (!view || !user_data) return;
+    static uint32_t TrampolineEx(const gs_sim_sample_view_t* view, void* user_data) {
+        if (!view || !user_data) return GS_SIM_ERR_INVALID_ARGUMENT;
         CallbackBox* box = static_cast<CallbackBox*>(user_data);
-        if (!box->handler) return;
+        if (!box->handler) return GS_SIM_OK;
         Sample s;
         s.run_id = view->run_id;
         s.stream_id = view->stream_id;
@@ -354,8 +415,13 @@ private:
         s.valid = (view->valid != 0u);
         try {
             box->handler(s);
+            return GS_SIM_OK;
         } catch (...) {
-            // Never propagate C++ exceptions across C ABI boundary.
+            // Never propagate C++ exceptions across C ABI boundary; signal failure via status code.
+            if (box->failure_counter) {
+                box->failure_counter->fetch_add(1);
+            }
+            return GS_SIM_ERR_INVALID_STATE;
         }
     }
 
@@ -387,7 +453,10 @@ private:
     gs_sim_client_t* handle_;
     uint64_t client_id_;
     uint64_t run_id_;
-    std::vector<std::unique_ptr<CallbackBox> > boxes_;
+    std::atomic<uint64_t> callback_failures_;
+    mutable std::mutex boxes_mu_;
+    std::map<uint64_t, std::unique_ptr<CallbackBox> > boxes_;
+    std::vector<std::unique_ptr<CallbackBox> > retired_boxes_;
 };
 
 }  // namespace cpp14

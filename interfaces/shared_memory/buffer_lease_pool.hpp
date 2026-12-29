@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -111,6 +112,13 @@ public:
     // Retry creating a new active pool after retired pools have drained below budget.
     SimErrorCode TryActivateNewBatch(RunBatchId new_run_batch);
 
+    // Force-reclaim all active leases owned by a disconnected/crashed client (both active & retired pools).
+    size_t ReclaimClientLeases(const std::string& holder_id);
+    size_t ReclaimClientLeases(uint64_t client_id);
+
+    // Force-reclaim all active leases whose age (now_ns - acquired_ns) >= ttl_ns.
+    size_t ReclaimExpiredLeases(int64_t now_ns, int64_t ttl_ns);
+
     // Inspection & diagnostics.
     bool HasActivePool() const;
     uint32_t ActivePoolId() const;
@@ -121,6 +129,7 @@ public:
     size_t RetiredPoolCount() const;
     size_t RetiredPoolBytes() const;
     uint64_t RetiredPoolsDestroyedCount() const;
+    size_t ActiveLeaseCountForHolder(const std::string& holder_id) const;
 
     bool GetSlotInfo(uint32_t pool_id,
                      uint32_t slot_index,
@@ -158,10 +167,13 @@ private:
         uint32_t pool_id = 0;
         bool retired = false;
         std::vector<Slot> slots;
-        // Records previously granted & released leases for idempotent duplicate release checks.
+        // Bounded FIFO history of released leases for idempotent duplicate release checks.
         std::unordered_map<uint64_t, ReleasedLeaseKey> released_leases;
-        // Records cleared HW fences (slot_index, generation) for idempotent MarkHardwareDone.
+        std::deque<uint64_t> released_lease_order;
+        uint64_t released_lease_watermark = 0;
+        // Bounded FIFO history of cleared HW fences (slot_index, generation) for idempotent MarkHardwareDone.
         std::unordered_set<uint64_t> cleared_hw_fences;
+        std::deque<uint64_t> cleared_hw_fence_order;
     };
 
     int64_t NowNs() const;
@@ -169,6 +181,10 @@ private:
     PoolInstance* FindPoolLocked(uint32_t pool_id);
     const PoolInstance* FindPoolLocked(uint32_t pool_id) const;
     bool IsPoolFullyIdleLocked(const PoolInstance& pool) const;
+    void RecordReleasedLeaseLocked(PoolInstance& pool, uint64_t lease_id, ReleasedLeaseKey key);
+    void RecordClearedHwFenceLocked(PoolInstance& pool, uint64_t key);
+    void UntrackHolderLeaseLocked(const std::string& holder_id, uint64_t lease_id);
+    void ReclaimSlotOnlyLocked(Slot& slot);
     void TryReclaimSlotLocked(PoolInstance& pool, Slot& slot);
     void TryDestroyRetiredPoolLocked(uint32_t pool_id);
     size_t RetiredBytesLocked() const;
@@ -184,9 +200,12 @@ private:
     uint64_t next_lease_id_ = 1;
     std::unique_ptr<PoolInstance> active_pool_;
     std::unordered_map<uint32_t, std::unique_ptr<PoolInstance>> retired_pools_;
-    // Keeps minimal history of destroyed retired pool IDs/lease IDs so very late duplicate releases
+    // Per-holder active lease ownership index for fast inspection & client-crash reclamation.
+    std::unordered_map<std::string, std::unordered_set<uint64_t>> holder_active_leases_;
+    // Keeps bounded FIFO history of destroyed retired pool lease IDs so late duplicate releases
     // remain safely idempotent rather than corrupting anything.
     std::unordered_map<uint64_t, BufferLease> destroyed_released_leases_;
+    std::deque<uint64_t> destroyed_released_lease_order_;
     uint64_t retired_pools_destroyed_count_ = 0;
 };
 
@@ -238,6 +257,9 @@ private:
     int fd_ = -1;
     void* mapped_ = nullptr;
     size_t mapped_bytes_ = 0;
+    uint32_t slot_count_ = 0;
+    uint32_t slot_stride_ = 0;
+    uint32_t slot_payload_bytes_ = 0;
     bool is_owner_ = false;
 };
 

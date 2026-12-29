@@ -16,6 +16,13 @@ namespace {
 constexpr size_t kCdrHeaderBytes = 4;
 constexpr uint32_t kUdpFrameMagic = 0x53505452u;  // "RTPS" little-endian
 constexpr uint16_t kUdpFrameVersion = 1u;
+constexpr uint8_t kUdpFlagSingle = 0u;
+constexpr uint8_t kUdpFlagChunked = 1u;
+constexpr size_t kUdpBaseHeaderBytes = 22u;
+constexpr size_t kUdpChunkSubHeaderBytes = 12u;
+constexpr size_t kUdpMaxDatagramBytes = 60000u;
+constexpr size_t kUdpMaxReassemblyPayloadBytes = 64u * 1024u * 1024u;
+constexpr size_t kUdpMaxInFlightReassemblies = 64u;
 
 void WriteHeaderCdr(CdrWriter& w, const RosHeader& h) {
     w.WriteInt32(h.stamp.sec);
@@ -719,40 +726,103 @@ void Ros2DdsBridge::DispatchToLocalSubscribersLocked(
     }
 }
 
-void Ros2DdsBridge::SendUdpDatagramLocked(const DdsMessageEnvelope& env) {
+void Ros2DdsBridge::SendUdpDatagramLocked(TopicEntry& entry, const DdsMessageEnvelope& env) {
     if (udp_fd_ < 0 || udp_peer_port_ == 0 || udp_peer_host_.empty()) return;
-
-    // Framing: [magic:4][version:2][channel:1][pad:1][seq:8][topic_len:2][payload_len:4][topic][payload]
-    uint16_t topic_len = static_cast<uint16_t>(std::min<size_t>(env.topic_name.size(), 65535u));
-    uint32_t payload_len = static_cast<uint32_t>(env.cdr_payload.size());
-    if (22u + topic_len + payload_len > 65000u) return;  // Exceeds single IPv4 UDP datagram
-
-    std::vector<uint8_t> pkt(22u + topic_len + payload_len);
-    size_t off = 0;
-    auto put = [&](const void* src, size_t n) {
-        std::memcpy(pkt.data() + off, src, n);
-        off += n;
-    };
-    uint32_t magic = kUdpFrameMagic;
-    uint16_t ver = kUdpFrameVersion;
-    uint8_t ch = static_cast<uint8_t>(env.channel);
-    uint8_t pad = 0;
-    put(&magic, 4);
-    put(&ver, 2);
-    put(&ch, 1);
-    put(&pad, 1);
-    put(&env.sequence, 8);
-    put(&topic_len, 2);
-    put(&payload_len, 4);
-    put(env.topic_name.data(), topic_len);
-    if (payload_len > 0) {
-        put(env.cdr_payload.data(), payload_len);
-    }
 
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(udp_peer_port_);
-    if (::inet_pton(AF_INET, udp_peer_host_.c_str(), &dst.sin_addr) == 1) {
+    if (::inet_pton(AF_INET, udp_peer_host_.c_str(), &dst.sin_addr) != 1) {
+        return;
+    }
+
+    const uint16_t topic_len = static_cast<uint16_t>(std::min<size_t>(env.topic_name.size(), 4096u));
+    const size_t total_payload = env.cdr_payload.size();
+    if (total_payload > kUdpMaxReassemblyPayloadBytes) {
+        entry.stats.oversized_dropped++;
+        return;
+    }
+
+    // Fast path: fits in a single UDP datagram (flags = kUdpFlagSingle).
+    // Framing: [magic:4][version:2][channel:1][flags=0:1][seq:8][topic_len:2][payload_len:4][topic][payload]
+    if (kUdpBaseHeaderBytes + topic_len + total_payload <= kUdpMaxDatagramBytes) {
+        const uint32_t payload_len = static_cast<uint32_t>(total_payload);
+        std::vector<uint8_t> pkt(kUdpBaseHeaderBytes + topic_len + payload_len);
+        size_t off = 0;
+        auto put = [&](const void* src, size_t n) {
+            std::memcpy(pkt.data() + off, src, n);
+            off += n;
+        };
+        uint32_t magic = kUdpFrameMagic;
+        uint16_t ver = kUdpFrameVersion;
+        uint8_t ch = static_cast<uint8_t>(env.channel);
+        uint8_t flags = kUdpFlagSingle;
+        put(&magic, 4);
+        put(&ver, 2);
+        put(&ch, 1);
+        put(&flags, 1);
+        put(&env.sequence, 8);
+        put(&topic_len, 2);
+        put(&payload_len, 4);
+        put(env.topic_name.data(), topic_len);
+        if (payload_len > 0) {
+            put(env.cdr_payload.data(), payload_len);
+        }
+        (void)::sendto(udp_fd_, pkt.data(), pkt.size(), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        return;
+    }
+
+    // Chunked path for large payloads (e.g. Image / PointCloud2 > 60 KB).
+    // Framing: [base_hdr:22 (flags=1, payload_len=chunk_len)][total_len:4][offset:4][idx:2][total_chunks:2][topic][chunk]
+    const size_t chunk_hdr_total = kUdpBaseHeaderBytes + kUdpChunkSubHeaderBytes + topic_len;
+    if (chunk_hdr_total >= kUdpMaxDatagramBytes) {
+        entry.stats.oversized_dropped++;
+        return;
+    }
+    const size_t max_chunk_payload = kUdpMaxDatagramBytes - chunk_hdr_total;
+    const size_t total_chunks_sz = (total_payload + max_chunk_payload - 1u) / max_chunk_payload;
+    if (total_chunks_sz == 0 || total_chunks_sz > 65535u) {
+        entry.stats.oversized_dropped++;
+        return;
+    }
+
+    const uint16_t total_chunks = static_cast<uint16_t>(total_chunks_sz);
+    const uint32_t total_payload_u32 = static_cast<uint32_t>(total_payload);
+    std::vector<uint8_t> pkt;
+    pkt.reserve(kUdpMaxDatagramBytes);
+
+    for (uint16_t chunk_idx = 0; chunk_idx < total_chunks; ++chunk_idx) {
+        const size_t chunk_off = static_cast<size_t>(chunk_idx) * max_chunk_payload;
+        const uint32_t chunk_len =
+            static_cast<uint32_t>(std::min(max_chunk_payload, total_payload - chunk_off));
+        const uint32_t chunk_off_u32 = static_cast<uint32_t>(chunk_off);
+
+        pkt.resize(chunk_hdr_total + chunk_len);
+        size_t off = 0;
+        auto put = [&](const void* src, size_t n) {
+            std::memcpy(pkt.data() + off, src, n);
+            off += n;
+        };
+        uint32_t magic = kUdpFrameMagic;
+        uint16_t ver = kUdpFrameVersion;
+        uint8_t ch = static_cast<uint8_t>(env.channel);
+        uint8_t flags = kUdpFlagChunked;
+        put(&magic, 4);
+        put(&ver, 2);
+        put(&ch, 1);
+        put(&flags, 1);
+        put(&env.sequence, 8);
+        put(&topic_len, 2);
+        put(&chunk_len, 4);
+        put(&total_payload_u32, 4);
+        put(&chunk_off_u32, 4);
+        put(&chunk_idx, 2);
+        put(&total_chunks, 2);
+        put(env.topic_name.data(), topic_len);
+        if (chunk_len > 0) {
+            put(env.cdr_payload.data() + chunk_off, chunk_len);
+        }
         (void)::sendto(udp_fd_, pkt.data(), pkt.size(), 0,
                        reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     }
@@ -788,7 +858,7 @@ SimErrorCode Ros2DdsBridge::PublishRaw(const std::string& topic_name,
 
         it->second.stats.published_count++;
         DispatchToLocalSubscribersLocked(it->second, env, &callbacks);
-        SendUdpDatagramLocked(env);
+        SendUdpDatagramLocked(it->second, env);
     }
 
     for (const auto& cb : callbacks) {
@@ -886,6 +956,9 @@ SimErrorCode Ros2DdsBridge::EnableUdpTransport(uint16_t bind_port,
 
     int reuse = 1;
     (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    int sock_buf = 4 * 1024 * 1024;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof(sock_buf));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof(sock_buf));
 
     int flags = ::fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
@@ -925,6 +998,8 @@ void Ros2DdsBridge::DisableUdpTransport() {
     bound_udp_port_ = 0;
     udp_peer_host_.clear();
     udp_peer_port_ = 0;
+    udp_reassembly_.clear();
+    udp_reassembly_order_.clear();
 }
 
 uint16_t Ros2DdsBridge::BoundUdpPort() const {
@@ -941,57 +1016,153 @@ SimErrorCode Ros2DdsBridge::PollUdpOnce(DdsMessageEnvelope* received_out) {
     if (fd < 0) return SimErrorCode::kInvalidState;
 
     std::vector<uint8_t> buf(65536u);
-    ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return SimErrorCode::kNotFound;
-        return SimErrorCode::kInvalidState;
-    }
-    if (static_cast<size_t>(n) < 22u) return SimErrorCode::kInvalidArgument;
-
-    uint32_t magic = 0;
-    uint16_t ver = 0;
-    uint8_t ch = 0;
-    uint64_t seq = 0;
-    uint16_t topic_len = 0;
-    uint32_t payload_len = 0;
-    std::memcpy(&magic, buf.data() + 0, 4);
-    std::memcpy(&ver, buf.data() + 4, 2);
-    std::memcpy(&ch, buf.data() + 6, 1);
-    std::memcpy(&seq, buf.data() + 8, 8);
-    std::memcpy(&topic_len, buf.data() + 16, 2);
-    std::memcpy(&payload_len, buf.data() + 18, 4);
-
-    if (magic != kUdpFrameMagic || ver != kUdpFrameVersion) {
-        return SimErrorCode::kUnsupportedSchemaVersion;
-    }
-    if (22u + topic_len + payload_len != static_cast<size_t>(n)) {
-        return SimErrorCode::kInvalidArgument;
-    }
-
-    DdsMessageEnvelope env;
-    env.topic_name.assign(reinterpret_cast<const char*>(buf.data() + 22), topic_len);
-    env.channel = static_cast<DdsTopicChannel>(ch);
-    env.sequence = seq;
-    env.cdr_payload.assign(buf.data() + 22 + topic_len, buf.data() + 22 + topic_len + payload_len);
-
-    std::vector<std::pair<DdsMessageCallback, DdsMessageEnvelope>> callbacks;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = topics_.find(env.topic_name);
-        if (it != topics_.end() && it->second.desc.channel == env.channel) {
-            env.type_name = it->second.desc.type_name;
-            it->second.stats.published_count++;
-            DispatchToLocalSubscribersLocked(it->second, env, &callbacks);
+    constexpr int kMaxDatagramsPerPoll = 1024;
+    for (int iter = 0; iter < kMaxDatagramsPerPoll; ++iter) {
+        ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return SimErrorCode::kNotFound;
+            return SimErrorCode::kInvalidState;
         }
+        if (static_cast<size_t>(n) < kUdpBaseHeaderBytes) return SimErrorCode::kInvalidArgument;
+
+        uint32_t magic = 0;
+        uint16_t ver = 0;
+        uint8_t ch = 0;
+        uint8_t flags = 0;
+        uint64_t seq = 0;
+        uint16_t topic_len = 0;
+        uint32_t payload_len = 0;
+        std::memcpy(&magic, buf.data() + 0, 4);
+        std::memcpy(&ver, buf.data() + 4, 2);
+        std::memcpy(&ch, buf.data() + 6, 1);
+        std::memcpy(&flags, buf.data() + 7, 1);
+        std::memcpy(&seq, buf.data() + 8, 8);
+        std::memcpy(&topic_len, buf.data() + 16, 2);
+        std::memcpy(&payload_len, buf.data() + 18, 4);
+
+        if (magic != kUdpFrameMagic || ver != kUdpFrameVersion) {
+            return SimErrorCode::kUnsupportedSchemaVersion;
+        }
+
+        DdsMessageEnvelope env;
+        bool message_ready = false;
+
+        if (flags == kUdpFlagSingle) {
+            if (kUdpBaseHeaderBytes + static_cast<size_t>(topic_len) +
+                    static_cast<size_t>(payload_len) !=
+                static_cast<size_t>(n)) {
+                return SimErrorCode::kInvalidArgument;
+            }
+            env.topic_name.assign(reinterpret_cast<const char*>(buf.data() + kUdpBaseHeaderBytes),
+                                  topic_len);
+            env.channel = static_cast<DdsTopicChannel>(ch);
+            env.sequence = seq;
+            env.cdr_payload.assign(buf.data() + kUdpBaseHeaderBytes + topic_len,
+                                   buf.data() + kUdpBaseHeaderBytes + topic_len + payload_len);
+            message_ready = true;
+        } else if (flags == kUdpFlagChunked) {
+            if (static_cast<size_t>(n) < kUdpBaseHeaderBytes + kUdpChunkSubHeaderBytes) {
+                return SimErrorCode::kInvalidArgument;
+            }
+            uint32_t total_payload_len = 0;
+            uint32_t chunk_offset = 0;
+            uint16_t chunk_index = 0;
+            uint16_t total_chunks = 0;
+            std::memcpy(&total_payload_len, buf.data() + 22, 4);
+            std::memcpy(&chunk_offset, buf.data() + 26, 4);
+            std::memcpy(&chunk_index, buf.data() + 30, 2);
+            std::memcpy(&total_chunks, buf.data() + 32, 2);
+
+            const size_t hdr_total = kUdpBaseHeaderBytes + kUdpChunkSubHeaderBytes + topic_len;
+            if (total_chunks == 0 || chunk_index >= total_chunks || total_payload_len == 0 ||
+                total_payload_len > kUdpMaxReassemblyPayloadBytes ||
+                hdr_total + static_cast<size_t>(payload_len) != static_cast<size_t>(n) ||
+                chunk_offset > total_payload_len ||
+                payload_len > total_payload_len - chunk_offset) {
+                return SimErrorCode::kInvalidArgument;
+            }
+
+            std::string topic_name(
+                reinterpret_cast<const char*>(buf.data() + kUdpBaseHeaderBytes +
+                                              kUdpChunkSubHeaderBytes),
+                topic_len);
+            UdpReassemblyKey rkey{topic_name, ch, seq};
+
+            std::lock_guard<std::mutex> lk(mu_);
+            auto rit = udp_reassembly_.find(rkey);
+            if (rit == udp_reassembly_.end()) {
+                while (udp_reassembly_.size() >= kUdpMaxInFlightReassemblies &&
+                       !udp_reassembly_order_.empty()) {
+                    auto oldest_it = udp_reassembly_.find(udp_reassembly_order_.front());
+                    if (oldest_it != udp_reassembly_.end()) {
+                        udp_reassembly_order_.erase(oldest_it->second.order_it);
+                        udp_reassembly_.erase(oldest_it);
+                    } else {
+                        udp_reassembly_order_.pop_front();
+                    }
+                }
+                UdpReassemblyBuffer rb;
+                rb.total_payload_len = total_payload_len;
+                rb.total_chunks = total_chunks;
+                rb.data.assign(total_payload_len, 0);
+                rb.chunk_seen.assign(total_chunks, 0);
+                auto ins = udp_reassembly_.emplace(rkey, std::move(rb));
+                rit = ins.first;
+                rit->second.order_it =
+                    udp_reassembly_order_.emplace(udp_reassembly_order_.end(), rkey);
+            }
+
+            UdpReassemblyBuffer& rb = rit->second;
+            if (rb.total_payload_len != total_payload_len || rb.total_chunks != total_chunks) {
+                udp_reassembly_order_.erase(rit->second.order_it);
+                udp_reassembly_.erase(rit);
+                return SimErrorCode::kInvalidArgument;
+            }
+            if (!rb.chunk_seen[chunk_index]) {
+                if (payload_len > 0) {
+                    std::memcpy(rb.data.data() + chunk_offset, buf.data() + hdr_total, payload_len);
+                }
+                rb.chunk_seen[chunk_index] = 1u;
+                rb.received_chunks += 1u;
+            }
+            if (rb.received_chunks == rb.total_chunks) {
+                env.topic_name = std::move(topic_name);
+                env.channel = static_cast<DdsTopicChannel>(ch);
+                env.sequence = seq;
+                env.cdr_payload = std::move(rb.data);
+                udp_reassembly_order_.erase(rit->second.order_it);
+                udp_reassembly_.erase(rit);
+                message_ready = true;
+            }
+        } else {
+            return SimErrorCode::kUnsupportedSchemaVersion;
+        }
+
+        if (!message_ready) {
+            continue;
+        }
+
+        std::vector<std::pair<DdsMessageCallback, DdsMessageEnvelope>> callbacks;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = topics_.find(env.topic_name);
+            if (it != topics_.end() && it->second.desc.channel == env.channel) {
+                env.type_name = it->second.desc.type_name;
+                it->second.stats.published_count++;
+                DispatchToLocalSubscribersLocked(it->second, env, &callbacks);
+            }
+        }
+
+        for (const auto& cb : callbacks) {
+            cb.first(cb.second);
+        }
+        if (received_out) {
+            *received_out = std::move(env);
+        }
+        return SimErrorCode::kOk;
     }
 
-    for (const auto& cb : callbacks) {
-        cb.first(cb.second);
-    }
-    if (received_out) {
-        *received_out = std::move(env);
-    }
-    return SimErrorCode::kOk;
+    return SimErrorCode::kNotFound;
 }
 
 }  // namespace gs::ros

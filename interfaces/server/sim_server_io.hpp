@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -163,6 +164,8 @@ struct ServerConfig {
     size_t buffer_slot_bytes = 4096;
     size_t retired_pool_byte_budget = 1024 * 1024;
     const IWallClock* clock = nullptr;
+    size_t max_completed_steps_history = 4096;
+    size_t max_command_status_history = 16384;
 };
 
 // Receiver interface implemented by SimClientSdk or test harnesses.
@@ -301,7 +304,9 @@ private:
         int64_t deadline_ns = 0;
         StepRequest original_request{};
         std::unordered_set<uint64_t> frozen_participants;
+        std::unordered_set<uint64_t> barrier_wait_participants;
         std::unordered_map<uint64_t, uint64_t> frozen_sub_versions;
+        std::unordered_map<uint64_t, CompletionLevel> frozen_participant_levels;
         std::unordered_map<uint64_t, BarrierAck> received_acks;
         bool finished = false;
         StepResponse final_response{};
@@ -314,6 +319,10 @@ private:
                                        uint32_t calib_ver) const;
     static bool StepRequestsMatch(const StepRequest& a, const StepRequest& b);
     SubscriptionAck SubscribeLocked(uint64_t client_id, const IoStreamDescriptor& desc);
+    void RecordCompletedStepLocked(uint64_t request_id,
+                                   const StepRequest& req,
+                                   const StepResponse& resp);
+    void RecordCommandStatusLocked(const std::string& key, CommandStatus status);
 
     ServerConfig config_;
     std::unique_ptr<BufferLeasePoolManager> pool_manager_;
@@ -341,6 +350,7 @@ private:
     std::unordered_map<uint64_t, uint64_t> vehicle_domain_owner_;  // (entity.id<<32 | domain) -> client_id
     std::unordered_map<std::string, uint64_t> latest_control_seq_;
     std::unordered_map<std::string, CommandStatus> command_status_;
+    std::deque<std::string> command_status_order_;
 
     // Actors
     std::vector<ActorSnapshot> actors_;
@@ -348,6 +358,7 @@ private:
     // Step transaction tracking
     std::shared_ptr<ActiveStepState> active_step_;
     std::unordered_map<uint64_t, std::pair<StepRequest, StepResponse>> completed_steps_;
+    std::deque<uint64_t> completed_step_order_;
 
     ServerDeliveryHooks hooks_;
 };

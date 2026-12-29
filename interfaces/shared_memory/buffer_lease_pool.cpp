@@ -7,13 +7,15 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace gs {
 
 namespace {
 constexpr uint32_t kShmRingMagic = 0x47535348u;  // "GSSH"
 constexpr uint32_t kShmRingVersion = 1u;
-constexpr size_t kMaxDestroyedLeaseHistory = 4096;
+constexpr size_t kMaxLeaseHistoryPerPool = 65536;
+constexpr size_t kMaxDestroyedLeaseHistory = 65536;
 }  // namespace
 
 BufferLeasePoolManager::BufferLeasePoolManager(size_t num_slots,
@@ -83,7 +85,49 @@ bool BufferLeasePoolManager::IsPoolFullyIdleLocked(const PoolInstance& pool) con
     return true;
 }
 
-void BufferLeasePoolManager::TryReclaimSlotLocked(PoolInstance& pool, Slot& slot) {
+void BufferLeasePoolManager::RecordReleasedLeaseLocked(PoolInstance& pool,
+                                                       uint64_t lease_id,
+                                                       ReleasedLeaseKey key) {
+    auto it = pool.released_leases.find(lease_id);
+    if (it != pool.released_leases.end()) {
+        it->second = std::move(key);
+        return;
+    }
+    pool.released_leases.emplace(lease_id, std::move(key));
+    pool.released_lease_order.push_back(lease_id);
+    while (pool.released_lease_order.size() > kMaxLeaseHistoryPerPool) {
+        uint64_t oldest = pool.released_lease_order.front();
+        pool.released_lease_order.pop_front();
+        pool.released_leases.erase(oldest);
+        if (oldest > pool.released_lease_watermark) {
+            pool.released_lease_watermark = oldest;
+        }
+    }
+}
+
+void BufferLeasePoolManager::RecordClearedHwFenceLocked(PoolInstance& pool, uint64_t key) {
+    if (pool.cleared_hw_fences.insert(key).second) {
+        pool.cleared_hw_fence_order.push_back(key);
+        while (pool.cleared_hw_fence_order.size() > kMaxLeaseHistoryPerPool) {
+            uint64_t oldest = pool.cleared_hw_fence_order.front();
+            pool.cleared_hw_fence_order.pop_front();
+            pool.cleared_hw_fences.erase(oldest);
+        }
+    }
+}
+
+void BufferLeasePoolManager::UntrackHolderLeaseLocked(const std::string& holder_id,
+                                                      uint64_t lease_id) {
+    if (holder_id.empty()) return;
+    auto hit = holder_active_leases_.find(holder_id);
+    if (hit == holder_active_leases_.end()) return;
+    hit->second.erase(lease_id);
+    if (hit->second.empty()) {
+        holder_active_leases_.erase(hit);
+    }
+}
+
+void BufferLeasePoolManager::ReclaimSlotOnlyLocked(Slot& slot) {
     if (!slot.active_leases.empty() || slot.hw_fence_pending) {
         return;
     }
@@ -92,6 +136,10 @@ void BufferLeasePoolManager::TryReclaimSlotLocked(PoolInstance& pool, Slot& slot
         slot.payload_bytes = 0;
         slot.state = BufferSlotState::kFree;
     }
+}
+
+void BufferLeasePoolManager::TryReclaimSlotLocked(PoolInstance& pool, Slot& slot) {
+    ReclaimSlotOnlyLocked(slot);
     if (pool.retired) {
         TryDestroyRetiredPoolLocked(pool.pool_id);
     }
@@ -102,18 +150,24 @@ void BufferLeasePoolManager::TryDestroyRetiredPoolLocked(uint32_t pool_id) {
     if (it == retired_pools_.end()) return;
     if (!IsPoolFullyIdleLocked(*it->second)) return;
 
-    // Preserve recently released lease keys so very late duplicate releases stay idempotent.
-    for (const auto& kv : it->second->released_leases) {
-        if (destroyed_released_leases_.size() >= kMaxDestroyedLeaseHistory) {
-            destroyed_released_leases_.erase(destroyed_released_leases_.begin());
-        }
+    // Preserve recently released lease keys in FIFO order so late duplicate releases stay idempotent.
+    for (uint64_t lid : it->second->released_lease_order) {
+        auto rit = it->second->released_leases.find(lid);
+        if (rit == it->second->released_leases.end()) continue;
         BufferLease b;
         b.run_batch = it->second->run_batch;
         b.pool_id = it->second->pool_id;
-        b.slot_index = kv.second.slot_index;
-        b.generation = kv.second.generation;
-        b.lease_id = kv.first;
-        destroyed_released_leases_[kv.first] = b;
+        b.slot_index = rit->second.slot_index;
+        b.generation = rit->second.generation;
+        b.lease_id = lid;
+        if (destroyed_released_leases_.emplace(lid, b).second) {
+            destroyed_released_lease_order_.push_back(lid);
+            while (destroyed_released_lease_order_.size() > kMaxDestroyedLeaseHistory) {
+                uint64_t oldest = destroyed_released_lease_order_.front();
+                destroyed_released_lease_order_.pop_front();
+                destroyed_released_leases_.erase(oldest);
+            }
+        }
     }
 
     retired_pools_.erase(it);
@@ -189,6 +243,9 @@ SimErrorCode BufferLeasePoolManager::GrantLease(const WriteSlotHandle& handle,
 
     uint64_t lease_id = next_lease_id_++;
     slot.active_leases[lease_id] = LeaseRecord{holder_id, NowNs()};
+    if (!holder_id.empty()) {
+        holder_active_leases_[holder_id].insert(lease_id);
+    }
     slot.state = BufferSlotState::kInUse;
 
     lease_out->run_batch = active_pool_->run_batch;
@@ -259,8 +316,10 @@ SimErrorCode BufferLeasePoolManager::ReleaseLease(const BufferLease& lease,
 
     std::string recorded_holder = lit->second.holder_id;
     slot.active_leases.erase(lit);
-    pool->released_leases[lease.lease_id] =
-        ReleasedLeaseKey{lease.slot_index, lease.generation, std::move(recorded_holder)};
+    UntrackHolderLeaseLocked(recorded_holder, lease.lease_id);
+    RecordReleasedLeaseLocked(
+        *pool, lease.lease_id,
+        ReleasedLeaseKey{lease.slot_index, lease.generation, std::move(recorded_holder)});
 
     if (slot.active_leases.empty()) {
         slot.state = BufferSlotState::kReleased;
@@ -291,7 +350,7 @@ SimErrorCode BufferLeasePoolManager::MarkHardwareDone(RunBatchId run_batch,
     }
 
     slot.hw_fence_pending = false;
-    pool->cleared_hw_fences.insert(key);
+    RecordClearedHwFenceLocked(*pool, key);
     TryReclaimSlotLocked(*pool, slot);
     return SimErrorCode::kOk;
 }
@@ -358,6 +417,110 @@ SimErrorCode BufferLeasePoolManager::TryActivateNewBatch(RunBatchId new_run_batc
     return SimErrorCode::kOk;
 }
 
+size_t BufferLeasePoolManager::ReclaimClientLeases(const std::string& holder_id) {
+    if (holder_id.empty()) return 0;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (holder_active_leases_.find(holder_id) == holder_active_leases_.end()) {
+        return 0;
+    }
+
+    size_t reclaimed = 0;
+    auto reclaim_pool = [&](PoolInstance& pool) {
+        for (auto& slot : pool.slots) {
+            bool erased_any = false;
+            for (auto it = slot.active_leases.begin(); it != slot.active_leases.end();) {
+                if (it->second.holder_id == holder_id) {
+                    uint64_t lid = it->first;
+                    std::string rec_holder = it->second.holder_id;
+                    it = slot.active_leases.erase(it);
+                    UntrackHolderLeaseLocked(rec_holder, lid);
+                    RecordReleasedLeaseLocked(
+                        pool, lid,
+                        ReleasedLeaseKey{slot.slot_index, slot.generation, std::move(rec_holder)});
+                    ++reclaimed;
+                    erased_any = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (erased_any && slot.active_leases.empty()) {
+                slot.state = BufferSlotState::kReleased;
+                ReclaimSlotOnlyLocked(slot);
+            }
+        }
+    };
+
+    if (active_pool_) {
+        reclaim_pool(*active_pool_);
+    }
+
+    std::vector<uint32_t> retired_ids;
+    retired_ids.reserve(retired_pools_.size());
+    for (const auto& kv : retired_pools_) {
+        retired_ids.push_back(kv.first);
+    }
+    for (uint32_t pid : retired_ids) {
+        auto pit = retired_pools_.find(pid);
+        if (pit == retired_pools_.end()) continue;
+        reclaim_pool(*pit->second);
+        TryDestroyRetiredPoolLocked(pid);
+    }
+    return reclaimed;
+}
+
+size_t BufferLeasePoolManager::ReclaimClientLeases(uint64_t client_id) {
+    return ReclaimClientLeases("client_" + std::to_string(client_id));
+}
+
+size_t BufferLeasePoolManager::ReclaimExpiredLeases(int64_t now_ns, int64_t ttl_ns) {
+    if (ttl_ns <= 0) return 0;
+    std::lock_guard<std::mutex> lock(mu_);
+
+    size_t reclaimed = 0;
+    auto reclaim_pool = [&](PoolInstance& pool) {
+        for (auto& slot : pool.slots) {
+            bool erased_any = false;
+            for (auto it = slot.active_leases.begin(); it != slot.active_leases.end();) {
+                if (now_ns >= it->second.acquired_ns &&
+                    (now_ns - it->second.acquired_ns) >= ttl_ns) {
+                    uint64_t lid = it->first;
+                    std::string rec_holder = it->second.holder_id;
+                    it = slot.active_leases.erase(it);
+                    UntrackHolderLeaseLocked(rec_holder, lid);
+                    RecordReleasedLeaseLocked(
+                        pool, lid,
+                        ReleasedLeaseKey{slot.slot_index, slot.generation, std::move(rec_holder)});
+                    ++reclaimed;
+                    erased_any = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (erased_any && slot.active_leases.empty()) {
+                slot.state = BufferSlotState::kReleased;
+                ReclaimSlotOnlyLocked(slot);
+            }
+        }
+    };
+
+    if (active_pool_) {
+        reclaim_pool(*active_pool_);
+    }
+
+    std::vector<uint32_t> retired_ids;
+    retired_ids.reserve(retired_pools_.size());
+    for (const auto& kv : retired_pools_) {
+        retired_ids.push_back(kv.first);
+    }
+    for (uint32_t pid : retired_ids) {
+        auto pit = retired_pools_.find(pid);
+        if (pit == retired_pools_.end()) continue;
+        reclaim_pool(*pit->second);
+        TryDestroyRetiredPoolLocked(pid);
+    }
+    return reclaimed;
+}
+
 bool BufferLeasePoolManager::HasActivePool() const {
     std::lock_guard<std::mutex> lock(mu_);
     return active_pool_ != nullptr;
@@ -398,6 +561,12 @@ size_t BufferLeasePoolManager::RetiredPoolBytes() const {
 uint64_t BufferLeasePoolManager::RetiredPoolsDestroyedCount() const {
     std::lock_guard<std::mutex> lock(mu_);
     return retired_pools_destroyed_count_;
+}
+
+size_t BufferLeasePoolManager::ActiveLeaseCountForHolder(const std::string& holder_id) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = holder_active_leases_.find(holder_id);
+    return it == holder_active_leases_.end() ? 0u : it->second.size();
 }
 
 bool BufferLeasePoolManager::GetSlotInfo(uint32_t pool_id,
@@ -461,11 +630,22 @@ SimErrorCode ShmRingChannel::Create(const std::string& shm_name,
     if (shm_name.empty() || shm_name[0] != '/' || slot_count == 0 || slot_payload_bytes == 0) {
         return SimErrorCode::kInvalidArgument;
     }
-    Close();
-
+    if (slot_payload_bytes >
+        std::numeric_limits<uint32_t>::max() - static_cast<uint32_t>(sizeof(SlotHeader)) - 7u) {
+        return SimErrorCode::kInvalidArgument;
+    }
     uint32_t raw_stride = static_cast<uint32_t>(sizeof(SlotHeader)) + slot_payload_bytes;
     uint32_t slot_stride = (raw_stride + 7u) & ~7u;
+    if (slot_stride <= sizeof(SlotHeader) ||
+        static_cast<size_t>(slot_count) >
+            (std::numeric_limits<size_t>::max() - sizeof(RingHeader)) / slot_stride) {
+        return SimErrorCode::kInvalidArgument;
+    }
     size_t total_bytes = sizeof(RingHeader) + static_cast<size_t>(slot_count) * slot_stride;
+    if (total_bytes > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
+        return SimErrorCode::kInvalidArgument;
+    }
+    Close();
 
     shm_unlink(shm_name.c_str());
     int fd = shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -500,6 +680,9 @@ SimErrorCode ShmRingChannel::Create(const std::string& shm_name,
     fd_ = fd;
     mapped_ = mem;
     mapped_bytes_ = total_bytes;
+    slot_count_ = slot_count;
+    slot_stride_ = slot_stride;
+    slot_payload_bytes_ = slot_payload_bytes;
     is_owner_ = true;
     return SimErrorCode::kOk;
 }
@@ -515,7 +698,8 @@ SimErrorCode ShmRingChannel::Open(const std::string& shm_name) {
         return SimErrorCode::kNotFound;
     }
     struct stat st {};
-    if (fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) < sizeof(RingHeader)) {
+    if (fstat(fd, &st) != 0 || st.st_size < 0 ||
+        static_cast<size_t>(st.st_size) < sizeof(RingHeader)) {
         close(fd);
         return SimErrorCode::kInvalidState;
     }
@@ -528,36 +712,65 @@ SimErrorCode ShmRingChannel::Open(const std::string& shm_name) {
     }
 
     auto* hdr = reinterpret_cast<const RingHeader*>(mem);
-    if (hdr->magic != kShmRingMagic || hdr->version != kShmRingVersion || hdr->slot_count == 0) {
+    if (hdr->magic != kShmRingMagic || hdr->version != kShmRingVersion) {
         munmap(mem, total_bytes);
         close(fd);
         return SimErrorCode::kUnsupportedSchemaVersion;
+    }
+
+    // Snapshot and strictly validate ring geometry against mapped_bytes_ (overflow-safe).
+    const uint32_t slot_count = hdr->slot_count;
+    const uint32_t slot_stride = hdr->slot_stride;
+    const uint32_t slot_payload_bytes = hdr->slot_payload_bytes;
+    const size_t avail_bytes = total_bytes - sizeof(RingHeader);
+    if (slot_count == 0 || slot_stride <= sizeof(SlotHeader) ||
+        (slot_stride % alignof(SlotHeader)) != 0 || slot_payload_bytes == 0 ||
+        slot_payload_bytes > slot_stride - sizeof(SlotHeader) ||
+        static_cast<size_t>(slot_count) > avail_bytes / static_cast<size_t>(slot_stride)) {
+        munmap(mem, total_bytes);
+        close(fd);
+        return SimErrorCode::kInvalidState;
     }
 
     shm_name_ = shm_name;
     fd_ = fd;
     mapped_ = mem;
     mapped_bytes_ = total_bytes;
+    slot_count_ = slot_count;
+    slot_stride_ = slot_stride;
+    slot_payload_bytes_ = slot_payload_bytes;
     is_owner_ = false;
     return SimErrorCode::kOk;
 }
 
 SimErrorCode ShmRingChannel::Push(const void* data, uint32_t size, uint64_t seq) {
-    if (!mapped_) return SimErrorCode::kInvalidState;
-    auto* hdr = reinterpret_cast<RingHeader*>(mapped_);
-    if (size > hdr->slot_payload_bytes || (size > 0 && !data)) {
+    if (!mapped_ || slot_count_ == 0 || slot_stride_ <= sizeof(SlotHeader)) {
+        return SimErrorCode::kInvalidState;
+    }
+    const size_t max_slot_payload =
+        std::min<size_t>(slot_payload_bytes_, static_cast<size_t>(slot_stride_) - sizeof(SlotHeader));
+    if (size > max_slot_payload || (size > 0 && !data)) {
         return SimErrorCode::kInvalidArgument;
     }
 
+    auto* hdr = reinterpret_cast<RingHeader*>(mapped_);
     uint64_t w = hdr->write_index.load(std::memory_order_relaxed);
     uint64_t r = hdr->read_index.load(std::memory_order_acquire);
-    if (w - r >= hdr->slot_count) {
+    if (w < r) {
+        return SimErrorCode::kInvalidState;
+    }
+    if (w - r >= slot_count_) {
         return SimErrorCode::kBufferPoolExhausted;
     }
 
-    size_t slot_idx = static_cast<size_t>(w % hdr->slot_count);
-    auto* base = reinterpret_cast<uint8_t*>(mapped_) + sizeof(RingHeader);
-    auto* slot_ptr = base + slot_idx * hdr->slot_stride;
+    size_t slot_idx = static_cast<size_t>(w % slot_count_);
+    size_t slot_offset = sizeof(RingHeader) + slot_idx * static_cast<size_t>(slot_stride_);
+    if (slot_offset > mapped_bytes_ ||
+        sizeof(SlotHeader) + static_cast<size_t>(size) > mapped_bytes_ - slot_offset) {
+        return SimErrorCode::kInvalidState;
+    }
+
+    auto* slot_ptr = reinterpret_cast<uint8_t*>(mapped_) + slot_offset;
     auto* shdr = reinterpret_cast<SlotHeader*>(slot_ptr);
     shdr->seq = seq;
     shdr->payload_len = size;
@@ -570,7 +783,9 @@ SimErrorCode ShmRingChannel::Push(const void* data, uint32_t size, uint64_t seq)
 }
 
 SimErrorCode ShmRingChannel::Pop(std::vector<uint8_t>* out, uint64_t* seq_out) {
-    if (!mapped_ || !out) return SimErrorCode::kInvalidState;
+    if (!mapped_ || !out || slot_count_ == 0 || slot_stride_ <= sizeof(SlotHeader)) {
+        return SimErrorCode::kInvalidState;
+    }
     auto* hdr = reinterpret_cast<RingHeader*>(mapped_);
     uint64_t r = hdr->read_index.load(std::memory_order_relaxed);
     uint64_t w = hdr->write_index.load(std::memory_order_acquire);
@@ -578,19 +793,28 @@ SimErrorCode ShmRingChannel::Pop(std::vector<uint8_t>* out, uint64_t* seq_out) {
         return SimErrorCode::kNotFound;
     }
 
-    size_t slot_idx = static_cast<size_t>(r % hdr->slot_count);
-    auto* base = reinterpret_cast<const uint8_t*>(mapped_) + sizeof(RingHeader);
-    const auto* slot_ptr = base + slot_idx * hdr->slot_stride;
-    const auto* shdr = reinterpret_cast<const SlotHeader*>(slot_ptr);
-    if (shdr->payload_len > hdr->slot_payload_bytes) {
+    size_t slot_idx = static_cast<size_t>(r % slot_count_);
+    size_t slot_offset = sizeof(RingHeader) + slot_idx * static_cast<size_t>(slot_stride_);
+    if (slot_offset > mapped_bytes_ || sizeof(SlotHeader) > mapped_bytes_ - slot_offset) {
         return SimErrorCode::kInvalidState;
     }
 
-    out->resize(shdr->payload_len);
-    if (shdr->payload_len > 0) {
-        std::memcpy(out->data(), slot_ptr + sizeof(SlotHeader), shdr->payload_len);
+    const auto* slot_ptr = reinterpret_cast<const uint8_t*>(mapped_) + slot_offset;
+    const auto* shdr = reinterpret_cast<const SlotHeader*>(slot_ptr);
+    const uint32_t payload_len = shdr->payload_len;
+    const uint64_t seq = shdr->seq;
+    const size_t max_slot_payload =
+        std::min<size_t>(slot_payload_bytes_, static_cast<size_t>(slot_stride_) - sizeof(SlotHeader));
+    if (payload_len > max_slot_payload ||
+        static_cast<size_t>(payload_len) > mapped_bytes_ - slot_offset - sizeof(SlotHeader)) {
+        return SimErrorCode::kInvalidState;
     }
-    if (seq_out) *seq_out = shdr->seq;
+
+    out->resize(payload_len);
+    if (payload_len > 0) {
+        std::memcpy(out->data(), slot_ptr + sizeof(SlotHeader), payload_len);
+    }
+    if (seq_out) *seq_out = seq;
     hdr->read_index.store(r + 1, std::memory_order_release);
     return SimErrorCode::kOk;
 }
@@ -609,17 +833,18 @@ void ShmRingChannel::Close() {
         shm_unlink(shm_name_.c_str());
     }
     shm_name_.clear();
+    slot_count_ = 0;
+    slot_stride_ = 0;
+    slot_payload_bytes_ = 0;
     is_owner_ = false;
 }
 
 uint32_t ShmRingChannel::SlotCount() const {
-    if (!mapped_) return 0;
-    return reinterpret_cast<const RingHeader*>(mapped_)->slot_count;
+    return mapped_ ? slot_count_ : 0u;
 }
 
 uint32_t ShmRingChannel::SlotPayloadBytes() const {
-    if (!mapped_) return 0;
-    return reinterpret_cast<const RingHeader*>(mapped_)->slot_payload_bytes;
+    return mapped_ ? slot_payload_bytes_ : 0u;
 }
 
 }  // namespace gs

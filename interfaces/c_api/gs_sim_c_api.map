@@ -1,6 +1,32 @@
 GS_SIM_C_ABI_1.0 {
     global:
-        gs_sim_*;
+        gs_sim_get_abi_version;
+        gs_sim_error_to_string;
+        gs_sim_free_buffer;
+        gs_sim_server_create;
+        gs_sim_server_destroy;
+        gs_sim_server_register_stream;
+        gs_sim_server_start;
+        gs_sim_server_reset;
+        gs_sim_server_get_run_id;
+        gs_sim_server_get_time;
+        gs_sim_client_create;
+        gs_sim_client_destroy;
+        gs_sim_client_connect_inproc;
+        gs_sim_client_connect_endpoint;
+        gs_sim_client_disconnect;
+        gs_sim_client_pause;
+        gs_sim_client_resume;
+        gs_sim_client_reset;
+        gs_sim_client_release_lease;
+        gs_sim_client_subscribe_sensor;
+        gs_sim_client_subscribe_sensor_ex;
+        gs_sim_client_subscribe_stream;
+        gs_sim_client_subscribe_stream_ex;
+        gs_sim_client_unsubscribe;
+        gs_sim_client_step;
+        gs_sim_client_acquire_control;
+        gs_sim_client_submit_control;
     local:
         *;
 };

@@ -1,5 +1,6 @@
 #include "interfaces/client/sim_client_sdk.hpp"
 
+#include <algorithm>
 #include <chrono>
 
 namespace gs {
@@ -15,20 +16,33 @@ SimClientSdk::~SimClientSdk() {
 }
 
 void SimClientSdk::StartWorkerLocked() {
-    if (worker_thread_.joinable()) return;
+    if (!worker_threads_.empty()) return;
     stop_worker_ = false;
-    worker_thread_ = std::thread(&SimClientSdk::WorkerLoop, this);
+    const size_t n = std::max<size_t>(1, config_.callback_worker_threads);
+    worker_threads_.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        worker_threads_.emplace_back(&SimClientSdk::WorkerLoop, this);
+        worker_thread_ids_.insert(worker_threads_.back().get_id());
+    }
 }
 
 void SimClientSdk::StopWorker() {
+    std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lock(mu_);
         stop_worker_ = true;
+        to_join.swap(worker_threads_);
     }
     worker_cv_.notify_all();
     state_cv_.notify_all();
-    if (worker_thread_.joinable()) {
-        worker_thread_.join();
+    for (auto& thr : to_join) {
+        if (thr.joinable()) {
+            thr.join();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        worker_thread_ids_.clear();
     }
 }
 
@@ -177,10 +191,20 @@ SimErrorCode SimClientSdk::Unsubscribe(uint64_t subscription_id) {
     }
     SimErrorCode err = srv->Unsubscribe(cid, subscription_id);
     if (err == SimErrorCode::kOk) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::mutex> lock(mu_);
         auto it = subscriptions_.find(subscription_id);
         if (it != subscriptions_.end()) {
             it->second.active = false;
+            const std::thread::id self_tid = std::this_thread::get_id();
+            const bool is_worker = (worker_thread_ids_.count(self_tid) > 0) ||
+                                   (it->second.active_worker_tid == self_tid);
+            if (!is_worker) {
+                state_cv_.wait(lock, [&]() {
+                    auto cur = subscriptions_.find(subscription_id);
+                    return stop_worker_ || cur == subscriptions_.end() ||
+                           !cur->second.worker_running;
+                });
+            }
         }
     }
     return err;
@@ -258,42 +282,59 @@ void SimClientSdk::OnSamplePushed(const DeliveredSample& incoming) {
     }
 
     std::vector<BarrierAck> acks_to_send;
-    bool notify_worker = false;
+    size_t notify_count = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
         StreamKey sk{local_copy.header.run_batch, local_copy.header.stream_id};
         uint64_t seq = local_copy.header.sequence;
+        const size_t max_tracked = config_.max_tracked_seqs_per_stream;
 
         if (released_buffer) {
-            buffer_released_seqs_[sk].insert(seq);
+            buffer_released_seqs_[sk].Insert(seq, max_tracked);
         }
 
         // 2. Deduplicate by (run_id, stream_id, sequence) — duplicate NEVER triggers callback
         //    again and NEVER masks missing sequences!
-        auto& recv_set = received_seqs_[sk];
-        if (recv_set.count(seq) > 0) {
+        auto& recv_win = received_seqs_[sk];
+        if (recv_win.Contains(seq)) {
             duplicate_samples_ignored_.fetch_add(1);
             return;
         }
 
         // 3. Record SampleReceived (persists after BufferReleased!).
-        recv_set.insert(seq);
+        recv_win.Insert(seq, max_tracked);
 
-        // 4. Route to matching subscription(s), reorder per stream, and push contiguous samples
-        //    to bounded callback worker queue.
+        // 4. Route to matching subscription(s), reorder per stream with bounded gap recovery,
+        //    and push contiguous samples to per-subscription worker queues.
         auto dispatch_sub = [&](SubState& sub) {
-            if (!is_participant_ &&
-                callback_queue_.size() >= config_.max_buffered_samples_per_stream) {
+            const size_t cap = std::max<size_t>(1, config_.max_buffered_samples_per_stream);
+            if (!is_participant_ && sub.pending_jobs.size() >= cap) {
                 // Slow observer isolation: drop excess rather than blocking reception or server!
                 dropped_observer_samples_.fetch_add(1);
                 return;
             }
-            if (sub.reorder_buffer.size() < config_.max_buffered_samples_per_stream) {
-                sub.reorder_buffer[seq] = local_copy;
-            } else {
-                dropped_observer_samples_.fetch_add(1);
+            if (seq < sub.next_dispatch_seq) {
                 return;
             }
+
+            sub.reorder_buffer[seq] = local_copy;
+
+            // Prevent permanent reorder stall if a sequence gap persists beyond bounded window.
+            const size_t max_gap = config_.max_reorder_gap > 0 ? config_.max_reorder_gap : cap;
+            if (!sub.reorder_buffer.empty() &&
+                sub.reorder_buffer.find(sub.next_dispatch_seq) == sub.reorder_buffer.end()) {
+                uint64_t highest = sub.reorder_buffer.rbegin()->first;
+                if (sub.reorder_buffer.size() >= cap ||
+                    (highest >= sub.next_dispatch_seq &&
+                     (highest - sub.next_dispatch_seq) >= max_gap)) {
+                    uint64_t next_avail = sub.reorder_buffer.begin()->first;
+                    if (next_avail > sub.next_dispatch_seq) {
+                        dropped_gap_samples_.fetch_add(next_avail - sub.next_dispatch_seq);
+                        sub.next_dispatch_seq = next_avail;
+                    }
+                }
+            }
+
             while (true) {
                 auto it = sub.reorder_buffer.find(sub.next_dispatch_seq);
                 if (it == sub.reorder_buffer.end()) break;
@@ -304,8 +345,13 @@ void SimClientSdk::OnSamplePushed(const DeliveredSample& incoming) {
                 job.sample = std::move(it->second);
                 sub.reorder_buffer.erase(it);
                 sub.next_dispatch_seq += 1;
-                callback_queue_.push_back(std::move(job));
-                notify_worker = true;
+                sub.pending_jobs.push_back(std::move(job));
+            }
+
+            if (!sub.pending_jobs.empty() && !sub.worker_running) {
+                sub.worker_running = true;
+                ready_sub_ids_.push_back(sub.subscription_id);
+                ++notify_count;
             }
         };
 
@@ -319,7 +365,7 @@ void SimClientSdk::OnSamplePushed(const DeliveredSample& incoming) {
             if (lit != stream_to_subs_.end()) {
                 for (uint64_t sub_id : lit->second) {
                     auto sit = subscriptions_.find(sub_id);
-                    if (sit != subscriptions_.end()) {
+                    if (sit != subscriptions_.end() && sit->second.active) {
                         dispatch_sub(sit->second);
                     }
                 }
@@ -330,11 +376,23 @@ void SimClientSdk::OnSamplePushed(const DeliveredSample& incoming) {
         TryResolvePendingManifestsLocked(&acks_to_send);
     }
 
-    if (notify_worker) {
+    if (notify_count == 1) {
         worker_cv_.notify_one();
+    } else if (notify_count > 1) {
+        worker_cv_.notify_all();
     }
     state_cv_.notify_all();
     DispatchBarrierAcks(acks_to_send);
+}
+
+void SimClientSdk::PrunePendingManifestsLocked() {
+    while (!pending_manifests_.empty() && pending_manifests_.front().ack_sent) {
+        pending_manifests_.pop_front();
+    }
+    while (config_.max_pending_manifests > 0 &&
+           pending_manifests_.size() > config_.max_pending_manifests) {
+        pending_manifests_.pop_front();
+    }
 }
 
 void SimClientSdk::OnStepManifest(const StepCompletionManifest& manifest) {
@@ -343,6 +401,7 @@ void SimClientSdk::OnStepManifest(const StepCompletionManifest& manifest) {
         std::lock_guard<std::mutex> lock(mu_);
         pending_manifests_.push_back(PendingManifest{manifest, false});
         TryResolvePendingManifestsLocked(&acks_to_send);
+        PrunePendingManifestsLocked();
     }
     state_cv_.notify_all();
     DispatchBarrierAcks(acks_to_send);
@@ -350,15 +409,35 @@ void SimClientSdk::OnStepManifest(const StepCompletionManifest& manifest) {
 
 void SimClientSdk::WorkerLoop() {
     while (true) {
+        uint64_t sub_id = 0;
         CallbackJob job;
         {
             std::unique_lock<std::mutex> lock(mu_);
-            worker_cv_.wait(lock, [&]() { return stop_worker_ || !callback_queue_.empty(); });
-            if (stop_worker_ && callback_queue_.empty()) {
+            worker_cv_.wait(lock, [&]() {
+                return !ready_sub_ids_.empty() || (stop_worker_ && active_workers_ == 0);
+            });
+            if (ready_sub_ids_.empty()) {
+                worker_thread_ids_.erase(std::this_thread::get_id());
                 return;
             }
-            job = std::move(callback_queue_.front());
-            callback_queue_.pop_front();
+            sub_id = ready_sub_ids_.front();
+            ready_sub_ids_.pop_front();
+            auto sit = subscriptions_.find(sub_id);
+            if (sit == subscriptions_.end() || sit->second.pending_jobs.empty()) {
+                if (sit != subscriptions_.end()) {
+                    sit->second.worker_running = false;
+                    sit->second.active_worker_tid = std::thread::id{};
+                }
+                if (stop_worker_ && active_workers_ == 0 && ready_sub_ids_.empty()) {
+                    worker_cv_.notify_all();
+                }
+                state_cv_.notify_all();
+                continue;
+            }
+            job = std::move(sit->second.pending_jobs.front());
+            sit->second.pending_jobs.pop_front();
+            sit->second.active_worker_tid = std::this_thread::get_id();
+            ++active_workers_;
         }
 
         bool failed = false;
@@ -371,16 +450,41 @@ void SimClientSdk::WorkerLoop() {
         }
 
         std::vector<BarrierAck> acks_to_send;
+        bool wake_one = false;
+        bool wake_all = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             StreamKey sk{job.sample.header.run_batch, job.sample.header.stream_id};
             uint64_t seq = job.sample.header.sequence;
+            const size_t max_tracked = config_.max_tracked_seqs_per_stream;
             if (failed) {
-                callback_failed_seqs_[sk].insert(seq);
+                callback_failed_seqs_[sk].Insert(seq, max_tracked);
             } else {
-                callback_completed_seqs_[sk].insert(seq);
+                callback_completed_seqs_[sk].Insert(seq, max_tracked);
             }
+
+            --active_workers_;
+            auto sit = subscriptions_.find(sub_id);
+            if (sit != subscriptions_.end()) {
+                sit->second.active_worker_tid = std::thread::id{};
+                if (!sit->second.pending_jobs.empty()) {
+                    ready_sub_ids_.push_back(sub_id);
+                    wake_one = true;
+                } else {
+                    sit->second.worker_running = false;
+                }
+            }
+            if (stop_worker_ && active_workers_ == 0 && ready_sub_ids_.empty()) {
+                wake_all = true;
+            }
+
             TryResolvePendingManifestsLocked(&acks_to_send);
+            PrunePendingManifestsLocked();
+        }
+        if (wake_all) {
+            worker_cv_.notify_all();
+        } else if (wake_one) {
+            worker_cv_.notify_one();
         }
         state_cv_.notify_all();
         DispatchBarrierAcks(acks_to_send);
@@ -406,19 +510,19 @@ ManifestCheckResult SimClientSdk::EvaluateManifestLocked(
 
         for (uint64_t expected_seq : exp.expected_sequences) {
             bool has_rec =
-                (rec_it != received_seqs_.end() && rec_it->second.count(expected_seq) > 0);
+                (rec_it != received_seqs_.end() && rec_it->second.Contains(expected_seq));
             if (!has_rec) {
                 res.data_received_complete = false;
                 res.missing_received[exp.stream_id].push_back(expected_seq);
             }
             bool cb_failed =
-                (fail_it != callback_failed_seqs_.end() && fail_it->second.count(expected_seq) > 0);
+                (fail_it != callback_failed_seqs_.end() && fail_it->second.Contains(expected_seq));
             if (cb_failed) {
                 res.callback_error_occurred = true;
                 res.callback_completed_complete = false;
             }
             bool has_cb =
-                (cb_it != callback_completed_seqs_.end() && cb_it->second.count(expected_seq) > 0);
+                (cb_it != callback_completed_seqs_.end() && cb_it->second.Contains(expected_seq));
             if (!has_cb) {
                 res.callback_completed_complete = false;
                 res.missing_callbacks[exp.stream_id].push_back(expected_seq);
@@ -492,19 +596,19 @@ void SimClientSdk::DispatchBarrierAcks(const std::vector<BarrierAck>& acks) {
 bool SimClientSdk::IsSampleReceived(RunBatchId run_id, uint32_t stream_id, uint64_t seq) const {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = received_seqs_.find(StreamKey{run_id, stream_id});
-    return it != received_seqs_.end() && it->second.count(seq) > 0;
+    return it != received_seqs_.end() && it->second.Contains(seq);
 }
 
 bool SimClientSdk::IsCallbackCompleted(RunBatchId run_id, uint32_t stream_id, uint64_t seq) const {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = callback_completed_seqs_.find(StreamKey{run_id, stream_id});
-    return it != callback_completed_seqs_.end() && it->second.count(seq) > 0;
+    return it != callback_completed_seqs_.end() && it->second.Contains(seq);
 }
 
 bool SimClientSdk::IsBufferReleased(RunBatchId run_id, uint32_t stream_id, uint64_t seq) const {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = buffer_released_seqs_.find(StreamKey{run_id, stream_id});
-    return it != buffer_released_seqs_.end() && it->second.count(seq) > 0;
+    return it != buffer_released_seqs_.end() && it->second.Contains(seq);
 }
 
 ManifestCheckResult SimClientSdk::CheckManifestStatus(

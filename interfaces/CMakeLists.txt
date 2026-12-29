@@ -4,7 +4,6 @@ add_library(sim_io
     server/sim_server_io.cpp
     client/sim_client_sdk.cpp
     hil/hil_pipeline.cpp
-    c_api/gs_sim_c_api.cpp
     ros/ros2_dds_bridge.cpp
     cuda/cuda_external_interop.cpp
 )
