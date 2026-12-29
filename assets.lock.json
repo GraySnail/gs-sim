@@ -1,0 +1,540 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-29T02:23:08.289694+00:00",
+  "source": {
+    "type": "git",
+    "repository": "https://github.com/GraySnail/gs-sim-assets.git",
+    "tag": "v1.0.0",
+    "commit": "05287c95246070e399a8d27cd1727bf0b48d28e8"
+  },
+  "summary": {
+    "asset_count": 21,
+    "file_count": 100,
+    "total_bytes": 153959997,
+    "asset_ids": [
+      "Asphalt020L",
+      "Asphalt033",
+      "Bricks075A",
+      "Concrete040",
+      "Traffic_GantryLight_Main_LOD0",
+      "Traffic_RoadSign_Main_LOD0",
+      "Vehicle_SedanA_Body_LOD0",
+      "Vehicle_SuvA_Body_LOD0",
+      "builtin_5domain_v1",
+      "concrete_road_barrier_02",
+      "fire_hydrant",
+      "ph_asphalt_02",
+      "ph_concrete_pavement",
+      "ph_plastered_wall",
+      "sky_night_clear",
+      "sky_overcast_wet",
+      "sky_sunny_partly_cloudy",
+      "sky_sunset_golden",
+      "street_lamp_01",
+      "urban_street_01",
+      "urban_street_02"
+    ]
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "size_bytes": 1726,
+      "sha256": "76b245f0b230b8ac9c4628efaab3b573a591181fea7ba36ae9e169b645407330"
+    },
+    {
+      "path": "examples/Map01/Map01.xodr",
+      "size_bytes": 2680,
+      "sha256": "6bae53ae10852b0e995571644540cf4c8b947939abc290e614fde021c9706ac4"
+    },
+    {
+      "path": "hdri/sky_night_clear/r1/asset.json",
+      "size_bytes": 3670,
+      "sha256": "ad21a872d075a2d1cb1dc660e3dd3f032c02eed8772816d2e414fec402081c5e"
+    },
+    {
+      "path": "hdri/sky_night_clear/r1/sky_night_clear.hdr",
+      "size_bytes": 5563538,
+      "sha256": "e06091a38c4c778b06123ba13dca8f2c91a21c13c14eec91048c5003815d21b8"
+    },
+    {
+      "path": "hdri/sky_overcast_wet/r1/asset.json",
+      "size_bytes": 3692,
+      "sha256": "920bd6339c287a0fac29b7cc2735891732151cd4529cf605c5353da98d2e9d8e"
+    },
+    {
+      "path": "hdri/sky_overcast_wet/r1/sky_overcast_wet.hdr",
+      "size_bytes": 4335717,
+      "sha256": "312b1b04b7f10057a4f1418abc59d1166c8933cc93fc72051502edaf8d6b2fcd"
+    },
+    {
+      "path": "hdri/sky_sunny_partly_cloudy/r1/asset.json",
+      "size_bytes": 3742,
+      "sha256": "72093590bc4d8690c6628bf223b0292da7c14248db04559b58276d493b132cbb"
+    },
+    {
+      "path": "hdri/sky_sunny_partly_cloudy/r1/sky_sunny_partly_cloudy.hdr",
+      "size_bytes": 5451493,
+      "sha256": "5244534e9cf5b606f2ff513aa00ddb161b0a4826ffd88a0d3bd03ac29247d198"
+    },
+    {
+      "path": "hdri/sky_sunset_golden/r1/asset.json",
+      "size_bytes": 3674,
+      "sha256": "628505a5a60a8fa58ee0cee94658219e24b3281fd44e58f584bbb545dd173811"
+    },
+    {
+      "path": "hdri/sky_sunset_golden/r1/sky_sunset_golden.hdr",
+      "size_bytes": 4563204,
+      "sha256": "273003109ca1cfb798ce6b96e09ac8440f763d0ef0c376bbe77492613540b4a3"
+    },
+    {
+      "path": "hdri/urban_street_01/r1/asset.json",
+      "size_bytes": 3642,
+      "sha256": "c386cfca5b7cdbbff6ca2968bfdf960d95af9ec48418088d3ce36e8909cf88ad"
+    },
+    {
+      "path": "hdri/urban_street_01/r1/urban_street_01.hdr",
+      "size_bytes": 7286632,
+      "sha256": "f01830a4271be37a00af96f464c5346145b571ba2426866206650bb859e5e998"
+    },
+    {
+      "path": "hdri/urban_street_02/r1/asset.json",
+      "size_bytes": 3642,
+      "sha256": "51e53a472a31c4440890017bb963fec0c9c487460b5e9c489c3a87d16da3fb00"
+    },
+    {
+      "path": "hdri/urban_street_02/r1/urban_street_02.hdr",
+      "size_bytes": 6905905,
+      "sha256": "cc3a48a0e2819786a133ccee33a81dfcf9692f6a7dbc3abeaebea43077892838"
+    },
+    {
+      "path": "manifests/ATTRIBUTION.txt",
+      "size_bytes": 186,
+      "sha256": "cdc9a9f8842b991dd3427767525f1dc6da51339f5c7086e45fbcda100e5017c4"
+    },
+    {
+      "path": "manifests/ambientcg_Asphalt020L.json",
+      "size_bytes": 118,
+      "sha256": "25d09f54d0df4b7dfbbcfb92e8ed0337f826cbc1a8c1f4eddc2425ff548ba10a"
+    },
+    {
+      "path": "manifests/ambientcg_Asphalt033.json",
+      "size_bytes": 116,
+      "sha256": "a5304d3823fb147cca8744ef4b86372275a3d7529989a87ab858ac19a7d78c99"
+    },
+    {
+      "path": "manifests/ambientcg_Bricks075A.json",
+      "size_bytes": 116,
+      "sha256": "93b0d6ea32711ea8de422e0a5abcb9eca4910af0516d620b0f120d36bcce3c39"
+    },
+    {
+      "path": "manifests/ambientcg_Concrete040.json",
+      "size_bytes": 118,
+      "sha256": "72aacf11e207bb4ead65759f36b675ba181ba3272220d21e956e3a94aec79b3e"
+    },
+    {
+      "path": "manifests/polyhaven_asphalt_02.json",
+      "size_bytes": 106,
+      "sha256": "48ee169b57f2d0a25c57416e635ea66a26fc84b253589b3b8327bc1124f8b56c"
+    },
+    {
+      "path": "manifests/polyhaven_belfast_sunset_puresky.json",
+      "size_bytes": 130,
+      "sha256": "296e287ee802d091fcbb66f289989c0ca9222d4ba3d78a7f1cd5ddfc6e9ff4bb"
+    },
+    {
+      "path": "manifests/polyhaven_concrete_pavement.json",
+      "size_bytes": 120,
+      "sha256": "80b95788b7ec7bbb1973a2c587f91f98b8c04467ac4e0014066cead2aa0ed07e"
+    },
+    {
+      "path": "manifests/polyhaven_concrete_road_barrier_02.json",
+      "size_bytes": 134,
+      "sha256": "af1aff29c5e07c6b9026830a761e1ae62f74da5c39cf8f7f137762da3008bf11"
+    },
+    {
+      "path": "manifests/polyhaven_fire_hydrant.json",
+      "size_bytes": 110,
+      "sha256": "636b6c293631bb6d56159b7742a6218791892045818becaed9b4c15b624b90b3"
+    },
+    {
+      "path": "manifests/polyhaven_kloofendal_48d_partly_cloudy_puresky.json",
+      "size_bytes": 158,
+      "sha256": "fb6d728573f3c8bb4e3105e06593f763ebdeb39122ed91bffb9f39b6fd449fcb"
+    },
+    {
+      "path": "manifests/polyhaven_kloofendal_overcast_puresky.json",
+      "size_bytes": 140,
+      "sha256": "5ec1027d55f7bd38117a62e2cd1e3c55076a7f8a3f43ef00812a2559ff53741c"
+    },
+    {
+      "path": "manifests/polyhaven_kloppenheim_02_puresky.json",
+      "size_bytes": 130,
+      "sha256": "5b7143a4e4087d9b5421dc4b29d2704a55583cdf6b63d2da7f57e888462cafe1"
+    },
+    {
+      "path": "manifests/polyhaven_plastered_wall.json",
+      "size_bytes": 114,
+      "sha256": "fbc576053b62133a2e332b872e5272c1280aa6047e395f8b634dffec26180d6f"
+    },
+    {
+      "path": "manifests/polyhaven_street_lamp_01.json",
+      "size_bytes": 114,
+      "sha256": "5f7b76009abcc95c953be7faccdf693b4e472004f55e2d61b76683a9372b2ca9"
+    },
+    {
+      "path": "manifests/polyhaven_urban_street_01.json",
+      "size_bytes": 116,
+      "sha256": "6356451680d97b81e538f7a2139b0612a16461ad47af62c2c49f2cee7eccc5e3"
+    },
+    {
+      "path": "manifests/polyhaven_urban_street_02.json",
+      "size_bytes": 116,
+      "sha256": "74aeb2be02d0edb4be65734dce029c9e7b7df6e0c9afbbb762694830ededef9f"
+    },
+    {
+      "path": "materials/asphalt/Asphalt020L/r1/AO.jpg",
+      "size_bytes": 3989737,
+      "sha256": "c94713442b94aa35fc5cd1f1bfa58182cde69c34c99a289b99af2c0d7130503f"
+    },
+    {
+      "path": "materials/asphalt/Asphalt020L/r1/BaseColor.jpg",
+      "size_bytes": 5856772,
+      "sha256": "ce717231fed6485ddecb214d2ef02d1d74ee96cd84123a6e02e11dd5e79768b2"
+    },
+    {
+      "path": "materials/asphalt/Asphalt020L/r1/Normal.jpg",
+      "size_bytes": 10072058,
+      "sha256": "18aeb2aefbdd85af7ce624334601aa07eb8ae443b1ae8dbfdf3732532640ed8f"
+    },
+    {
+      "path": "materials/asphalt/Asphalt020L/r1/Roughness.jpg",
+      "size_bytes": 3164262,
+      "sha256": "3d84de83c9aa66ca009ede313366533372ad8fcaa0d5cb4de3197c4bcd216ecc"
+    },
+    {
+      "path": "materials/asphalt/Asphalt020L/r1/asset.json",
+      "size_bytes": 4746,
+      "sha256": "aafc5db05a5f656c5e517058026e99e710d3360a301995d2352a4e6e11611772"
+    },
+    {
+      "path": "materials/asphalt/Asphalt033/r1/AO.jpg",
+      "size_bytes": 931127,
+      "sha256": "3df2051b62cfbdbca1d493a078d5cdcd9f9f7727e5fa5bf3b648426badc08911"
+    },
+    {
+      "path": "materials/asphalt/Asphalt033/r1/BaseColor.jpg",
+      "size_bytes": 1229353,
+      "sha256": "126edfd31019dcc0e108ce6966eb0c23f772f130a3abcc3be6daedc590cbb7f8"
+    },
+    {
+      "path": "materials/asphalt/Asphalt033/r1/Normal.jpg",
+      "size_bytes": 2213358,
+      "sha256": "34bf3e95a41a3856c291d2cb039dc75e5a72cc9499343248c6c7e9c1a91a9336"
+    },
+    {
+      "path": "materials/asphalt/Asphalt033/r1/Roughness.jpg",
+      "size_bytes": 715145,
+      "sha256": "ab1dee12de196e7f1462fd01ebb629e0ae68af9de08c26d38abd2d11dfe2022a"
+    },
+    {
+      "path": "materials/asphalt/Asphalt033/r1/asset.json",
+      "size_bytes": 4739,
+      "sha256": "9f8a350edbb0636bcd52cbb30ae777192b686efe03fece3701be8fc2b3bf18fe"
+    },
+    {
+      "path": "materials/asphalt/ph_asphalt_02/r1/AO.png",
+      "size_bytes": 2850540,
+      "sha256": "51fdd35bd09b51f4563e021d5ccab5d2511758d4f4feb1e0acb01b72eb9028ae"
+    },
+    {
+      "path": "materials/asphalt/ph_asphalt_02/r1/ARM.png",
+      "size_bytes": 7120781,
+      "sha256": "d55172b4aeb248cb85742321125d608b7da5f09d26328c55735e88fa7c483129"
+    },
+    {
+      "path": "materials/asphalt/ph_asphalt_02/r1/BaseColor.png",
+      "size_bytes": 9989224,
+      "sha256": "0f33cc1f8142bc1c19858b95f694dbf3a7be99a3c385462b1729cf65804af1d3"
+    },
+    {
+      "path": "materials/asphalt/ph_asphalt_02/r1/Normal.png",
+      "size_bytes": 9122344,
+      "sha256": "f96c0a1664e556d233b3f76e8f70ab08af5b1c342786efb99b72b8854563440e"
+    },
+    {
+      "path": "materials/asphalt/ph_asphalt_02/r1/Roughness.png",
+      "size_bytes": 2987659,
+      "sha256": "778fc203e68ddeee5fd42214f199a3d43498f46cda75a60dc9286074d81c9fff"
+    },
+    {
+      "path": "materials/asphalt/ph_asphalt_02/r1/asset.json",
+      "size_bytes": 5202,
+      "sha256": "6be10e3c07d243684efdea0ab2d166ea51815d1520de4e577944873f1092823c"
+    },
+    {
+      "path": "materials/concrete/Bricks075A/r1/AO.jpg",
+      "size_bytes": 362237,
+      "sha256": "6edcb70b6074bd0fd403a19a768d3b7bb94b8664c33e50321f974fecfcc991b1"
+    },
+    {
+      "path": "materials/concrete/Bricks075A/r1/BaseColor.jpg",
+      "size_bytes": 846181,
+      "sha256": "9e5e42ea1ec80a8657b52cd074738ba32752d610b2c16f9a5024ff2ac2ec3cb2"
+    },
+    {
+      "path": "materials/concrete/Bricks075A/r1/Normal.jpg",
+      "size_bytes": 1124816,
+      "sha256": "1dfe375828b87c3188e2c9f52da2d5a6c1389ea1c004403d7a6f51174801984b"
+    },
+    {
+      "path": "materials/concrete/Bricks075A/r1/Roughness.jpg",
+      "size_bytes": 315755,
+      "sha256": "67deb6be49bf50987f3b7efe070f47cea15333410cac76816127b2b4b4c1bdf6"
+    },
+    {
+      "path": "materials/concrete/Bricks075A/r1/asset.json",
+      "size_bytes": 4744,
+      "sha256": "d58dffee90e3edf11060abcafd8b9b509656cd29a4cda21b8349de46f9d9b822"
+    },
+    {
+      "path": "materials/concrete/Concrete040/r1/AO.jpg",
+      "size_bytes": 682468,
+      "sha256": "83f5112fe5bd07dbf8c21847c6108fcde010a4fc41d3144d1aff823aa2e9413a"
+    },
+    {
+      "path": "materials/concrete/Concrete040/r1/BaseColor.jpg",
+      "size_bytes": 1642761,
+      "sha256": "b5182fecece657e87ad94c6489603ee81bf32efbf6b75693ee6b16a7ca492493"
+    },
+    {
+      "path": "materials/concrete/Concrete040/r1/Normal.jpg",
+      "size_bytes": 1915770,
+      "sha256": "2ce7ef47933975f2d6ed4910044962244b3e372fbcfaa50a57210d38e028e318"
+    },
+    {
+      "path": "materials/concrete/Concrete040/r1/Roughness.jpg",
+      "size_bytes": 680110,
+      "sha256": "fc7a69b75de9192ab5361a8db4ebd73c41285448cb7a6587b754d691ed50f1a1"
+    },
+    {
+      "path": "materials/concrete/Concrete040/r1/asset.json",
+      "size_bytes": 4753,
+      "sha256": "161150ef70bd18397ebe22f5248dbd16f651bba0628db864ed953494a7433d11"
+    },
+    {
+      "path": "materials/concrete/ph_concrete_pavement/r1/AO.png",
+      "size_bytes": 1967020,
+      "sha256": "61ce31b73bb338cf3bc252201abf8e65def9e0d650891212a063813ac7f3c20e"
+    },
+    {
+      "path": "materials/concrete/ph_concrete_pavement/r1/ARM.png",
+      "size_bytes": 4392233,
+      "sha256": "71f96ee4526ce17f98d004c8bd4119e5646e0b72d7c7b6ddc89f0b089424155a"
+    },
+    {
+      "path": "materials/concrete/ph_concrete_pavement/r1/BaseColor.png",
+      "size_bytes": 5754280,
+      "sha256": "eb1a433ffbb22ee124cc0d7e04e9344d73cb255550e091777450841ad3436c3e"
+    },
+    {
+      "path": "materials/concrete/ph_concrete_pavement/r1/Normal.png",
+      "size_bytes": 5974518,
+      "sha256": "9800e6b905862cbe4c5729d60d62b1c9dbf8e9cb52a7a468489131c556ec5e7c"
+    },
+    {
+      "path": "materials/concrete/ph_concrete_pavement/r1/Roughness.png",
+      "size_bytes": 2409808,
+      "sha256": "ad66866f5ade952461d5bf140f0388fc87cfe7ae3519ec7931d562edad7da0f6"
+    },
+    {
+      "path": "materials/concrete/ph_concrete_pavement/r1/asset.json",
+      "size_bytes": 5249,
+      "sha256": "fba1dd56db8d3b7d95b50a1938337ea02e81f43675822746886e214ec69192a4"
+    },
+    {
+      "path": "materials/concrete/ph_plastered_wall/r1/AO.png",
+      "size_bytes": 1747407,
+      "sha256": "fda0e00bff85b343ba4b105332e7e862f929553001c95b95ea25f2ee6a4f3683"
+    },
+    {
+      "path": "materials/concrete/ph_plastered_wall/r1/ARM.png",
+      "size_bytes": 4015480,
+      "sha256": "351b90262eb3fdd633551affa059bd372c66fe45f9708da6a5179a8701f8dabc"
+    },
+    {
+      "path": "materials/concrete/ph_plastered_wall/r1/BaseColor.png",
+      "size_bytes": 5392478,
+      "sha256": "e463d76b5493c2f0bac4c2d2f9eea45dafd97ad799bfe8cd2cbf9c1ed72ab864"
+    },
+    {
+      "path": "materials/concrete/ph_plastered_wall/r1/Normal.png",
+      "size_bytes": 6646968,
+      "sha256": "5bb859ae363f1b6fe3995c878f78f3e0b64b9f5f9fbe97b6395953c569aa9ab8"
+    },
+    {
+      "path": "materials/concrete/ph_plastered_wall/r1/Roughness.png",
+      "size_bytes": 1690689,
+      "sha256": "ed5af3e11c7397d820002699a82407d1df4ff602f9f9d733ad7a3120b7660d01"
+    },
+    {
+      "path": "materials/concrete/ph_plastered_wall/r1/asset.json",
+      "size_bytes": 5232,
+      "sha256": "3c850b377b27b4adc2a3e3cd553c91c8edb7326e64dc59bb61d2bab0209a7009"
+    },
+    {
+      "path": "models/street_furniture/concrete_road_barrier_02/r1/asset.json",
+      "size_bytes": 4888,
+      "sha256": "94feb5e7d121ec37879bb37c2c18fd29832055f77af7f05743c8db9c933c4751"
+    },
+    {
+      "path": "models/street_furniture/concrete_road_barrier_02/r1/concrete_road_barrier_02.bin",
+      "size_bytes": 542900,
+      "sha256": "254ee05467733e224e127dc76e019e5b5211c0da4248fa3fc75117ec005d7c90"
+    },
+    {
+      "path": "models/street_furniture/concrete_road_barrier_02/r1/concrete_road_barrier_02.gltf",
+      "size_bytes": 2910,
+      "sha256": "52d13b5105ce861db5dd1413a1a924ad5594dee5a8eb37dbe1a9df441fcd7caf"
+    },
+    {
+      "path": "models/street_furniture/concrete_road_barrier_02/r1/textures/concrete_road_barrier_02_arm_1k.jpg",
+      "size_bytes": 717138,
+      "sha256": "6fb282f242ce86a3e44663678c2e0366c37de8244b08acc003d99771cb780e53"
+    },
+    {
+      "path": "models/street_furniture/concrete_road_barrier_02/r1/textures/concrete_road_barrier_02_diff_1k.jpg",
+      "size_bytes": 741673,
+      "sha256": "9329260ebfc8632a5d47d9b344ab6f916e26604e73ebd2c495fee544df4bdefa"
+    },
+    {
+      "path": "models/street_furniture/concrete_road_barrier_02/r1/textures/concrete_road_barrier_02_nor_gl_1k.jpg",
+      "size_bytes": 923479,
+      "sha256": "42ec702843df209f0aef1d247c76dfb91385f0bf3b226b752d22a4c0e3780a31"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/asset.json",
+      "size_bytes": 5712,
+      "sha256": "0ea922d315e6780044d1b9720efbdf827eab04e8790f0f4e775c42267dbe8b9b"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/fire_hydrant.bin",
+      "size_bytes": 1928772,
+      "sha256": "a3c7ed023bc4aff190902764326e7f83ae1a108f6bac2a1b637c38a8e03eb516"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/fire_hydrant.gltf",
+      "size_bytes": 20926,
+      "sha256": "aaca81b2904e6e5f1fb10a854c7b9a921232624387d1f8757b5c6bdaedcd9eb0"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/textures/fire_hydrant_aged_arm_1k.jpg",
+      "size_bytes": 665642,
+      "sha256": "9c46b014735a4e8df5a80e4c030ddb321c9aeaa715ad4ea3eb60e6f0909c9d0a"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/textures/fire_hydrant_aged_diff_1k.jpg",
+      "size_bytes": 629331,
+      "sha256": "3198cabcaf5107e59109bd07dfe8e4c87b3f0533173d10fafdaf86f8024a291e"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/textures/fire_hydrant_aged_nor_gl_1k.jpg",
+      "size_bytes": 543768,
+      "sha256": "6fadc78fd5d696bf594ff021aaf93a0c6aced761830f9aa6971c51b17c869c35"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/textures/fire_hydrant_arm_1k.jpg",
+      "size_bytes": 671743,
+      "sha256": "d15bf8fc6389ae48a1060a38057c2093469e62f585c8033d300b80af81d40f9d"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/textures/fire_hydrant_diff_1k.jpg",
+      "size_bytes": 570746,
+      "sha256": "a3d0b8b6fcd8a39c8d5067f8ef95e3290053131887398f89baf57c1f8d24ab45"
+    },
+    {
+      "path": "models/street_furniture/fire_hydrant/r1/textures/fire_hydrant_nor_gl_1k.jpg",
+      "size_bytes": 490552,
+      "sha256": "f6786775276c7b48f0582fdd7c43984b63b15b7a8e0ea0e2f2af8cdab98c06d7"
+    },
+    {
+      "path": "models/street_furniture/street_lamp_01/r1/asset.json",
+      "size_bytes": 4779,
+      "sha256": "a809619bc0b61abcf05daa144c54fac7f3063fce82791b82e0dcd530ec8d61fd"
+    },
+    {
+      "path": "models/street_furniture/street_lamp_01/r1/street_lamp_01.bin",
+      "size_bytes": 748908,
+      "sha256": "c283db9b6d95835d9e8fc1692829acadcb21a0623b2daaa7231cec1440488401"
+    },
+    {
+      "path": "models/street_furniture/street_lamp_01/r1/street_lamp_01.gltf",
+      "size_bytes": 6419,
+      "sha256": "5d0358ede168b5e04547780b99d8e6d651cbe644e468e67cb505019047cbd5c8"
+    },
+    {
+      "path": "models/street_furniture/street_lamp_01/r1/textures/street_lamp_01_arm_1k.jpg",
+      "size_bytes": 664324,
+      "sha256": "4b5487a6c7ee300c3cf5449629e01c35409e5c7ac1695edb9fe69d4821853c7c"
+    },
+    {
+      "path": "models/street_furniture/street_lamp_01/r1/textures/street_lamp_01_diff_1k.jpg",
+      "size_bytes": 307889,
+      "sha256": "3e9d3471b33eb1f8075ed741c2b1932103598626d057ca12ef38005ea5fcb165"
+    },
+    {
+      "path": "models/street_furniture/street_lamp_01/r1/textures/street_lamp_01_nor_gl_1k.jpg",
+      "size_bytes": 438623,
+      "sha256": "172af0fd7ed4999e9f520b9f56e1f357a6dba87adbd7b8aa87e0a0b95840c63d"
+    },
+    {
+      "path": "models/traffic_lights/Traffic_GantryLight_Main_LOD0/r1/Traffic_GantryLight_Main_LOD0.glb",
+      "size_bytes": 83728,
+      "sha256": "494bcb3d348a127e605b322fbc9f36bfe164528c957fadc47ebe5150e46bea9e"
+    },
+    {
+      "path": "models/traffic_lights/Traffic_GantryLight_Main_LOD0/r1/asset.json",
+      "size_bytes": 3385,
+      "sha256": "9aca8464d7925cdb8d2da7b8985f1e723e84ac0958797284231048a72bca2518"
+    },
+    {
+      "path": "models/traffic_signs/Traffic_RoadSign_Main_LOD0/r1/Traffic_RoadSign_Main_LOD0.glb",
+      "size_bytes": 6588,
+      "sha256": "e0377f88e8dbb03d8a26415bd14b45b0a682a3daf108b559bc53fce7134892ac"
+    },
+    {
+      "path": "models/traffic_signs/Traffic_RoadSign_Main_LOD0/r1/asset.json",
+      "size_bytes": 3380,
+      "sha256": "26d750abdd7b9e4dcef316c253acf1ef68672d80237a1308dd283d4998c4e5ba"
+    },
+    {
+      "path": "models/vehicles/Vehicle_SedanA_Body_LOD0/r1/Vehicle_SedanA_Body_LOD0.glb",
+      "size_bytes": 619760,
+      "sha256": "6ddeb26a4652b8f493f2814cfeba10a06f48fe6b4bad45b2682ae7ba5675ecad"
+    },
+    {
+      "path": "models/vehicles/Vehicle_SedanA_Body_LOD0/r1/asset.json",
+      "size_bytes": 3358,
+      "sha256": "1a04dd87504d9d040002a5046f42c8085e53a4b0ba591b1c64e3260a18eb7a2a"
+    },
+    {
+      "path": "models/vehicles/Vehicle_SuvA_Body_LOD0/r1/Vehicle_SuvA_Body_LOD0.glb",
+      "size_bytes": 627560,
+      "sha256": "2f815d9ef88ea36ce49bbb80ce956830025a0f3ecee1df42318f128704e024cc"
+    },
+    {
+      "path": "models/vehicles/Vehicle_SuvA_Body_LOD0/r1/asset.json",
+      "size_bytes": 3354,
+      "sha256": "a62be53370f1040a09393a1d1efe060970e9858f36b974a70cbd233723d1611b"
+    },
+    {
+      "path": "physical_materials/builtin_5domain_v1/r1/asset.json",
+      "size_bytes": 3398,
+      "sha256": "c0401b3b551a1e12cf30df25f62a3ceacff56ad31d4edd4254be4d80693d7d44"
+    },
+    {
+      "path": "physical_materials/builtin_5domain_v1/r1/materials.json",
+      "size_bytes": 1261,
+      "sha256": "cd13273f5d1640e17f2d910818e90edb3065e3527138a6bd58dfdc0dfa191018"
+    }
+  ]
+}
