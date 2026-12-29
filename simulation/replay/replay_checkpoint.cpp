@@ -78,6 +78,20 @@ nlohmann::json CheckpointData::ToJsonObject() const {
         });
     }
 
+    nlohmann::json oneshots_json = nlohmann::json::array();
+    for (const auto& os : pending_oneshot_events) {
+        oneshots_json.push_back({
+            {"handle_id", os.handle_id},
+            {"generation", os.generation},
+            {"logical_time_num", os.logical_time.num},
+            {"logical_time_den", os.logical_time.den},
+            {"stage", static_cast<uint8_t>(os.stage)},
+            {"stable_task_id", os.stable_task_id},
+            {"intra_task_seq", os.intra_task_seq},
+            {"label", os.label},
+        });
+    }
+
     return nlohmann::json{
         {"schema_version", schema_version},
         {"run_batch", run_batch},
@@ -86,11 +100,13 @@ nlohmann::json CheckpointData::ToJsonObject() const {
         {"logical_origin_num", logical_origin.num},
         {"logical_origin_den", logical_origin.den},
         {"step_index", step_index},
+        {"auto_interval_index", auto_interval_index},
         {"config_hash", config_hash},
         {"config_version", config_version},
         {"scenario_seed", scenario_seed},
         {"rng_stream_seeds", rng_stream_seeds},
         {"periodic_tasks", std::move(tasks_json)},
+        {"pending_oneshot_events", std::move(oneshots_json)},
         {"cross_step_acquisitions", cross_step_acquisitions},
         {"stream_next_seqs", stream_next_seqs},
         {"world_state_blob", world_state_blob},
@@ -122,6 +138,7 @@ std::optional<CheckpointData> CheckpointData::FromJsonObject(const nlohmann::jso
         cp.logical_origin = RationalTime(j.at("logical_origin_num").get<int64_t>(),
                                          j.at("logical_origin_den").get<int64_t>());
         cp.step_index = j.at("step_index").get<uint64_t>();
+        cp.auto_interval_index = j.value("auto_interval_index", uint64_t{0});
         cp.config_hash = j.at("config_hash").get<std::string>();
         cp.config_version = j.at("config_version").get<uint32_t>();
         cp.scenario_seed = j.at("scenario_seed").get<uint64_t>();
@@ -149,6 +166,22 @@ std::optional<CheckpointData> CheckpointData::FromJsonObject(const nlohmann::jso
             t.active = jt.at("active").get<bool>();
             t.label = jt.value("label", std::string());
             cp.periodic_tasks.push_back(std::move(t));
+        }
+
+        cp.pending_oneshot_events.clear();
+        if (j.contains("pending_oneshot_events") && j.at("pending_oneshot_events").is_array()) {
+            for (const auto& jo : j.at("pending_oneshot_events")) {
+                OneShotEventSnapshot os;
+                os.handle_id = jo.value("handle_id", uint64_t{0});
+                os.generation = jo.value("generation", uint64_t{0});
+                os.logical_time = RationalTime(jo.at("logical_time_num").get<int64_t>(),
+                                               jo.at("logical_time_den").get<int64_t>());
+                os.stage = static_cast<ExecutionPhase>(jo.at("stage").get<uint8_t>());
+                os.stable_task_id = jo.at("stable_task_id").get<uint64_t>();
+                os.intra_task_seq = jo.value("intra_task_seq", uint64_t{0});
+                os.label = jo.value("label", std::string());
+                cp.pending_oneshot_events.push_back(std::move(os));
+            }
         }
         return cp;
     } catch (const std::exception& e) {

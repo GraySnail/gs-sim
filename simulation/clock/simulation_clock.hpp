@@ -36,6 +36,7 @@ struct PacingResult {
     uint64_t pacing_version = 0;
     bool overloaded = false;
     std::optional<DeadlineViolation> violation;
+    bool interrupted = false;
 };
 
 // Unified Simulation Clock (docs/simulation-runtime.md).
@@ -77,12 +78,27 @@ public:
     uint64_t PacingVersion() const { return pacing_version_; }
     int64_t TotalWakeJitterNs() const { return total_wake_jitter_ns_; }
     uint64_t OverloadCount() const { return overload_count_; }
+    int64_t TotalPausedWallNs() const { return total_paused_wall_ns_; }
+    bool IsPaused() const { return is_paused_; }
 
-    // Real-time factor = delta_sim_time / true_elapsed_wall_time (never subtracts overload S).
+    // Configurable tolerance (ns) below which minor OS wake/scheduling jitter in non-strict
+    // PaceTo is accounted as wake_jitter_ns rather than triggering overload / bumping pacing_version.
+    void SetJitterToleranceNs(int64_t tolerance_ns);
+    int64_t JitterToleranceNs() const { return jitter_tolerance_ns_; }
+
+    // Interruptible sleep / wakeup forwarding to underlying IWallClock.
+    bool SleepUntilInterruptibleNs(int64_t target_ns) {
+        return wall_clock_->SleepUntilInterruptibleNs(target_ns);
+    }
+    void WakeUp() { wall_clock_->WakeUp(); }
+    void ClearWakeUp() { wall_clock_->ClearWakeUp(); }
+
+    // Real-time factor = delta_sim_time / true_active_wall_time
+    // (excludes paused wall duration, never subtracts overload S).
     double RealTimeFactor() const;
 
     // Real-time pacing at a logical boundary.
-    // - Non-strict (strict == false): waits until B + S if early; on overload (F > B + S),
+    // - Non-strict (strict == false): waits until B + S if early; on overload (F - (B + S) > jitter_tolerance),
     //   updates S += (F - (B + S)), bumps pacing_version, releases once immediately, never
     //   rolls back S on recovery, and never burst-releases history.
     // - Strict (strict == true): never increases S; checks deadline against original B + allowance;
@@ -93,8 +109,17 @@ public:
                         const std::string& task_or_device = "scheduler",
                         uint64_t sequence = 0);
 
+    // Record pause wall timestamp so paused duration is excluded from RealTimeFactor and
+    // cleanly shifted out of wall_origin_ns_ upon Resume while preserving cumulative overload S.
+    void MarkPaused();
+
+    // Clear pause state for Synchronous/Fast modes (accumulating total_paused_wall_ns_ without
+    // bumping pacing_version_ or re-anchoring real-time schedule).
+    void MarkResumed();
+
     // Re-anchor wall-clock mapping when resuming non-strict real-time from Paused.
-    // Increments pacing_version so downstream receivers know pacing was re-anchored.
+    // Preserves cumulative overload offset S, shifts wall_origin_ns_ by pause duration,
+    // and increments pacing_version so downstream receivers know pacing was re-anchored.
     void ReanchorForResume();
 
     // Start a fresh run_batch (Reset / Reload). Clears pacing offset S and anchors T0 to now.
@@ -119,15 +144,19 @@ private:
     RationalTime wall_anchor_logical_{0, 1};
     int64_t wall_origin_ns_ = 0;
 
-    // True start wall time & sim time for RTF denominator (never deducts S).
+    // True start wall time & sim time for RTF denominator (never deducts S; excludes paused duration).
     int64_t rtf_start_wall_ns_ = 0;
     RationalTime rtf_start_logical_{0, 1};
+    bool is_paused_ = false;
+    int64_t pause_start_wall_ns_ = 0;
+    int64_t total_paused_wall_ns_ = 0;
 
     // Global non-negative monotonic overload offset S (ns) for non-strict real-time mode.
     int64_t pacing_offset_ns_ = 0;
     uint64_t pacing_version_ = 1;
     int64_t total_wake_jitter_ns_ = 0;
     uint64_t overload_count_ = 0;
+    int64_t jitter_tolerance_ns_ = 100000;  // 100 us default OS wake jitter tolerance
 };
 
 }  // namespace gs

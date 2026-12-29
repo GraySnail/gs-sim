@@ -1,7 +1,12 @@
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <ctime>
+#include <poll.h>
 #include <sstream>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 #include <unordered_set>
 
 #include "engine/core/diagnostics/metrics.hpp"
@@ -22,6 +27,10 @@ uint64_t SplitMix64(uint64_t& x) {
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
+}
+
+double SafeJsonDouble(double v) {
+    return std::isfinite(v) ? v : 0.0;
 }
 }  // namespace
 
@@ -117,6 +126,9 @@ EcefCoord Wgs84ToEcef(const Wgs84Coord& wgs) {
 
 Wgs84Coord EcefToWgs84(const EcefCoord& ecef) {
     double p = std::hypot(ecef.x, ecef.y);
+    if (p == 0.0 && ecef.z == 0.0) {
+        return {0.0, 0.0, 0.0};
+    }
     double lon = std::atan2(ecef.y, ecef.x);
     double lat = std::atan2(ecef.z, p * (1.0 - kWgs84E2));
     for (int i = 0; i < 8; ++i) {
@@ -127,9 +139,12 @@ Wgs84Coord EcefToWgs84(const EcefCoord& ecef) {
     double sin_lat = std::sin(lat);
     double cos_lat = std::cos(lat);
     double n = kWgs84A / std::sqrt(1.0 - kWgs84E2 * sin_lat * sin_lat);
-    double h = (std::abs(cos_lat) > 1e-10)
-                   ? (p / cos_lat - n)
-                   : (ecef.z / sin_lat - n * (1.0 - kWgs84E2));
+    double h = 0.0;
+    if (std::abs(cos_lat) > 1e-10) {
+        h = p / cos_lat - n;
+    } else if (std::abs(sin_lat) > 1e-12) {
+        h = ecef.z / sin_lat - n * (1.0 - kWgs84E2);
+    }
     return {lon * 180.0 / kPiD, lat * 180.0 / kPiD, h};
 }
 
@@ -139,13 +154,13 @@ std::optional<Vec3d> Wgs84ToEnu(const Wgs84Coord& point, const EnuOrigin& origin
         if (error_out) *error_out = "EnuOrigin lacks georeference; WGS84->ENU disabled";
         return std::nullopt;
     }
-    Wgs84Coord pt_ellip = point;
+    // Wgs84Coord::height_m is always WGS84 ellipsoidal height.
+    // Only EnuOrigin::wgs84.height_m is shifted once when the origin datum is orthometric.
     Wgs84Coord orig_ellip = origin.wgs84;
     if (origin.elevation_datum == "orthometric") {
-        pt_ellip.height_m += origin.geoid_undulation_m;
         orig_ellip.height_m += origin.geoid_undulation_m;
     }
-    EcefCoord p_ecef = Wgs84ToEcef(pt_ellip);
+    EcefCoord p_ecef = Wgs84ToEcef(point);
     EcefCoord o_ecef = Wgs84ToEcef(orig_ellip);
     double dx = p_ecef.x - o_ecef.x;
     double dy = p_ecef.y - o_ecef.y;
@@ -182,11 +197,8 @@ std::optional<Wgs84Coord> EnuToWgs84(const Vec3d& enu, const EnuOrigin& origin,
     double dy = clon * enu.x - slat * slon * enu.y + clat * slon * enu.z;
     double dz = clat * enu.y + slat * enu.z;
 
-    Wgs84Coord res = EcefToWgs84({o_ecef.x + dx, o_ecef.y + dy, o_ecef.z + dz});
-    if (origin.elevation_datum == "orthometric") {
-        res.height_m -= origin.geoid_undulation_m;
-    }
-    return res;
+    // Return WGS84 ellipsoidal coordinates consistent with Wgs84Coord contract.
+    return EcefToWgs84({o_ecef.x + dx, o_ecef.y + dy, o_ecef.z + dz});
 }
 
 bool TransformGraph::AddOrUpdateFrame(const FrameNode& node, std::string* error_out) {
@@ -224,24 +236,60 @@ bool TransformGraph::AddOrUpdateFrame(const FrameNode& node, std::string* error_
 TransformLookupResult TransformGraph::Lookup(const std::string& target,
                                              const std::string& source,
                                              uint32_t expected_source_gen) const {
+    return Lookup(target, source, /*expected_time_ns=*/-1, /*expected_snapshot_id=*/0,
+                  expected_source_gen, {});
+}
+
+TransformLookupResult TransformGraph::Lookup(
+    const std::string& target,
+    const std::string& source,
+    int64_t expected_time_ns,
+    uint64_t expected_snapshot_id,
+    uint32_t expected_source_gen,
+    const std::unordered_map<std::string, uint32_t>& expected_frame_generations) const {
     TransformLookupResult res;
     res.origin_version = origin_version_;
+
+    auto check_explicit_gen = [&](const FrameNode& node, std::string& err) -> bool {
+        auto git = expected_frame_generations.find(node.name);
+        if (git != expected_frame_generations.end() && git->second != 0 &&
+            node.generation != git->second) {
+            err = "Generation mismatch for frame: " + node.name;
+            return false;
+        }
+        return true;
+    };
+
     if (target == source) {
         if (nodes_.find(source) == nodes_.end() && source != "world") {
             res.error = "Unknown frame: " + source;
             return res;
         }
-        res.valid = true;
-        res.transform = Transform3f::Identity();
         if (auto it = nodes_.find(source); it != nodes_.end()) {
-            if (expected_source_gen != 0 && it->second.generation != expected_source_gen) {
-                res.valid = false;
+            const FrameNode& n = it->second;
+            if (expected_source_gen != 0 && n.generation != expected_source_gen) {
                 res.error = "Generation mismatch for frame: " + source;
                 return res;
             }
-            res.source_time_ns = it->second.source_time_ns;
-            res.calibration_version = it->second.calibration_version;
+            if (!check_explicit_gen(n, res.error)) {
+                return res;
+            }
+            if (!n.is_static) {
+                if (expected_time_ns >= 0 && n.source_time_ns != expected_time_ns) {
+                    res.error = "Timestamp mismatch for frame: " + source;
+                    return res;
+                }
+                if (expected_snapshot_id != 0 && n.snapshot_id != expected_snapshot_id) {
+                    res.error = "Snapshot mismatch for frame: " + source;
+                    return res;
+                }
+            }
+            res.source_time_ns = n.source_time_ns;
+            res.calibration_version = n.calibration_version;
+            res.snapshot_id = n.snapshot_id;
         }
+        res.valid = true;
+        res.transform = Transform3f::Identity();
         return res;
     }
 
@@ -279,6 +327,7 @@ TransformLookupResult TransformGraph::Lookup(const std::string& target,
         }
         res.source_time_ns = sit->second.source_time_ns;
         res.calibration_version = sit->second.calibration_version;
+        res.snapshot_id = sit->second.snapshot_id;
     }
 
     std::vector<std::string> s_chain, t_chain;
@@ -287,54 +336,226 @@ TransformLookupResult TransformGraph::Lookup(const std::string& target,
     if (!collect_chain(target, t_chain, t_to_root, res.error)) return res;
 
     // Find lowest common ancestor.
-    for (size_t si = 0; si < s_chain.size(); ++si) {
+    size_t lca_si = s_chain.size();
+    size_t lca_ti = t_chain.size();
+    for (size_t si = 0; si < s_chain.size() && lca_si == s_chain.size(); ++si) {
         for (size_t ti = 0; ti < t_chain.size(); ++ti) {
             if (s_chain[si] == t_chain[ti]) {
-                // T_lca_source = s_to_root[si], T_lca_target = t_to_root[ti]
-                // T_target_source = inverse(T_lca_target) * T_lca_source
-                res.transform = t_to_root[ti].Inverse() * s_to_root[si];
-                res.valid = true;
-                return res;
+                lca_si = si;
+                lca_ti = ti;
+                break;
             }
         }
     }
-    res.error = "Disconnected transform frames: " + target + " and " + source;
+    if (lca_si == s_chain.size()) {
+        res.error = "Disconnected transform frames: " + target + " and " + source;
+        return res;
+    }
+
+    // Validate all traversed edges and intermediate parent frames up to the LCA.
+    bool has_chain_time = false;
+    int64_t chain_time_ns = 0;
+    bool has_chain_snapshot = false;
+    uint64_t chain_snapshot_id = 0;
+
+    auto validate_edge_node = [&](const std::string& frame_name) -> bool {
+        auto it = nodes_.find(frame_name);
+        if (it == nodes_.end()) {
+            return true;
+        }
+        const FrameNode& n = it->second;
+        if (!check_explicit_gen(n, res.error)) {
+            return false;
+        }
+        if (n.expected_parent_generation != 0 && !n.parent.empty()) {
+            auto pit = nodes_.find(n.parent);
+            if (pit != nodes_.end() && pit->second.generation != n.expected_parent_generation) {
+                res.error = "Parent generation mismatch on edge '" + n.name + "' -> '" +
+                            n.parent + "'";
+                return false;
+            }
+        }
+        if (!n.is_static) {
+            if (expected_time_ns >= 0) {
+                if (n.source_time_ns != expected_time_ns) {
+                    res.error = "Timestamp mismatch on frame '" + n.name + "'";
+                    return false;
+                }
+            } else if (n.source_time_ns != 0) {
+                if (!has_chain_time) {
+                    has_chain_time = true;
+                    chain_time_ns = n.source_time_ns;
+                } else if (chain_time_ns != n.source_time_ns) {
+                    res.error = "Timestamp mismatch along transform chain at frame '" + n.name + "'";
+                    return false;
+                }
+            }
+            if (expected_snapshot_id != 0) {
+                if (n.snapshot_id != expected_snapshot_id) {
+                    res.error = "Snapshot mismatch on frame '" + n.name + "'";
+                    return false;
+                }
+            } else if (n.snapshot_id != 0) {
+                if (!has_chain_snapshot) {
+                    has_chain_snapshot = true;
+                    chain_snapshot_id = n.snapshot_id;
+                } else if (chain_snapshot_id != n.snapshot_id) {
+                    res.error = "Snapshot mismatch along transform chain at frame '" + n.name + "'";
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    for (size_t i = 0; i < lca_si; ++i) {
+        if (!validate_edge_node(s_chain[i])) return res;
+    }
+    for (size_t i = 0; i < lca_ti; ++i) {
+        if (!validate_edge_node(t_chain[i])) return res;
+    }
+    // Also validate explicit generation expectation on the LCA node if requested.
+    if (auto lca_it = nodes_.find(s_chain[lca_si]); lca_it != nodes_.end()) {
+        if (!check_explicit_gen(lca_it->second, res.error)) {
+            return res;
+        }
+    }
+
+    if (res.source_time_ns == 0 && has_chain_time) {
+        res.source_time_ns = chain_time_ns;
+    }
+    if (res.snapshot_id == 0 && has_chain_snapshot) {
+        res.snapshot_id = chain_snapshot_id;
+    }
+
+    // T_lca_source = s_to_root[lca_si], T_lca_target = t_to_root[lca_ti]
+    // T_target_source = inverse(T_lca_target) * T_lca_source
+    res.transform = t_to_root[lca_ti].Inverse() * s_to_root[lca_si];
+    res.valid = true;
     return res;
 }
 
 void MetricsRegistry::RecordSample(const std::string& name, double value) {
-    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+    if (!std::isfinite(value)) {
+        dropped_samples_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::shared_ptr<SampleRing> ring;
+    {
+        std::shared_lock<std::shared_mutex> rlock(map_mu_, std::try_to_lock);
+        if (!rlock.owns_lock()) {
+            dropped_samples_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        auto it = windows_.find(name);
+        if (it != windows_.end()) {
+            ring = it->second;
+        }
+    }
+    if (!ring) {
+        std::unique_lock<std::shared_mutex> wlock(map_mu_, std::try_to_lock);
+        if (!wlock.owns_lock()) {
+            dropped_samples_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        auto& slot = windows_[name];
+        if (!slot) {
+            slot = std::make_shared<SampleRing>(max_window_samples_);
+        }
+        ring = slot;
+    }
+
+    std::unique_lock<std::mutex> slock(ring->slot_mu, std::try_to_lock);
+    if (!slock.owns_lock()) {
+        dropped_samples_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // O(1) circular ring write (zero vector::erase).
+    ring->buffer[ring->write_index] = value;
+    ring->write_index = (ring->write_index + 1) % ring->buffer.size();
+    if (ring->count < ring->buffer.size()) {
+        ++ring->count;
+    }
+    ++ring->total_recorded;
+}
+
+void MetricsRegistry::RecordCorrelatedSample(const std::string& name,
+                                             double value,
+                                             const MetricCorrelation& correlation) {
+    if (!std::isfinite(value)) {
+        dropped_samples_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    RecordSample(name, value);
+    std::unique_lock<std::mutex> lock(correlated_mu_, std::try_to_lock);
     if (!lock.owns_lock()) {
         dropped_samples_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    auto& vec = windows_[name];
-    if (vec.size() >= max_window_samples_) {
-        vec.erase(vec.begin());
+    if (!correlated_ring_.empty()) {
+        correlated_ring_[correlated_write_index_] = {name, value, correlation};
+        correlated_write_index_ = (correlated_write_index_ + 1) % correlated_ring_.size();
+        if (correlated_count_ < correlated_ring_.size()) {
+            ++correlated_count_;
+        }
     }
-    vec.push_back(value);
 }
 
 void MetricsRegistry::IncrementCounter(const std::string& name, uint64_t delta) {
-    std::lock_guard<std::mutex> lock(mu_);
-    counters_[name] += delta;
+    {
+        std::shared_lock<std::shared_mutex> rlock(map_mu_);
+        auto it = counters_.find(name);
+        if (it != counters_.end()) {
+            it->second->fetch_add(delta, std::memory_order_relaxed);
+            return;
+        }
+    }
+    std::unique_lock<std::shared_mutex> wlock(map_mu_);
+    auto& ptr = counters_[name];
+    if (!ptr) {
+        ptr = std::make_shared<std::atomic<uint64_t>>(0);
+    }
+    ptr->fetch_add(delta, std::memory_order_relaxed);
 }
 
 void MetricsRegistry::SetGauge(const std::string& name, double value) {
-    std::lock_guard<std::mutex> lock(mu_);
-    gauges_[name] = value;
+    {
+        std::shared_lock<std::shared_mutex> rlock(map_mu_);
+        auto it = gauges_.find(name);
+        if (it != gauges_.end()) {
+            it->second->store(value, std::memory_order_relaxed);
+            return;
+        }
+    }
+    std::unique_lock<std::shared_mutex> wlock(map_mu_);
+    auto& ptr = gauges_[name];
+    if (!ptr) {
+        ptr = std::make_shared<std::atomic<double>>(value);
+    } else {
+        ptr->store(value, std::memory_order_relaxed);
+    }
 }
 
 WindowStats MetricsRegistry::GetWindowStats(const std::string& name) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = windows_.find(name);
-    if (it == windows_.end() || it->second.empty()) return {};
-    std::vector<double> sorted = it->second;
+    std::shared_ptr<SampleRing> ring;
+    {
+        std::shared_lock<std::shared_mutex> rlock(map_mu_);
+        auto it = windows_.find(name);
+        if (it == windows_.end()) return {};
+        ring = it->second;
+    }
+    std::vector<double> sorted;
+    {
+        std::lock_guard<std::mutex> slock(ring->slot_mu);
+        if (ring->count == 0) return {};
+        sorted.assign(ring->buffer.begin(),
+                      ring->buffer.begin() + static_cast<std::ptrdiff_t>(ring->count));
+    }
     std::sort(sorted.begin(), sorted.end());
     double sum = 0.0;
     for (double v : sorted) sum += v;
     auto pct = [&](double p) {
-        size_t idx = static_cast<size_t>(std::ceil(p * static_cast<double>(sorted.size()))) ;
+        size_t idx = static_cast<size_t>(std::ceil(p * static_cast<double>(sorted.size())));
         if (idx == 0) idx = 1;
         if (idx > sorted.size()) idx = sorted.size();
         return sorted[idx - 1];
@@ -350,39 +571,81 @@ WindowStats MetricsRegistry::GetWindowStats(const std::string& name) const {
 }
 
 uint64_t MetricsRegistry::GetCounter(const std::string& name) const {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> rlock(map_mu_);
     auto it = counters_.find(name);
-    return it == counters_.end() ? 0 : it->second;
+    return it == counters_.end() ? 0 : it->second->load(std::memory_order_relaxed);
 }
 
 double MetricsRegistry::GetGauge(const std::string& name) const {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::shared_lock<std::shared_mutex> rlock(map_mu_);
     auto it = gauges_.find(name);
-    return it == gauges_.end() ? 0.0 : it->second;
+    return it == gauges_.end() ? 0.0 : it->second->load(std::memory_order_relaxed);
+}
+
+std::vector<CorrelatedMetricSample> MetricsRegistry::RecentCorrelatedSamples(
+    size_t max_count) const {
+    std::lock_guard<std::mutex> lock(correlated_mu_);
+    if (correlated_count_ == 0 || correlated_ring_.empty()) {
+        return {};
+    }
+    const size_t cap = correlated_ring_.size();
+    const size_t total = correlated_count_;
+    const size_t take = (max_count == 0 || max_count >= total) ? total : max_count;
+    // Start index of oldest entry in ring:
+    const size_t oldest = (correlated_write_index_ + cap - total) % cap;
+    const size_t start = (oldest + (total - take)) % cap;
+    std::vector<CorrelatedMetricSample> out;
+    out.reserve(take);
+    for (size_t i = 0; i < take; ++i) {
+        out.push_back(correlated_ring_[(start + i) % cap]);
+    }
+    return out;
 }
 
 std::string MetricsRegistry::ExportJsonSummary() const {
-    std::lock_guard<std::mutex> lock(mu_);
+    // Snapshot shared_ptrs briefly under shared_lock so hot-path counter/gauge/sample updates
+    // are NEVER blocked while sorting windows or formatting JSON.
+    std::vector<std::pair<std::string, std::shared_ptr<std::atomic<uint64_t>>>> counter_snap;
+    std::vector<std::pair<std::string, std::shared_ptr<std::atomic<double>>>> gauge_snap;
+    std::vector<std::pair<std::string, std::shared_ptr<SampleRing>>> window_snap;
+    {
+        std::shared_lock<std::shared_mutex> rlock(map_mu_);
+        counter_snap.reserve(counters_.size());
+        for (const auto& kv : counters_) counter_snap.push_back(kv);
+        gauge_snap.reserve(gauges_.size());
+        for (const auto& kv : gauges_) gauge_snap.push_back(kv);
+        window_snap.reserve(windows_.size());
+        for (const auto& kv : windows_) window_snap.push_back(kv);
+    }
+
     std::ostringstream oss;
-    oss << "{\n  \"dropped_samples\": " << dropped_samples_.load() << ",\n  \"counters\": {";
+    oss << "{\n  \"dropped_samples\": " << dropped_samples_.load(std::memory_order_relaxed)
+        << ",\n  \"counters\": {";
     bool first = true;
-    for (const auto& kv : counters_) {
+    for (const auto& kv : counter_snap) {
         if (!first) oss << ",";
         first = false;
-        oss << "\n    \"" << kv.first << "\": " << kv.second;
+        oss << "\n    \"" << kv.first << "\": " << kv.second->load(std::memory_order_relaxed);
     }
     oss << "\n  },\n  \"gauges\": {";
     first = true;
-    for (const auto& kv : gauges_) {
+    for (const auto& kv : gauge_snap) {
         if (!first) oss << ",";
         first = false;
-        oss << "\n    \"" << kv.first << "\": " << kv.second;
+        oss << "\n    \"" << kv.first << "\": "
+            << SafeJsonDouble(kv.second->load(std::memory_order_relaxed));
     }
     oss << "\n  },\n  \"windows\": {";
     first = true;
-    for (const auto& kv : windows_) {
-        if (kv.second.empty()) continue;
-        std::vector<double> sorted = kv.second;
+    for (const auto& kv : window_snap) {
+        std::vector<double> sorted;
+        {
+            std::lock_guard<std::mutex> slock(kv.second->slot_mu);
+            if (kv.second->count == 0) continue;
+            sorted.assign(kv.second->buffer.begin(),
+                          kv.second->buffer.begin() +
+                              static_cast<std::ptrdiff_t>(kv.second->count));
+        }
         std::sort(sorted.begin(), sorted.end());
         double sum = 0.0;
         for (double v : sorted) sum += v;
@@ -396,20 +659,27 @@ std::string MetricsRegistry::ExportJsonSummary() const {
         first = false;
         oss << "\n    \"" << kv.first << "\": {"
             << "\"count\": " << sorted.size()
-            << ", \"mean\": " << (sum / static_cast<double>(sorted.size()))
-            << ", \"p95\": " << pct(0.95)
-            << ", \"p99\": " << pct(0.99)
-            << ", \"max\": " << sorted.back() << "}";
+            << ", \"mean\": " << SafeJsonDouble(sum / static_cast<double>(sorted.size()))
+            << ", \"p95\": " << SafeJsonDouble(pct(0.95))
+            << ", \"p99\": " << SafeJsonDouble(pct(0.99))
+            << ", \"max\": " << SafeJsonDouble(sorted.back()) << "}";
     }
     oss << "\n  }\n}\n";
     return oss.str();
 }
 
 void MetricsRegistry::Reset() {
-    std::lock_guard<std::mutex> lock(mu_);
-    windows_.clear();
-    counters_.clear();
-    gauges_.clear();
+    {
+        std::unique_lock<std::shared_mutex> wlock(map_mu_);
+        windows_.clear();
+        counters_.clear();
+        gauges_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> clock_lock(correlated_mu_);
+        correlated_write_index_ = 0;
+        correlated_count_ = 0;
+    }
     dropped_samples_.store(0, std::memory_order_relaxed);
 }
 
@@ -427,6 +697,105 @@ void SleepUntilMonotonicNs(int64_t target_ns) {
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
         // Retry until absolute monotonic target is reached.
     }
+}
+
+LinuxMonotonicWallClock::LinuxMonotonicWallClock() {
+    wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+}
+
+LinuxMonotonicWallClock::~LinuxMonotonicWallClock() {
+    if (wake_fd_ >= 0) {
+        close(wake_fd_);
+        wake_fd_ = -1;
+    }
+    if (timer_fd_ >= 0) {
+        close(timer_fd_);
+        timer_fd_ = -1;
+    }
+}
+
+void LinuxMonotonicWallClock::WakeUp() {
+    if (wake_fd_ >= 0) {
+        uint64_t one = 1;
+        ssize_t r = write(wake_fd_, &one, sizeof(one));
+        (void)r;
+    }
+}
+
+void LinuxMonotonicWallClock::ClearWakeUp() {
+    if (wake_fd_ >= 0) {
+        uint64_t v = 0;
+        while (read(wake_fd_, &v, sizeof(v)) > 0) {
+            // Drain pending wakeup counter.
+        }
+    }
+}
+
+bool LinuxMonotonicWallClock::SleepUntilInterruptibleNs(int64_t target_ns) {
+    if (wake_fd_ < 0 || timer_fd_ < 0) {
+        SleepUntilMonotonicNs(target_ns);
+        return false;
+    }
+
+    // Check if an interrupt wakeup is already pending before arming timer.
+    {
+        uint64_t v = 0;
+        if (read(wake_fd_, &v, sizeof(v)) > 0 && v > 0) {
+            return true;
+        }
+    }
+
+    if (target_ns <= MonotonicNowNs()) {
+        return false;
+    }
+
+    struct itimerspec its {};
+    its.it_value.tv_sec = static_cast<time_t>(target_ns / 1000000000LL);
+    its.it_value.tv_nsec = static_cast<long>(target_ns % 1000000000LL);
+    if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
+        its.it_value.tv_nsec = 1;  // Ensure timerfd_settime arms rather than disarms.
+    }
+    if (timerfd_settime(timer_fd_, TFD_TIMER_ABSTIME, &its, nullptr) != 0) {
+        SleepUntilMonotonicNs(target_ns);
+        return false;
+    }
+
+    struct pollfd fds[2];
+    fds[0].fd = wake_fd_;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+    fds[1].fd = timer_fd_;
+    fds[1].events = POLLIN;
+    fds[1].revents = 0;
+
+    while (true) {
+        int rc = poll(fds, 2, -1);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+            (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            break;
+        }
+        if (fds[0].revents & POLLIN) {
+            uint64_t v = 0;
+            ssize_t r = read(wake_fd_, &v, sizeof(v));
+            (void)r;
+            // Disarm timerfd cleanly.
+            struct itimerspec disarm {};
+            timerfd_settime(timer_fd_, 0, &disarm, nullptr);
+            return true;
+        }
+        if (fds[1].revents & POLLIN) {
+            uint64_t exp = 0;
+            ssize_t r = read(timer_fd_, &exp, sizeof(exp));
+            (void)r;
+            return false;
+        }
+    }
+    return false;
 }
 
 }  // namespace gs

@@ -10,15 +10,39 @@ namespace {
 
 constexpr double kTwoPiD = 2.0 * kPiD;
 
-int64_t Gcd64(int64_t a, int64_t b) {
+__int128 Gcd128(__int128 a, __int128 b) {
     if (a < 0) a = -a;
     if (b < 0) b = -b;
     while (b != 0) {
-        int64_t t = a % b;
+        __int128 t = a % b;
         a = b;
         b = t;
     }
     return a == 0 ? 1 : a;
+}
+
+unsigned __int128 MulModU128(unsigned __int128 a,
+                             unsigned __int128 b,
+                             unsigned __int128 mod) {
+    if (mod <= 1) return 0;
+    unsigned __int128 res = 0;
+    a %= mod;
+    while (b > 0) {
+        if (b & 1u) {
+            if (res >= mod - a) {
+                res -= (mod - a);
+            } else {
+                res += a;
+            }
+        }
+        if (a >= mod - a) {
+            a -= (mod - a);
+        } else {
+            a += a;
+        }
+        b >>= 1u;
+    }
+    return res;
 }
 
 bool IsHardBreakpoint(BreakpointReason r) {
@@ -40,6 +64,7 @@ StateSamplingService::StateSamplingService(RunBatchId run_batch, size_t max_ring
       max_ring_capacity_(std::max<size_t>(2, max_ring_capacity)) {}
 
 void StateSamplingService::Reset(RunBatchId new_run_batch) {
+    std::unique_lock<std::shared_mutex> lock(mu_);
     run_batch_ = new_run_batch;
     history_version_ = 0;
     buffers_.clear();
@@ -47,17 +72,27 @@ void StateSamplingService::Reset(RunBatchId new_run_batch) {
 }
 
 void StateSamplingService::SetActorRole(EntityId entity, const std::string& role) {
-    if (entity.IsValid()) {
-        actor_roles_[entity] = role;
-    }
+    if (!entity.IsValid()) return;
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    actor_roles_[entity] = role;
 }
 
-std::string StateSamplingService::GetActorRole(EntityId entity) const {
+std::string StateSamplingService::GetActorRoleLocked(EntityId entity) const {
     auto it = actor_roles_.find(entity);
     return it == actor_roles_.end() ? std::string{} : it->second;
 }
 
+std::string StateSamplingService::GetActorRole(EntityId entity) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return GetActorRoleLocked(entity);
+}
+
 void StateSamplingService::RecordSegment(const ActorHistoryRecord& record) {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    RecordSegmentLocked(record);
+}
+
+void StateSamplingService::RecordSegmentLocked(const ActorHistoryRecord& record) {
     if (!record.entity.IsValid()) return;
     if (record.run_batch != 0 && record.run_batch != run_batch_) return;
 
@@ -99,7 +134,7 @@ void StateSamplingService::RecordSegment(const ActorHistoryRecord& record) {
     disc.breakpoint = stored.breakpoint_end != BreakpointReason::kNone
                           ? stored.breakpoint_end
                           : stored.breakpoint_start;
-    RecordDiscreteEvent(disc);
+    RecordDiscreteEventLocked(disc);
 
     ++history_version_;
 }
@@ -115,6 +150,7 @@ void StateSamplingService::RecordPointState(EntityId entity,
                                             const DiscreteActorState& discrete_state,
                                             BreakpointReason breakpoint,
                                             bool has_valid_derivatives) {
+    std::unique_lock<std::shared_mutex> lock(mu_);
     ActorHistoryRecord rec;
     rec.run_batch = run_batch_;
     rec.entity = entity;
@@ -137,10 +173,15 @@ void StateSamplingService::RecordPointState(EntityId entity,
     rec.breakpoint_start = breakpoint;
     rec.breakpoint_end = breakpoint;
     rec.has_valid_derivatives = has_valid_derivatives;
-    RecordSegment(rec);
+    RecordSegmentLocked(rec);
 }
 
 void StateSamplingService::RecordDiscreteEvent(const DiscreteEventRecord& event) {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    RecordDiscreteEventLocked(event);
+}
+
+void StateSamplingService::RecordDiscreteEventLocked(const DiscreteEventRecord& event) {
     if (!event.entity.IsValid()) return;
     if (event.run_batch != 0 && event.run_batch != run_batch_) return;
 
@@ -171,6 +212,7 @@ void StateSamplingService::RecordDiscreteEvent(const DiscreteEventRecord& event)
 
 void StateSamplingService::MarkEntityDestroyed(EntityId entity, RationalTime destroy_time) {
     if (!entity.IsValid()) return;
+    std::unique_lock<std::shared_mutex> lock(mu_);
     ActorRingBuffer& buf = buffers_[entity];
     buf.entity = entity;
     buf.destroyed = true;
@@ -182,20 +224,23 @@ void StateSamplingService::MarkEntityDestroyed(EntityId entity, RationalTime des
     ev.effective_time = destroy_time;
     ev.state.alive = false;
     ev.breakpoint = BreakpointReason::kDestroy;
-    RecordDiscreteEvent(ev);
+    RecordDiscreteEventLocked(ev);
 }
 
 bool StateSamplingService::HasHistory(EntityId entity) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
     auto it = buffers_.find(entity);
     return it != buffers_.end() && !it->second.segments.empty();
 }
 
 size_t StateSamplingService::SegmentCount(EntityId entity) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
     auto it = buffers_.find(entity);
     return it == buffers_.end() ? 0 : it->second.segments.size();
 }
 
 std::optional<RationalTime> StateSamplingService::LatestCommittedTime(EntityId entity) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
     auto it = buffers_.find(entity);
     if (it == buffers_.end() || it->second.segments.empty()) return std::nullopt;
     return it->second.segments.back().segment.t_end;
@@ -566,6 +611,14 @@ SampledActorState StateSamplingService::SampleAt(EntityId actor_id,
                                                  RationalTime t,
                                                  const StateSamplePolicy& policy,
                                                  const std::string& role_override) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return SampleAtLocked(actor_id, t, policy, role_override);
+}
+
+SampledActorState StateSamplingService::SampleAtLocked(EntityId actor_id,
+                                                       RationalTime t,
+                                                       const StateSamplePolicy& policy,
+                                                       const std::string& role_override) const {
     SampledActorState out;
     out.entity = actor_id;
     out.target_time = t;
@@ -616,7 +669,7 @@ SampledActorState StateSamplingService::SampleAt(EntityId actor_id,
                 return latest;
             }
             if (policy.mode == StateSamplingMode::kExtrapolate) {
-                std::string role = role_override.empty() ? GetActorRole(actor_id) : role_override;
+                std::string role = role_override.empty() ? GetActorRoleLocked(actor_id) : role_override;
                 return ExtrapolateFromRecord(buf, prev, t, policy, role);
             }
             return EvaluateBetweenRecords(buf, prev, next, t, policy);
@@ -639,7 +692,7 @@ SampledActorState StateSamplingService::SampleAt(EntityId actor_id,
                 return res;
             }
             case StateSamplingMode::kExtrapolate: {
-                std::string role = role_override.empty() ? GetActorRole(actor_id) : role_override;
+                std::string role = role_override.empty() ? GetActorRoleLocked(actor_id) : role_override;
                 return ExtrapolateFromRecord(buf, latest, t, policy, role);
             }
             case StateSamplingMode::kAnalyticOnly:
@@ -657,6 +710,7 @@ SampledActorState StateSamplingService::SampleAt(EntityId actor_id,
 SampleBatchResult StateSamplingService::SampleBatch(const std::vector<EntityId>& actor_ids,
                                                     RationalTime t,
                                                     const StateSamplePolicy& policy) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
     SampleBatchResult result;
     result.run_batch = run_batch_;
     result.target_time = t;
@@ -664,7 +718,7 @@ SampleBatchResult StateSamplingService::SampleBatch(const std::vector<EntityId>&
     result.samples.reserve(actor_ids.size());
 
     for (const EntityId& id : actor_ids) {
-        SampledActorState s = SampleAt(id, t, policy);
+        SampledActorState s = SampleAtLocked(id, t, policy);
         if (s.status == SampleStatus::kWaitingForFutureState) {
             result.any_waiting_for_future = true;
             result.all_available = false;
@@ -680,6 +734,7 @@ SampleRangeResult StateSamplingService::SampleRange(const std::vector<EntityId>&
                                                     RationalTime begin,
                                                     RationalTime end,
                                                     const StateSamplePolicy& /*policy*/) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
     SampleRangeResult result;
     result.run_batch = run_batch_;
     result.begin = begin;
@@ -760,37 +815,35 @@ SamplingHorizonCheckResult StateSamplingService::ValidateSamplingHorizon(
         return res;
     }
 
-    // Enumerate exact rational sample instants over one repeat cycle (when bounded),
-    // otherwise fall back to conservative full actor period bound.
-    // Period ratio: p_sensor / p_actor = (p_sensor.num * p_actor.den) / (p_sensor.den * p_actor.num).
+    // Exact closed-form O(1) worst-case age using 128-bit rational arithmetic (zero truncation,
+    // zero floating-point loop drift):
+    //   Let P_s / P_a = a / b in lowest terms (gcd(a, b) = 1, b >= 1).
+    //   As n ranges over 0..b-1, (n * a) mod b covers every residue {0, 1, ..., b-1}.
+    //   Let delta = ((phi_s - phi_a) / P_a) mod 1 in [0, 1), and f = (b * delta) mod 1 in [0, 1).
+    //   Then max_n age(n) / P_a = ((b - 1) + f) / b = 1 - (1 - f) / b.
     __int128 num_ratio = static_cast<__int128>(p_sensor.num) * static_cast<__int128>(p_actor.den);
     __int128 den_ratio = static_cast<__int128>(p_sensor.den) * static_cast<__int128>(p_actor.num);
-    int64_t g = Gcd64(static_cast<int64_t>(num_ratio), static_cast<int64_t>(den_ratio));
-    int64_t cycle_sensor_samples = static_cast<int64_t>(den_ratio / g);
+    __int128 g = Gcd128(num_ratio, den_ratio);
+    const unsigned __int128 b = static_cast<unsigned __int128>(den_ratio / g);
 
-    double worst_sample_age_ms = 0.0;
-    const double actor_period_s = p_actor.ToSecondsDouble();
+    const RationalTime phi_diff = req.sensor_spec.phase - req.actor_spec.phase;
+    __int128 pn = static_cast<__int128>(phi_diff.num) * static_cast<__int128>(p_actor.den);
+    __int128 pd = static_cast<__int128>(phi_diff.den) * static_cast<__int128>(p_actor.num);
+    __int128 gp = Gcd128(pn, pd);
+    pn /= gp;
+    pd /= gp;
 
-    if (cycle_sensor_samples > 0 && cycle_sensor_samples <= 10000) {
-        const double sensor_phase_s = req.sensor_spec.phase.ToSecondsDouble();
-        const double actor_phase_s = req.actor_spec.phase.ToSecondsDouble();
-        const double sensor_period_s = p_sensor.ToSecondsDouble();
-
-        for (int64_t n = 0; n < cycle_sensor_samples; ++n) {
-            double t_sample = sensor_phase_s + static_cast<double>(n) * sensor_period_s;
-            // Latest actor commit <= t_sample: actor_phase + k * actor_period
-            double rel = t_sample - actor_phase_s;
-            double k = std::floor((rel + 1e-12) / actor_period_s);
-            double t_actor = actor_phase_s + k * actor_period_s;
-            double age_s = t_sample - t_actor;
-            if (age_s < 0.0) age_s = 0.0;
-            // Treat numerical noise near actor_period as 0 (exact hit).
-            if (std::abs(age_s - actor_period_s) < 1e-12) age_s = 0.0;
-            worst_sample_age_ms = std::max(worst_sample_age_ms, age_s * 1000.0);
-        }
-    } else {
-        worst_sample_age_ms = actor_period_s * 1000.0;
+    __int128 pn_mod = pn % pd;
+    if (pn_mod < 0) {
+        pn_mod += pd;
     }
+    const unsigned __int128 f_num = MulModU128(
+        b, static_cast<unsigned __int128>(pn_mod), static_cast<unsigned __int128>(pd));
+    const double f = static_cast<double>(f_num) / static_cast<double>(pd);
+    const double worst_fraction = (b == 1)
+                                      ? f
+                                      : (1.0 - (1.0 - f) / static_cast<double>(b));
+    const double worst_sample_age_ms = p_actor.ToSecondsDouble() * 1000.0 * worst_fraction;
 
     res.worst_state_age_ms = worst_sample_age_ms +
                              std::max(0.0, req.sensor_spec.exposure_span_ms) +

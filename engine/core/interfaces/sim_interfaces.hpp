@@ -52,6 +52,7 @@ public:
     virtual uint64_t StateVersion() const = 0;
     virtual uint32_t MaterialVersion() const = 0;
     virtual const EnuOrigin& Origin() const = 0;
+    virtual ChunkedEnuPos LocalChunkOrigin() const { return ChunkedEnuPos{}; }
     virtual const DynamicSurfaceState& EnvironmentState() const = 0;
     virtual const std::vector<ActorSnapshot>& Actors() const = 0;
     virtual std::optional<ActorSnapshot> FindActor(EntityId id) const = 0;

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "engine/core/math/math_types.hpp"
+#include "engine/core/time/rational_time.hpp"
 
 namespace gs {
 
@@ -27,6 +28,11 @@ struct EcefCoord {
     double z = 0.0;
 };
 
+// ENU map origin.
+// Note: Wgs84Coord::height_m passed to/from Wgs84ToEnu/EnuToWgs84 is always WGS84
+// ellipsoidal height (meters). When EnuOrigin::elevation_datum == "orthometric",
+// EnuOrigin::wgs84.height_m is interpreted as orthometric (MSL) height and converted
+// once to ellipsoidal height via h_ellip = H_ortho + geoid_undulation_m.
 struct EnuOrigin {
     bool has_georef = false;
     Wgs84Coord wgs84{};
@@ -44,15 +50,26 @@ struct ChunkedEnuPos {
     float tile_size = kDefaultEnuTileSizeM;
 
     static ChunkedEnuPos FromEnuDouble(const Vec3d& enu, float tile_size_m = kDefaultEnuTileSizeM) {
+        if (tile_size_m <= 0.0f) {
+            tile_size_m = kDefaultEnuTileSizeM;
+        }
         double ts = static_cast<double>(tile_size_m);
         int32_t tx = static_cast<int32_t>(std::floor(enu.x / ts));
         int32_t ty = static_cast<int32_t>(std::floor(enu.y / ts));
         float lx = static_cast<float>(enu.x - static_cast<double>(tx) * ts);
         float ly = static_cast<float>(enu.y - static_cast<double>(ty) * ts);
-        // Handle floating-point rounding right onto tile_size boundary.
+        // Handle floating-point rounding slightly below 0 or right onto tile_size boundary.
+        if (lx < 0.0f) {
+            lx += tile_size_m;
+            --tx;
+        }
         if (lx >= tile_size_m) {
             lx -= tile_size_m;
             ++tx;
+        }
+        if (ly < 0.0f) {
+            ly += tile_size_m;
+            --ty;
         }
         if (ly >= tile_size_m) {
             ly -= tile_size_m;
@@ -65,13 +82,25 @@ struct ChunkedEnuPos {
         return FromEnuDouble({enu.x, enu.y, enu.z}, tile_size_m);
     }
 
-    // Relative position (this - origin_pos) without subtracting two large world floats.
+    // Relative position (this - ref) without subtracting two large world floats.
     Vec3f RelativeTo(const ChunkedEnuPos& ref) const {
+        if (tile_size != ref.tile_size) {
+            const Vec3d self_d = ToEnuDouble();
+            const Vec3d ref_d = ref.ToEnuDouble();
+            return {
+                static_cast<float>(self_d.x - ref_d.x),
+                static_cast<float>(self_d.y - ref_d.y),
+                static_cast<float>(self_d.z - ref_d.z),
+            };
+        }
         int64_t dx_tiles = static_cast<int64_t>(tile_x) - static_cast<int64_t>(ref.tile_x);
         int64_t dy_tiles = static_cast<int64_t>(tile_y) - static_cast<int64_t>(ref.tile_y);
-        float rx = static_cast<float>(dx_tiles) * tile_size + (local.x - ref.local.x);
-        float ry = static_cast<float>(dy_tiles) * tile_size + (local.y - ref.local.y);
-        float rz = local.z - ref.local.z;
+        double ts = static_cast<double>(tile_size);
+        float rx = static_cast<float>(static_cast<double>(dx_tiles) * ts +
+                                      (static_cast<double>(local.x) - static_cast<double>(ref.local.x)));
+        float ry = static_cast<float>(static_cast<double>(dy_tiles) * ts +
+                                      (static_cast<double>(local.y) - static_cast<double>(ref.local.y)));
+        float rz = static_cast<float>(static_cast<double>(local.z) - static_cast<double>(ref.local.z));
         return {rx, ry, rz};
     }
 
@@ -124,6 +153,7 @@ struct TransformLookupResult {
     uint32_t calibration_version = 0;
     uint32_t origin_version = 0;
     std::string error;
+    uint64_t snapshot_id = 0;
 };
 
 class TransformGraph {
@@ -135,15 +165,41 @@ public:
         uint32_t generation = 1;
         int64_t source_time_ns = 0;
         uint32_t calibration_version = 1;
+        uint64_t snapshot_id = 0;
+        uint32_t expected_parent_generation = 0;  // 0 = wildcard; non-zero = enforce parent generation
+        bool is_static = false;
     };
 
     bool AddOrUpdateFrame(const FrameNode& node, std::string* error_out = nullptr);
     void SetOriginVersion(uint32_t version) { origin_version_ = version; }
 
     // Lookup T_target_source (transforms points in source into target).
+    // Validates source generation, intermediate parent generations, and chain timestamp/snapshot consistency.
     TransformLookupResult Lookup(const std::string& target,
                                  const std::string& source,
                                  uint32_t expected_source_gen = 0) const;
+
+    // Time- and snapshot-aware lookup T_target_source.
+    // Validates all traversed non-static frames match expected_time_ns (when >= 0),
+    // expected_snapshot_id (when != 0), parent generation links, and optional per-frame generations.
+    TransformLookupResult Lookup(
+        const std::string& target,
+        const std::string& source,
+        int64_t expected_time_ns,
+        uint64_t expected_snapshot_id,
+        uint32_t expected_source_gen = 0,
+        const std::unordered_map<std::string, uint32_t>& expected_frame_generations = {}) const;
+
+    TransformLookupResult LookupAt(
+        const std::string& target,
+        const std::string& source,
+        RationalTime query_time,
+        uint64_t expected_snapshot_id = 0,
+        uint32_t expected_source_gen = 0,
+        const std::unordered_map<std::string, uint32_t>& expected_frame_generations = {}) const {
+        return Lookup(target, source, query_time.ToNanosecondsFloor(),
+                      expected_snapshot_id, expected_source_gen, expected_frame_generations);
+    }
 
 private:
     std::unordered_map<std::string, FrameNode> nodes_;

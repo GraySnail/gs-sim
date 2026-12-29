@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -131,11 +132,78 @@ struct PeriodicTaskSnapshot {
     std::string label;
 };
 
+struct OneShotEventSnapshot {
+    uint64_t handle_id = 0;
+    uint64_t generation = 0;
+    RationalTime logical_time{};
+    ExecutionPhase stage = ExecutionPhase::k01_InputFiltering;
+    uint64_t stable_task_id = 0;
+    uint64_t intra_task_seq = 0;
+    std::string label;
+};
+
+struct RejectedSubmissionRecord {
+    RationalTime logical_time{};
+    ExecutionPhase stage = ExecutionPhase::k01_InputFiltering;
+    uint64_t stable_task_id = 0;
+    uint64_t intra_task_seq = 0;
+    SimErrorCode error = SimErrorCode::kOk;
+    std::string label;
+};
+
+struct WaitingCallbackEntry {
+    uint64_t wait_id = 0;
+    RunBatchId run_batch = 0;
+    EntityId entity{};
+    RationalTime target_time{};
+    std::string label;
+    std::function<void(bool resumed)> callback;
+};
+
+// Interpolation Waiting Table for suspended kWaitingForFutureState callbacks keyed by (entity, target_time).
+// Automatically resumes callbacks when an entity commits a state segment covering target_time,
+// and cancels/drains all pending entries on Reset/Stop.
+class WaitingTable {
+public:
+    uint64_t Register(RunBatchId run_batch,
+                      EntityId entity,
+                      RationalTime target_time,
+                      std::function<void(bool resumed)> callback,
+                      const std::string& label = "");
+
+    bool Cancel(uint64_t wait_id);
+
+    // Resume and drain all entries for `entity` whose target_time <= committed_end_time
+    // (and matching run_batch when run_batch != 0). Returns count of resumed callbacks.
+    size_t NotifyEntityCommitted(EntityId entity,
+                                 RationalTime committed_end_time,
+                                 RunBatchId run_batch = 0);
+
+    // Cancel and drain all pending entries (invoking callback(false)). Returns count cancelled.
+    size_t CancelAll();
+
+    size_t PendingCount() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return entries_.size();
+    }
+    bool Empty() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return entries_.empty();
+    }
+
+private:
+    mutable std::mutex mu_;
+    uint64_t next_wait_id_ = 1;
+    std::vector<WaitingCallbackEntry> entries_;
+};
+
 // Master deterministic multi-rate event scheduler (docs/simulation-runtime.md, P0-2).
 // Owns the single logical event min-heap, enforces strict 11-stage same-timestamp execution
 // with non-reentrancy guards, and drives Synchronous, RealTime (strict/non-strict), and Fast modes.
 class MasterScheduler {
 public:
+    using OneShotCallbackResolver = std::function<TaskCallback(const OneShotEventSnapshot&)>;
+
     explicit MasterScheduler(SimulationClock* clock);
 
     SimErrorCode ConfigureStepping(const SteppingConfig& config);
@@ -168,12 +236,53 @@ public:
     // Thread-safe intake for worker threads producing candidate events out of order.
     // Events are drained into the deterministic min-heap before stage execution so worker
     // thread completion order never affects logical commit order (P0-2).
+    // Also wakes real-time pacing sleep if currently waiting in PaceTo().
     void SubmitThreadSafeEvent(RationalTime t,
                                ExecutionPhase stage,
                                uint64_t stable_task_id,
                                TaskCallback callback,
                                uint64_t intra_task_seq = 0,
                                const std::string& label = "");
+
+    // Diagnostics for external submissions rejected by ScheduleAt during DrainExternalSubmissions().
+    uint64_t RejectedExternalSubmissionCount() const { return rejected_external_submissions_; }
+    const std::vector<RejectedSubmissionRecord>& RejectedExternalSubmissions() const {
+        return rejected_submission_log_;
+    }
+    void ClearRejectedExternalSubmissions() {
+        rejected_external_submissions_ = 0;
+        rejected_submission_log_.clear();
+    }
+
+    // Wake an in-flight real-time sleep immediately (e.g., on urgent external input).
+    // Does NOT mark cancellation; use RequestCancel()/WakeUpForCancel() for Stop/Reset/Error.
+    void WakeUp() {
+        if (clock_ != nullptr) {
+            clock_->WakeUp();
+        }
+    }
+
+    // Request cancellation of an in-flight RunAutoInterval() and wake any sleeping real-time pacer.
+    void RequestCancel() {
+        cancel_requested_.store(true, std::memory_order_seq_cst);
+        if (clock_ != nullptr) {
+            clock_->WakeUp();
+        }
+    }
+    void WakeUpForCancel() { RequestCancel(); }
+    void ClearCancelRequest() {
+        cancel_requested_.store(false, std::memory_order_seq_cst);
+    }
+
+    // Interpolation Waiting Table integration for kWaitingForFutureState callbacks.
+    WaitingTable& GetWaitingTable() { return waiting_table_; }
+    const WaitingTable& GetWaitingTable() const { return waiting_table_; }
+    uint64_t RegisterWaitingForFutureState(EntityId entity,
+                                           RationalTime target_time,
+                                           std::function<void(bool resumed)> callback,
+                                           const std::string& label = "");
+    size_t NotifyEntityStateCommitted(EntityId entity, RationalTime committed_end_time);
+    size_t CancelAllWaiting();
 
     // Generation-safe cancellation. Never resets any other task's origin, phase, or seq.
     bool Cancel(TaskHandle handle);
@@ -195,7 +304,8 @@ public:
     StepAdvanceResult Step();
 
     // Automatic stepping (RealTime or Fast): executes one server interval (explicit tick_period
-    // or next event when auto) and applies real-time pacing if in RealTime mode.
+    // or next event when auto). In RealTime mode, paces to each batch's scheduled release time
+    // BEFORE executing that batch.
     // Returns kModeMismatch if called in Synchronous mode.
     StepAdvanceResult RunAutoInterval(std::optional<RationalTime> clamp_end = std::nullopt);
 
@@ -204,8 +314,12 @@ public:
     StepAdvanceResult RunUntil(RationalTime target_end);
 
     // Deadline violation tracking & authorization freeze (strict RealTime).
-    bool AreAuthorizationsFrozen() const { return authorizations_frozen_; }
-    void FreezeAuthorizations() { authorizations_frozen_ = true; }
+    bool AreAuthorizationsFrozen() const {
+        return authorizations_frozen_.load(std::memory_order_acquire);
+    }
+    void FreezeAuthorizations() {
+        authorizations_frozen_.store(true, std::memory_order_release);
+    }
     std::optional<DeadlineViolation> LastDeadlineViolation() const { return last_violation_; }
     void SetDeadlineViolationCallback(std::function<void(const DeadlineViolation&)> cb) {
         on_deadline_exceeded_ = std::move(cb);
@@ -223,11 +337,21 @@ public:
     bool IsExecutingBatch() const { return in_batch_; }
     ExecutionPhase ActiveStage() const { return static_cast<ExecutionPhase>(active_stage_); }
 
+    void SetOneShotCallbackResolver(OneShotCallbackResolver resolver) {
+        oneshot_resolver_ = std::move(resolver);
+    }
+
     std::vector<PeriodicTaskSnapshot> ExportPeriodicTasks() const;
-    // Restores periodic task next_seq/occurrence_count and rebuilds their next single queued event
-    // (callbacks must be registered with matching stable_task_id beforehand, or matched by handle).
+    std::vector<OneShotEventSnapshot> ExportPendingOneShotEvents() const;
+    bool ValidatePeriodicTasksMatch(const std::vector<PeriodicTaskSnapshot>& snapshots) const;
+
+    // Restores periodic task next_seq/occurrence_count, auto_interval_index, and pending one-shot
+    // events. Returns false without mutating scheduler state if restored task IDs mismatch.
     bool RestorePeriodicTaskSeqs(const std::vector<PeriodicTaskSnapshot>& snapshots,
-                                 uint64_t restored_step_index);
+                                 uint64_t restored_step_index,
+                                 uint64_t restored_auto_interval_index = 0,
+                                 const std::vector<OneShotEventSnapshot>& pending_oneshots = {},
+                                 OneShotCallbackResolver oneshot_resolver = {});
 
     // Clear queue & reset indices for a fresh run_batch (keeps or clears registered tasks).
     void ResetForNewBatch(RunBatchId new_batch, bool keep_periodic_tasks = false);
@@ -291,15 +415,26 @@ private:
     // Thread-safe external submission intake queue (P0-2).
     mutable std::mutex external_mu_;
     std::vector<PendingExternalEvent> external_submissions_;
+    uint64_t rejected_external_submissions_ = 0;
+    std::vector<RejectedSubmissionRecord> rejected_submission_log_;
+
+    // Interpolation waiting table for suspended kWaitingForFutureState callbacks.
+    WaitingTable waiting_table_;
+
+    // Tracks whether RunAutoInterval is currently sleeping in clock_->PaceTo(), and whether an
+    // explicit cancellation wakeup (Stop/Reset/Error) was requested.
+    std::atomic<bool> pacing_in_progress_{false};
+    std::atomic<bool> cancel_requested_{false};
 
     // Active batch non-reentrancy guards.
     bool in_batch_ = false;
     RationalTime active_batch_time_{0, 1};
     uint8_t active_stage_ = 0;  // 0 when outside stages; 1..11 during stage execution
 
-    bool authorizations_frozen_ = false;
+    std::atomic<bool> authorizations_frozen_{false};
     std::optional<DeadlineViolation> last_violation_;
     std::function<void(const DeadlineViolation&)> on_deadline_exceeded_;
+    OneShotCallbackResolver oneshot_resolver_;
 
     bool record_execution_log_ = false;
     std::vector<StageLogEntry> execution_log_;

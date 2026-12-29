@@ -58,8 +58,13 @@ int64_t SimulationClock::ScheduledWallTimeNs(RationalTime logical_t) const {
     return BaseWallTimeNs(logical_t) + pacing_offset_ns_;
 }
 
+void SimulationClock::SetJitterToleranceNs(int64_t tolerance_ns) {
+    jitter_tolerance_ns_ = std::max<int64_t>(0, tolerance_ns);
+}
+
 double SimulationClock::RealTimeFactor() const {
-    const int64_t elapsed_wall_ns = wall_clock_->NowNs() - rtf_start_wall_ns_;
+    const int64_t effective_now_ns = is_paused_ ? pause_start_wall_ns_ : wall_clock_->NowNs();
+    const int64_t elapsed_wall_ns = (effective_now_ns - rtf_start_wall_ns_) - total_paused_wall_ns_;
     if (elapsed_wall_ns <= 0) {
         return 0.0;
     }
@@ -106,10 +111,14 @@ PacingResult SimulationClock::PaceTo(RationalTime target_logical_time,
         }
 
         if (now_ns < base_ns) {
-            wall_clock_->SleepUntilNs(base_ns);
+            const bool interrupted = wall_clock_->SleepUntilInterruptibleNs(base_ns);
             const int64_t after_ns = wall_clock_->NowNs();
             res.wait_ns = std::max<int64_t>(0, after_ns - now_ns);
             res.actual_release_ns = after_ns;
+            if (interrupted) {
+                res.interrupted = true;
+                return res;
+            }
             if (after_ns > base_ns) {
                 res.wake_jitter_ns = after_ns - base_ns;
                 total_wake_jitter_ns_ += res.wake_jitter_ns;
@@ -145,11 +154,17 @@ PacingResult SimulationClock::PaceTo(RationalTime target_logical_time,
 
     const int64_t now_ns = wall_clock_->NowNs();
     if (now_ns < scheduled_ns) {
-        // Finished early: wait until B + S. Never roll back S.
-        wall_clock_->SleepUntilNs(scheduled_ns);
+        // Finished early: interruptible wait until B + S. Never roll back S.
+        const bool interrupted = wall_clock_->SleepUntilInterruptibleNs(scheduled_ns);
         const int64_t after_ns = wall_clock_->NowNs();
         res.wait_ns = std::max<int64_t>(0, after_ns - now_ns);
         res.actual_release_ns = after_ns;
+        if (interrupted) {
+            res.interrupted = true;
+            res.pacing_offset_ns = pacing_offset_ns_;
+            res.pacing_version = pacing_version_;
+            return res;
+        }
         if (after_ns > scheduled_ns) {
             res.wake_jitter_ns = after_ns - scheduled_ns;
             total_wake_jitter_ns_ += res.wake_jitter_ns;
@@ -160,15 +175,28 @@ PacingResult SimulationClock::PaceTo(RationalTime target_logical_time,
     }
 
     if (now_ns > scheduled_ns) {
-        // Overload past B + S: absorb overrun into monotonic S, bump pacing_version,
-        // release once immediately (no burst catch-up).
-        const int64_t overrun_ns = now_ns - scheduled_ns;
-        pacing_offset_ns_ += overrun_ns;
+        const int64_t lateness_ns = now_ns - scheduled_ns;
+        if (lateness_ns <= jitter_tolerance_ns_) {
+            // Minor OS wake/scheduling jitter within tolerance: record as jitter, not overload.
+            res.wake_jitter_ns = lateness_ns;
+            total_wake_jitter_ns_ += lateness_ns;
+            res.overloaded = false;
+            res.overrun_ns = 0;
+            res.wait_ns = 0;
+            res.actual_release_ns = now_ns;
+            res.pacing_offset_ns = pacing_offset_ns_;
+            res.pacing_version = pacing_version_;
+            return res;
+        }
+
+        // Genuine overload past B + S + jitter_tolerance: absorb overrun into monotonic S,
+        // bump pacing_version, release once immediately (no burst catch-up).
+        pacing_offset_ns_ += lateness_ns;
         ++pacing_version_;
         ++overload_count_;
 
         res.overloaded = true;
-        res.overrun_ns = overrun_ns;
+        res.overrun_ns = lateness_ns;
         res.wait_ns = 0;
         res.actual_release_ns = now_ns;
         res.pacing_offset_ns = pacing_offset_ns_;
@@ -184,11 +212,34 @@ PacingResult SimulationClock::PaceTo(RationalTime target_logical_time,
     return res;
 }
 
+void SimulationClock::MarkPaused() {
+    if (!is_paused_) {
+        pause_start_wall_ns_ = wall_clock_->NowNs();
+        is_paused_ = true;
+    }
+}
+
+void SimulationClock::MarkResumed() {
+    if (is_paused_) {
+        const int64_t now_ns = wall_clock_->NowNs();
+        total_paused_wall_ns_ += std::max<int64_t>(0, now_ns - pause_start_wall_ns_);
+        is_paused_ = false;
+    }
+}
+
 void SimulationClock::ReanchorForResume() {
     const int64_t now_ns = wall_clock_->NowNs();
-    wall_anchor_logical_ = current_time_;
-    wall_origin_ns_ = now_ns;
-    pacing_offset_ns_ = 0;
+    int64_t pause_duration_ns = 0;
+    if (is_paused_) {
+        pause_duration_ns = std::max<int64_t>(0, now_ns - pause_start_wall_ns_);
+        is_paused_ = false;
+    } else {
+        const int64_t expected_sched_ns = ScheduledWallTimeNs(current_time_);
+        pause_duration_ns = std::max<int64_t>(0, now_ns - expected_sched_ns);
+    }
+    // Shift wall_origin_ns_ forward by pause duration while preserving cumulative overload S.
+    wall_origin_ns_ += pause_duration_ns;
+    total_paused_wall_ns_ += pause_duration_ns;
     ++pacing_version_;
 }
 
@@ -200,10 +251,14 @@ void SimulationClock::ResetForNewBatch(RunBatchId new_batch, RationalTime logica
     wall_origin_ns_ = wall_clock_->NowNs();
     rtf_start_wall_ns_ = wall_origin_ns_;
     rtf_start_logical_ = logical_origin;
+    is_paused_ = false;
+    pause_start_wall_ns_ = 0;
+    total_paused_wall_ns_ = 0;
     pacing_offset_ns_ = 0;
     pacing_version_ = 1;
     total_wake_jitter_ns_ = 0;
     overload_count_ = 0;
+    wall_clock_->ClearWakeUp();
 }
 
 void SimulationClock::RestoreFromCheckpoint(RunBatchId new_batch,
@@ -216,10 +271,14 @@ void SimulationClock::RestoreFromCheckpoint(RunBatchId new_batch,
     wall_origin_ns_ = wall_clock_->NowNs();
     rtf_start_wall_ns_ = wall_origin_ns_;
     rtf_start_logical_ = restored_time;
+    is_paused_ = false;
+    pause_start_wall_ns_ = 0;
+    total_paused_wall_ns_ = 0;
     pacing_offset_ns_ = 0;
     pacing_version_ = 1;
     total_wake_jitter_ns_ = 0;
     overload_count_ = 0;
+    wall_clock_->ClearWakeUp();
 }
 
 }  // namespace gs

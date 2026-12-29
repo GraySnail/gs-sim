@@ -30,6 +30,7 @@ struct StepExecutionContext {
     SimulationClock* clock = nullptr;
     MasterScheduler* scheduler = nullptr;
     CrossStepAcquisitionManager* acquisitions = nullptr;
+    int64_t deadline_monotonic_ns = 0;
 };
 
 struct StepResult {
@@ -74,6 +75,9 @@ struct RuntimeHooks {
         on_deserialize_world_state;
     // Called on strict realtime deadline violation.
     std::function<void(const DeadlineViolation& violation)> on_deadline_violation;
+    // Optional warmup hook invoked after restoring a checkpoint (e.g., GPU/sensor pipeline warmup).
+    std::function<SimErrorCode(const EffectiveConfig& config, RunBatchId batch)>
+        on_post_restore_warmup;
 };
 
 // Lifecycle State Machine & Operation Matrix controller (docs/operations.md, P1-2).
@@ -167,6 +171,8 @@ private:
     // In-flight transaction & concurrency control
     bool step_in_progress_ = false;
     bool auto_interval_in_progress_ = false;
+    bool checkpoint_in_progress_ = false;
+    bool transition_in_progress_ = false;
     uint64_t active_request_id_ = 0;
     bool active_step_cancelled_ = false;
     std::shared_ptr<std::atomic<bool>> cancel_token_;

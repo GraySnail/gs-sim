@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -182,13 +184,19 @@ struct SamplingHorizonCheckResult {
 };
 
 // Pure read-only State Sampling Service decoupled from WorldSnapshot & GPU.
-// NEVER advances dynamics or mutates actor state during sampling.
+// Thread-safe via std::shared_mutex; NEVER advances dynamics or mutates actor state during sampling.
 class StateSamplingService {
 public:
     explicit StateSamplingService(RunBatchId run_batch = 1, size_t max_ring_capacity = 256);
 
-    RunBatchId RunBatch() const { return run_batch_; }
-    uint64_t HistoryVersion() const { return history_version_; }
+    RunBatchId RunBatch() const {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        return run_batch_;
+    }
+    uint64_t HistoryVersion() const {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        return history_version_;
+    }
     size_t RingCapacity() const { return max_ring_capacity_; }
 
     void Reset(RunBatchId new_run_batch);
@@ -232,7 +240,8 @@ public:
     size_t SegmentCount(EntityId entity) const;
     std::optional<RationalTime> LatestCommittedTime(EntityId entity) const;
 
-    // Startup validator checking worst_state_age_ms <= max_horizon_ms <= error_limit_ms.
+    // Startup validator checking worst_state_age_ms <= max_horizon_ms <= error_limit_ms
+    // using exact 128-bit rational arithmetic.
     static SamplingHorizonCheckResult ValidateSamplingHorizon(
         const SamplingHorizonCheckRequest& req);
 
@@ -257,6 +266,14 @@ private:
         RationalTime earliest_retained_time{};
     };
 
+    void RecordSegmentLocked(const ActorHistoryRecord& record);
+    void RecordDiscreteEventLocked(const DiscreteEventRecord& event);
+    std::string GetActorRoleLocked(EntityId entity) const;
+    SampledActorState SampleAtLocked(EntityId actor_id,
+                                     RationalTime t,
+                                     const StateSamplePolicy& policy,
+                                     const std::string& role_override = "") const;
+
     DiscreteActorState LookupDiscreteState(const ActorRingBuffer& buf,
                                            RationalTime t,
                                            const DiscreteActorState& fallback) const;
@@ -278,6 +295,7 @@ private:
                                             const StateSamplePolicy& policy,
                                             const std::string& role) const;
 
+    mutable std::shared_mutex mu_;
     RunBatchId run_batch_ = 1;
     size_t max_ring_capacity_ = 256;
     uint64_t history_version_ = 0;

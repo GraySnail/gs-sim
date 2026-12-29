@@ -45,7 +45,8 @@ AcquisitionInstance CrossStepAcquisitionManager::MakeWindowInstance(const Device
     inst.accumulated_time = RationalTime(0, 1);
     inst.accumulated_fraction = 0.0;
     inst.total_subsamples = slot.config.subsamples_per_window;
-    inst.next_subsample_index = global_counter;
+    (void)global_counter;
+    inst.next_subsample_index = 0;
     inst.state = AcquisitionState::kCollecting;
     return inst;
 }
@@ -138,27 +139,28 @@ std::vector<AcquisitionInstance> CrossStepAcquisitionManager::AdvanceDevice(
                 inst.accumulated_time = inst.window_duration;
             }
 
-            // Collect subsamples whose exact timestamp lies in (seg_start, seg_end].
-            uint64_t collected_so_far = inst.collected_subsamples.size();
-            while (collected_so_far < inst.total_subsamples) {
-                const RationalTime t_sub = SubsampleTime(inst, collected_so_far);
+            // Collect subsamples whose exact timestamp lies in (seg_start, seg_end],
+            // tracking window-local next_subsample_index explicitly so non-contiguous or
+            // overlapping intervals never produce duplicate or mis-indexed subsamples.
+            while (inst.next_subsample_index < inst.total_subsamples) {
+                const uint64_t idx = inst.next_subsample_index;
+                const RationalTime t_sub = SubsampleTime(inst, idx);
                 if (t_sub > seg_end) {
                     break;
                 }
                 if (t_sub > seg_start) {
                     AcquisitionSubsample sub;
                     sub.global_index = slot.global_subsample_counter++;
-                    sub.index_in_window = collected_so_far;
+                    sub.index_in_window = idx;
                     sub.sample_time = t_sub;
                     sub.position_value =
                         slot.config.span_value *
-                        (static_cast<double>(collected_so_far) /
+                        (static_cast<double>(idx) /
                          static_cast<double>(inst.total_subsamples));
                     sub.source_state_version = source_state_version;
                     inst.collected_subsamples.push_back(sub);
-                    inst.next_subsample_index = slot.global_subsample_counter;
                 }
-                ++collected_so_far;
+                ++inst.next_subsample_index;
             }
 
             inst.accumulated_fraction =
@@ -255,6 +257,7 @@ std::vector<AcquisitionInstance> CrossStepAcquisitionManager::DiscardAll(
         }
         // Reset instance buffer so stale fragments never carry over.
         slot.current.collected_subsamples.clear();
+        slot.current.next_subsample_index = 0;
         slot.current.accumulated_time = RationalTime(0, 1);
         slot.current.accumulated_fraction = 0.0;
         slot.current.state = AcquisitionState::kDiscarded;
@@ -389,6 +392,7 @@ bool CrossStepAcquisitionManager::DeserializeFromJson(const nlohmann::json& j,
         inst.discard_reason = ji.at("discard_reason").get<std::string>();
 
         inst.collected_subsamples.clear();
+        uint64_t max_window_idx_plus1 = 0;
         for (const auto& js : ji.at("collected_subsamples")) {
             AcquisitionSubsample sub;
             sub.global_index = js.at("global_index").get<uint64_t>();
@@ -397,7 +401,15 @@ bool CrossStepAcquisitionManager::DeserializeFromJson(const nlohmann::json& j,
                                            js.at("sample_time_den").get<int64_t>());
             sub.position_value = js.at("position_value").get<double>();
             sub.source_state_version = js.at("source_state_version").get<uint64_t>();
+            if (sub.index_in_window + 1 > max_window_idx_plus1) {
+                max_window_idx_plus1 = sub.index_in_window + 1;
+            }
             inst.collected_subsamples.push_back(sub);
+        }
+        if (inst.next_subsample_index > inst.total_subsamples) {
+            inst.next_subsample_index = max_window_idx_plus1;
+        } else if (inst.next_subsample_index < max_window_idx_plus1) {
+            inst.next_subsample_index = max_window_idx_plus1;
         }
 
         restored[slot.config.device_id] = std::move(slot);

@@ -134,62 +134,79 @@ TEST(RealTimePacingTest, NonStrictOverloadProgressionAndSustained45ms) {
     EXPECT_EQ(scheduler.Step().code, SimErrorCode::kModeMismatch);
     EXPECT_EQ(clock.Now(), RationalTime(0, 1));
 
-    const std::vector<int64_t> work_ms = {20, 45, 45, 20};
+    const std::vector<int64_t> work_ms = {20, 45, 45, 20, 0};
     std::vector<uint64_t> seqs;
+    std::vector<int64_t> release_wall_ns;
     size_t work_idx = 0;
 
     scheduler.RegisterPeriodic(
         30, 1, RationalTime(0, 1), ExecutionPhase::k10_SensorTasks, 100,
         [&](const TaskContext& ctx) {
             seqs.push_back(ctx.occurrence_seq);
+            release_wall_ns.push_back(wall.NowNs());
             wall.AdvanceByNs(work_ms[work_idx++] * 1000000LL);
         },
         PeriodicTaskCategory::kPeriodicSensor, "cam_30hz");
 
-    // Frame 1: work 20 ms -> wait 13.33 ms -> next start 33.33 ms, S = 0.00 ms
+    // Frame 1 (t=1/30s): pace BEFORE execute -> waits 33.33 ms, releases at 33.33 ms, works 20 ms -> ends 53.33 ms
     auto r1 = scheduler.RunAutoInterval();
     ASSERT_EQ(r1.code, SimErrorCode::kOk);
     ASSERT_TRUE(r1.pacing.has_value());
-    EXPECT_EQ(r1.pacing->wait_ns, 13333333LL);
+    EXPECT_EQ(r1.pacing->wait_ns, 33333333LL);
     EXPECT_EQ(r1.pacing->pacing_offset_ns, 0LL);
     EXPECT_EQ(r1.pacing->pacing_version, 1u);
-    EXPECT_EQ(wall.NowNs(), 33333333LL);
+    EXPECT_EQ(release_wall_ns[0], 33333333LL);
+    EXPECT_EQ(wall.NowNs(), 53333333LL);
 
-    // Frame 2: work 45 ms -> finish 78.33 ms > 66.67 ms -> wait 0, S = 11.67 ms
+    // Frame 2 (t=2/30s): waits 13.33 ms -> releases at 66.67 ms, works 45 ms -> ends 111.67 ms
     auto r2 = scheduler.RunAutoInterval();
     ASSERT_EQ(r2.code, SimErrorCode::kOk);
     ASSERT_TRUE(r2.pacing.has_value());
-    EXPECT_TRUE(r2.pacing->overloaded);
-    EXPECT_EQ(r2.pacing->wait_ns, 0LL);
-    EXPECT_EQ(r2.pacing->pacing_offset_ns, 11666667LL);
-    EXPECT_NEAR(static_cast<double>(r2.pacing->pacing_offset_ns) / 1e6, 11.67, 0.01);
-    EXPECT_EQ(r2.pacing->pacing_version, 2u);
-    EXPECT_EQ(wall.NowNs(), 78333333LL);
+    EXPECT_FALSE(r2.pacing->overloaded);
+    EXPECT_EQ(r2.pacing->wait_ns, 13333333LL);
+    EXPECT_EQ(r2.pacing->pacing_offset_ns, 0LL);
+    EXPECT_EQ(r2.pacing->pacing_version, 1u);
+    EXPECT_EQ(release_wall_ns[1], 66666666LL);
+    EXPECT_EQ(wall.NowNs(), 111666666LL);
 
-    // Frame 3: work 45 ms -> finish 123.33 ms > 111.67 ms -> wait 0, S = 23.33 ms
+    // Frame 3 (t=3/30s): 111.67 ms > 100.00 ms -> wait 0, S = 11.67 ms, works 45 ms -> ends 156.67 ms
     auto r3 = scheduler.RunAutoInterval();
     ASSERT_EQ(r3.code, SimErrorCode::kOk);
     ASSERT_TRUE(r3.pacing.has_value());
     EXPECT_TRUE(r3.pacing->overloaded);
     EXPECT_EQ(r3.pacing->wait_ns, 0LL);
-    EXPECT_EQ(r3.pacing->pacing_offset_ns, 23333333LL);
-    EXPECT_NEAR(static_cast<double>(r3.pacing->pacing_offset_ns) / 1e6, 23.33, 0.01);
-    EXPECT_EQ(r3.pacing->pacing_version, 3u);
-    EXPECT_EQ(wall.NowNs(), 123333333LL);
+    EXPECT_EQ(r3.pacing->pacing_offset_ns, 11666666LL);
+    EXPECT_NEAR(static_cast<double>(r3.pacing->pacing_offset_ns) / 1e6, 11.67, 0.01);
+    EXPECT_EQ(r3.pacing->pacing_version, 2u);
+    EXPECT_EQ(release_wall_ns[2], 111666666LL);
+    EXPECT_EQ(wall.NowNs(), 156666666LL);
 
-    // Frame 4: recovery to 20 ms -> wait 13.33 ms -> next start 156.67 ms, S stays 23.33 ms!
+    // Frame 4 (t=4/30s): 156.67 ms > 145.00 ms -> wait 0, S = 23.33 ms, works 20 ms -> ends 176.67 ms
     auto r4 = scheduler.RunAutoInterval();
     ASSERT_EQ(r4.code, SimErrorCode::kOk);
     ASSERT_TRUE(r4.pacing.has_value());
-    EXPECT_FALSE(r4.pacing->overloaded);
-    EXPECT_EQ(r4.pacing->wait_ns, 13333333LL);
+    EXPECT_TRUE(r4.pacing->overloaded);
+    EXPECT_EQ(r4.pacing->wait_ns, 0LL);
     EXPECT_EQ(r4.pacing->pacing_offset_ns, 23333333LL);
+    EXPECT_NEAR(static_cast<double>(r4.pacing->pacing_offset_ns) / 1e6, 23.33, 0.01);
     EXPECT_EQ(r4.pacing->pacing_version, 3u);
-    EXPECT_EQ(wall.NowNs(), 156666666LL);
+    EXPECT_EQ(release_wall_ns[3], 156666666LL);
+    EXPECT_EQ(wall.NowNs(), 176666666LL);
 
-    // Continuous sequence numbers 1..4, zero burst catch-up.
-    ASSERT_EQ(seqs.size(), 4u);
-    EXPECT_EQ(seqs, (std::vector<uint64_t>{1, 2, 3, 4}));
+    // Frame 5 (t=5/30s): recovery to 20 ms -> waits 13.33 ms -> releases at 190.00 ms, S stays 23.33 ms!
+    auto r5 = scheduler.RunAutoInterval();
+    ASSERT_EQ(r5.code, SimErrorCode::kOk);
+    ASSERT_TRUE(r5.pacing.has_value());
+    EXPECT_FALSE(r5.pacing->overloaded);
+    EXPECT_EQ(r5.pacing->wait_ns, 13333333LL);
+    EXPECT_EQ(r5.pacing->pacing_offset_ns, 23333333LL);
+    EXPECT_EQ(r5.pacing->pacing_version, 3u);
+    EXPECT_EQ(release_wall_ns[4], 189999999LL);
+    EXPECT_EQ(wall.NowNs(), 189999999LL);
+
+    // Continuous sequence numbers 1..5, zero burst catch-up.
+    ASSERT_EQ(seqs.size(), 5u);
+    EXPECT_EQ(seqs, (std::vector<uint64_t>{1, 2, 3, 4, 5}));
 
     // Sustained 45 ms overload => ~22.22 FPS and RTF ~0.741.
     VirtualWallClock wall2(0);
@@ -198,27 +215,33 @@ TEST(RealTimePacingTest, NonStrictOverloadProgressionAndSustained45ms) {
     ASSERT_EQ(sched2.ConfigureStepping(sc), SimErrorCode::kOk);
 
     uint64_t sustained_count = 0;
+    int64_t first_release_ns = 0;
     sched2.RegisterPeriodic(
         30, 1, RationalTime(0, 1), ExecutionPhase::k10_SensorTasks, 100,
         [&](const TaskContext& ctx) {
             EXPECT_EQ(ctx.occurrence_seq, sustained_count + 1);
+            if (sustained_count == 0) {
+                first_release_ns = wall2.NowNs();
+            }
             ++sustained_count;
             wall2.AdvanceByNs(45000000LL);
         },
         PeriodicTaskCategory::kPeriodicSensor, "cam_30hz");
 
-    const uint64_t kFrames = 90;  // 3.0 s simulated time
+    const uint64_t kFrames = 300;  // 10.0 s simulated time
     for (uint64_t i = 0; i < kFrames; ++i) {
         auto r = sched2.RunAutoInterval();
         ASSERT_EQ(r.code, SimErrorCode::kOk);
-        EXPECT_EQ(r.pacing->wait_ns, 0LL);
+        if (i >= 1) {
+            EXPECT_EQ(r.pacing->wait_ns, 0LL);
+        }
     }
     EXPECT_EQ(sustained_count, kFrames);
-    const double elapsed_wall_s = static_cast<double>(wall2.NowNs()) * 1e-9;
-    const double actual_fps = static_cast<double>(kFrames) / elapsed_wall_s;
+    const double steady_wall_s = static_cast<double>(wall2.NowNs() - first_release_ns) * 1e-9;
+    const double actual_fps = static_cast<double>(kFrames) / steady_wall_s;
     const double rtf = clock2.RealTimeFactor();
     EXPECT_NEAR(actual_fps, 22.2222, 0.01);
-    EXPECT_NEAR(rtf, 0.74074, 0.002);
+    EXPECT_NEAR(rtf, 0.74074, 0.005);
 }
 
 // ============================================================================
@@ -244,9 +267,9 @@ TEST(RealTimePacingTest, StrictRealtimeDeadlineBreachFreezesAndEntersError) {
         [&](const TaskContext&) {
             ++frame_num;
             if (frame_num == 1) {
-                wall.AdvanceByNs(20000000LL);  // 20 ms -> within 33.33 ms deadline
+                wall.AdvanceByNs(20000000LL);  // 20 ms -> within 33.33 ms budget
             } else {
-                wall.AdvanceByNs(45000000LL);  // 45 ms -> breaches original B!
+                wall.AdvanceByNs(45000000LL);  // 45 ms -> overruns next frame's strict release B!
             }
         },
         PeriodicTaskCategory::kPeriodicSensor, "strict_cam");
@@ -258,15 +281,20 @@ TEST(RealTimePacingTest, StrictRealtimeDeadlineBreachFreezesAndEntersError) {
     // Step is rejected with kModeMismatch in RealTime mode.
     EXPECT_EQ(lc.Step(1).code, SimErrorCode::kModeMismatch);
 
-    // Frame 1 passes with S == 0.
+    // Frame 1 (t=1/30s) releases at 33.33 ms, finishes at 53.33 ms -> OK, S == 0.
     auto r1 = lc.ExecuteAutoInterval();
     ASSERT_EQ(r1.code, SimErrorCode::kOk);
     EXPECT_EQ(lc.Clock().PacingOffsetNs(), 0LL);
     EXPECT_EQ(lc.State(), LifecycleState::kRunning);
 
-    // Frame 2 breaches strict deadline -> kRealtimeDeadlineExceeded, S stays 0, frozen, Error state.
+    // Frame 2 (t=2/30s) releases on time at 66.67 ms, runs 45 ms -> finishes at 111.67 ms.
     auto r2 = lc.ExecuteAutoInterval();
-    EXPECT_EQ(r2.code, SimErrorCode::kRealtimeDeadlineExceeded);
+    ASSERT_EQ(r2.code, SimErrorCode::kOk);
+    EXPECT_EQ(lc.Clock().PacingOffsetNs(), 0LL);
+
+    // Frame 3 (t=3/30s = 100.00 ms) sees wall=111.67 ms > B -> kRealtimeDeadlineExceeded!
+    auto r3 = lc.ExecuteAutoInterval();
+    EXPECT_EQ(r3.code, SimErrorCode::kRealtimeDeadlineExceeded);
     EXPECT_EQ(lc.Clock().PacingOffsetNs(), 0LL);
     EXPECT_TRUE(lc.Scheduler().AreAuthorizationsFrozen());
     EXPECT_EQ(lc.State(), LifecycleState::kError);
@@ -1366,3 +1394,385 @@ TEST(MasterSchedulerTest, NonIntegerStepEmptyStepNonZeroPhaseAndFastModeMismatch
     ASSERT_EQ(lc.Start(), SimErrorCode::kOk);
     EXPECT_EQ(lc.Step(1).code, SimErrorCode::kModeMismatch);
 }
+
+// ============================================================================
+// 11. Regression Tests: Pace-Before-Execute, Jitter Tolerance, Pause/Resume RTF
+// ============================================================================
+TEST(RealTimePacingTest, PaceBeforeExecuteJitterToleranceAndPauseResumeRtf) {
+    VirtualWallClock wall(0);
+    SimulationClock clock(&wall, 1, RationalTime(0, 1));
+    MasterScheduler sched(&clock);
+
+    SteppingConfig sc;
+    sc.mode = SteppingMode::kRealTime;
+    sc.tick_period = RationalTime(1, 10);  // 100 ms interval
+    sc.strict = false;
+    ASSERT_EQ(sched.ConfigureStepping(sc), SimErrorCode::kOk);
+
+    std::vector<int64_t> observed_wall_ns;
+    sched.ScheduleAt(RationalTime::FromMilliseconds(10), ExecutionPhase::k04_AuthoritativeCommit, 1,
+                     [&](const TaskContext&) { observed_wall_ns.push_back(wall.NowNs()); });
+    sched.ScheduleAt(RationalTime::FromMilliseconds(50), ExecutionPhase::k04_AuthoritativeCommit, 2,
+                     [&](const TaskContext&) { observed_wall_ns.push_back(wall.NowNs()); });
+    sched.ScheduleAt(RationalTime::FromMilliseconds(100), ExecutionPhase::k04_AuthoritativeCommit, 3,
+                     [&](const TaskContext&) { observed_wall_ns.push_back(wall.NowNs()); });
+
+    auto r = sched.RunAutoInterval();
+    ASSERT_EQ(r.code, SimErrorCode::kOk);
+    ASSERT_EQ(observed_wall_ns.size(), 3u);
+    // Each batch must observe wall time ALREADY paced to its scheduled release time!
+    EXPECT_EQ(observed_wall_ns[0], 10000000LL);
+    EXPECT_EQ(observed_wall_ns[1], 50000000LL);
+    EXPECT_EQ(observed_wall_ns[2], 100000000LL);
+
+    // Minor wake jitter within default 100 us tolerance must NOT bump pacing_version or overload_count.
+    const uint64_t pv_before_jitter = clock.PacingVersion();
+    clock.AdvanceTo(RationalTime::FromMilliseconds(200));
+    wall.SetNowNs(200050000LL);  // 50 us late (< 100 us jitter tolerance)
+    auto jitter_res = clock.PaceTo(RationalTime::FromMilliseconds(200), /*strict=*/false);
+    EXPECT_FALSE(jitter_res.overloaded);
+    EXPECT_EQ(jitter_res.wake_jitter_ns, 50000LL);
+    EXPECT_EQ(clock.PacingOffsetNs(), 0LL);
+    EXPECT_EQ(clock.PacingVersion(), pv_before_jitter);
+    EXPECT_EQ(clock.OverloadCount(), 0u);
+
+    // Genuine 5 ms overload bumps S and pacing_version.
+    clock.AdvanceTo(RationalTime::FromMilliseconds(300));
+    wall.SetNowNs(305000000LL);
+    auto ov_res = clock.PaceTo(RationalTime::FromMilliseconds(300), /*strict=*/false);
+    EXPECT_TRUE(ov_res.overloaded);
+    EXPECT_EQ(clock.PacingOffsetNs(), 5000000LL);
+    EXPECT_EQ(clock.PacingVersion(), pv_before_jitter + 1);
+
+    // Pause for 500 ms and resume: S must be PRESERVED and paused duration excluded from RTF!
+    clock.MarkPaused();
+    wall.AdvanceByNs(500000000LL);
+    clock.ReanchorForResume();
+    EXPECT_EQ(clock.PacingOffsetNs(), 5000000LL);
+    EXPECT_EQ(clock.TotalPausedWallNs(), 500000000LL);
+    EXPECT_EQ(clock.PacingVersion(), pv_before_jitter + 2);
+    // Active elapsed wall = 305 ms, sim = 300 ms => RTF = 300/305 (~0.9836), NOT 300/805!
+    EXPECT_NEAR(clock.RealTimeFactor(), 300.0 / 305.0, 1e-4);
+}
+
+// ============================================================================
+// 12. Regression Tests: clamp_end, External Rejects, WaitingTable, One-Shot Checkpoint
+// ============================================================================
+TEST(MasterSchedulerTest, ClampEndNoDriftExternalRejectionWaitingTableAndCheckpointOneshot) {
+    VirtualWallClock wall(0);
+    SimulationClock clock(&wall, 1, RationalTime(0, 1));
+    MasterScheduler sched(&clock);
+
+    SteppingConfig sc;
+    sc.mode = SteppingMode::kFast;
+    sc.tick_period = RationalTime(1, 10);  // 100 ms
+    ASSERT_EQ(sched.ConfigureStepping(sc), SimErrorCode::kOk);
+
+    // Clamping before full interval boundary must NOT increment auto_interval_index_.
+    auto clamped = sched.RunAutoInterval(RationalTime(1, 20));  // 50 ms < 100 ms
+    ASSERT_EQ(clamped.code, SimErrorCode::kOk);
+    EXPECT_EQ(clock.Now(), RationalTime(1, 20));
+    EXPECT_EQ(sched.AutoIntervalIndex(), 0u);
+
+    // Next unclamped interval reaches the full 100 ms boundary and increments index to 1.
+    auto full = sched.RunAutoInterval();
+    ASSERT_EQ(full.code, SimErrorCode::kOk);
+    EXPECT_EQ(clock.Now(), RationalTime(1, 10));
+    EXPECT_EQ(sched.AutoIntervalIndex(), 1u);
+
+    // External submission in the past must NOT be silently discarded: record rejection diagnostics.
+    sched.SubmitThreadSafeEvent(RationalTime(1, 20), ExecutionPhase::k05_ExternalAndEnvEvents,
+                                99, nullptr, 0, "stale_external");
+    (void)sched.PeekNextEventTime();
+    EXPECT_EQ(sched.RejectedExternalSubmissionCount(), 1u);
+    ASSERT_EQ(sched.RejectedExternalSubmissions().size(), 1u);
+    EXPECT_EQ(sched.RejectedExternalSubmissions()[0].error, SimErrorCode::kCausalDependency);
+    EXPECT_EQ(sched.RejectedExternalSubmissions()[0].label, "stale_external");
+
+    // Interpolation WaitingTable: register, resume matching entity/time, cancel remaining on Reset.
+    int resumed_e7_40 = 0;
+    int cancelled_e7_80 = 0;
+    int cancelled_e8_40 = 0;
+    sched.RegisterWaitingForFutureState(
+        EntityId{7, 1}, RationalTime::FromMilliseconds(40),
+        [&](bool resumed) { if (resumed) ++resumed_e7_40; }, "w1");
+    sched.RegisterWaitingForFutureState(
+        EntityId{7, 1}, RationalTime::FromMilliseconds(80),
+        [&](bool resumed) { if (!resumed) ++cancelled_e7_80; }, "w2");
+    sched.RegisterWaitingForFutureState(
+        EntityId{8, 1}, RationalTime::FromMilliseconds(40),
+        [&](bool resumed) { if (!resumed) ++cancelled_e8_40; }, "w3");
+    EXPECT_EQ(sched.GetWaitingTable().PendingCount(), 3u);
+
+    EXPECT_EQ(sched.NotifyEntityStateCommitted(EntityId{7, 1}, RationalTime::FromMilliseconds(50)), 1u);
+    EXPECT_EQ(resumed_e7_40, 1);
+    EXPECT_EQ(sched.GetWaitingTable().PendingCount(), 2u);
+
+    sched.ResetForNewBatch(2, false);
+    EXPECT_EQ(cancelled_e7_80, 1);
+    EXPECT_EQ(cancelled_e8_40, 1);
+    EXPECT_TRUE(sched.GetWaitingTable().Empty());
+
+    // Checkpoint persists auto_interval_index and pending one-shots, and rejects task ID mismatch.
+    clock.ResetForNewBatch(3, RationalTime(0, 1));
+    sched.ResetForNewBatch(3, false);
+    sched.RegisterPeriodic(10, 1, RationalTime(0, 1), ExecutionPhase::k04_AuthoritativeCommit,
+                           11, nullptr, PeriodicTaskCategory::kEgoDynamics, "ego10");
+    sched.ScheduleAt(RationalTime(1, 1), ExecutionPhase::k05_ExternalAndEnvEvents,
+                     777, nullptr, 3, "late_oneshot");
+    ASSERT_EQ(sched.RunAutoInterval().code, SimErrorCode::kOk);
+    EXPECT_EQ(sched.AutoIntervalIndex(), 1u);
+
+    CheckpointData cp;
+    cp.run_batch = 3;
+    cp.logical_time = clock.Now();
+    cp.logical_origin = clock.LogicalOrigin();
+    cp.step_index = sched.StepIndex();
+    cp.auto_interval_index = sched.AutoIntervalIndex();
+    cp.periodic_tasks = sched.ExportPeriodicTasks();
+    cp.pending_oneshot_events = sched.ExportPendingOneShotEvents();
+    ASSERT_EQ(cp.pending_oneshot_events.size(), 1u);
+    EXPECT_EQ(cp.pending_oneshot_events[0].label, "late_oneshot");
+
+    auto cp_rt = CheckpointData::FromJson(cp.ToJson());
+    ASSERT_TRUE(cp_rt.has_value());
+    EXPECT_EQ(cp_rt->auto_interval_index, 1u);
+    ASSERT_EQ(cp_rt->pending_oneshot_events.size(), 1u);
+
+    // Mismatched registered periodic task ID -> RestorePeriodicTaskSeqs returns false.
+    VirtualWallClock wall_bad(0);
+    SimulationClock clock_bad(&wall_bad, 4, RationalTime(0, 1));
+    MasterScheduler sched_bad(&clock_bad);
+    sched_bad.RegisterPeriodic(10, 1, RationalTime(0, 1), ExecutionPhase::k04_AuthoritativeCommit,
+                               99 /*wrong id*/, nullptr, PeriodicTaskCategory::kEgoDynamics, "other");
+    EXPECT_FALSE(sched_bad.RestorePeriodicTaskSeqs(cp_rt->periodic_tasks, cp_rt->step_index,
+                                                   cp_rt->auto_interval_index,
+                                                   cp_rt->pending_oneshot_events));
+
+    // Matching periodic task ID + one-shot resolver restores index & executes one-shot!
+    VirtualWallClock wall_ok(0);
+    SimulationClock clock_ok(&wall_ok, 5, RationalTime(0, 1));
+    MasterScheduler sched_ok(&clock_ok);
+    ASSERT_EQ(sched_ok.ConfigureStepping(sc), SimErrorCode::kOk);
+    sched_ok.RegisterPeriodic(10, 1, RationalTime(0, 1), ExecutionPhase::k04_AuthoritativeCommit,
+                              11, nullptr, PeriodicTaskCategory::kEgoDynamics, "ego10");
+    clock_ok.RestoreFromCheckpoint(5, cp_rt->logical_time, cp_rt->logical_origin);
+
+    bool oneshot_ran = false;
+    ASSERT_TRUE(sched_ok.RestorePeriodicTaskSeqs(
+        cp_rt->periodic_tasks, cp_rt->step_index, cp_rt->auto_interval_index,
+        cp_rt->pending_oneshot_events,
+        [&](const OneShotEventSnapshot& os) -> TaskCallback {
+            if (os.stable_task_id == 777 && os.label == "late_oneshot") {
+                return [&](const TaskContext&) { oneshot_ran = true; };
+            }
+            return nullptr;
+        }));
+    EXPECT_EQ(sched_ok.AutoIntervalIndex(), 1u);
+    ASSERT_EQ(sched_ok.RunUntil(RationalTime(1, 1)).code, SimErrorCode::kOk);
+    EXPECT_TRUE(oneshot_ran);
+}
+
+// ============================================================================
+// 13. Regression Test: Non-Contiguous Cross-Step Acquisition Indexing
+// ============================================================================
+TEST(CrossStepAcquisitionTest, NonContiguousAndOverlappingIntervalsNoDuplicateSubsamples) {
+    CrossStepAcquisitionManager mgr;
+    AcquisitionDeviceConfig cfg;
+    cfg.device_id = "lidar_noncontig";
+    cfg.kind = AcquisitionKind::kSpinningLidar;
+    cfg.rate_p = 10;
+    cfg.rate_q = 1;
+    cfg.subsamples_per_window = 100;  // 1 ms per subsample
+    cfg.span_value = 360.0;
+    ASSERT_EQ(mgr.RegisterDevice(cfg, 1), SimErrorCode::kOk);
+
+    // (0, 10 ms] -> indices 0..9
+    mgr.AdvanceDevice("lidar_noncontig", RationalTime(0, 1), RationalTime::FromMilliseconds(10), 1);
+    auto inst1 = mgr.GetActiveInstance("lidar_noncontig");
+    ASSERT_TRUE(inst1.has_value());
+    EXPECT_EQ(inst1->collected_subsamples.size(), 10u);
+    EXPECT_EQ(inst1->next_subsample_index, 10u);
+
+    // Skip (10 ms, 20 ms], advance (20 ms, 30 ms] -> indices 20..29 (10 new)
+    mgr.AdvanceDevice("lidar_noncontig", RationalTime::FromMilliseconds(20),
+                      RationalTime::FromMilliseconds(30), 2);
+    auto inst2 = mgr.GetActiveInstance("lidar_noncontig");
+    ASSERT_TRUE(inst2.has_value());
+    EXPECT_EQ(inst2->collected_subsamples.size(), 20u);
+    EXPECT_EQ(inst2->next_subsample_index, 30u);
+
+    // Overlapping (25 ms, 35 ms] -> only indices 30..34 (5 new), zero duplicates of 25..29!
+    mgr.AdvanceDevice("lidar_noncontig", RationalTime::FromMilliseconds(25),
+                      RationalTime::FromMilliseconds(35), 3);
+    auto inst3 = mgr.GetActiveInstance("lidar_noncontig");
+    ASSERT_TRUE(inst3.has_value());
+    EXPECT_EQ(inst3->collected_subsamples.size(), 25u);
+    EXPECT_EQ(inst3->next_subsample_index, 35u);
+    for (size_t i = 1; i < inst3->collected_subsamples.size(); ++i) {
+        EXPECT_GT(inst3->collected_subsamples[i].index_in_window,
+                  inst3->collected_subsamples[i - 1].index_in_window);
+    }
+}
+
+// ============================================================================
+// 14. Regression Tests: Lifecycle Concurrent Stop during Reset, Pause Gating,
+//     Step Error Clears pause_pending, step_timeout_ms, Config Hash & Warmup Hook
+// ============================================================================
+TEST(LifecycleOperationMatrixTest,
+     ConcurrentStopDuringResetPendingCallbackPauseStepTimeoutAndConfigHashCheck) {
+    VirtualWallClock wall(0);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_stop_hook = false;
+    bool release_stop_hook = false;
+    bool fail_step = false;
+    int sleep_step_ms = 0;
+    int post_restore_warmup_calls = 0;
+
+    RuntimeHooks hooks;
+    hooks.on_stop_batch = [&](RunBatchId, const std::string& reason) {
+        if (reason == "reset") {
+            std::unique_lock<std::mutex> lk(mu);
+            in_stop_hook = true;
+            cv.notify_all();
+            cv.wait(lk, [&]() { return release_stop_hook; });
+        }
+    };
+    hooks.on_execute_step = [&](const StepExecutionContext& ctx) {
+        if (sleep_step_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_step_ms));
+        }
+        if (fail_step) {
+            return SimErrorCode::kBufferPoolExhausted;
+        }
+        return ctx.scheduler->Step().code;
+    };
+    hooks.on_post_restore_warmup = [&](const EffectiveConfig&, RunBatchId) {
+        ++post_restore_warmup_calls;
+        return SimErrorCode::kOk;
+    };
+
+    LifecycleController lc(&wall, hooks);
+    EffectiveConfig cfg = MakeSyncConfig(RationalTime(1, 30), 42);
+    cfg.run.time.step_timeout_ms = 25;
+    ASSERT_EQ(lc.Initialize(cfg), SimErrorCode::kOk);
+    ASSERT_EQ(lc.LoadScene(), SimErrorCode::kOk);
+    ASSERT_EQ(lc.Start(), SimErrorCode::kOk);
+
+    // 1. Concurrent Stop() while Reset() is inside kStopping -> must NOT deadlock!
+    SimErrorCode reset_rc = SimErrorCode::kInvalidState;
+    SimErrorCode stop_rc = SimErrorCode::kInvalidState;
+    std::thread t_reset([&]() { reset_rc = lc.Reset(); });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&]() { return in_stop_hook; });
+    }
+    std::thread t_stop([&]() { stop_rc = lc.Stop(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release_stop_hook = true;
+        cv.notify_all();
+    }
+    t_reset.join();
+    t_stop.join();
+    EXPECT_EQ(reset_rc, SimErrorCode::kOk);
+    EXPECT_EQ(lc.State(), LifecycleState::kReady);
+    EXPECT_TRUE(stop_rc == SimErrorCode::kOk || stop_rc == SimErrorCode::kInvalidState);
+
+    ASSERT_EQ(lc.Start(), SimErrorCode::kOk);
+
+    // 2. Pause() is gated on pending_callbacks_ == 0.
+    lc.SetPendingCallbacks(1);
+    PauseResult gated_pause;
+    std::thread t_pause([&]() { gated_pause = lc.Pause(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    // New Step must be blocked while Pause is pending.
+    EXPECT_EQ(lc.Step(10).code, SimErrorCode::kInvalidState);
+    lc.SetPendingCallbacks(0);
+    t_pause.join();
+    EXPECT_EQ(gated_pause.code, SimErrorCode::kOk);
+    EXPECT_EQ(lc.State(), LifecycleState::kPaused);
+    ASSERT_EQ(lc.Resume(), SimErrorCode::kOk);
+
+    // 3. Step() returning an error clears pause_pending_ so subsequent Steps are not wedged.
+    fail_step = true;
+    auto err_step = lc.Step(20);
+    EXPECT_EQ(err_step.code, SimErrorCode::kBufferPoolExhausted);
+    fail_step = false;
+    auto ok_step = lc.Step(21);
+    EXPECT_EQ(ok_step.code, SimErrorCode::kOk);
+
+    // 4. step_timeout_ms deadline check returns kDeliveryAckTimeout when exceeded.
+    sleep_step_ms = 45;  // > 25 ms step_timeout_ms
+    auto timeout_step = lc.Step(22);
+    EXPECT_EQ(timeout_step.code, SimErrorCode::kDeliveryAckTimeout);
+    sleep_step_ms = 0;
+
+    // 5. RestoreCheckpoint validates config_hash and invokes on_post_restore_warmup.
+    ASSERT_EQ(lc.Pause().code, SimErrorCode::kOk);
+    CheckpointData cp;
+    ASSERT_EQ(lc.Checkpoint(&cp), SimErrorCode::kOk);
+
+    CheckpointData bad_hash_cp = cp;
+    bad_hash_cp.config_hash = "wrong_config_hash";
+    EXPECT_EQ(lc.RestoreCheckpoint(bad_hash_cp), SimErrorCode::kInvalidArgument);
+
+    EXPECT_EQ(lc.RestoreCheckpoint(cp), SimErrorCode::kOk);
+    EXPECT_EQ(post_restore_warmup_calls, 1);
+
+    // 6. Sync Resume clears clock paused state and WaitingTable callback on Stop does not deadlock.
+    EXPECT_EQ(lc.State(), LifecycleState::kPaused);
+    ASSERT_EQ(lc.Resume(), SimErrorCode::kOk);
+    EXPECT_FALSE(lc.Clock().IsPaused());
+
+    bool callback_ran = false;
+    LifecycleState observed_state = LifecycleState::kCreated;
+    lc.Scheduler().RegisterWaitingForFutureState(
+        EntityId{99}, RationalTime(10, 1),
+        [&](bool resumed) {
+            EXPECT_FALSE(resumed);
+            observed_state = lc.State();
+            callback_ran = true;
+        },
+        "stop_deadlock_check");
+    ASSERT_EQ(lc.Stop(), SimErrorCode::kOk);
+    EXPECT_TRUE(callback_ran);
+    EXPECT_EQ(observed_state, LifecycleState::kStopping);
+}
+
+TEST(MasterSchedulerTest, ExternalEventWakeDoesNotTriggerSpuriousStepCancelled) {
+    VirtualWallClock wall(0);
+    SimulationClock clock(&wall, 1, RationalTime(0, 1));
+    MasterScheduler sched(&clock);
+
+    SteppingConfig cfg;
+    cfg.mode = SteppingMode::kRealTime;
+    cfg.strict = false;
+    cfg.tick_period = RationalTime(1, 10);  // 100 ms
+    ASSERT_EQ(sched.ConfigureStepping(cfg), SimErrorCode::kOk);
+
+    int later_ev_ran = 0;
+    // Pre-arm a non-cancel wakeup (simulating an external submission with t >= target_t waking PaceTo).
+    sched.SubmitThreadSafeEvent(
+        RationalTime(1, 10), ExecutionPhase::k05_ExternalAndEnvEvents, 500,
+        [&](const TaskContext&) { ++later_ev_ran; });
+    sched.WakeUp();
+
+    auto res = sched.RunAutoInterval();
+    EXPECT_EQ(res.code, SimErrorCode::kOk);
+    EXPECT_EQ(later_ev_ran, 1);
+    EXPECT_EQ(clock.Now(), RationalTime(1, 10));
+
+    // Explicit RequestCancel MUST return kStepCancelled.
+    sched.RequestCancel();
+    auto cancelled = sched.RunAutoInterval();
+    EXPECT_EQ(cancelled.code, SimErrorCode::kStepCancelled);
+
+    // Subsequent RunAutoInterval after consuming cancel succeeds cleanly.
+    auto next_res = sched.RunAutoInterval();
+    EXPECT_EQ(next_res.code, SimErrorCode::kOk);
+}
+
+

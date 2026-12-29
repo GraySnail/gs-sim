@@ -23,12 +23,14 @@ struct CheckpointData {
     RationalTime logical_time{0, 1};
     RationalTime logical_origin{0, 1};
     uint64_t step_index = 0;
+    uint64_t auto_interval_index = 0;
     std::string config_hash;
     uint32_t config_version = 1;
     uint64_t scenario_seed = 0;
 
     std::map<std::string, uint64_t> rng_stream_seeds;
     std::vector<PeriodicTaskSnapshot> periodic_tasks;
+    std::vector<OneShotEventSnapshot> pending_oneshot_events;
     nlohmann::json cross_step_acquisitions = nlohmann::json::array();
     std::map<std::string, uint64_t> stream_next_seqs;
     std::string world_state_blob;

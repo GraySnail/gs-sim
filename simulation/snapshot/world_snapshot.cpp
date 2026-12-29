@@ -10,6 +10,41 @@ uint64_t PackEntityKey(EntityId id) {
     return (static_cast<uint64_t>(id.id) << 32) | static_cast<uint64_t>(id.generation);
 }
 
+bool ActorIdsMatch(const std::vector<ActorSnapshot>& snap_actors,
+                   const std::vector<EntityId>& requested_ids) {
+    if (snap_actors.size() != requested_ids.size()) {
+        return false;
+    }
+    bool exact_order = true;
+    for (size_t i = 0; i < requested_ids.size(); ++i) {
+        if (snap_actors[i].entity != requested_ids[i]) {
+            exact_order = false;
+            break;
+        }
+    }
+    if (exact_order) {
+        return true;
+    }
+    std::vector<EntityId> a;
+    a.reserve(snap_actors.size());
+    for (const auto& sa : snap_actors) {
+        a.push_back(sa.entity);
+    }
+    std::vector<EntityId> b = requested_ids;
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    return a == b;
+}
+
+bool ChunkOriginMatches(const ChunkedEnuPos& a, const ChunkedEnuPos& b) {
+    return a.tile_x == b.tile_x &&
+           a.tile_y == b.tile_y &&
+           a.tile_size == b.tile_size &&
+           a.local.x == b.local.x &&
+           a.local.y == b.local.y &&
+           a.local.z == b.local.z;
+}
+
 }  // namespace
 
 void WorldSnapshot::Initialize(uint64_t snapshot_id,
@@ -52,7 +87,7 @@ std::shared_ptr<const WorldSnapshot> WorldSnapshotPool::ControlBlock::MakeHandle
     uint32_t captured_gen = slot.generation;
     const WorldSnapshot* raw_ptr = &slot.snapshot;
 
-    // Custom deleter keeps ControlBlock alive safely even if pool is destroyed before handle.
+    // Custom deleter keeps ControlBlock alive safely even if pool is reset or destroyed before handle.
     return std::shared_ptr<const WorldSnapshot>(
         raw_ptr, [self, slot_index, captured_gen](const WorldSnapshot*) {
             std::lock_guard<std::mutex> lock(self->mutex);
@@ -64,6 +99,78 @@ std::shared_ptr<const WorldSnapshot> WorldSnapshotPool::ControlBlock::MakeHandle
         });
 }
 
+std::shared_ptr<const WorldSnapshot> WorldSnapshotPool::ControlBlock::FindSharedLocked(
+    const std::shared_ptr<ControlBlock>& self,
+    RunBatchId run_batch,
+    RationalTime sample_time,
+    uint64_t state_version,
+    uint32_t policy_version,
+    std::optional<uint32_t> material_version,
+    const std::vector<EntityId>* actor_ids,
+    const ChunkedEnuPos* local_chunk_origin,
+    bool promote_gpu_in_flight) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(slots.size()); ++i) {
+        auto& slot = slots[i];
+        if (!slot.in_use) continue;
+        const auto& snap = slot.snapshot;
+        if (snap.RunBatch() != run_batch ||
+            snap.SampleTime() != sample_time ||
+            snap.StateVersion() != state_version ||
+            snap.PolicyVersion() != policy_version) {
+            continue;
+        }
+        if (material_version.has_value() && snap.MaterialVersion() != *material_version) {
+            continue;
+        }
+        if (actor_ids != nullptr && !ActorIdsMatch(snap.Actors(), *actor_ids)) {
+            continue;
+        }
+        if (local_chunk_origin != nullptr &&
+            !ChunkOriginMatches(snap.LocalChunkOrigin(), *local_chunk_origin)) {
+            continue;
+        }
+        if (promote_gpu_in_flight && !slot.gpu_in_flight) {
+            slot.gpu_in_flight = true;
+        }
+        return MakeHandleLocked(self, i);
+    }
+    return nullptr;
+}
+
+std::shared_ptr<const WorldSnapshot> WorldSnapshotPool::ControlBlock::PublishLocked(
+    const std::shared_ptr<ControlBlock>& self,
+    WorldSnapshotData data,
+    bool requires_gpu_completion,
+    SimErrorCode* error_out) {
+    uint32_t chosen_slot = static_cast<uint32_t>(slots.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(slots.size()); ++i) {
+        if (!slots[i].in_use) {
+            chosen_slot = i;
+            break;
+        }
+    }
+
+    if (chosen_slot == static_cast<uint32_t>(slots.size())) {
+        if (error_out) *error_out = SimErrorCode::kBufferPoolExhausted;
+        return nullptr;
+    }
+
+    auto& slot = slots[chosen_slot];
+    slot.generation += 1;
+    uint64_t new_id = next_snapshot_id++;
+    slot.active_snapshot_id = new_id;
+    slot.in_use = true;
+    slot.cpu_refcount = 0;
+    slot.gpu_in_flight = requires_gpu_completion;
+
+    slot.snapshot.Initialize(new_id, chosen_slot, slot.generation, std::move(data));
+    id_to_slot[new_id] = chosen_slot;
+    ++total_published;
+
+    if (error_out) *error_out = SimErrorCode::kOk;
+    return MakeHandleLocked(self, chosen_slot);
+}
+
 WorldSnapshotPool::WorldSnapshotPool(size_t capacity)
     : ctrl_(std::make_shared<ControlBlock>()) {
     ctrl_->slots.resize(std::max<size_t>(1, capacity));
@@ -71,38 +178,22 @@ WorldSnapshotPool::WorldSnapshotPool(size_t capacity)
 
 WorldSnapshotPool::~WorldSnapshotPool() = default;
 
+std::shared_ptr<WorldSnapshotPool::ControlBlock> WorldSnapshotPool::GetCtrl() const {
+    std::lock_guard<std::mutex> lock(ctrl_mu_);
+    return ctrl_;
+}
+
 std::shared_ptr<const WorldSnapshot> WorldSnapshotPool::Publish(WorldSnapshotData data,
                                                                 bool requires_gpu_completion,
                                                                 SimErrorCode* error_out) {
-    std::lock_guard<std::mutex> lock(ctrl_->mutex);
-
-    uint32_t chosen_slot = static_cast<uint32_t>(ctrl_->slots.size());
-    for (uint32_t i = 0; i < static_cast<uint32_t>(ctrl_->slots.size()); ++i) {
-        if (!ctrl_->slots[i].in_use) {
-            chosen_slot = i;
-            break;
+    while (true) {
+        auto ctrl = GetCtrl();
+        std::lock_guard<std::mutex> lock(ctrl->mutex);
+        if (ctrl->retired) {
+            continue;
         }
+        return ctrl->PublishLocked(ctrl, std::move(data), requires_gpu_completion, error_out);
     }
-
-    if (chosen_slot == static_cast<uint32_t>(ctrl_->slots.size())) {
-        if (error_out) *error_out = SimErrorCode::kBufferPoolExhausted;
-        return nullptr;
-    }
-
-    auto& slot = ctrl_->slots[chosen_slot];
-    slot.generation += 1;
-    uint64_t new_id = ctrl_->next_snapshot_id++;
-    slot.active_snapshot_id = new_id;
-    slot.in_use = true;
-    slot.cpu_refcount = 0;
-    slot.gpu_in_flight = requires_gpu_completion;
-
-    slot.snapshot.Initialize(new_id, chosen_slot, slot.generation, std::move(data));
-    ctrl_->id_to_slot[new_id] = chosen_slot;
-    ++ctrl_->total_published;
-
-    if (error_out) *error_out = SimErrorCode::kOk;
-    return ctrl_->MakeHandleLocked(ctrl_, chosen_slot);
 }
 
 SnapshotBuildResult WorldSnapshotPool::BuildAndPublish(const StateSamplingService& sampling,
@@ -112,16 +203,32 @@ SnapshotBuildResult WorldSnapshotPool::BuildAndPublish(const StateSamplingServic
                                                        const EnuOrigin& origin,
                                                        const DynamicSurfaceState& env_state,
                                                        uint32_t material_version,
-                                                       bool requires_gpu_completion) {
+                                                       bool requires_gpu_completion,
+                                                       ChunkedEnuPos local_chunk_origin) {
     SnapshotBuildResult result;
 
-    // Reuse an already-published compatible snapshot if one is live.
-    auto shared = FindShared(sampling.RunBatch(), sample_time,
-                             sampling.HistoryVersion(), policy.policy_version);
-    if (shared) {
-        result.status = SimErrorCode::kOk;
-        result.snapshot = std::move(shared);
-        return result;
+    // Fast-path check for an already-published compatible snapshot.
+    while (true) {
+        auto ctrl = GetCtrl();
+        std::lock_guard<std::mutex> lock(ctrl->mutex);
+        if (ctrl->retired) {
+            continue;
+        }
+        auto shared = ctrl->FindSharedLocked(ctrl,
+                                             sampling.RunBatch(),
+                                             sample_time,
+                                             sampling.HistoryVersion(),
+                                             policy.policy_version,
+                                             material_version,
+                                             &actor_ids,
+                                             &local_chunk_origin,
+                                             requires_gpu_completion);
+        if (shared) {
+            result.status = SimErrorCode::kOk;
+            result.snapshot = std::move(shared);
+            return result;
+        }
+        break;
     }
 
     SampleBatchResult batch = sampling.SampleBatch(actor_ids, sample_time, policy);
@@ -141,6 +248,7 @@ SnapshotBuildResult WorldSnapshotPool::BuildAndPublish(const StateSamplingServic
     data.origin = origin;
     data.environment_state = env_state;
     data.complete = true;
+    data.local_chunk_origin = local_chunk_origin;
 
     for (const auto& s : batch.samples) {
         if (!s.IsAvailable()) {
@@ -178,86 +286,140 @@ SnapshotBuildResult WorldSnapshotPool::BuildAndPublish(const StateSamplingServic
         data.actors.push_back(std::move(a));
     }
 
-    SimErrorCode pub_err = SimErrorCode::kOk;
-    result.snapshot = Publish(std::move(data), requires_gpu_completion, &pub_err);
-    result.status = pub_err;
-    if (!result.snapshot) {
-        result.error = "Snapshot pool exhausted";
+    // Atomic re-check + publish under a single lock section to eliminate FindShared -> Publish TOCTOU.
+    while (true) {
+        auto ctrl = GetCtrl();
+        std::lock_guard<std::mutex> lock(ctrl->mutex);
+        if (ctrl->retired) {
+            continue;
+        }
+        auto shared = ctrl->FindSharedLocked(ctrl,
+                                             data.run_batch,
+                                             data.sample_time,
+                                             data.state_version,
+                                             data.policy_version,
+                                             data.material_version,
+                                             &actor_ids,
+                                             &data.local_chunk_origin,
+                                             requires_gpu_completion);
+        if (shared) {
+            result.status = SimErrorCode::kOk;
+            result.snapshot = std::move(shared);
+            return result;
+        }
+
+        SimErrorCode pub_err = SimErrorCode::kOk;
+        result.snapshot = ctrl->PublishLocked(ctrl, std::move(data), requires_gpu_completion, &pub_err);
+        result.status = pub_err;
+        if (!result.snapshot) {
+            result.error = "Snapshot pool exhausted";
+        }
+        return result;
     }
-    return result;
 }
 
 std::shared_ptr<const WorldSnapshot> WorldSnapshotPool::Acquire(uint64_t snapshot_id,
                                                                 uint32_t expected_slot_generation) {
-    std::lock_guard<std::mutex> lock(ctrl_->mutex);
-    auto it = ctrl_->id_to_slot.find(snapshot_id);
-    if (it == ctrl_->id_to_slot.end()) return nullptr;
+    auto ctrl = GetCtrl();
+    std::lock_guard<std::mutex> lock(ctrl->mutex);
+    auto it = ctrl->id_to_slot.find(snapshot_id);
+    if (it == ctrl->id_to_slot.end()) return nullptr;
     uint32_t slot_idx = it->second;
-    const auto& slot = ctrl_->slots[slot_idx];
+    const auto& slot = ctrl->slots[slot_idx];
     if (!slot.in_use || slot.active_snapshot_id != snapshot_id) return nullptr;
     if (expected_slot_generation != 0 && slot.generation != expected_slot_generation) {
         return nullptr;
     }
-    return ctrl_->MakeHandleLocked(ctrl_, slot_idx);
+    return ctrl->MakeHandleLocked(ctrl, slot_idx);
 }
 
-std::shared_ptr<const WorldSnapshot> WorldSnapshotPool::FindShared(RunBatchId run_batch,
-                                                                   RationalTime sample_time,
-                                                                   uint64_t state_version,
-                                                                   uint32_t policy_version) {
-    std::lock_guard<std::mutex> lock(ctrl_->mutex);
-    for (uint32_t i = 0; i < static_cast<uint32_t>(ctrl_->slots.size()); ++i) {
-        const auto& slot = ctrl_->slots[i];
-        if (!slot.in_use) continue;
-        const auto& snap = slot.snapshot;
-        if (snap.RunBatch() == run_batch &&
-            snap.SampleTime() == sample_time &&
-            snap.StateVersion() == state_version &&
-            snap.PolicyVersion() == policy_version) {
-            return ctrl_->MakeHandleLocked(ctrl_, i);
-        }
-    }
-    return nullptr;
+std::shared_ptr<const WorldSnapshot> WorldSnapshotPool::FindShared(
+    RunBatchId run_batch,
+    RationalTime sample_time,
+    uint64_t state_version,
+    uint32_t policy_version,
+    std::optional<uint32_t> material_version,
+    const std::vector<EntityId>* actor_ids) {
+    auto ctrl = GetCtrl();
+    std::lock_guard<std::mutex> lock(ctrl->mutex);
+    return ctrl->FindSharedLocked(ctrl, run_batch, sample_time, state_version,
+                                  policy_version, material_version, actor_ids, nullptr, false);
 }
 
 bool WorldSnapshotPool::MarkGpuComplete(uint64_t snapshot_id) {
-    std::lock_guard<std::mutex> lock(ctrl_->mutex);
-    auto it = ctrl_->id_to_slot.find(snapshot_id);
-    if (it == ctrl_->id_to_slot.end()) return false;
+    auto ctrl = GetCtrl();
+    std::lock_guard<std::mutex> lock(ctrl->mutex);
+    auto it = ctrl->id_to_slot.find(snapshot_id);
+    if (it == ctrl->id_to_slot.end()) return false;
     uint32_t slot_idx = it->second;
-    auto& slot = ctrl_->slots[slot_idx];
+    auto& slot = ctrl->slots[slot_idx];
     if (!slot.in_use || slot.active_snapshot_id != snapshot_id) return false;
     slot.gpu_in_flight = false;
-    ctrl_->TryReclaimSlotLocked(slot_idx);
+    ctrl->TryReclaimSlotLocked(slot_idx);
     return true;
+}
+
+size_t WorldSnapshotPool::RetireAllForReset() {
+    std::lock_guard<std::mutex> swap_lock(ctrl_mu_);
+    auto old_ctrl = ctrl_;
+    size_t retired_count = 0;
+    auto new_ctrl = std::make_shared<ControlBlock>();
+    {
+        std::lock_guard<std::mutex> old_lock(old_ctrl->mutex);
+        old_ctrl->retired = true;
+        const size_t cap = old_ctrl->slots.size();
+        new_ctrl->slots.resize(cap);
+        uint32_t max_gen = 0;
+        for (auto& slot : old_ctrl->slots) {
+            if (slot.generation > max_gen) {
+                max_gen = slot.generation;
+            }
+            if (slot.in_use) {
+                ++retired_count;
+                slot.gpu_in_flight = false;
+            }
+        }
+        old_ctrl->id_to_slot.clear();
+        for (auto& slot : new_ctrl->slots) {
+            slot.generation = max_gen + 1;
+        }
+        new_ctrl->next_snapshot_id = old_ctrl->next_snapshot_id;
+        new_ctrl->total_published = old_ctrl->total_published;
+        new_ctrl->total_reclaimed = old_ctrl->total_reclaimed + retired_count;
+    }
+    ctrl_ = std::move(new_ctrl);
+    return retired_count;
 }
 
 bool WorldSnapshotPool::IsSnapshotActive(uint64_t snapshot_id,
                                          uint32_t expected_slot_generation) const {
-    std::lock_guard<std::mutex> lock(ctrl_->mutex);
-    auto it = ctrl_->id_to_slot.find(snapshot_id);
-    if (it == ctrl_->id_to_slot.end()) return false;
-    const auto& slot = ctrl_->slots[it->second];
+    auto ctrl = GetCtrl();
+    std::lock_guard<std::mutex> lock(ctrl->mutex);
+    auto it = ctrl->id_to_slot.find(snapshot_id);
+    if (it == ctrl->id_to_slot.end()) return false;
+    const auto& slot = ctrl->slots[it->second];
     if (!slot.in_use || slot.active_snapshot_id != snapshot_id) return false;
     if (expected_slot_generation != 0 && slot.generation != expected_slot_generation) return false;
     return true;
 }
 
 bool WorldSnapshotPool::IsSlotReclaimed(uint32_t slot_index, uint32_t generation) const {
-    std::lock_guard<std::mutex> lock(ctrl_->mutex);
-    if (slot_index >= ctrl_->slots.size()) return true;
-    const auto& slot = ctrl_->slots[slot_index];
+    auto ctrl = GetCtrl();
+    std::lock_guard<std::mutex> lock(ctrl->mutex);
+    if (slot_index >= ctrl->slots.size()) return true;
+    const auto& slot = ctrl->slots[slot_index];
     if (!slot.in_use) return true;
     return slot.generation != generation;
 }
 
 SnapshotSlotStats WorldSnapshotPool::Stats() const {
-    std::lock_guard<std::mutex> lock(ctrl_->mutex);
+    auto ctrl = GetCtrl();
+    std::lock_guard<std::mutex> lock(ctrl->mutex);
     SnapshotSlotStats st;
-    st.capacity = ctrl_->slots.size();
-    st.total_published = ctrl_->total_published;
-    st.total_reclaimed = ctrl_->total_reclaimed;
-    for (const auto& slot : ctrl_->slots) {
+    st.capacity = ctrl->slots.size();
+    st.total_published = ctrl->total_published;
+    st.total_reclaimed = ctrl->total_reclaimed;
+    for (const auto& slot : ctrl->slots) {
         if (!slot.in_use) {
             ++st.free_slots;
         } else {

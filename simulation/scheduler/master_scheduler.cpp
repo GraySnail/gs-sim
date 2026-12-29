@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace gs {
 
@@ -34,7 +35,111 @@ bool SafeLcm128(__int128 a, __int128 b, int64_t max_val, __int128* out) {
     return true;
 }
 
+struct ScopedAtomicFlag {
+    std::atomic<bool>& flag;
+    explicit ScopedAtomicFlag(std::atomic<bool>& f) : flag(f) {
+        flag.store(true, std::memory_order_seq_cst);
+    }
+    ~ScopedAtomicFlag() {
+        flag.store(false, std::memory_order_seq_cst);
+    }
+};
+
+constexpr size_t kMaxRejectedSubmissionLogEntries = 1024;
+
 }  // namespace
+
+uint64_t WaitingTable::Register(RunBatchId run_batch,
+                                EntityId entity,
+                                RationalTime target_time,
+                                std::function<void(bool resumed)> callback,
+                                const std::string& label) {
+    std::lock_guard<std::mutex> lock(mu_);
+    WaitingCallbackEntry entry;
+    entry.wait_id = next_wait_id_++;
+    entry.run_batch = run_batch;
+    entry.entity = entity;
+    entry.target_time = target_time;
+    entry.label = label;
+    entry.callback = std::move(callback);
+    const uint64_t id = entry.wait_id;
+    entries_.push_back(std::move(entry));
+    return id;
+}
+
+bool WaitingTable::Cancel(uint64_t wait_id) {
+    std::function<void(bool)> cb;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->wait_id == wait_id) {
+                cb = std::move(it->callback);
+                entries_.erase(it);
+                found = true;
+                break;
+            }
+        }
+    }
+    if (found && cb) {
+        cb(false);
+    }
+    return found;
+}
+
+size_t WaitingTable::NotifyEntityCommitted(EntityId entity,
+                                           RationalTime committed_end_time,
+                                           RunBatchId run_batch) {
+    std::vector<WaitingCallbackEntry> ready;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::vector<WaitingCallbackEntry> remaining;
+        remaining.reserve(entries_.size());
+        for (auto& e : entries_) {
+            const bool batch_ok = (run_batch == 0 || e.run_batch == 0 || e.run_batch == run_batch);
+            if (batch_ok && e.entity == entity && e.target_time <= committed_end_time) {
+                ready.push_back(std::move(e));
+            } else {
+                remaining.push_back(std::move(e));
+            }
+        }
+        entries_ = std::move(remaining);
+    }
+
+    std::sort(ready.begin(), ready.end(),
+              [](const WaitingCallbackEntry& a, const WaitingCallbackEntry& b) {
+                  if (a.target_time != b.target_time) return a.target_time < b.target_time;
+                  return a.wait_id < b.wait_id;
+              });
+
+    for (auto& e : ready) {
+        if (e.callback) {
+            e.callback(true);
+        }
+    }
+    return ready.size();
+}
+
+size_t WaitingTable::CancelAll() {
+    std::vector<WaitingCallbackEntry> cancelled;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (entries_.empty()) {
+            return 0;
+        }
+        cancelled.swap(entries_);
+    }
+    std::sort(cancelled.begin(), cancelled.end(),
+              [](const WaitingCallbackEntry& a, const WaitingCallbackEntry& b) {
+                  return a.wait_id < b.wait_id;
+              });
+    for (auto& e : cancelled) {
+        if (e.callback) {
+            e.callback(false);
+        }
+    }
+    return cancelled.size();
+}
 
 MasterScheduler::MasterScheduler(SimulationClock* clock) : clock_(clock) {
     if (clock_ == nullptr) {
@@ -189,15 +294,20 @@ void MasterScheduler::SubmitThreadSafeEvent(RationalTime t,
                                             TaskCallback callback,
                                             uint64_t intra_task_seq,
                                             const std::string& label) {
-    std::lock_guard<std::mutex> lock(external_mu_);
-    PendingExternalEvent pe;
-    pe.logical_time = t;
-    pe.stage = stage;
-    pe.stable_task_id = stable_task_id;
-    pe.intra_task_seq = intra_task_seq;
-    pe.label = label;
-    pe.callback = std::move(callback);
-    external_submissions_.push_back(std::move(pe));
+    {
+        std::lock_guard<std::mutex> lock(external_mu_);
+        PendingExternalEvent pe;
+        pe.logical_time = t;
+        pe.stage = stage;
+        pe.stable_task_id = stable_task_id;
+        pe.intra_task_seq = intra_task_seq;
+        pe.label = label;
+        pe.callback = std::move(callback);
+        external_submissions_.push_back(std::move(pe));
+    }
+    if (pacing_in_progress_.load(std::memory_order_seq_cst) && clock_ != nullptr) {
+        clock_->WakeUp();
+    }
 }
 
 void MasterScheduler::DrainExternalSubmissions() {
@@ -211,9 +321,39 @@ void MasterScheduler::DrainExternalSubmissions() {
     }
     for (auto& pe : local) {
         SimErrorCode err = SimErrorCode::kOk;
-        ScheduleAt(pe.logical_time, pe.stage, pe.stable_task_id,
-                   std::move(pe.callback), pe.intra_task_seq, pe.label, &err);
+        TaskHandle h = ScheduleAt(pe.logical_time, pe.stage, pe.stable_task_id,
+                                  std::move(pe.callback), pe.intra_task_seq, pe.label, &err);
+        if (!h.IsValid() || err != SimErrorCode::kOk) {
+            ++rejected_external_submissions_;
+            if (rejected_submission_log_.size() < kMaxRejectedSubmissionLogEntries) {
+                RejectedSubmissionRecord rec;
+                rec.logical_time = pe.logical_time;
+                rec.stage = pe.stage;
+                rec.stable_task_id = pe.stable_task_id;
+                rec.intra_task_seq = pe.intra_task_seq;
+                rec.error = (err != SimErrorCode::kOk) ? err : SimErrorCode::kCausalDependency;
+                rec.label = pe.label;
+                rejected_submission_log_.push_back(std::move(rec));
+            }
+        }
     }
+}
+
+uint64_t MasterScheduler::RegisterWaitingForFutureState(EntityId entity,
+                                                        RationalTime target_time,
+                                                        std::function<void(bool resumed)> callback,
+                                                        const std::string& label) {
+    return waiting_table_.Register(clock_->RunBatch(), entity, target_time,
+                                   std::move(callback), label);
+}
+
+size_t MasterScheduler::NotifyEntityStateCommitted(EntityId entity,
+                                                   RationalTime committed_end_time) {
+    return waiting_table_.NotifyEntityCommitted(entity, committed_end_time, clock_->RunBatch());
+}
+
+size_t MasterScheduler::CancelAllWaiting() {
+    return waiting_table_.CancelAll();
 }
 
 bool MasterScheduler::Cancel(TaskHandle handle) {
@@ -501,7 +641,7 @@ StepAdvanceResult MasterScheduler::RunAutoInterval(std::optional<RationalTime> c
         res.interval_end = clock_->Now();
         return res;
     }
-    if (authorizations_frozen_) {
+    if (authorizations_frozen_.load(std::memory_order_acquire)) {
         res.code = SimErrorCode::kRealtimeDeadlineExceeded;
         res.interval_start = clock_->Now();
         res.interval_end = clock_->Now();
@@ -510,21 +650,29 @@ StepAdvanceResult MasterScheduler::RunAutoInterval(std::optional<RationalTime> c
 
     const RationalTime t_start = clock_->Now();
     RationalTime t_end = t_start;
-    bool has_explicit_period = stepping_config_.tick_period.has_value();
+    const bool has_explicit_period = stepping_config_.tick_period.has_value();
+    bool reached_full_interval = false;
 
     if (has_explicit_period) {
         const uint64_t next_idx = auto_interval_index_ + 1;
-        t_end = clock_->LogicalOrigin() +
-                (*stepping_config_.tick_period * static_cast<int64_t>(next_idx));
-        if (clamp_end.has_value() && t_end > *clamp_end) {
+        const RationalTime full_end =
+            clock_->LogicalOrigin() +
+            (*stepping_config_.tick_period * static_cast<int64_t>(next_idx));
+        if (clamp_end.has_value() && full_end > *clamp_end) {
             t_end = *clamp_end;
+            reached_full_interval = false;
+        } else {
+            t_end = full_end;
+            reached_full_interval = true;
         }
     } else {
         auto next_ev = PeekNextEventTime();
         if (next_ev.has_value() && (!clamp_end.has_value() || *next_ev <= *clamp_end)) {
             t_end = *next_ev;
+            reached_full_interval = true;
         } else if (clamp_end.has_value() && *clamp_end > t_start) {
             t_end = *clamp_end;
+            reached_full_interval = false;
         } else {
             res.interval_start = t_start;
             res.interval_end = t_start;
@@ -535,39 +683,104 @@ StepAdvanceResult MasterScheduler::RunAutoInterval(std::optional<RationalTime> c
 
     res.interval_start = t_start;
     res.interval_end = t_end;
+    const uint64_t pace_seq = auto_interval_index_ + 1;
 
+    // Execute batches up to t_end. In RealTime mode, pace to each batch's scheduled release
+    // time BEFORE executing that timestamp batch (and allow WakeUp on Stop/Reset/urgent input).
     while (true) {
-        BatchResult br = RunNextBatch(t_end);
-        if (!br.executed) {
-            break;
-        }
-        ++res.batches_executed;
-        res.events_executed += br.events_executed;
-    }
-
-    clock_->AdvanceTo(t_end);
-    ++auto_interval_index_;
-    res.step_or_interval_index = auto_interval_index_;
-
-    if (stepping_config_.mode == SteppingMode::kRealTime) {
-        PacingResult pacing = clock_->PaceTo(
-            t_end,
-            stepping_config_.strict,
-            stepping_config_.strict_deadline_allowance_ns,
-            "master_scheduler",
-            auto_interval_index_);
-        res.pacing = pacing;
-        if (pacing.status == SimErrorCode::kRealtimeDeadlineExceeded) {
-            authorizations_frozen_ = true;
-            last_violation_ = pacing.violation;
-            res.code = SimErrorCode::kRealtimeDeadlineExceeded;
-            if (on_deadline_exceeded_ && pacing.violation.has_value()) {
-                on_deadline_exceeded_(*pacing.violation);
-            }
+        if (cancel_requested_.exchange(false, std::memory_order_seq_cst)) {
+            res.interval_end = clock_->Now();
+            res.step_or_interval_index = auto_interval_index_;
+            res.code = SimErrorCode::kStepCancelled;
             return res;
         }
+
+        bool has_batch_in_interval = false;
+        RationalTime target_t = t_end;
+
+        if (stepping_config_.mode == SteppingMode::kRealTime) {
+            bool should_break = false;
+            bool should_continue = false;
+            {
+                // Arm pacing_in_progress_ BEFORE draining & peeking so no concurrent
+                // SubmitThreadSafeEvent() can slip into a lost-wakeup window.
+                ScopedAtomicFlag guard(pacing_in_progress_);
+
+                auto next_ev = PeekNextEventTime();
+                has_batch_in_interval = next_ev.has_value() && *next_ev <= t_end;
+                target_t = has_batch_in_interval ? *next_ev : t_end;
+
+                if (!has_batch_in_interval && clock_->Now() >= t_end) {
+                    should_break = true;
+                } else if (cancel_requested_.exchange(false, std::memory_order_seq_cst)) {
+                    res.interval_end = clock_->Now();
+                    res.step_or_interval_index = auto_interval_index_;
+                    res.code = SimErrorCode::kStepCancelled;
+                    return res;
+                } else {
+                    PacingResult pacing = clock_->PaceTo(
+                        target_t,
+                        stepping_config_.strict,
+                        stepping_config_.strict_deadline_allowance_ns,
+                        "master_scheduler",
+                        pace_seq);
+                    res.pacing = pacing;
+                    if (pacing.interrupted) {
+                        if (cancel_requested_.exchange(false, std::memory_order_seq_cst)) {
+                            res.interval_end = clock_->Now();
+                            res.step_or_interval_index = auto_interval_index_;
+                            res.code = SimErrorCode::kStepCancelled;
+                            return res;
+                        }
+                        // Non-cancel wake (e.g., external event submission): re-drain external
+                        // submissions and re-pace to the current earliest target_t.
+                        should_continue = true;
+                    } else if (pacing.status == SimErrorCode::kRealtimeDeadlineExceeded) {
+                        authorizations_frozen_.store(true, std::memory_order_release);
+                        last_violation_ = pacing.violation;
+                        res.interval_end = clock_->Now();
+                        res.step_or_interval_index = auto_interval_index_;
+                        res.code = SimErrorCode::kRealtimeDeadlineExceeded;
+                        if (on_deadline_exceeded_ && pacing.violation.has_value()) {
+                            on_deadline_exceeded_(*pacing.violation);
+                        }
+                        return res;
+                    }
+                }
+            }
+            if (should_break) {
+                break;
+            }
+            if (should_continue) {
+                continue;
+            }
+        } else {
+            auto next_ev = PeekNextEventTime();
+            has_batch_in_interval = next_ev.has_value() && *next_ev <= t_end;
+            target_t = has_batch_in_interval ? *next_ev : t_end;
+            if (!has_batch_in_interval && clock_->Now() >= t_end) {
+                break;
+            }
+        }
+
+        if (has_batch_in_interval) {
+            BatchResult br = RunNextBatch(target_t);
+            if (!br.executed) {
+                break;
+            }
+            ++res.batches_executed;
+            res.events_executed += br.events_executed;
+        } else {
+            clock_->AdvanceTo(t_end);
+            break;
+        }
     }
 
+    if (reached_full_interval) {
+        ++auto_interval_index_;
+    }
+    res.step_or_interval_index = auto_interval_index_;
+    res.interval_end = clock_->Now();
     res.code = SimErrorCode::kOk;
     return res;
 }
@@ -634,28 +847,96 @@ std::vector<PeriodicTaskSnapshot> MasterScheduler::ExportPeriodicTasks() const {
     return out;
 }
 
-bool MasterScheduler::RestorePeriodicTaskSeqs(const std::vector<PeriodicTaskSnapshot>& snapshots,
-                                              uint64_t restored_step_index) {
-    // Clear existing heap & one-shots, then re-seed periodic tasks matching stable_task_id + stage.
+std::vector<OneShotEventSnapshot> MasterScheduler::ExportPendingOneShotEvents() const {
+    std::vector<OneShotEventSnapshot> out;
+    std::priority_queue<QueuedEvent> copy = heap_;
+    while (!copy.empty()) {
+        const QueuedEvent& ev = copy.top();
+        if (!ev.is_periodic && IsEventValid(ev)) {
+            OneShotEventSnapshot snap;
+            snap.handle_id = ev.handle.handle_id;
+            snap.generation = ev.handle.generation;
+            snap.logical_time = ev.key.logical_time;
+            snap.stage = ev.key.stage;
+            snap.stable_task_id = ev.key.stable_task_id;
+            snap.intra_task_seq = ev.key.intra_task_seq;
+            snap.label = ev.label;
+            out.push_back(std::move(snap));
+        }
+        copy.pop();
+    }
+    return out;
+}
+
+bool MasterScheduler::ValidatePeriodicTasksMatch(
+    const std::vector<PeriodicTaskSnapshot>& snapshots) const {
+    if (snapshots.size() != periodic_tasks_.size()) {
+        return false;
+    }
+    std::unordered_set<uint64_t> matched_handles;
+    matched_handles.reserve(periodic_tasks_.size());
+    for (const auto& snap : snapshots) {
+        bool found = false;
+        for (const auto& kv : periodic_tasks_) {
+            if (matched_handles.count(kv.first) != 0) continue;
+            const PeriodicTaskState& task = kv.second;
+            if (task.stable_task_id == snap.stable_task_id &&
+                task.stage == snap.stage &&
+                task.rate_p == snap.rate_p &&
+                task.rate_q == snap.rate_q &&
+                task.phase == snap.phase) {
+                matched_handles.insert(kv.first);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return matched_handles.size() == periodic_tasks_.size();
+}
+
+bool MasterScheduler::RestorePeriodicTaskSeqs(
+    const std::vector<PeriodicTaskSnapshot>& snapshots,
+    uint64_t restored_step_index,
+    uint64_t restored_auto_interval_index,
+    const std::vector<OneShotEventSnapshot>& pending_oneshots,
+    OneShotCallbackResolver oneshot_resolver) {
+    // Validate 1-to-1 periodic task match BEFORE mutating any scheduler state.
+    if (!ValidatePeriodicTasksMatch(snapshots)) {
+        return false;
+    }
+
+    // Clear existing heap, one-shots, external queue, and waiting table.
     while (!heap_.empty()) heap_.pop();
     active_oneshot_generations_.clear();
     {
         std::lock_guard<std::mutex> lock(external_mu_);
         external_submissions_.clear();
     }
+    rejected_external_submissions_ = 0;
+    rejected_submission_log_.clear();
+    waiting_table_.CancelAll();
+
     step_index_ = restored_step_index;
-    auto_interval_index_ = 0;
-    authorizations_frozen_ = false;
+    auto_interval_index_ = restored_auto_interval_index;
+    authorizations_frozen_.store(false, std::memory_order_release);
+    cancel_requested_.store(false, std::memory_order_seq_cst);
     last_violation_.reset();
 
+    std::unordered_set<uint64_t> matched_handles;
+    matched_handles.reserve(periodic_tasks_.size());
     for (const auto& snap : snapshots) {
         for (auto& kv : periodic_tasks_) {
+            if (matched_handles.count(kv.first) != 0) continue;
             PeriodicTaskState& task = kv.second;
             if (task.stable_task_id == snap.stable_task_id &&
                 task.stage == snap.stage &&
                 task.rate_p == snap.rate_p &&
                 task.rate_q == snap.rate_q &&
                 task.phase == snap.phase) {
+                matched_handles.insert(kv.first);
                 task.next_seq = snap.next_seq;
                 task.occurrence_count = snap.occurrence_count;
                 task.active = snap.active;
@@ -666,6 +947,19 @@ bool MasterScheduler::RestorePeriodicTaskSeqs(const std::vector<PeriodicTaskSnap
             }
         }
     }
+
+    // Re-enqueue pending one-shot events at or after restored logical time.
+    const OneShotCallbackResolver& resolver =
+        oneshot_resolver ? oneshot_resolver : oneshot_resolver_;
+    for (const auto& os : pending_oneshots) {
+        if (os.logical_time < clock_->Now()) {
+            continue;
+        }
+        TaskCallback cb = resolver ? resolver(os) : TaskCallback{};
+        ScheduleAt(os.logical_time, os.stage, os.stable_task_id,
+                   std::move(cb), os.intra_task_seq, os.label, nullptr);
+    }
+
     return true;
 }
 
@@ -676,11 +970,15 @@ void MasterScheduler::ResetForNewBatch(RunBatchId /*new_batch*/, bool keep_perio
         std::lock_guard<std::mutex> lock(external_mu_);
         external_submissions_.clear();
     }
+    rejected_external_submissions_ = 0;
+    rejected_submission_log_.clear();
+    waiting_table_.CancelAll();
     step_index_ = 0;
     auto_interval_index_ = 0;
     in_batch_ = false;
     active_stage_ = 0;
-    authorizations_frozen_ = false;
+    authorizations_frozen_.store(false, std::memory_order_release);
+    cancel_requested_.store(false, std::memory_order_seq_cst);
     last_violation_.reset();
     execution_log_.clear();
 
