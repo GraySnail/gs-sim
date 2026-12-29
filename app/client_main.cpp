@@ -16,7 +16,7 @@ void PrintUsage(const char* prog) {
               << "Standalone C++17 gs-sim IPC client (zero Vulkan/GPU dependencies).\n"
               << "Options:\n"
               << "  --uds <socket_path>          Connect via Linux AF_UNIX socket\n"
-              << "  --tcp <host:port>            Connect via TCP loopback (e.g. 127.0.0.1:9000)\n"
+              << "  --tcp <host:port>            Connect via TCP endpoint (e.g. 127.0.0.1:9000)\n"
               << "  --config <path>              Load run.yaml on server before stepping\n"
               << "  --steps <N>                  Number of synchronous steps to execute (default: 3)\n"
               << "  --brake <0..1>               Submit closed-loop longitudinal brake command on step 2\n"
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: invalid --tcp endpoint '" << tcp_spec << "'\n";
             return 2;
         }
-        conn = gs::ipc::ConnectTcpWithRetry(port, connect_timeout_ms);
+        conn = gs::ipc::ConnectTcpWithRetry(host, port, connect_timeout_ms);
     }
 
     if (!conn) {
@@ -338,6 +338,7 @@ int main(int argc, char** argv) {
         gs::ipc::StepManifestMsg manifest{};
         bool got_step_resp = false;
         gs::ipc::StepRespMsg step_resp{};
+        std::vector<gs::BufferLease> step_leases;
 
         while (!got_step_resp) {
             gs::WireFrame frame{};
@@ -378,6 +379,9 @@ int main(int argc, char** argv) {
                               << sm.header.sensor_id << "\n";
                     return 1;
                 }
+                if (sm.header.lease.IsValid()) {
+                    step_leases.push_back(sm.header.lease);
+                }
                 total_payload_bytes += payload.size();
                 ++step_samples;
             } else if (frame.header.msg_type == gs::WireMessageType::kStepManifest) {
@@ -408,6 +412,13 @@ int main(int argc, char** argv) {
                       << " resp=" << step_resp.delivered_samples
                       << " manifest=" << manifest.total_expected_samples << "\n";
             return 1;
+        }
+
+        // Release consumed sample leases explicitly so server tracks reclamation cleanly.
+        for (const auto& lease : step_leases) {
+            conn->SendFrame(gs::ipc::MakeFrame(gs::WireMessageType::kReleaseLease,
+                                               gs::ipc::EncodeReleaseLease(lease),
+                                               next_req_id++, run_id, step_resp.t_end));
         }
 
         // Send BarrierAck confirming CallbackCompleted for this step.

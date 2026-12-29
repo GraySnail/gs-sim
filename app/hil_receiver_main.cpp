@@ -17,7 +17,7 @@ void PrintUsage(const char* prog) {
               << "Standalone C++17 HIL Multi-Camera Frame-Group Receiver Bench (zero GPU deps).\n"
               << "Options:\n"
               << "  --uds <socket_path>          Connect via Linux AF_UNIX socket\n"
-              << "  --tcp <host:port>            Connect via TCP loopback (e.g. 127.0.0.1:9000)\n"
+              << "  --tcp <host:port>            Connect via TCP endpoint (e.g. 127.0.0.1:9000)\n"
               << "  --config <path>              Load run.yaml on server before streaming\n"
               << "  --steps <N>                  Number of simulation steps to stream (default: 3)\n"
               << "  --realtime                   Use server-pushed HIL streaming mode\n"
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
             std::cerr << "Error: invalid --tcp endpoint '" << tcp_spec << "'\n";
             return 2;
         }
-        conn = gs::ipc::ConnectTcpWithRetry(port, connect_timeout_ms);
+        conn = gs::ipc::ConnectTcpWithRetry(host, port, connect_timeout_ms);
     }
 
     if (!conn) {
@@ -203,15 +203,27 @@ int main(int argc, char** argv) {
     gs::HilFrameAssembler assembler(catalog, 64);
     gs::HilDeadlineMonitor monitor(catalog);
     gs::PtpClockStatus ptp{};
-    ptp.locked = true;
     ptp.mapping_version = 1;
     ptp.offset_ns = 0;
-    ptp.error_bound_ns = 0;
+    if (catalog.strict_mode && !sub_ack.hil_ptp_simulated_local) {
+        ptp.locked = sub_ack.hil_ptp_hardware_locked;
+        ptp.error_bound_ns =
+            ptp.locked ? 0 : (catalog.budget.max_ptp_error_bound_ns + 1);
+    } else {
+        ptp.locked = true;
+        ptp.error_bound_ns = 0;
+    }
     assembler.SetPtpStatus(ptp);
     monitor.SetPtpStatus(ptp);
 
+    const char* ptp_mode_str =
+        sub_ack.hil_ptp_hardware_locked
+            ? "hardware-locked"
+            : (sub_ack.hil_ptp_simulated_local ? "simulated-local" : "unlocked");
     std::cout << "[gs_sim_hil_receiver] Frozen HIL catalog: run_id=" << catalog.run_batch
               << " cameras=" << catalog.Streams().size()
+              << " strict=" << (catalog.strict_mode ? "true" : "false")
+              << " ptp=" << ptp_mode_str
               << " transport=" << (using_uds ? "UDS" : "TCP") << "\n";
 
     // 4. Start Simulation

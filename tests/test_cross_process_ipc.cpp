@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -585,4 +586,707 @@ TEST(CrossProcessIpcTest, InProcessUdsControlAndResetIsolation) {
     int server_rc = -1;
     ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << "Server hung:\n" << server.Output();
     EXPECT_EQ(server_rc, 0) << server.Output();
+}
+
+// ============================================================================
+// Test 4: >64 KiB Full Camera Payloads & Real LiDAR Point Cloud (No Truncation)
+// ============================================================================
+
+TEST(CrossProcessIpcTest, FullCameraPayloadOver64KiBAndRealLidarPointsNoTruncation) {
+    ASSERT_TRUE(fs::exists(BinPath("gs_sim_nogpu"))) << "Missing " << BinPath("gs_sim_nogpu");
+    ASSERT_TRUE(fs::exists(RunYamlPath())) << "Missing " << RunYamlPath();
+
+    ScopedSocketPath sock("uds_full_payload");
+
+    ChildProcess server;
+    ASSERT_TRUE(server.Start({
+        BinPath("gs_sim_nogpu"),
+        "--serve-uds", sock.path,
+        "--max-sessions", "1",
+    }));
+    ASSERT_TRUE(server.WaitForOutputContains("Listening UDS", 5000))
+        << "Server output:\n" << server.Output();
+
+    auto conn = ipc::ConnectUdsWithRetry(sock.path, 5000);
+    ASSERT_NE(conn, nullptr);
+
+    uint64_t req_id = 1;
+    WireFrame rf{};
+
+    // Handshake with POSIX SHM enabled
+    ipc::ConnectReq creq{};
+    creq.client_name = "full_payload_test";
+    creq.requested_roles = ClientRole::kAdvancingClient | ClientRole::kControlClient;
+    creq.prefer_shm = true;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kConnect,
+                                             ipc::EncodeConnectReq(creq), req_id++)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(rf.header.msg_type, WireMessageType::kConnectAck);
+    ipc::ConnectAck cack{};
+    ASSERT_TRUE(ipc::DecodeConnectAck(rf.payload, &cack));
+    ASSERT_EQ(cack.status, SimErrorCode::kOk);
+    ASSERT_TRUE(cack.supports_shm);
+    EXPECT_GT(cack.shm_slot_payload_bytes, 65536u);
+
+    ShmRingChannel shm;
+    ASSERT_EQ(shm.Open(cack.shm_name), SimErrorCode::kOk);
+
+    // Load docs/examples/run.yaml (1920x1080 RGB24 front + 1280x1080 NV12 rear + LiDAR + Chassis)
+    ipc::LoadConfigReq lreq{};
+    lreq.config_path = RunYamlPath();
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(
+                  ipc::ControlOp::kLoadConfigReq, ipc::EncodeLoadConfigReq(lreq), req_id++)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 10000), SimErrorCode::kOk);
+    ipc::ControlOp op = ipc::ControlOp::kInvalid;
+    std::vector<uint8_t> body;
+    ipc::LifecycleResp lresp{};
+    ASSERT_TRUE(ipc::ParseControlFrame(rf, &op, &body));
+    ASSERT_EQ(op, ipc::ControlOp::kLoadConfigResp);
+    ASSERT_TRUE(ipc::DecodeLifecycleResp(body, &lresp));
+    ASSERT_EQ(lresp.status, SimErrorCode::kOk);
+    const RunBatchId run_id = lresp.run_id;
+
+    ipc::SubscribeReq sub_req{};
+    sub_req.sensor_ids = {"*"};
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kSubscribe,
+                                             ipc::EncodeSubscribeReq(sub_req), req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(rf.header.msg_type, WireMessageType::kSubscribeAck);
+
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(ipc::ControlOp::kStartReq, {}, req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+
+    uint32_t front_cam_full_frames = 0;
+    uint32_t rear_cam_full_frames = 0;
+    uint32_t lidar_scans_decoded = 0;
+    uint32_t chassis_with_wheels = 0;
+
+    for (uint32_t step = 1; step <= 3; ++step) {
+        const uint64_t step_req_id = req_id++;
+        ipc::StepReqMsg sreq{};
+        sreq.expected_step = step;
+        ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kStepRequest,
+                                                 ipc::EncodeStepReq(sreq), step_req_id, run_id)),
+                  SimErrorCode::kOk);
+
+        bool done = false;
+        ipc::StepRespMsg step_resp{};
+        uint32_t step_samples = 0;
+        std::vector<BufferLease> leases;
+        while (!done) {
+            ASSERT_EQ(conn->RecvFrame(&rf, 10000), SimErrorCode::kOk);
+            if (rf.header.msg_type == WireMessageType::kSensorSample) {
+                ipc::SensorSampleMsg sm{};
+                ASSERT_TRUE(ipc::DecodeStandardSample(rf.payload, &sm));
+                std::vector<uint8_t> payload;
+                if (sm.payload_in_shm) {
+                    uint64_t popped_seq = 0;
+                    ASSERT_EQ(shm.Pop(&payload, &popped_seq), SimErrorCode::kOk);
+                    EXPECT_EQ(popped_seq, sm.shm_seq);
+                } else {
+                    payload = std::move(sm.inline_payload);
+                }
+                EXPECT_EQ(payload.size(), sm.payload_bytes);
+                EXPECT_EQ(payload.size(), sm.original_payload_bytes)
+                    << "Payload silently truncated for sensor " << sm.header.sensor_id;
+                EXPECT_EQ(HilEdfSender::ComputeChecksum(payload), sm.checksum);
+                EXPECT_TRUE(sm.header.lease.IsValid());
+                leases.push_back(sm.header.lease);
+
+                if (sm.sensor_kind == ipc::IpcSensorKind::kCamera) {
+                    EXPECT_GT(payload.size(), 65536u);
+                    if (sm.header.sensor_id == "front") {
+                        EXPECT_EQ(payload.size(), 1920u * 1080u * 3u);
+                        ++front_cam_full_frames;
+                    } else if (sm.header.sensor_id == "rear") {
+                        EXPECT_EQ(payload.size(), (1280u * 1080u * 3u) / 2u);
+                        ++rear_cam_full_frames;
+                    }
+                } else if (sm.sensor_kind == ipc::IpcSensorKind::kLidar) {
+                    // Must carry real packed float[4] points, never a 9-byte stub!
+                    EXPECT_GT(payload.size(), 64u);
+                    ipc::IpcLidarPayload lp{};
+                    ASSERT_TRUE(ipc::DecodeLidarPayload(payload, &lp));
+                    EXPECT_TRUE(lp.complete);
+                    ASSERT_GT(lp.point_count, 0u);
+                    EXPECT_EQ(lp.points.size(), lp.point_count);
+                    bool any_nonzero_real = false;
+                    bool all_fake_12m_circle = true;
+                    for (const auto& pt : lp.points) {
+                        EXPECT_TRUE(std::isfinite(pt.x));
+                        EXPECT_TRUE(std::isfinite(pt.y));
+                        EXPECT_TRUE(std::isfinite(pt.z));
+                        EXPECT_TRUE(std::isfinite(pt.intensity));
+                        const float r = std::hypot(pt.x, pt.y);
+                        if (r > 0.1f || std::abs(pt.z) > 0.1f) any_nonzero_real = true;
+                        if (std::abs(r - 12.0f) > 0.05f || std::abs(pt.z - (-1.2f)) > 0.05f) {
+                            all_fake_12m_circle = false;
+                        }
+                    }
+                    EXPECT_TRUE(any_nonzero_real);
+                    EXPECT_FALSE(all_fake_12m_circle);
+                    ++lidar_scans_decoded;
+                } else if (sm.sensor_kind == ipc::IpcSensorKind::kChassis) {
+                    ipc::IpcChassisPayload ch{};
+                    ASSERT_TRUE(ipc::DecodeChassisPayload(payload, &ch));
+                    EXPECT_TRUE(ch.has_extended);
+                    if (ch.wheels.size() == 4u) {
+                        ++chassis_with_wheels;
+                    }
+                }
+                ++step_samples;
+            } else if (rf.header.msg_type == WireMessageType::kStepResponse) {
+                ASSERT_TRUE(ipc::DecodeStepResp(rf.payload, &step_resp));
+                done = true;
+            }
+        }
+        EXPECT_EQ(step_resp.error, SimErrorCode::kOk);
+        EXPECT_GT(step_resp.step_wall_ms, 0.0);
+
+        for (const auto& l : leases) {
+            ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kReleaseLease,
+                                                     ipc::EncodeReleaseLease(l), req_id++, run_id,
+                                                     step_resp.t_end)),
+                      SimErrorCode::kOk);
+        }
+        ipc::BarrierAckMsg back{};
+        back.run_id = run_id;
+        back.request_id = step_req_id;
+        back.step_index = step_resp.step_index;
+        back.achieved_level = CompletionLevel::kCallbackCompleted;
+        back.status = SimErrorCode::kOk;
+        back.received_samples = step_samples;
+        ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kBarrierAck,
+                                                 ipc::EncodeBarrierAck(back), step_req_id, run_id,
+                                                 step_resp.t_end)),
+                  SimErrorCode::kOk);
+    }
+
+    EXPECT_EQ(front_cam_full_frames, 3u);
+    EXPECT_EQ(rear_cam_full_frames, 2u);
+    EXPECT_EQ(lidar_scans_decoded, 1u);
+    EXPECT_GT(chassis_with_wheels, 0u);
+
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(ipc::ControlOp::kStopReq, {}, req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(conn->SendFrame(
+                  ipc::MakeControlFrame(ipc::ControlOp::kDisconnectReq, {}, req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+
+    shm.Close();
+    conn->Close();
+
+    int server_rc = -1;
+    ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << "Server hung:\n" << server.Output();
+    EXPECT_EQ(server_rc, 0) << server.Output();
+}
+
+// ============================================================================
+// Test 5: Pre-Step release_wall_ns -> Positive HIL compute_latency_ns > 0
+// ============================================================================
+
+TEST(CrossProcessIpcTest, HilComputeLatencyPositiveAndPreStepReleaseWallNs) {
+    ASSERT_TRUE(fs::exists(BinPath("gs_sim_nogpu"))) << "Missing " << BinPath("gs_sim_nogpu");
+    ASSERT_TRUE(fs::exists(RunYamlPath())) << "Missing " << RunYamlPath();
+
+    ChildProcess server;
+    ASSERT_TRUE(server.Start({
+        BinPath("gs_sim_nogpu"),
+        "--serve-tcp", "0",
+        "--max-sessions", "1",
+    }));
+    ASSERT_TRUE(server.WaitForOutputContains("Listening TCP 127.0.0.1:", 5000))
+        << "Server output:\n" << server.Output();
+
+    const uint16_t bound_port = ParseListeningTcpPort(server.Output());
+    ASSERT_GT(bound_port, 0u);
+
+    // Connect using host+port overload of ConnectTcpWithRetry
+    auto conn = ipc::ConnectTcpWithRetry("127.0.0.1", bound_port, 5000);
+    ASSERT_NE(conn, nullptr);
+
+    uint64_t req_id = 1;
+    WireFrame rf{};
+
+    ipc::ConnectReq creq{};
+    creq.client_name = "hil_compute_latency_test";
+    creq.requested_roles = static_cast<uint32_t>(ClientRole::kAdvancingClient);
+    creq.prefer_shm = false;
+    creq.hil_mode = true;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kConnect,
+                                             ipc::EncodeConnectReq(creq), req_id++)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ipc::ConnectAck cack{};
+    ASSERT_TRUE(ipc::DecodeConnectAck(rf.payload, &cack));
+    ASSERT_EQ(cack.status, SimErrorCode::kOk);
+    RunBatchId run_id = cack.run_id;
+
+    ipc::LoadConfigReq lreq{};
+    lreq.config_path = RunYamlPath();
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(
+                  ipc::ControlOp::kLoadConfigReq, ipc::EncodeLoadConfigReq(lreq), req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 10000), SimErrorCode::kOk);
+    ipc::ControlOp op = ipc::ControlOp::kInvalid;
+    std::vector<uint8_t> body;
+    ipc::LifecycleResp lresp{};
+    ASSERT_TRUE(ipc::ParseControlFrame(rf, &op, &body));
+    ASSERT_EQ(op, ipc::ControlOp::kLoadConfigResp);
+    ASSERT_TRUE(ipc::DecodeLifecycleResp(body, &lresp));
+    ASSERT_EQ(lresp.status, SimErrorCode::kOk);
+    run_id = lresp.run_id;
+
+    ipc::SubscribeReq sub_req{};
+    sub_req.sensor_ids = {"cameras"};
+    sub_req.hil_mode = true;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kSubscribe,
+                                             ipc::EncodeSubscribeReq(sub_req), req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ipc::SubscribeAckMsg sub_ack{};
+    ASSERT_TRUE(ipc::DecodeSubscribeAck(rf.payload, &sub_ack));
+    ASSERT_EQ(sub_ack.status, SimErrorCode::kOk);
+    ASSERT_TRUE(sub_ack.has_hil_catalog);
+
+    HilStreamCatalog catalog{};
+    catalog.run_batch = sub_ack.run_id;
+    catalog.sync_group_id = sub_ack.hil_sync_group_id;
+    catalog.config_version = sub_ack.hil_config_version;
+    catalog.calibration_version = sub_ack.hil_calibration_version;
+    catalog.strict_mode = sub_ack.hil_strict_mode;
+    catalog.budget = sub_ack.hil_budget;
+    for (const auto& hs : sub_ack.hil_streams) {
+        ASSERT_EQ(catalog.AddStream(hs), SimErrorCode::kOk);
+    }
+    ASSERT_EQ(catalog.Freeze(), SimErrorCode::kOk);
+
+    HilFrameAssembler assembler(catalog, 64);
+    PtpClockStatus ptp{};
+    ptp.locked = true;
+    ptp.mapping_version = 1;
+    ptp.offset_ns = 0;
+    ptp.error_bound_ns = 0;
+    assembler.SetPtpStatus(ptp);
+
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(ipc::ControlOp::kStartReq, {}, req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+
+    uint32_t confirmed_groups = 0;
+    uint32_t full_resolution_streams_verified = 0;
+
+    for (uint32_t step = 1; step <= 3; ++step) {
+        ipc::StepReqMsg sreq{};
+        sreq.expected_step = step;
+        ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kStepRequest,
+                                                 ipc::EncodeStepReq(sreq), req_id++, run_id)),
+                  SimErrorCode::kOk);
+
+        bool got_step_resp = false;
+        while (!got_step_resp) {
+            ASSERT_EQ(conn->RecvFrame(&rf, 10000), SimErrorCode::kOk);
+            if (rf.header.msg_type == WireMessageType::kEventNotice) {
+                ipc::ControlOp cop = ipc::ControlOp::kInvalid;
+                std::vector<uint8_t> cbody;
+                ASSERT_TRUE(ipc::ParseControlFrame(rf, &cop, &cbody));
+                if (cop == ipc::ControlOp::kHilGroupManifest) {
+                    FrameGroupManifest man{};
+                    ASSERT_TRUE(ipc::DecodeHilGroupManifest(cbody, &man));
+                    ASSERT_EQ(assembler.RegisterExpectedGroup(man), SimErrorCode::kOk);
+                    ASSERT_EQ(assembler.MarkGroupReleased(man.key.frame_group_id,
+                                                          man.release_wall_ns),
+                              SimErrorCode::kOk);
+                }
+            } else if (rf.header.msg_type == WireMessageType::kSensorSample) {
+                ipc::WireSampleKind kind{};
+                ASSERT_TRUE(ipc::PeekWireSampleKind(rf.payload, &kind));
+                if (kind == ipc::WireSampleKind::kHilFragment) {
+                    HilFrameFragment frag{};
+                    ASSERT_TRUE(ipc::DecodeHilFragment(rf.payload, &frag));
+                    ASSERT_EQ(assembler.IngestFragment(frag, MonotonicNowNs()), SimErrorCode::kOk);
+                }
+            } else if (rf.header.msg_type == WireMessageType::kStepResponse) {
+                ipc::StepRespMsg sresp{};
+                ASSERT_TRUE(ipc::DecodeStepResp(rf.payload, &sresp));
+                EXPECT_EQ(sresp.error, SimErrorCode::kOk);
+                got_step_resp = true;
+            }
+        }
+
+        auto delivered = assembler.TakeDeliveredGroups();
+        for (const auto& g : delivered) {
+            for (const auto& skv : g.streams) {
+                EXPECT_GT(skv.second.data.size(), 65536u);
+                if (skv.second.camera_id == "front") {
+                    EXPECT_EQ(skv.second.data.size(), 1920u * 1080u * 3u);
+                    ++full_resolution_streams_verified;
+                } else if (skv.second.camera_id == "rear") {
+                    EXPECT_EQ(skv.second.data.size(), (1280u * 1080u * 3u) / 2u);
+                    ++full_resolution_streams_verified;
+                }
+            }
+        }
+
+        auto acks = assembler.TakeDeliveryAcks();
+        for (const auto& ack : acks) {
+            ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kDeliveryAck,
+                                                     ipc::EncodeDeliveryAck(ack), req_id++, run_id,
+                                                     ack.key.sample_time)),
+                      SimErrorCode::kOk);
+            ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+            ipc::ControlOp cop = ipc::ControlOp::kInvalid;
+            std::vector<uint8_t> cbody;
+            ipc::DeliveryAckConfirmMsg conf{};
+            ASSERT_TRUE(ipc::ParseControlFrame(rf, &cop, &cbody));
+            ASSERT_EQ(cop, ipc::ControlOp::kDeliveryAckConfirm);
+            ASSERT_TRUE(ipc::DecodeDeliveryAckConfirm(cbody, &conf));
+            EXPECT_EQ(conf.status, SimErrorCode::kOk) << conf.reason;
+            EXPECT_TRUE(conf.delivery_ok);
+            EXPECT_TRUE(conf.ack_ok);
+            EXPECT_GT(conf.compute_latency_ns, 0)
+                << "compute_latency_ns must reflect real pre-step compute time (never hardcoded 0)";
+            EXPECT_GE(conf.delivery_latency_ns, conf.compute_latency_ns);
+            ++confirmed_groups;
+        }
+    }
+
+    EXPECT_EQ(confirmed_groups, 4u);
+    EXPECT_EQ(full_resolution_streams_verified, 5u);
+
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(ipc::ControlOp::kStopReq, {}, req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(conn->SendFrame(
+                  ipc::MakeControlFrame(ipc::ControlOp::kDisconnectReq, {}, req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    conn->Close();
+
+    int server_rc = -1;
+    ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << "Server hung:\n" << server.Output();
+    EXPECT_EQ(server_rc, 0) << server.Output();
+}
+
+// ============================================================================
+// Test 6: Concurrent kAdvancingClient + kObserver Sharing, Role Conflict &
+//         Synchronized Sample Broadcast + BarrierAck / ReleaseLease Tracking
+// ============================================================================
+
+TEST(CrossProcessIpcTest, ConcurrentAdvancingAndObserverClientsWithLeaseAndBarrierTracking) {
+    ASSERT_TRUE(fs::exists(BinPath("gs_sim_nogpu"))) << "Missing " << BinPath("gs_sim_nogpu");
+    ASSERT_TRUE(fs::exists(RunYamlPath())) << "Missing " << RunYamlPath();
+
+    ScopedSocketPath sock("uds_multi_client");
+
+    // 3 sessions: advancing client + rejected duplicate advancing client + concurrent observer
+    ChildProcess server;
+    ASSERT_TRUE(server.Start({
+        BinPath("gs_sim_nogpu"),
+        "--serve-uds", sock.path,
+        "--max-sessions", "3",
+    }));
+    ASSERT_TRUE(server.WaitForOutputContains("Listening UDS", 5000))
+        << "Server output:\n" << server.Output();
+
+    // 1. Connect primary advancing client
+    auto adv_conn = ipc::ConnectUdsWithRetry(sock.path, 5000);
+    ASSERT_NE(adv_conn, nullptr);
+
+    uint64_t adv_req = 1;
+    WireFrame rf{};
+    ipc::ConnectReq adv_creq{};
+    adv_creq.client_name = "advancing_client";
+    adv_creq.requested_roles = ClientRole::kAdvancingClient | ClientRole::kControlClient;
+    adv_creq.prefer_shm = true;
+    ASSERT_EQ(adv_conn->SendFrame(ipc::MakeFrame(WireMessageType::kConnect,
+                                                 ipc::EncodeConnectReq(adv_creq), adv_req++)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(adv_conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ipc::ConnectAck adv_cack{};
+    ASSERT_TRUE(ipc::DecodeConnectAck(rf.payload, &adv_cack));
+    ASSERT_EQ(adv_cack.status, SimErrorCode::kOk);
+    ASSERT_TRUE(adv_cack.supports_shm);
+    ShmRingChannel adv_shm;
+    ASSERT_EQ(adv_shm.Open(adv_cack.shm_name), SimErrorCode::kOk);
+
+    // Load config, subscribe, and start on advancing client
+    ipc::LoadConfigReq lreq{};
+    lreq.config_path = RunYamlPath();
+    ASSERT_EQ(adv_conn->SendFrame(ipc::MakeControlFrame(
+                  ipc::ControlOp::kLoadConfigReq, ipc::EncodeLoadConfigReq(lreq), adv_req++)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(adv_conn->RecvFrame(&rf, 10000), SimErrorCode::kOk);
+    ipc::ControlOp op = ipc::ControlOp::kInvalid;
+    std::vector<uint8_t> body;
+    ipc::LifecycleResp lresp{};
+    ASSERT_TRUE(ipc::ParseControlFrame(rf, &op, &body));
+    ASSERT_EQ(op, ipc::ControlOp::kLoadConfigResp);
+    ASSERT_TRUE(ipc::DecodeLifecycleResp(body, &lresp));
+    ASSERT_EQ(lresp.status, SimErrorCode::kOk);
+    const RunBatchId run_id = lresp.run_id;
+
+    ipc::SubscribeReq sub_req{};
+    sub_req.sensor_ids = {"*"};
+    ASSERT_EQ(adv_conn->SendFrame(ipc::MakeFrame(WireMessageType::kSubscribe,
+                                                 ipc::EncodeSubscribeReq(sub_req), adv_req++,
+                                                 run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(adv_conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(rf.header.msg_type, WireMessageType::kSubscribeAck);
+
+    ASSERT_EQ(adv_conn->SendFrame(
+                  ipc::MakeControlFrame(ipc::ControlOp::kStartReq, {}, adv_req++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(adv_conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+
+    // 2. Verify a second concurrent kAdvancingClient is rejected with kRoleConflict
+    {
+        auto dup_conn = ipc::ConnectUdsWithRetry(sock.path, 5000);
+        ASSERT_NE(dup_conn, nullptr);
+        ipc::ConnectReq dup_creq{};
+        dup_creq.client_name = "duplicate_advancing";
+        dup_creq.requested_roles = static_cast<uint32_t>(ClientRole::kAdvancingClient);
+        dup_creq.prefer_shm = false;
+        ASSERT_EQ(dup_conn->SendFrame(ipc::MakeFrame(WireMessageType::kConnect,
+                                                     ipc::EncodeConnectReq(dup_creq), 1)),
+                  SimErrorCode::kOk);
+        WireFrame dup_rf{};
+        ASSERT_EQ(dup_conn->RecvFrame(&dup_rf, 5000), SimErrorCode::kOk);
+        ASSERT_EQ(dup_rf.header.msg_type, WireMessageType::kConnectAck);
+        ipc::ConnectAck dup_cack{};
+        ASSERT_TRUE(ipc::DecodeConnectAck(dup_rf.payload, &dup_cack));
+        EXPECT_EQ(dup_cack.status, SimErrorCode::kRoleConflict);
+        dup_conn->Close();
+    }
+
+    // 3. Connect concurrent kObserver client sharing the same SimEngineApp
+    auto obs_conn = ipc::ConnectUdsWithRetry(sock.path, 5000);
+    ASSERT_NE(obs_conn, nullptr);
+    uint64_t obs_req = 1;
+    ipc::ConnectReq obs_creq{};
+    obs_creq.client_name = "passive_observer";
+    obs_creq.requested_roles = static_cast<uint32_t>(ClientRole::kObserver);
+    obs_creq.prefer_shm = true;
+    ASSERT_EQ(obs_conn->SendFrame(ipc::MakeFrame(WireMessageType::kConnect,
+                                                 ipc::EncodeConnectReq(obs_creq), obs_req++)),
+              SimErrorCode::kOk);
+    WireFrame obs_rf{};
+    ASSERT_EQ(obs_conn->RecvFrame(&obs_rf, 5000), SimErrorCode::kOk);
+    ipc::ConnectAck obs_cack{};
+    ASSERT_TRUE(ipc::DecodeConnectAck(obs_rf.payload, &obs_cack));
+    ASSERT_EQ(obs_cack.status, SimErrorCode::kOk);
+    ASSERT_TRUE(obs_cack.supports_shm);
+    EXPECT_EQ(obs_cack.run_id, run_id);
+    ShmRingChannel obs_shm;
+    ASSERT_EQ(obs_shm.Open(obs_cack.shm_name), SimErrorCode::kOk);
+
+    // Observer subscribes to "*"
+    ASSERT_EQ(obs_conn->SendFrame(ipc::MakeFrame(WireMessageType::kSubscribe,
+                                                 ipc::EncodeSubscribeReq(sub_req), obs_req++,
+                                                 run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(obs_conn->RecvFrame(&obs_rf, 5000), SimErrorCode::kOk);
+    ipc::SubscribeAckMsg obs_sub_ack{};
+    ASSERT_TRUE(ipc::DecodeSubscribeAck(obs_rf.payload, &obs_sub_ack));
+    ASSERT_EQ(obs_sub_ack.status, SimErrorCode::kOk);
+    ASSERT_FALSE(obs_sub_ack.streams.empty());
+
+    // Observer attempting to advance simulation MUST be rejected with kRoleConflict
+    {
+        ipc::StepReqMsg bad_step{};
+        bad_step.expected_step = 1;
+        ASSERT_EQ(obs_conn->SendFrame(ipc::MakeFrame(WireMessageType::kStepRequest,
+                                                     ipc::EncodeStepReq(bad_step), obs_req++,
+                                                     run_id)),
+                  SimErrorCode::kOk);
+        ASSERT_EQ(obs_conn->RecvFrame(&obs_rf, 5000), SimErrorCode::kOk);
+        ASSERT_EQ(obs_rf.header.msg_type, WireMessageType::kStepResponse);
+        ipc::StepRespMsg bad_resp{};
+        ASSERT_TRUE(ipc::DecodeStepResp(obs_rf.payload, &bad_resp));
+        EXPECT_EQ(bad_resp.error, SimErrorCode::kRoleConflict);
+    }
+
+    // 4. Drive 3 steps on advancing client while observer concurrently receives broadcast steps
+    std::vector<uint32_t> obs_step_counts;
+    std::vector<uint64_t> obs_step_indices;
+    std::vector<std::string> obs_sensor_seq_log;
+    std::atomic<bool> obs_ok{true};
+
+    std::thread obs_thread([&]() {
+        for (uint32_t s = 0; s < 3; ++s) {
+            uint32_t count = 0;
+            bool got_resp = false;
+            ipc::StepRespMsg sresp{};
+            std::vector<BufferLease> leases;
+            while (!got_resp) {
+                WireFrame frame{};
+                if (obs_conn->RecvFrame(&frame, 10000) != SimErrorCode::kOk) {
+                    obs_ok.store(false);
+                    return;
+                }
+                if (frame.header.msg_type == WireMessageType::kSensorSample) {
+                    ipc::SensorSampleMsg sm{};
+                    if (!ipc::DecodeStandardSample(frame.payload, &sm)) {
+                        obs_ok.store(false);
+                        return;
+                    }
+                    std::vector<uint8_t> payload;
+                    if (sm.payload_in_shm) {
+                        uint64_t seq = 0;
+                        if (obs_shm.Pop(&payload, &seq) != SimErrorCode::kOk || seq != sm.shm_seq) {
+                            obs_ok.store(false);
+                            return;
+                        }
+                    } else {
+                        payload = std::move(sm.inline_payload);
+                    }
+                    if (HilEdfSender::ComputeChecksum(payload) != sm.checksum ||
+                        !sm.header.lease.IsValid()) {
+                        obs_ok.store(false);
+                        return;
+                    }
+                    leases.push_back(sm.header.lease);
+                    obs_sensor_seq_log.push_back(sm.header.sensor_id + "#" +
+                                                 std::to_string(sm.header.sequence));
+                    ++count;
+                } else if (frame.header.msg_type == WireMessageType::kStepResponse) {
+                    if (!ipc::DecodeStepResp(frame.payload, &sresp)) {
+                        obs_ok.store(false);
+                        return;
+                    }
+                    got_resp = true;
+                }
+            }
+            for (const auto& l : leases) {
+                obs_conn->SendFrame(ipc::MakeFrame(WireMessageType::kReleaseLease,
+                                                   ipc::EncodeReleaseLease(l), obs_req++, run_id,
+                                                   sresp.t_end));
+            }
+            ipc::BarrierAckMsg back{};
+            back.run_id = run_id;
+            back.request_id = sresp.request_id;
+            back.step_index = sresp.step_index;
+            back.achieved_level = CompletionLevel::kCallbackCompleted;
+            back.status = SimErrorCode::kOk;
+            back.received_samples = count;
+            obs_conn->SendFrame(ipc::MakeFrame(WireMessageType::kBarrierAck,
+                                               ipc::EncodeBarrierAck(back), sresp.request_id,
+                                               run_id, sresp.t_end));
+            obs_step_counts.push_back(count);
+            obs_step_indices.push_back(sresp.step_index);
+        }
+    });
+    struct ObserverThreadGuard {
+        std::thread& t;
+        SocketWireTransport* conn;
+        ~ObserverThreadGuard() {
+            if (t.joinable()) {
+                if (conn) conn->Close();
+                t.join();
+            }
+        }
+    } obs_guard{obs_thread, obs_conn.get()};
+
+    std::vector<uint32_t> adv_step_counts;
+    std::vector<uint64_t> adv_step_indices;
+    std::vector<std::string> adv_sensor_seq_log;
+
+    for (uint32_t step = 1; step <= 3; ++step) {
+        const uint64_t step_req_id = adv_req++;
+        ipc::StepReqMsg sreq{};
+        sreq.expected_step = step;
+        ASSERT_EQ(adv_conn->SendFrame(ipc::MakeFrame(WireMessageType::kStepRequest,
+                                                     ipc::EncodeStepReq(sreq), step_req_id,
+                                                     run_id)),
+                  SimErrorCode::kOk);
+        uint32_t count = 0;
+        bool got_resp = false;
+        ipc::StepRespMsg sresp{};
+        std::vector<BufferLease> leases;
+        while (!got_resp) {
+            ASSERT_EQ(adv_conn->RecvFrame(&rf, 10000), SimErrorCode::kOk);
+            if (rf.header.msg_type == WireMessageType::kSensorSample) {
+                ipc::SensorSampleMsg sm{};
+                ASSERT_TRUE(ipc::DecodeStandardSample(rf.payload, &sm));
+                std::vector<uint8_t> payload;
+                if (sm.payload_in_shm) {
+                    uint64_t seq = 0;
+                    ASSERT_EQ(adv_shm.Pop(&payload, &seq), SimErrorCode::kOk);
+                    EXPECT_EQ(seq, sm.shm_seq);
+                } else {
+                    payload = std::move(sm.inline_payload);
+                }
+                EXPECT_EQ(HilEdfSender::ComputeChecksum(payload), sm.checksum);
+                EXPECT_TRUE(sm.header.lease.IsValid());
+                leases.push_back(sm.header.lease);
+                adv_sensor_seq_log.push_back(sm.header.sensor_id + "#" +
+                                             std::to_string(sm.header.sequence));
+                ++count;
+            } else if (rf.header.msg_type == WireMessageType::kStepResponse) {
+                ASSERT_TRUE(ipc::DecodeStepResp(rf.payload, &sresp));
+                got_resp = true;
+            }
+        }
+        EXPECT_EQ(sresp.error, SimErrorCode::kOk);
+        for (const auto& l : leases) {
+            ASSERT_EQ(adv_conn->SendFrame(ipc::MakeFrame(WireMessageType::kReleaseLease,
+                                                         ipc::EncodeReleaseLease(l), adv_req++,
+                                                         run_id, sresp.t_end)),
+                      SimErrorCode::kOk);
+        }
+        ipc::BarrierAckMsg back{};
+        back.run_id = run_id;
+        back.request_id = step_req_id;
+        back.step_index = sresp.step_index;
+        back.achieved_level = CompletionLevel::kCallbackCompleted;
+        back.status = SimErrorCode::kOk;
+        back.received_samples = count;
+        ASSERT_EQ(adv_conn->SendFrame(ipc::MakeFrame(WireMessageType::kBarrierAck,
+                                                     ipc::EncodeBarrierAck(back), step_req_id,
+                                                     run_id, sresp.t_end)),
+                  SimErrorCode::kOk);
+        adv_step_counts.push_back(count);
+        adv_step_indices.push_back(sresp.step_index);
+    }
+
+    obs_thread.join();
+    ASSERT_TRUE(obs_ok.load()) << "Observer thread failed while receiving synchronized broadcast";
+
+    // Both clients must have received identical synchronized samples [4, 5, 7]
+    const std::vector<uint32_t> expected_counts = {4u, 5u, 7u};
+    EXPECT_EQ(adv_step_counts, expected_counts);
+    EXPECT_EQ(obs_step_counts, expected_counts);
+    EXPECT_EQ(obs_step_indices, adv_step_indices);
+    EXPECT_EQ(obs_sensor_seq_log, adv_sensor_seq_log);
+
+    // Clean disconnect of observer first (must NOT stop simulation), then advancing client
+    ASSERT_EQ(obs_conn->SendFrame(
+                  ipc::MakeControlFrame(ipc::ControlOp::kDisconnectReq, {}, obs_req++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(obs_conn->RecvFrame(&obs_rf, 5000), SimErrorCode::kOk);
+    obs_shm.Close();
+    obs_conn->Close();
+
+    ASSERT_EQ(adv_conn->SendFrame(
+                  ipc::MakeControlFrame(ipc::ControlOp::kStopReq, {}, adv_req++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(adv_conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(adv_conn->SendFrame(
+                  ipc::MakeControlFrame(ipc::ControlOp::kDisconnectReq, {}, adv_req++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(adv_conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    adv_shm.Close();
+    adv_conn->Close();
+
+    int server_rc = -1;
+    ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << "Server hung:\n" << server.Output();
+    EXPECT_EQ(server_rc, 0) << server.Output();
+    EXPECT_NE(server.Output().find("sessions=3"), std::string::npos) << server.Output();
 }

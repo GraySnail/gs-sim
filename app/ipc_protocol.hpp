@@ -42,7 +42,11 @@ enum class ControlOp : uint16_t {
     kDeliveryAckConfirm = 21,
     kStreamHilReq = 22,
     kStreamHilResp = 23,
+    kSetPresetReq = 24,
+    kSetPresetResp = 25,
 };
+
+constexpr uint32_t kMaxSafeIpcPayloadBytes = 16u * 1024u * 1024u;  // 16 MiB safe wire/SHM cap
 
 enum class WireSampleKind : uint8_t {
     kStandardSample = 0,
@@ -163,6 +167,8 @@ struct SubscribeAckMsg {
     uint32_t hil_config_version = 1;
     uint32_t hil_calibration_version = 1;
     bool hil_strict_mode = false;
+    bool hil_ptp_hardware_locked = false;
+    bool hil_ptp_simulated_local = false;
     HilDeadlineBudget hil_budget{};
     std::vector<HilStreamSpec> hil_streams;
     std::string error_message;
@@ -209,6 +215,10 @@ struct StepRespMsg {
     float ego_vy = 0.0f;
     float ego_vz = 0.0f;
     std::string error_detail;
+    double step_wall_ms = 0.0;
+    double physics_ms = 0.0;
+    double render_gpu_ms = 0.0;
+    double sensor_cpu_ms = 0.0;
 };
 
 struct BarrierAckMsg {
@@ -251,6 +261,7 @@ struct DeliveryAckConfirmMsg {
     bool ack_ok = false;
     int64_t delivery_latency_ns = 0;
     int64_t ack_latency_ns = 0;
+    int64_t compute_latency_ns = 0;
     std::string reason;
 };
 
@@ -265,6 +276,72 @@ struct StreamHilRespMsg {
     uint32_t steps_executed = 0;
     uint64_t groups_sent = 0;
     std::string error_detail;
+};
+
+struct SetPresetReq {
+    std::string preset;
+};
+
+struct IpcLidarPoint {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float intensity = 0.0f;
+};
+
+struct IpcLidarPayload {
+    RunBatchId run_batch = 0;
+    uint32_t stream_id = 0;
+    uint64_t sample_id = 0;
+    uint64_t sequence = 0;
+    RationalTime sample_time_end{};
+    uint32_t point_count = 0;
+    float accumulated_azimuth_deg = 0.0f;
+    bool complete = false;
+    std::vector<IpcLidarPoint> points;
+};
+
+struct IpcRadarDetection {
+    float range_m = 0.0f;
+    float azimuth_rad = 0.0f;
+    float radial_velocity_mps = 0.0f;
+    float intensity_db = 0.0f;
+};
+
+struct IpcRadarPayload {
+    RunBatchId run_batch = 0;
+    uint32_t stream_id = 0;
+    uint64_t sample_id = 0;
+    uint64_t sequence = 0;
+    RationalTime sample_time_end{};
+    uint32_t detection_count = 0;
+    std::vector<IpcRadarDetection> detections;
+};
+
+struct IpcChassisWheel {
+    uint8_t axle_index = 0;
+    uint8_t side = 0;  // 0 = left, 1 = right
+    float omega_radps = 0.0f;
+    float slip_ratio = 0.0f;
+};
+
+struct IpcChassisPayload {
+    RunBatchId run_batch = 0;
+    uint32_t stream_id = 0;
+    uint64_t sample_id = 0;
+    uint64_t sequence = 0;
+    RationalTime sample_time_end{};
+    float speed_mps = 0.0f;
+    double odometer_m = 0.0;
+    float steering_wheel_angle_rad = 0.0f;
+    float brake_pedal = 0.0f;
+    bool has_extended = false;
+    float throttle_pedal = 0.0f;
+    uint8_t actual_gear = 0;
+    bool abs_active = false;
+    bool esc_active = false;
+    bool tcs_active = false;
+    std::vector<IpcChassisWheel> wheels;
 };
 
 // ============================================================================
@@ -526,6 +603,8 @@ inline std::vector<uint8_t> EncodeSubscribeAck(const SubscribeAckMsg& m) {
         w.WriteU32(hs.priority);
     }
     w.WriteString(m.error_message);
+    w.WriteU8(m.hil_ptp_hardware_locked ? 1u : 0u);
+    w.WriteU8(m.hil_ptp_simulated_local ? 1u : 0u);
     return w.TakeBuffer();
 }
 
@@ -579,7 +658,19 @@ inline bool DecodeSubscribeAck(const std::vector<uint8_t>& buf, SubscribeAckMsg*
         }
         hs.pixel_format = static_cast<PixelFormat>(pf);
     }
-    return r.ReadString(&out->error_message);
+    if (!r.ReadString(&out->error_message)) {
+        return false;
+    }
+    out->hil_ptp_hardware_locked = false;
+    out->hil_ptp_simulated_local = false;
+    if (r.Remaining() >= 2u) {
+        uint8_t hw_ptp = 0, sim_ptp = 0;
+        if (r.ReadU8(&hw_ptp) && r.ReadU8(&sim_ptp)) {
+            out->hil_ptp_hardware_locked = (hw_ptp != 0);
+            out->hil_ptp_simulated_local = (sim_ptp != 0);
+        }
+    }
+    return true;
 }
 
 inline std::vector<uint8_t> EncodeStepReq(const StepReqMsg& m) {
@@ -663,6 +754,10 @@ inline std::vector<uint8_t> EncodeStepResp(const StepRespMsg& m) {
     w.WriteF32(m.ego_vy);
     w.WriteF32(m.ego_vz);
     w.WriteString(m.error_detail);
+    w.WriteF64(m.step_wall_ms);
+    w.WriteF64(m.physics_ms);
+    w.WriteF64(m.render_gpu_ms);
+    w.WriteF64(m.sensor_cpu_ms);
     return w.TakeBuffer();
 }
 
@@ -683,6 +778,19 @@ inline bool DecodeStepResp(const std::vector<uint8_t>& buf, StepRespMsg* out) {
     }
     out->error = static_cast<SimErrorCode>(err);
     out->lidar_scan_completed = (lidar != 0);
+    out->step_wall_ms = 0.0;
+    out->physics_ms = 0.0;
+    out->render_gpu_ms = 0.0;
+    out->sensor_cpu_ms = 0.0;
+    if (r.Remaining() >= 32u) {
+        double sw = 0.0, pm = 0.0, rg = 0.0, sc = 0.0;
+        if (r.ReadF64(&sw) && r.ReadF64(&pm) && r.ReadF64(&rg) && r.ReadF64(&sc)) {
+            out->step_wall_ms = sw;
+            out->physics_ms = pm;
+            out->render_gpu_ms = rg;
+            out->sensor_cpu_ms = sc;
+        }
+    }
     return true;
 }
 
@@ -978,6 +1086,7 @@ inline std::vector<uint8_t> EncodeDeliveryAckConfirm(const DeliveryAckConfirmMsg
     w.WriteI64(m.delivery_latency_ns);
     w.WriteI64(m.ack_latency_ns);
     w.WriteString(m.reason);
+    w.WriteI64(m.compute_latency_ns);
     return w.TakeBuffer();
 }
 
@@ -994,6 +1103,13 @@ inline bool DecodeDeliveryAckConfirm(const std::vector<uint8_t>& buf, DeliveryAc
     out->status = static_cast<SimErrorCode>(st);
     out->delivery_ok = (dok != 0);
     out->ack_ok = (aok != 0);
+    out->compute_latency_ns = 0;
+    if (r.Remaining() >= 8u) {
+        int64_t comp_ns = 0;
+        if (r.ReadI64(&comp_ns)) {
+            out->compute_latency_ns = comp_ns;
+        }
+    }
     return true;
 }
 
@@ -1035,6 +1151,129 @@ inline bool DecodeStreamHilResp(const std::vector<uint8_t>& buf, StreamHilRespMs
     return true;
 }
 
+inline std::vector<uint8_t> EncodeSetPresetReq(const SetPresetReq& m) {
+    ByteWriter w;
+    w.WriteString(m.preset);
+    return w.TakeBuffer();
+}
+
+inline bool DecodeSetPresetReq(const std::vector<uint8_t>& buf, SetPresetReq* out) {
+    if (!out) return false;
+    ByteReader r(buf);
+    return r.ReadString(&out->preset);
+}
+
+inline std::vector<uint8_t> EncodeReleaseLease(const BufferLease& lease) {
+    ByteWriter w;
+    w.WriteBufferLease(lease);
+    return w.TakeBuffer();
+}
+
+inline bool DecodeReleaseLease(const std::vector<uint8_t>& buf, BufferLease* out) {
+    if (!out) return false;
+    *out = BufferLease{};
+    ByteReader r(buf);
+    if (r.ReadBufferLease(out)) {
+        return true;
+    }
+    // Backward-compatible fallback for bare 8-byte lease_id payloads.
+    ByteReader r8(buf);
+    uint64_t lid = 0;
+    if (buf.size() == 8u && r8.ReadU64(&lid)) {
+        out->lease_id = lid;
+        return true;
+    }
+    return false;
+}
+
+inline bool DecodeLidarPayload(const std::vector<uint8_t>& buf, IpcLidarPayload* out) {
+    if (!out) return false;
+    *out = IpcLidarPayload{};
+    ByteReader r(buf);
+    uint8_t complete = 0;
+    if (!r.ReadU64(&out->run_batch) || !r.ReadU32(&out->stream_id) ||
+        !r.ReadU64(&out->sample_id) || !r.ReadU64(&out->sequence) ||
+        !r.ReadRationalTime(&out->sample_time_end) || !r.ReadU32(&out->point_count) ||
+        !r.ReadF32(&out->accumulated_azimuth_deg) || !r.ReadU8(&complete)) {
+        return false;
+    }
+    out->complete = (complete != 0);
+    // Bound allocation to available bytes (16 bytes per packed float[4] point).
+    const size_t avail_points = r.Remaining() / 16u;
+    const size_t n = std::min<size_t>(out->point_count, avail_points);
+    out->points.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!r.ReadF32(&out->points[i].x) || !r.ReadF32(&out->points[i].y) ||
+            !r.ReadF32(&out->points[i].z) || !r.ReadF32(&out->points[i].intensity)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool DecodeRadarPayload(const std::vector<uint8_t>& buf, IpcRadarPayload* out) {
+    if (!out) return false;
+    *out = IpcRadarPayload{};
+    ByteReader r(buf);
+    if (!r.ReadU64(&out->run_batch) || !r.ReadU32(&out->stream_id) ||
+        !r.ReadU64(&out->sample_id) || !r.ReadU64(&out->sequence) ||
+        !r.ReadRationalTime(&out->sample_time_end) || !r.ReadU32(&out->detection_count)) {
+        return false;
+    }
+    const size_t avail_dets = r.Remaining() / 16u;
+    const size_t n = std::min<size_t>(out->detection_count, avail_dets);
+    out->detections.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!r.ReadF32(&out->detections[i].range_m) ||
+            !r.ReadF32(&out->detections[i].azimuth_rad) ||
+            !r.ReadF32(&out->detections[i].radial_velocity_mps) ||
+            !r.ReadF32(&out->detections[i].intensity_db)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool DecodeChassisPayload(const std::vector<uint8_t>& buf, IpcChassisPayload* out) {
+    if (!out) return false;
+    *out = IpcChassisPayload{};
+    ByteReader r(buf);
+    if (!r.ReadU64(&out->run_batch) || !r.ReadU32(&out->stream_id) ||
+        !r.ReadU64(&out->sample_id) || !r.ReadU64(&out->sequence) ||
+        !r.ReadRationalTime(&out->sample_time_end) || !r.ReadF32(&out->speed_mps) ||
+        !r.ReadF64(&out->odometer_m) || !r.ReadF32(&out->steering_wheel_angle_rad) ||
+        !r.ReadF32(&out->brake_pedal)) {
+        return false;
+    }
+    // Optional extended chassis telemetry (throttle, gear, ABS/ESC/TCS, real wheel speeds/slip).
+    if (r.Remaining() >= 10u) {
+        float throttle = 0.0f;
+        uint8_t gear = 0;
+        uint8_t flags = 0;
+        uint32_t wcount = 0;
+        if (r.ReadF32(&throttle) && r.ReadU8(&gear) && r.ReadU8(&flags) && r.ReadU32(&wcount)) {
+            out->has_extended = true;
+            out->throttle_pedal = throttle;
+            out->actual_gear = gear;
+            out->abs_active = (flags & 0x01u) != 0u;
+            out->esc_active = (flags & 0x02u) != 0u;
+            out->tcs_active = (flags & 0x04u) != 0u;
+            const size_t avail_wheels = r.Remaining() / 10u;
+            const size_t n = std::min<size_t>(std::min<uint32_t>(wcount, 16u), avail_wheels);
+            out->wheels.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (!r.ReadU8(&out->wheels[i].axle_index) || !r.ReadU8(&out->wheels[i].side) ||
+                    !r.ReadF32(&out->wheels[i].omega_radps) ||
+                    !r.ReadF32(&out->wheels[i].slip_ratio)) {
+                    out->wheels.resize(i);
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // ============================================================================
 // Connection & Statistics Helpers
 // ============================================================================
@@ -1043,10 +1282,31 @@ inline bool ParseTcpEndpoint(const std::string& spec, std::string* host_out, uin
     if (!port_out || spec.empty()) return false;
     std::string host = "127.0.0.1";
     std::string port_str = spec;
-    size_t colon = spec.rfind(':');
-    if (colon != std::string::npos) {
-        host = spec.substr(0, colon);
-        port_str = spec.substr(colon + 1);
+    if (spec.front() == '[') {
+        size_t rbracket = spec.find(']');
+        if (rbracket == std::string::npos || rbracket <= 1u ||
+            rbracket + 2u > spec.size() || spec[rbracket + 1u] != ':') {
+            return false;
+        }
+        host = spec.substr(1, rbracket - 1);
+        port_str = spec.substr(rbracket + 2);
+        if (host.empty() || host.find('[') != std::string::npos ||
+            host.find(']') != std::string::npos) {
+            return false;
+        }
+    } else {
+        if (spec.find('[') != std::string::npos || spec.find(']') != std::string::npos) {
+            return false;
+        }
+        size_t colon = spec.rfind(':');
+        if (colon != std::string::npos) {
+            host = spec.substr(0, colon);
+            port_str = spec.substr(colon + 1);
+            // Reject unbracketed bare IPv6 addresses containing extra colons (require [addr]:port).
+            if (host.find(':') != std::string::npos) {
+                return false;
+            }
+        }
     }
     if (port_str.empty()) return false;
     char* end = nullptr;
@@ -1057,6 +1317,15 @@ inline bool ParseTcpEndpoint(const std::string& spec, std::string* host_out, uin
     if (host_out) *host_out = host.empty() ? "127.0.0.1" : host;
     *port_out = static_cast<uint16_t>(p);
     return true;
+}
+
+inline SimErrorCode TcpListen(TcpLoopbackServer* server,
+                              const std::string& host,
+                              uint16_t port,
+                              int backlog = 16) {
+    if (!server) return SimErrorCode::kInvalidArgument;
+    const std::string effective_host = host.empty() ? "127.0.0.1" : host;
+    return server->Listen(effective_host, port, backlog);
 }
 
 inline std::unique_ptr<SocketWireTransport> ConnectUdsWithRetry(const std::string& path,
@@ -1070,15 +1339,26 @@ inline std::unique_ptr<SocketWireTransport> ConnectUdsWithRetry(const std::strin
     }
 }
 
-inline std::unique_ptr<SocketWireTransport> ConnectTcpWithRetry(uint16_t port,
+inline std::unique_ptr<SocketWireTransport> ConnectTcpWithRetry(const std::string& host,
+                                                                uint16_t port,
                                                                 int timeout_ms = 5000) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const std::string effective_host = host.empty() ? "127.0.0.1" : host;
     while (true) {
-        auto conn = ConnectTcpLoopback(port);
+        auto now = std::chrono::steady_clock::now();
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (rem_ms <= 0) rem_ms = 1;
+        auto conn = ConnectTcp(effective_host, port, std::min(rem_ms, 500));
         if (conn) return conn;
         if (std::chrono::steady_clock::now() >= deadline) return nullptr;
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
+}
+
+inline std::unique_ptr<SocketWireTransport> ConnectTcpWithRetry(uint16_t port,
+                                                                int timeout_ms = 5000) {
+    return ConnectTcpWithRetry("127.0.0.1", port, timeout_ms);
 }
 
 struct LatencyStats {
