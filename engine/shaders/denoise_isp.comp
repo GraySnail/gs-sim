@@ -91,7 +91,7 @@ void RunATrousDenoise(ivec2 px) {
 
     // Preserve sky & invalid fisheye pixels untouched.
     if (center_z <= 0.0) {
-        imageStore(img_out_hdr, px, center_hdr);
+        imageStore(img_out_hdr, px, vec4(center_hdr.rgb, 1.0));
         return;
     }
 
@@ -104,7 +104,7 @@ void RunATrousDenoise(ivec2 px) {
 
     // Keep crisp emissive primary surfaces (headlights/taillights/traffic lights/streetlights/lit windows) untouched.
     if (center_is_emissive && center_lum > 4.0) {
-        imageStore(img_out_hdr, px, center_hdr);
+        imageStore(img_out_hdr, px, vec4(center_hdr.rgb, 1.0));
         return;
     }
 

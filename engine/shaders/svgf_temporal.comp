@@ -18,17 +18,26 @@ layout(set = 0, binding = 1, rgba32f) uniform readonly image2D img_curr_normal_d
 layout(set = 0, binding = 2, rg32ui) uniform readonly uimage2D img_curr_ids;
 layout(set = 0, binding = 3, rg16f) uniform readonly image2D img_curr_motion_vec;
 
+// Compact per-camera history buffers:
+// - prev/out_temporal_hdr.a stores history_len (1..32), eliminating per-camera variance_hist ping-pong
+// - prev/out_hist_normal_depth uses rgba16f (0.1% relative depth accuracy vs 5% disocclusion threshold)
+// - prev/out_hist_ids uses r32ui packed (inst16 | (mat16 << 16))
 layout(set = 0, binding = 4, rgba16f) uniform readonly image2D img_prev_hdr;
 layout(set = 0, binding = 5, rg16f) uniform readonly image2D img_prev_moments;
-layout(set = 0, binding = 6, rg16f) uniform readonly image2D img_prev_variance_hist;
-layout(set = 0, binding = 7, rgba32f) uniform readonly image2D img_prev_normal_depth;
-layout(set = 0, binding = 8, rg32ui) uniform readonly uimage2D img_prev_ids;
+layout(set = 0, binding = 6, rgba16f) uniform readonly image2D img_prev_normal_depth;
+layout(set = 0, binding = 7, r32ui) uniform readonly uimage2D img_prev_ids;
 
-layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D img_out_temporal_hdr;
-layout(set = 0, binding = 10, rg16f) uniform writeonly image2D img_out_moments_next;
-layout(set = 0, binding = 11, rg16f) uniform writeonly image2D img_out_variance_hist;
-layout(set = 0, binding = 12, rgba32f) uniform writeonly image2D img_out_hist_normal_depth;
-layout(set = 0, binding = 13, rg32ui) uniform writeonly uimage2D img_out_hist_ids;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D img_out_temporal_hdr;
+layout(set = 0, binding = 9, rg16f) uniform writeonly image2D img_out_moments_next;
+layout(set = 0, binding = 10, rg16f) uniform writeonly image2D img_out_variance_hist;
+layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D img_out_hist_normal_depth;
+layout(set = 0, binding = 12, r32ui) uniform writeonly uimage2D img_out_hist_ids;
+
+uint PackHistId(uvec2 id) {
+    uint inst_hash = (id.x ^ (id.x >> 16u)) & 0xFFFFu;
+    uint mat_id = id.y & 0xFFFFu;
+    return inst_hash | (mat_id << 16u);
+}
 
 float Luminance(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -71,7 +80,7 @@ float ComputeSpatial3x3Variance(ivec2 px, float curr_z, vec3 curr_n, uvec2 curr_
     return max(0.0, m2 - m1 * m1);
 }
 
-bool ValidatePrevTap(ivec2 q, float curr_z, vec3 curr_n, uvec2 curr_id) {
+bool ValidatePrevTap(ivec2 q, float curr_z, vec3 curr_n, uint curr_packed_id) {
     if (q.x < 0 || q.y < 0 || q.x >= int(pc.width) || q.y >= int(pc.height)) {
         return false;
     }
@@ -79,11 +88,8 @@ bool ValidatePrevTap(ivec2 q, float curr_z, vec3 curr_n, uvec2 curr_id) {
     if (prev_nd.w <= 0.0) {
         return false;
     }
-    uvec2 prev_id = imageLoad(img_prev_ids, q).xy;
-    if (prev_id.x != curr_id.x) {
-        return false;
-    }
-    if ((prev_id.y & 0xFFFFu) != (curr_id.y & 0xFFFFu)) {
+    uint prev_packed_id = imageLoad(img_prev_ids, q).x;
+    if (prev_packed_id != curr_packed_id) {
         return false;
     }
     float rel_z = abs(prev_nd.w - curr_z) / max(curr_z, 0.05);
@@ -110,10 +116,11 @@ void main() {
     vec4 curr_nd = imageLoad(img_curr_normal_depth, px);
     uvec4 curr_id_full = imageLoad(img_curr_ids, px);
     uvec2 curr_id = curr_id_full.xy;
+    uint curr_packed_id = PackHistId(curr_id);
 
-    // Persist current G-buffer into this camera's isolated temporal history slot.
-    imageStore(img_out_hist_normal_depth, px, curr_nd);
-    imageStore(img_out_hist_ids, px, curr_id_full);
+    // Persist compact current G-buffer into this camera's isolated temporal history slot.
+    imageStore(img_out_hist_normal_depth, px, vec4(curr_nd.xyz, clamp(curr_nd.w, 0.0, 65000.0)));
+    imageStore(img_out_hist_ids, px, uvec4(curr_packed_id, 0u, 0u, 0u));
 
     float curr_lum = Luminance(curr_rgb);
     float curr_z = curr_nd.w;
@@ -157,15 +164,16 @@ void main() {
         for (int dy = 0; dy <= 1; ++dy) {
             for (int dx = 0; dx <= 1; ++dx) {
                 ivec2 q = p0 + ivec2(dx, dy);
-                if (!ValidatePrevTap(q, curr_z, curr_n, curr_id)) {
+                if (!ValidatePrevTap(q, curr_z, curr_n, curr_packed_id)) {
                     continue;
                 }
                 float w = wx[dx] * wy[dy];
                 if (w <= 1e-5) continue;
 
-                vec3 ph = max(imageLoad(img_prev_hdr, q).rgb, vec3(0.0));
+                vec4 ph4 = imageLoad(img_prev_hdr, q);
+                vec3 ph = max(ph4.rgb, vec3(0.0));
+                float phlen = max(ph4.a, 1.0);
                 vec2 pm = max(imageLoad(img_prev_moments, q).xy, vec2(0.0));
-                float phlen = max(imageLoad(img_prev_variance_hist, q).y, 1.0);
 
                 sum_hdr += ph * w;
                 sum_moments += pm * w;
@@ -196,7 +204,7 @@ void main() {
             var_out = mix(temporal_var, max(temporal_var, spatial_var), spatial_w);
         }
 
-        imageStore(img_out_temporal_hdr, px, vec4(max(temporal_hdr, vec3(0.0)), 1.0));
+        imageStore(img_out_temporal_hdr, px, vec4(max(temporal_hdr, vec3(0.0)), history_len));
         imageStore(img_out_moments_next, px, vec4(next_m.x, next_m.y, 0.0, 0.0));
         imageStore(img_out_variance_hist, px, vec4(min(var_out, 1000.0), history_len, 0.0, 0.0));
     } else {

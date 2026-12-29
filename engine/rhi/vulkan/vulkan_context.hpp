@@ -278,6 +278,7 @@ public:
                       VulkanBuffer& out_buf,
                       std::string* error_out = nullptr);
     void DestroyBuffer(VulkanBuffer& buf);
+    void InvalidateBuffer(const VulkanBuffer& buf) const;
 
     bool CreateImage2D(uint32_t width,
                        uint32_t height,

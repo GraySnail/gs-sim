@@ -311,17 +311,18 @@ private:
     struct RenderTargets {
         uint32_t width = 0;
         uint32_t height = 0;
-        VulkanImage hdr_raw{};          // rgba16f (photoreal_pt output)
-        VulkanImage hdr_ping{};         // rgba16f (A-Trous ping-pong)
-        VulkanImage hdr_pong{};         // rgba16f (A-Trous ping-pong / denoised)
-        VulkanImage bloom_h{};          // rgba16f (Bloom bright + H)
-        VulkanImage bloom_v{};          // rgba16f (Bloom V)
-        VulkanImage albedo{};           // rgba16f (denoiser guide)
-        VulkanImage normal_depth{};     // rgba32f (xyz = normal, w = linear depth)
-        VulkanImage ids{};              // rg32ui  (x = instance_id, y = mat | sem<<16)
-        VulkanImage motion_vec{};       // rg16f   (screen-space pixel displacement)
-        VulkanImage ldr_rgba8{};        // rgba8   (ACES ISP + Vignette + sRGB)
-        VulkanBuffer stg_ldr{};         // persistent host-visible readback staging for ldr_rgba8
+        VulkanImage hdr_raw{};            // rgba16f (photoreal_pt output)
+        VulkanImage hdr_ping{};           // rgba16f (A-Trous ping-pong)
+        VulkanImage hdr_pong{};           // rgba16f (A-Trous ping-pong / denoised)
+        VulkanImage bloom_h{};            // rgba16f (Bloom bright + H)
+        VulkanImage bloom_v{};            // rgba16f (Bloom V)
+        VulkanImage svgf_variance_hist{}; // rg16f   (transient per-frame SVGF variance + history_len)
+        VulkanImage albedo{};             // rgba16f (denoiser guide)
+        VulkanImage normal_depth{};       // rgba32f (xyz = normal, w = linear depth)
+        VulkanImage ids{};                // rg32ui  (x = instance_id, y = mat | sem<<16)
+        VulkanImage motion_vec{};         // rg16f   (screen-space pixel displacement)
+        VulkanImage ldr_rgba8{};          // rgba8   (ACES ISP + Vignette + sRGB)
+        VulkanBuffer stg_ldr{};           // persistent host-cached readback staging for ldr_rgba8
     };
 
     struct CameraTemporalKey {
@@ -350,11 +351,10 @@ private:
     };
 
     struct CameraTemporalState {
-        std::array<VulkanImage, 2> hdr{};           // rgba32f
-        std::array<VulkanImage, 2> moments{};       // rg16f (m1, m2)
-        std::array<VulkanImage, 2> variance_hist{}; // rg16f (variance, history_len)
-        std::array<VulkanImage, 2> normal_depth{};  // rgba32f
-        std::array<VulkanImage, 2> ids{};           // rg32ui
+        std::array<VulkanImage, 2> hdr{};          // rgba16f (rgb = temporal hdr, a = history_len)
+        std::array<VulkanImage, 2> moments{};      // rg16f   (m1, m2)
+        std::array<VulkanImage, 2> normal_depth{}; // rgba16f (xyz = normal, w = linear depth)
+        std::array<VulkanImage, 2> ids{};          // r32ui   (packed inst16 | mat16<<16)
         uint32_t write_idx = 0;
         bool has_valid_history = false;
         uint64_t frame_count = 0;

@@ -906,17 +906,44 @@ bool VulkanContext::CreateBuffer(VkDeviceSize size,
     buf_ci.usage = usage;
     buf_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
+    const bool is_host_visible = (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    const bool is_readback =
+        is_host_visible &&
+        ((mem_props & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0 ||
+         ((usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0 &&
+          (mem_props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0));
+
     if (vma_allocator_ != VK_NULL_HANDLE) {
         VmaAllocationCreateInfo alloc_ci{};
-        alloc_ci.usage = VMA_MEMORY_USAGE_UNKNOWN;
-        alloc_ci.requiredFlags = mem_props;
-        if ((mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
-            alloc_ci.flags |= VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        if (is_readback) {
+            // Prefer cached system RAM (HOST_VISIBLE | HOST_COHERENT | HOST_CACHED) so CPU reads
+            // avoid uncached Write-Combining (WC) PCIe stalls (~20 MB/s -> ~25 GB/s on RTX GPUs).
+            alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                             VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            alloc_ci.requiredFlags = (mem_props & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            alloc_ci.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        } else {
+            alloc_ci.usage = VMA_MEMORY_USAGE_UNKNOWN;
+            alloc_ci.requiredFlags = mem_props;
+            if (is_host_visible) {
+                alloc_ci.flags |= VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            }
         }
 
         VmaAllocationInfo alloc_info{};
         VkResult res = vmaCreateBuffer(vma_allocator_, &buf_ci, &alloc_ci,
                                        &out_buf.buffer, &out_buf.allocation, &alloc_info);
+        if (res != VK_SUCCESS && is_readback) {
+            // Fallback for unusual drivers without a matching AUTO_PREFER_HOST type.
+            alloc_ci = {};
+            alloc_ci.usage = VMA_MEMORY_USAGE_UNKNOWN;
+            alloc_ci.requiredFlags = (mem_props & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            alloc_ci.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            alloc_ci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            res = vmaCreateBuffer(vma_allocator_, &buf_ci, &alloc_ci,
+                                  &out_buf.buffer, &out_buf.allocation, &alloc_info);
+        }
         if (res != VK_SUCCESS) {
             out_buf = {};
             if (error_out) {
@@ -927,9 +954,7 @@ bool VulkanContext::CreateBuffer(VkDeviceSize size,
         out_buf.memory = alloc_info.deviceMemory;
         out_buf.size = alloc_info.size;
         out_buf.category = category;
-        out_buf.mapped = ((mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
-                             ? alloc_info.pMappedData
-                             : nullptr;
+        out_buf.mapped = is_host_visible ? alloc_info.pMappedData : nullptr;
         vram_tracker_.RecordAllocation(category, out_buf.size);
         return true;
     }
@@ -942,7 +967,15 @@ bool VulkanContext::CreateBuffer(VkDeviceSize size,
     VkMemoryRequirements mem_req{};
     vkGetBufferMemoryRequirements(device_, out_buf.buffer, &mem_req);
 
-    auto mem_type = FindMemoryType(mem_req.memoryTypeBits, mem_props);
+    std::optional<uint32_t> mem_type;
+    if (is_readback) {
+        mem_type = FindMemoryType(mem_req.memoryTypeBits,
+                                  mem_props | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
+    if (!mem_type.has_value()) {
+        mem_type = FindMemoryType(mem_req.memoryTypeBits,
+                                  mem_props & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
     if (!mem_type.has_value()) {
         vkDestroyBuffer(device_, out_buf.buffer, nullptr);
         out_buf.buffer = VK_NULL_HANDLE;
@@ -979,12 +1012,28 @@ bool VulkanContext::CreateBuffer(VkDeviceSize size,
 
     out_buf.size = mem_req.size;
     out_buf.category = category;
-    if (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+    if (is_host_visible) {
         vkMapMemory(device_, out_buf.memory, 0, size, 0, &out_buf.mapped);
     }
 
     vram_tracker_.RecordAllocation(category, mem_req.size);
     return true;
+}
+
+void VulkanContext::InvalidateBuffer(const VulkanBuffer& buf) const {
+    if (!initialized_ || !buf.IsValid() || !buf.mapped) {
+        return;
+    }
+    if (vma_allocator_ != VK_NULL_HANDLE && buf.allocation != VK_NULL_HANDLE) {
+        vmaInvalidateAllocation(vma_allocator_, buf.allocation, 0, VK_WHOLE_SIZE);
+    } else if (buf.memory != VK_NULL_HANDLE) {
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = buf.memory;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(device_, 1, &range);
+    }
 }
 
 void VulkanContext::DestroyBuffer(VulkanBuffer& buf) {

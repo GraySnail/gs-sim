@@ -426,136 +426,147 @@ void GenerateFallbackHdriSky(uint32_t w, uint32_t h, std::vector<float>& out) {
     }
 }
 
-uint8_t ClampU8(float v) {
-    return static_cast<uint8_t>(std::clamp(std::lround(v), 0L, 255L));
-}
-
 bool EncodeSrgbRgba8ToPixelFormat(const uint8_t* rgba8,
                                   uint32_t width,
                                   uint32_t height,
                                   const PixelLayoutDescriptor& layout,
                                   std::vector<uint8_t>& out_buf,
                                   std::string* error_out) {
-    out_buf.assign(static_cast<size_t>(layout.total_bytes), 0u);
+    out_buf.resize(static_cast<size_t>(layout.total_bytes));
     if (layout.format == PixelFormat::kRGB24) {
         uint8_t* dst_base = out_buf.data() + layout.plane_offsets[0];
-        uint32_t stride = layout.row_strides[0];
+        const uint32_t stride = layout.row_strides[0];
         for (uint32_t y = 0; y < height; ++y) {
             uint8_t* row = dst_base + static_cast<size_t>(y) * stride;
-            const uint8_t* src = rgba8 + static_cast<size_t>(y) * width * 4;
+            const uint8_t* src = rgba8 + static_cast<size_t>(y) * width * 4u;
             for (uint32_t x = 0; x < width; ++x) {
-                row[x * 3 + 0] = src[x * 4 + 0];
-                row[x * 3 + 1] = src[x * 4 + 1];
-                row[x * 3 + 2] = src[x * 4 + 2];
+                const uint8_t* s = src + static_cast<size_t>(x) * 4u;
+                uint8_t* d = row + static_cast<size_t>(x) * 3u;
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
             }
         }
         return true;
     }
     if (layout.format == PixelFormat::kRGBA32) {
         uint8_t* dst_base = out_buf.data() + layout.plane_offsets[0];
-        uint32_t stride = layout.row_strides[0];
+        const uint32_t stride = layout.row_strides[0];
+        const size_t row_bytes = static_cast<size_t>(width) * 4u;
         for (uint32_t y = 0; y < height; ++y) {
             uint8_t* row = dst_base + static_cast<size_t>(y) * stride;
-            const uint8_t* src = rgba8 + static_cast<size_t>(y) * width * 4;
-            for (uint32_t x = 0; x < width; ++x) {
-                row[x * 4 + 0] = src[x * 4 + 0];
-                row[x * 4 + 1] = src[x * 4 + 1];
-                row[x * 4 + 2] = src[x * 4 + 2];
-                row[x * 4 + 3] = 255u;
-            }
+            const uint8_t* src = rgba8 + static_cast<size_t>(y) * row_bytes;
+            std::memcpy(row, src, row_bytes);
         }
         return true;
     }
+    if (layout.format != PixelFormat::kNV12 && layout.format != PixelFormat::kYUV420) {
+        if (error_out) *error_out = "Unsupported pixel format in photoreal encoder";
+        return false;
+    }
 
-    // 4:2:0 YUV conversion (NV12 / YUV420) using BT.709 or BT.601 coefficients.
+    // Fast single-pass row-pair Q14 integer fixed-point 4:2:0 YUV conversion (BT.709 / BT.601).
     const bool bt709 = (layout.color_matrix == ColorMatrix::kBT709);
-    const float kr = bt709 ? 0.2126f : 0.2990f;
-    const float kb = bt709 ? 0.0722f : 0.1140f;
-    const float kg = 1.0f - kr - kb;
+    const double kr = bt709 ? 0.2126 : 0.2990;
+    const double kb = bt709 ? 0.0722 : 0.1140;
+    const double kg = 1.0 - kr - kb;
     const bool limited = (layout.color_range == ColorRange::kLimited);
 
-    auto rgb_to_y = [&](float r, float g, float b) -> uint8_t {
-        float yv = kr * r + kg * g + kb * b;
-        return limited ? ClampU8(16.0f + yv * 219.0f) : ClampU8(yv * 255.0f);
-    };
-    auto rgb_to_uv = [&](float r, float g, float b, uint8_t& u_out, uint8_t& v_out) {
-        float yv = kr * r + kg * g + kb * b;
-        float cb = 0.5f * (b - yv) / (1.0f - kb);
-        float cr = 0.5f * (r - yv) / (1.0f - kr);
-        if (limited) {
-            u_out = ClampU8(128.0f + cb * 224.0f);
-            v_out = ClampU8(128.0f + cr * 224.0f);
-        } else {
-            u_out = ClampU8(128.0f + cb * 255.0f);
-            v_out = ClampU8(128.0f + cr * 255.0f);
-        }
+    constexpr int32_t kShift = 14;
+    constexpr int32_t kScale = 1 << kShift;
+    constexpr int32_t kHalf = 1 << (kShift - 1);
+
+    const double y_gain = limited ? (219.0 / 255.0) : 1.0;
+    const int32_t c_yr = static_cast<int32_t>(std::lround(y_gain * kr * kScale));
+    const int32_t c_yg = static_cast<int32_t>(std::lround(y_gain * kg * kScale));
+    const int32_t c_yb = static_cast<int32_t>(std::lround(y_gain * kb * kScale));
+    const int32_t y_bias = (limited ? 16 * kScale : 0) + kHalf;
+
+    // Chroma operates directly on the 2x2 sum (R, G, B in [0..1020]), dividing by 4 inside the scale.
+    const double uv_range = limited ? (224.0 / 255.0) : 1.0;
+    const double u_scale = (uv_range * 0.5 / (1.0 - kb)) * 0.25 * kScale;
+    const double v_scale = (uv_range * 0.5 / (1.0 - kr)) * 0.25 * kScale;
+    const int32_t c_ur = static_cast<int32_t>(std::lround(-kr * u_scale));
+    const int32_t c_ug = static_cast<int32_t>(std::lround(-kg * u_scale));
+    const int32_t c_ub = static_cast<int32_t>(std::lround((1.0 - kb) * u_scale));
+    const int32_t c_vr = static_cast<int32_t>(std::lround((1.0 - kr) * v_scale));
+    const int32_t c_vg = static_cast<int32_t>(std::lround(-kg * v_scale));
+    const int32_t c_vb = static_cast<int32_t>(std::lround(-kb * v_scale));
+    const int32_t uv_bias = 128 * kScale + kHalf;
+
+    auto clamp_u8 = [](int32_t v) -> uint8_t {
+        if (v < 0) return 0u;
+        if (v > 255) return 255u;
+        return static_cast<uint8_t>(v);
     };
 
     uint8_t* y_plane = out_buf.data() + layout.plane_offsets[0];
-    uint32_t y_stride = layout.row_strides[0];
-    for (uint32_t y = 0; y < height; ++y) {
-        uint8_t* dst = y_plane + static_cast<size_t>(y) * y_stride;
-        const uint8_t* src = rgba8 + static_cast<size_t>(y) * width * 4;
-        for (uint32_t x = 0; x < width; ++x) {
-            dst[x] = rgb_to_y(src[x * 4 + 0] / 255.0f,
-                              src[x * 4 + 1] / 255.0f,
-                              src[x * 4 + 2] / 255.0f);
-        }
-    }
+    const uint32_t y_stride = layout.row_strides[0];
+    const uint32_t cw = width / 2u;
+    const uint32_t ch = height / 2u;
+    const size_t src_row_stride = static_cast<size_t>(width) * 4u;
 
-    const uint32_t cw = width / 2;
-    const uint32_t ch = height / 2;
-    if (layout.format == PixelFormat::kNV12) {
-        uint8_t* uv_plane = out_buf.data() + layout.plane_offsets[1];
-        uint32_t uv_stride = layout.row_strides[1];
-        for (uint32_t cy = 0; cy < ch; ++cy) {
-            uint8_t* dst = uv_plane + static_cast<size_t>(cy) * uv_stride;
-            for (uint32_t cx = 0; cx < cw; ++cx) {
-                float r = 0.0f, g = 0.0f, b = 0.0f;
-                for (uint32_t dy = 0; dy < 2; ++dy) {
-                    for (uint32_t dx = 0; dx < 2; ++dx) {
-                        size_t idx = (static_cast<size_t>(cy * 2 + dy) * width + (cx * 2 + dx)) * 4;
-                        r += rgba8[idx + 0];
-                        g += rgba8[idx + 1];
-                        b += rgba8[idx + 2];
-                    }
-                }
-                uint8_t u8 = 128, v8 = 128;
-                rgb_to_uv(r / (4.0f * 255.0f), g / (4.0f * 255.0f), b / (4.0f * 255.0f), u8, v8);
-                dst[cx * 2 + 0] = u8;
-                dst[cx * 2 + 1] = v8;
-            }
-        }
-        return true;
-    }
-    if (layout.format == PixelFormat::kYUV420) {
-        uint8_t* u_plane = out_buf.data() + layout.plane_offsets[1];
-        uint8_t* v_plane = out_buf.data() + layout.plane_offsets[2];
-        uint32_t u_stride = layout.row_strides[1];
-        uint32_t v_stride = layout.row_strides[2];
-        for (uint32_t cy = 0; cy < ch; ++cy) {
-            uint8_t* du = u_plane + static_cast<size_t>(cy) * u_stride;
-            uint8_t* dv = v_plane + static_cast<size_t>(cy) * v_stride;
-            for (uint32_t cx = 0; cx < cw; ++cx) {
-                float r = 0.0f, g = 0.0f, b = 0.0f;
-                for (uint32_t dy = 0; dy < 2; ++dy) {
-                    for (uint32_t dx = 0; dx < 2; ++dx) {
-                        size_t idx = (static_cast<size_t>(cy * 2 + dy) * width + (cx * 2 + dx)) * 4;
-                        r += rgba8[idx + 0];
-                        g += rgba8[idx + 1];
-                        b += rgba8[idx + 2];
-                    }
-                }
-                uint8_t u8 = 128, v8 = 128;
-                rgb_to_uv(r / (4.0f * 255.0f), g / (4.0f * 255.0f), b / (4.0f * 255.0f), u8, v8);
+    const bool is_nv12 = (layout.format == PixelFormat::kNV12);
+    uint8_t* uv_plane = is_nv12 ? (out_buf.data() + layout.plane_offsets[1]) : nullptr;
+    uint8_t* u_plane = is_nv12 ? nullptr : (out_buf.data() + layout.plane_offsets[1]);
+    uint8_t* v_plane = is_nv12 ? nullptr : (out_buf.data() + layout.plane_offsets[2]);
+    const uint32_t uv_stride = is_nv12 ? layout.row_strides[1] : 0u;
+    const uint32_t u_stride = is_nv12 ? 0u : layout.row_strides[1];
+    const uint32_t v_stride = is_nv12 ? 0u : layout.row_strides[2];
+
+    for (uint32_t cy = 0; cy < ch; ++cy) {
+        const uint32_t y0 = cy * 2u;
+        const uint8_t* s0 = rgba8 + static_cast<size_t>(y0) * src_row_stride;
+        const uint8_t* s1 = s0 + src_row_stride;
+        uint8_t* dy0 = y_plane + static_cast<size_t>(y0) * y_stride;
+        uint8_t* dy1 = dy0 + y_stride;
+        uint8_t* duv = is_nv12 ? (uv_plane + static_cast<size_t>(cy) * uv_stride) : nullptr;
+        uint8_t* du = is_nv12 ? nullptr : (u_plane + static_cast<size_t>(cy) * u_stride);
+        uint8_t* dv = is_nv12 ? nullptr : (v_plane + static_cast<size_t>(cy) * v_stride);
+
+        for (uint32_t cx = 0; cx < cw; ++cx) {
+            const size_t o0 = static_cast<size_t>(cx) * 8u;
+            const int32_t r00 = s0[o0 + 0], g00 = s0[o0 + 1], b00 = s0[o0 + 2];
+            const int32_t r01 = s0[o0 + 4], g01 = s0[o0 + 5], b01 = s0[o0 + 6];
+            const int32_t r10 = s1[o0 + 0], g10 = s1[o0 + 1], b10 = s1[o0 + 2];
+            const int32_t r11 = s1[o0 + 4], g11 = s1[o0 + 5], b11 = s1[o0 + 6];
+
+            const uint32_t x0 = cx * 2u;
+            dy0[x0 + 0] = clamp_u8((c_yr * r00 + c_yg * g00 + c_yb * b00 + y_bias) >> kShift);
+            dy0[x0 + 1] = clamp_u8((c_yr * r01 + c_yg * g01 + c_yb * b01 + y_bias) >> kShift);
+            dy1[x0 + 0] = clamp_u8((c_yr * r10 + c_yg * g10 + c_yb * b10 + y_bias) >> kShift);
+            dy1[x0 + 1] = clamp_u8((c_yr * r11 + c_yg * g11 + c_yb * b11 + y_bias) >> kShift);
+
+            const int32_t rsum = r00 + r01 + r10 + r11;
+            const int32_t gsum = g00 + g01 + g10 + g11;
+            const int32_t bsum = b00 + b01 + b10 + b11;
+            const uint8_t u8 = clamp_u8((c_ur * rsum + c_ug * gsum + c_ub * bsum + uv_bias) >> kShift);
+            const uint8_t v8 = clamp_u8((c_vr * rsum + c_vg * gsum + c_vb * bsum + uv_bias) >> kShift);
+            if (is_nv12) {
+                duv[cx * 2u + 0] = u8;
+                duv[cx * 2u + 1] = v8;
+            } else {
                 du[cx] = u8;
                 dv[cx] = v8;
             }
         }
-        return true;
+        if ((width & 1u) != 0u) {
+            const uint32_t x = width - 1u;
+            const size_t o = static_cast<size_t>(x) * 4u;
+            dy0[x] = clamp_u8((c_yr * s0[o + 0] + c_yg * s0[o + 1] + c_yb * s0[o + 2] + y_bias) >> kShift);
+            dy1[x] = clamp_u8((c_yr * s1[o + 0] + c_yg * s1[o + 1] + c_yb * s1[o + 2] + y_bias) >> kShift);
+        }
     }
-    if (error_out) *error_out = "Unsupported pixel format in photoreal encoder";
-    return false;
+    if ((height & 1u) != 0u) {
+        const uint32_t y = height - 1u;
+        const uint8_t* s = rgba8 + static_cast<size_t>(y) * src_row_stride;
+        uint8_t* dy = y_plane + static_cast<size_t>(y) * y_stride;
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t o = static_cast<size_t>(x) * 4u;
+            dy[x] = clamp_u8((c_yr * s[o + 0] + c_yg * s[o + 1] + c_yb * s[o + 2] + y_bias) >> kShift);
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -702,7 +713,8 @@ bool PhotorealVulkanRenderer::Initialize(VulkanContext* ctx,
         !vk_->CreateBuffer(static_cast<VkDeviceSize>(kSharcCapacity) * sizeof(GpuSharcResolvedCell),
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dev_mem,
                            VramCategory::kLightingDenoise, sharc_resolved_buf_, error_out) ||
-        !vk_->CreateBuffer(sizeof(GpuSharcStats), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
+        !vk_->CreateBuffer(sizeof(GpuSharcStats), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                           host_mem | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                            VramCategory::kLightingDenoise, sharc_stats_buf_, error_out)) {
         Shutdown();
         return false;
@@ -1403,9 +1415,9 @@ bool PhotorealVulkanRenderer::CreatePipelines(const std::string& spv_dir, std::s
         return false;
     }
 
-    // 4. SVGF Temporal Accumulation descriptor set layout & pipeline (bindings 0..13 + push constants).
-    std::array<VkDescriptorSetLayoutBinding, 14> svgf_b{};
-    for (uint32_t b = 0; b < 14; ++b) {
+    // 4. SVGF Temporal Accumulation descriptor set layout & pipeline (bindings 0..12 + push constants).
+    std::array<VkDescriptorSetLayoutBinding, 13> svgf_b{};
+    for (uint32_t b = 0; b < 13; ++b) {
         svgf_b[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
     dsl_ci.bindingCount = static_cast<uint32_t>(svgf_b.size());
@@ -2372,7 +2384,7 @@ void PhotorealVulkanRenderer::UpdateSharcResolveDescriptorSet() {
 void PhotorealVulkanRenderer::UpdateSvgfDescriptorSet(const CameraTemporalState& st,
                                                       uint32_t prev_idx,
                                                       uint32_t curr_idx) {
-    std::array<VkDescriptorImageInfo, 14> infos{};
+    std::array<VkDescriptorImageInfo, 13> infos{};
     infos[0] = {VK_NULL_HANDLE, targets_.hdr_raw.view, VK_IMAGE_LAYOUT_GENERAL};
     infos[1] = {VK_NULL_HANDLE, targets_.normal_depth.view, VK_IMAGE_LAYOUT_GENERAL};
     infos[2] = {VK_NULL_HANDLE, targets_.ids.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -2380,18 +2392,17 @@ void PhotorealVulkanRenderer::UpdateSvgfDescriptorSet(const CameraTemporalState&
 
     infos[4] = {VK_NULL_HANDLE, st.hdr[prev_idx].view, VK_IMAGE_LAYOUT_GENERAL};
     infos[5] = {VK_NULL_HANDLE, st.moments[prev_idx].view, VK_IMAGE_LAYOUT_GENERAL};
-    infos[6] = {VK_NULL_HANDLE, st.variance_hist[prev_idx].view, VK_IMAGE_LAYOUT_GENERAL};
-    infos[7] = {VK_NULL_HANDLE, st.normal_depth[prev_idx].view, VK_IMAGE_LAYOUT_GENERAL};
-    infos[8] = {VK_NULL_HANDLE, st.ids[prev_idx].view, VK_IMAGE_LAYOUT_GENERAL};
+    infos[6] = {VK_NULL_HANDLE, st.normal_depth[prev_idx].view, VK_IMAGE_LAYOUT_GENERAL};
+    infos[7] = {VK_NULL_HANDLE, st.ids[prev_idx].view, VK_IMAGE_LAYOUT_GENERAL};
 
-    infos[9] = {VK_NULL_HANDLE, st.hdr[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
-    infos[10] = {VK_NULL_HANDLE, st.moments[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
-    infos[11] = {VK_NULL_HANDLE, st.variance_hist[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
-    infos[12] = {VK_NULL_HANDLE, st.normal_depth[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
-    infos[13] = {VK_NULL_HANDLE, st.ids[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
+    infos[8] = {VK_NULL_HANDLE, st.hdr[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
+    infos[9] = {VK_NULL_HANDLE, st.moments[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
+    infos[10] = {VK_NULL_HANDLE, targets_.svgf_variance_hist.view, VK_IMAGE_LAYOUT_GENERAL};
+    infos[11] = {VK_NULL_HANDLE, st.normal_depth[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
+    infos[12] = {VK_NULL_HANDLE, st.ids[curr_idx].view, VK_IMAGE_LAYOUT_GENERAL};
 
-    std::array<VkWriteDescriptorSet, 14> w{};
-    for (uint32_t i = 0; i < 14; ++i) {
+    std::array<VkWriteDescriptorSet, 13> w{};
+    for (uint32_t i = 0; i < 13; ++i) {
         w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[i].dstSet = svgf_ds_;
         w[i].dstBinding = i;
@@ -2531,6 +2542,7 @@ bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t heigh
         vk_->DestroyImage(rt.hdr_pong);
         vk_->DestroyImage(rt.bloom_h);
         vk_->DestroyImage(rt.bloom_v);
+        vk_->DestroyImage(rt.svgf_variance_hist);
         vk_->DestroyImage(rt.albedo);
         vk_->DestroyImage(rt.normal_depth);
         vk_->DestroyImage(rt.ids);
@@ -2552,6 +2564,8 @@ bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t heigh
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, targets_.bloom_h, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, targets_.bloom_v, error_out) ||
+        !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16_SFLOAT, img_usage, dev_mem,
+                            VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, targets_.svgf_variance_hist, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.albedo, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R32G32B32A32_SFLOAT, img_usage, dev_mem,
@@ -2562,7 +2576,8 @@ bool PhotorealVulkanRenderer::EnsureRenderTargets(uint32_t width, uint32_t heigh
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, targets_.motion_vec, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R8G8B8A8_UNORM, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kOutputBuffers, targets_.ldr_rgba8, error_out) ||
-        !vk_->CreateBuffer(ldr_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_mem,
+        !vk_->CreateBuffer(ldr_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           host_mem | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                            VramCategory::kOutputBuffers, targets_.stg_ldr, error_out)) {
         destroy_one(targets_);
         return false;
@@ -2584,6 +2599,7 @@ void PhotorealVulkanRenderer::DestroyRenderTargets() {
         vk_->DestroyImage(rt.hdr_pong);
         vk_->DestroyImage(rt.bloom_h);
         vk_->DestroyImage(rt.bloom_v);
+        vk_->DestroyImage(rt.svgf_variance_hist);
         vk_->DestroyImage(rt.albedo);
         vk_->DestroyImage(rt.normal_depth);
         vk_->DestroyImage(rt.ids);
@@ -2619,7 +2635,6 @@ PhotorealVulkanRenderer::CameraTemporalState* PhotorealVulkanRenderer::EnsureCam
         for (int i = 0; i < 2; ++i) {
             vk_->DestroyImage(st.hdr[i]);
             vk_->DestroyImage(st.moments[i]);
-            vk_->DestroyImage(st.variance_hist[i]);
             vk_->DestroyImage(st.normal_depth[i]);
             vk_->DestroyImage(st.ids[i]);
         }
@@ -2630,22 +2645,20 @@ PhotorealVulkanRenderer::CameraTemporalState* PhotorealVulkanRenderer::EnsureCam
                                 VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.hdr[i], error_out) ||
             !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R16G16_SFLOAT, hist_usage, dev_mem,
                                 VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.moments[i], error_out) ||
-            !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R16G16_SFLOAT, hist_usage, dev_mem,
-                                VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.variance_hist[i], error_out) ||
-            !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R32G32B32A32_SFLOAT, hist_usage, dev_mem,
+            !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R16G16B16A16_SFLOAT, hist_usage, dev_mem,
                                 VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.normal_depth[i], error_out) ||
-            !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R32G32_UINT, hist_usage, dev_mem,
+            !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R32_UINT, hist_usage, dev_mem,
                                 VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.ids[i], error_out)) {
             destroy_partial();
             return nullptr;
         }
     }
 
-    // Transition all 10 persistent temporal history images into VK_IMAGE_LAYOUT_GENERAL once.
+    // Transition all 8 compact persistent temporal history images into VK_IMAGE_LAYOUT_GENERAL once.
     VkCommandBuffer cmd = vk_->BeginSingleTimeCommands();
     for (int i = 0; i < 2; ++i) {
-        std::array<VulkanImage*, 5> imgs = {
-            &st.hdr[i], &st.moments[i], &st.variance_hist[i], &st.normal_depth[i], &st.ids[i]
+        std::array<VulkanImage*, 4> imgs = {
+            &st.hdr[i], &st.moments[i], &st.normal_depth[i], &st.ids[i]
         };
         for (VulkanImage* img : imgs) {
             TransitionImageLayout(cmd, img->image, 1,
@@ -2671,7 +2684,6 @@ void PhotorealVulkanRenderer::DestroyCameraTemporalStates() {
             for (int i = 0; i < 2; ++i) {
                 vk_->DestroyImage(kv.second.hdr[i]);
                 vk_->DestroyImage(kv.second.moments[i]);
-                vk_->DestroyImage(kv.second.variance_hist[i]);
                 vk_->DestroyImage(kv.second.normal_depth[i]);
                 vk_->DestroyImage(kv.second.ids[i]);
             }
@@ -3015,7 +3027,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     VulkanImage& pre_atrous_img =
         (view.enable_svgf && temp_state) ? temp_state->hdr[curr_idx] : targets_.hdr_raw;
     VkImageView variance_view =
-        (view.enable_svgf && temp_state) ? temp_state->variance_hist[curr_idx].view : targets_.motion_vec.view;
+        (view.enable_svgf && temp_state) ? targets_.svgf_variance_hist.view : targets_.motion_vec.view;
     VulkanImage& final_hdr_img = env_.enable_denoiser ? targets_.hdr_ping : pre_atrous_img;
     const bool final_hdr_is_temporal =
         (view.enable_svgf && temp_state && &final_hdr_img == &temp_state->hdr[curr_idx]);
@@ -3120,10 +3132,11 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     }
 
     // Transition all per-frame storage targets to GENERAL.
-    std::array<VulkanImage*, 10> all_imgs = {
+    std::array<VulkanImage*, 11> all_imgs = {
         &targets_.hdr_raw, &targets_.hdr_ping, &targets_.hdr_pong,
-        &targets_.bloom_h, &targets_.bloom_v, &targets_.albedo,
-        &targets_.normal_depth, &targets_.ids, &targets_.motion_vec, &targets_.ldr_rgba8
+        &targets_.bloom_h, &targets_.bloom_v, &targets_.svgf_variance_hist,
+        &targets_.albedo, &targets_.normal_depth, &targets_.ids,
+        &targets_.motion_vec, &targets_.ldr_rgba8
     };
     for (VulkanImage* img : all_imgs) {
         TransitionImageLayout(cmd, img->image, 1,
@@ -3303,6 +3316,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     }
 
     // Read back GPU SHaRC ray statistics.
+    vk_->InvalidateBuffer(sharc_stats_buf_);
     GpuSharcStats gpu_stats{};
     std::memcpy(&gpu_stats, sharc_stats_buf_.mapped, sizeof(gpu_stats));
     if (out_primary_rays) *out_primary_rays = gpu_stats.primary_rays;
@@ -3321,6 +3335,13 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     temporal_mgr_.RecordValidFrame(vhk, view.t_world_cam);
 
     // 6. Populate output buffers, Auto-Exposure adaptation, & encode RGB24 / RGBA32 / NV12 / YUV420.
+    vk_->InvalidateBuffer(stg_ldr);
+    if (need_hdr_readback) vk_->InvalidateBuffer(stg_hdr);
+    if (view.readback_raw_hdr) vk_->InvalidateBuffer(stg_raw_hdr);
+    if (view.readback_depth || view.readback_normals) vk_->InvalidateBuffer(stg_nd);
+    if (view.readback_ids) vk_->InvalidateBuffer(stg_ids);
+    if (view.readback_motion_vectors) vk_->InvalidateBuffer(stg_mv);
+
     out.width = width;
     out.height = height;
     out.color_layout = *layout_opt;
@@ -3371,7 +3392,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                 HalfToFloat(hdr_fp16[i * 4 + 0]),
                 HalfToFloat(hdr_fp16[i * 4 + 1]),
                 HalfToFloat(hdr_fp16[i * 4 + 2]),
-                HalfToFloat(hdr_fp16[i * 4 + 3]),
+                final_hdr_is_temporal ? 1.0f : HalfToFloat(hdr_fp16[i * 4 + 3]),
             };
         }
     }

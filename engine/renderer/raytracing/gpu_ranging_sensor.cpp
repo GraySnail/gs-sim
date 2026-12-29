@@ -616,7 +616,8 @@ bool GpuRangingSensorPipeline::EnsureLidarBuffers(uint32_t beam_count,
         }
     }
     if (lidar_echo_buf_.size < echo_bytes) {
-        if (!vk_->CreateBuffer(echo_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
+        if (!vk_->CreateBuffer(echo_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               host_mem | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                                VramCategory::kOutputBuffers, lidar_echo_buf_, err)) {
             return false;
         }
@@ -644,7 +645,8 @@ bool GpuRangingSensorPipeline::EnsureRadarBuffers(uint32_t inst_count,
         }
     }
     if (radar_hit_buf_.size < hit_bytes) {
-        if (!vk_->CreateBuffer(hit_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_mem,
+        if (!vk_->CreateBuffer(hit_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               host_mem | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                                VramCategory::kOutputBuffers, radar_hit_buf_, err)) {
             return false;
         }
@@ -842,6 +844,7 @@ bool GpuRangingSensorPipeline::TraceLidarScan(const GpuRangingSceneBindings& sce
     }
 
     // Read back GPU echoes into LidarScanOutput.
+    vk_->InvalidateBuffer(lidar_echo_buf_);
     const auto* echoes = static_cast<const GpuLidarEcho*>(lidar_echo_buf_.mapped);
     out_scan.points.reserve(beam_count);
 
@@ -1046,6 +1049,7 @@ bool GpuRangingSensorPipeline::TraceRadarFrame(const GpuRangingSceneBindings& sc
 
     // Read back GPU hits and cluster into direct + 2-bounce multipath detections.
     const size_t total_slots = static_cast<size_t>(az_bins) * el_bins * 2u;
+    vk_->InvalidateBuffer(radar_hit_buf_);
     const auto* hits = static_cast<const GpuRadarHit*>(radar_hit_buf_.mapped);
 
     struct ClusterAccum {

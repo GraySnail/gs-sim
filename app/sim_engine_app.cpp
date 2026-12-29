@@ -2224,7 +2224,6 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
             cam.has_prev_pose = true;
             rec.width = pout.width;
             rec.height = pout.height;
-            rec.payload = pout.encoded_color;
             rec.rendered_by_vulkan = true;
             rendered_vk = true;
 
@@ -2290,6 +2289,7 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
                     dumped_frame_paths_.push_back(out_path.string());
                 }
             }
+            rec.payload = std::move(pout.encoded_color);
         }
         snapshot_pool_.MarkGpuComplete(snapshot->SnapshotId());
     } else if (vulkan_active_ && vulkan_renderer_ && snapshot) {
@@ -2386,6 +2386,14 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
 }
 
 void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
+    bool gpu_lidar_available = false;
+#ifdef GS_ENABLE_VULKAN
+    gpu_lidar_available =
+        (photoreal_active_ && photoreal_renderer_ && photoreal_renderer_->IsInitialized() &&
+         gpu_ranging_pipeline_ && gpu_ranging_pipeline_->IsInitialized() &&
+         photoreal_renderer_->TlasHandle() != VK_NULL_HANDLE);
+#endif
+
     for (auto& [sid, lr] : lidars_) {
         if (t_end <= lr.last_acq_time) continue;
 
@@ -2395,24 +2403,27 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
         auto completed = lifecycle_.Acquisitions().AdvanceDevice(
             sid, lr.last_acq_time, t_end, ecs_world_.StateVersion());
 
-        double span_s = (t_end - lr.last_acq_time).ToSecondsDouble();
-        double rot_hz = lr.cfg.rotation_hz > 0.0 ? lr.cfg.rotation_hz : lr.cfg.frequency_hz;
-        float az_start = static_cast<float>(prev_frac * lr.cfg.horizontal_fov_deg);
-        float az_span = static_cast<float>(span_s * rot_hz * lr.cfg.horizontal_fov_deg);
-
         auto ego_snap = SampleActorAt(ego_entity_, t_end);
-        SensorSampleHeader tmp_hdr{};
-        tmp_hdr.run_batch = RunBatch();
-        tmp_hdr.sensor_id = sid;
-        tmp_hdr.stream_id = lr.stream_id;
-        tmp_hdr.sample_time_start = lr.last_acq_time;
-        tmp_hdr.sample_time_end = t_end;
-        tmp_hdr.mode = lr.cfg.measurement;
+        LidarScanOutput partial{};
+        if (!gpu_lidar_available) {
+            double span_s = (t_end - lr.last_acq_time).ToSecondsDouble();
+            double rot_hz = lr.cfg.rotation_hz > 0.0 ? lr.cfg.rotation_hz : lr.cfg.frequency_hz;
+            float az_start = static_cast<float>(prev_frac * lr.cfg.horizontal_fov_deg);
+            float az_span = static_cast<float>(span_s * rot_hz * lr.cfg.horizontal_fov_deg);
 
-        LidarScanOutput partial = lr.sensor->AccumulatePartialScan(
-            az_start, az_span, ego_snap.pose, weather_system_.GlobalSurfaceState(),
-            ActiveRaycastBackend(), &material_db_, tmp_hdr,
-            effective_config_.run.seed, &fault_controller_);
+            SensorSampleHeader tmp_hdr{};
+            tmp_hdr.run_batch = RunBatch();
+            tmp_hdr.sensor_id = sid;
+            tmp_hdr.stream_id = lr.stream_id;
+            tmp_hdr.sample_time_start = lr.last_acq_time;
+            tmp_hdr.sample_time_end = t_end;
+            tmp_hdr.mode = lr.cfg.measurement;
+
+            partial = lr.sensor->AccumulatePartialScan(
+                az_start, az_span, ego_snap.pose, weather_system_.GlobalSurfaceState(),
+                ActiveRaycastBackend(), &material_db_, tmp_hdr,
+                effective_config_.run.seed, &fault_controller_);
+        }
 
         lr.last_acq_time = t_end;
 
@@ -2424,9 +2435,7 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
             LidarScanOutput scan = partial;
             bool traced_on_gpu = false;
 #ifdef GS_ENABLE_VULKAN
-            if (photoreal_active_ && photoreal_renderer_ && photoreal_renderer_->IsInitialized() &&
-                gpu_ranging_pipeline_ && gpu_ranging_pipeline_->IsInitialized() &&
-                photoreal_renderer_->TlasHandle() != VK_NULL_HANDLE) {
+            if (gpu_lidar_available) {
                 UpdatePhotorealDynamicInstances(inst.window_end);
                 GpuRangingSceneBindings bindings{};
                 bindings.tlas = photoreal_renderer_->TlasHandle();
@@ -2452,7 +2461,7 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
             }
 #endif
             if (!traced_on_gpu && !scan.complete) {
-                // Capture remaining full scan if float rounding left < 0.01 deg unaccumulated.
+                // Capture remaining full scan if GPU fallback triggered or float rounding left < 0.01 deg.
                 scan = lr.sensor->CaptureFullScan(
                     ego_snap.pose, weather_system_.GlobalSurfaceState(),
                     ActiveRaycastBackend(), &material_db_, *hdr_opt,
