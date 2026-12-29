@@ -163,52 +163,66 @@ typedef struct gs_sim_vehicle_cmd_t {
 
 typedef void (*gs_sim_sample_callback_fn)(const gs_sim_sample_view_t* sample, void* user_data);
 
+#ifndef GS_SIM_API
+#if defined(_WIN32) || defined(__CYGWIN__)
+#ifdef GS_SIM_C_API_BUILD
+#define GS_SIM_API __declspec(dllexport)
+#else
+#define GS_SIM_API __declspec(dllimport)
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define GS_SIM_API __attribute__((visibility("default")))
+#else
+#define GS_SIM_API
+#endif
+#endif
+
 /* ABI version & error string helpers */
-uint32_t gs_sim_get_abi_version(void);
-const char* gs_sim_error_to_string(uint32_t error_code);
-void gs_sim_free_buffer(void* ptr);
+GS_SIM_API uint32_t gs_sim_get_abi_version(void);
+GS_SIM_API const char* gs_sim_error_to_string(uint32_t error_code);
+GS_SIM_API void gs_sim_free_buffer(void* ptr);
 
 /* In-process server handle management */
-uint32_t gs_sim_server_create(const gs_sim_server_config_t* config, gs_sim_server_t** out_server);
-void gs_sim_server_destroy(gs_sim_server_t* server);
-uint32_t gs_sim_server_register_stream(gs_sim_server_t* server, const gs_sim_stream_desc_t* desc);
-uint32_t gs_sim_server_start(gs_sim_server_t* server);
-uint32_t gs_sim_server_reset(gs_sim_server_t* server);
-uint32_t gs_sim_server_get_run_id(const gs_sim_server_t* server, uint64_t* out_run_id);
-uint32_t gs_sim_server_get_time(const gs_sim_server_t* server, gs_sim_rational_time_t* out_time);
+GS_SIM_API uint32_t gs_sim_server_create(const gs_sim_server_config_t* config, gs_sim_server_t** out_server);
+GS_SIM_API void gs_sim_server_destroy(gs_sim_server_t* server);
+GS_SIM_API uint32_t gs_sim_server_register_stream(gs_sim_server_t* server, const gs_sim_stream_desc_t* desc);
+GS_SIM_API uint32_t gs_sim_server_start(gs_sim_server_t* server);
+GS_SIM_API uint32_t gs_sim_server_reset(gs_sim_server_t* server);
+GS_SIM_API uint32_t gs_sim_server_get_run_id(const gs_sim_server_t* server, uint64_t* out_run_id);
+GS_SIM_API uint32_t gs_sim_server_get_time(const gs_sim_server_t* server, gs_sim_rational_time_t* out_time);
 
 /* Client handle management */
-uint32_t gs_sim_client_create(const gs_sim_client_config_t* config, gs_sim_client_t** out_client);
-void gs_sim_client_destroy(gs_sim_client_t* client);
-uint32_t gs_sim_client_connect_inproc(gs_sim_client_t* client,
-                                      gs_sim_server_t* server,
-                                      uint64_t* out_client_id,
-                                      uint64_t* out_run_id);
-uint32_t gs_sim_client_disconnect(gs_sim_client_t* client);
+GS_SIM_API uint32_t gs_sim_client_create(const gs_sim_client_config_t* config, gs_sim_client_t** out_client);
+GS_SIM_API void gs_sim_client_destroy(gs_sim_client_t* client);
+GS_SIM_API uint32_t gs_sim_client_connect_inproc(gs_sim_client_t* client,
+                                                 gs_sim_server_t* server,
+                                                 uint64_t* out_client_id,
+                                                 uint64_t* out_run_id);
+GS_SIM_API uint32_t gs_sim_client_disconnect(gs_sim_client_t* client);
 
 /* Subscriptions */
-uint32_t gs_sim_client_subscribe_sensor(gs_sim_client_t* client,
-                                        const char* sensor_id,
-                                        gs_sim_sample_callback_fn callback,
-                                        void* user_data,
-                                        gs_sim_subscription_ack_t* out_ack);
-uint32_t gs_sim_client_subscribe_stream(gs_sim_client_t* client,
-                                        uint32_t stream_id,
-                                        gs_sim_sample_callback_fn callback,
-                                        void* user_data,
-                                        gs_sim_subscription_ack_t* out_ack);
-uint32_t gs_sim_client_unsubscribe(gs_sim_client_t* client, uint64_t subscription_id);
+GS_SIM_API uint32_t gs_sim_client_subscribe_sensor(gs_sim_client_t* client,
+                                                   const char* sensor_id,
+                                                   gs_sim_sample_callback_fn callback,
+                                                   void* user_data,
+                                                   gs_sim_subscription_ack_t* out_ack);
+GS_SIM_API uint32_t gs_sim_client_subscribe_stream(gs_sim_client_t* client,
+                                                   uint32_t stream_id,
+                                                   gs_sim_sample_callback_fn callback,
+                                                   void* user_data,
+                                                   gs_sim_subscription_ack_t* out_ack);
+GS_SIM_API uint32_t gs_sim_client_unsubscribe(gs_sim_client_t* client, uint64_t subscription_id);
 
 /* Stepping & control */
-uint32_t gs_sim_client_step(gs_sim_client_t* client,
-                            const gs_sim_step_request_t* req,
-                            gs_sim_step_result_t* out_res);
-uint32_t gs_sim_client_acquire_control(gs_sim_client_t* client,
-                                       uint32_t vehicle_id,
-                                       uint32_t vehicle_generation,
-                                       uint32_t domain_mask);
-uint32_t gs_sim_client_submit_control(gs_sim_client_t* client,
-                                      const gs_sim_vehicle_cmd_t* cmd);
+GS_SIM_API uint32_t gs_sim_client_step(gs_sim_client_t* client,
+                                       const gs_sim_step_request_t* req,
+                                       gs_sim_step_result_t* out_res);
+GS_SIM_API uint32_t gs_sim_client_acquire_control(gs_sim_client_t* client,
+                                                  uint32_t vehicle_id,
+                                                  uint32_t vehicle_generation,
+                                                  uint32_t domain_mask);
+GS_SIM_API uint32_t gs_sim_client_submit_control(gs_sim_client_t* client,
+                                                 const gs_sim_vehicle_cmd_t* cmd);
 
 #ifdef __cplusplus
 }

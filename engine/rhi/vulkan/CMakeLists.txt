@@ -46,7 +46,7 @@ endforeach()
 
 add_custom_target(sim_gpu_shaders DEPENDS ${GS_SPV_OUTPUTS})
 
-add_library(sim_gpu STATIC
+add_library(sim_gpu
     vulkan_context.cpp
     vulkan_external_interop.cpp
     ../../scene/gpu_scene.cpp

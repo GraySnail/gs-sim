@@ -1,4 +1,4 @@
-add_library(sim_core STATIC
+add_library(sim_core
     core_impl.cpp
 )
 

@@ -1,4 +1,4 @@
-add_library(sim_sensors STATIC
+add_library(sim_sensors
     stream_registry.cpp
     camera/models/camera_models.cpp
     camera/distortion/ray_lut.cpp

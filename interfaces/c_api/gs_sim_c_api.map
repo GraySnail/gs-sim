@@ -1,0 +1,6 @@
+GS_SIM_C_ABI_1.0 {
+    global:
+        gs_sim_*;
+    local:
+        *;
+};

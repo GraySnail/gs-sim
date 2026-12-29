@@ -1,4 +1,4 @@
-add_library(sim_collision STATIC
+add_library(sim_collision
     collision_proxy.cpp
     broadphase.cpp
     narrowphase_ccd.cpp

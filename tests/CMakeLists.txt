@@ -26,9 +26,9 @@ if(TARGET sim_io AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_server_client_hil.
     add_test(NAME test_server_client_hil COMMAND test_server_client_hil WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
 
-if(TARGET sim_io AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_cpp14_client.cpp")
+if(TARGET gs_sim_c_api AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_cpp14_client.cpp")
     add_executable(test_cpp14_client test_cpp14_client.cpp)
-    target_link_libraries(test_cpp14_client PRIVATE sim_io Threads::Threads)
+    target_link_libraries(test_cpp14_client PRIVATE gs_sim_c_api Threads::Threads)
     set_target_properties(test_cpp14_client PROPERTIES
         CXX_STANDARD 14
         CXX_STANDARD_REQUIRED ON

@@ -1,4 +1,4 @@
-add_library(sim_runtime STATIC
+add_library(sim_runtime
     ${CMAKE_CURRENT_SOURCE_DIR}/../clock/simulation_clock.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../scheduler/master_scheduler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../scheduler/cross_step_acquisition.cpp

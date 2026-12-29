@@ -2,7 +2,7 @@
 # Strictly No-GPU Engine Application Library (ZERO Vulkan / X11 / CUDA)
 # Links ONLY: sim_runtime sim_world sim_collision sim_sensors sim_io sim_assets sim_core
 # ---------------------------------------------------------------------------
-add_library(sim_app_nogpu_lib STATIC
+add_library(sim_app_nogpu_lib
     io_bridge.cpp
     ipc_server.cpp
     sim_engine_app.cpp
@@ -34,7 +34,7 @@ set_target_properties(sim_app_nogpu_lib PROPERTIES
 # ---------------------------------------------------------------------------
 # Full Engine Application Library (enables GS_ENABLE_VULKAN when sim_gpu exists)
 # ---------------------------------------------------------------------------
-add_library(sim_app_lib STATIC
+add_library(sim_app_lib
     io_bridge.cpp
     ipc_server.cpp
     sim_engine_app.cpp

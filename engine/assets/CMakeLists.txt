@@ -1,4 +1,4 @@
-add_library(sim_assets STATIC
+add_library(sim_assets
     config_loader.cpp
     mesh_asset.cpp
     texture_loader.cpp

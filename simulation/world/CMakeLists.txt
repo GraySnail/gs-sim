@@ -1,4 +1,4 @@
-add_library(sim_world STATIC
+add_library(sim_world
     ecs_world.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../road/road_network.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../control/vehicle_control.cpp
