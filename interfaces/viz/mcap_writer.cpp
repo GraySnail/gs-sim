@@ -1,0 +1,1412 @@
+#include "interfaces/viz/mcap_writer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <limits>
+#include <set>
+
+namespace gs {
+namespace viz {
+
+namespace {
+
+constexpr uint8_t kMcapMagic[8] = {0x89, 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+
+constexpr uint8_t kOpHeader = 0x01;
+constexpr uint8_t kOpFooter = 0x02;
+constexpr uint8_t kOpSchema = 0x03;
+constexpr uint8_t kOpChannel = 0x04;
+constexpr uint8_t kOpMessage = 0x05;
+constexpr uint8_t kOpChunk = 0x06;
+constexpr uint8_t kOpStatistics = 0x0B;
+constexpr uint8_t kOpSummaryOffset = 0x0E;
+constexpr uint8_t kOpDataEnd = 0x0F;
+
+const std::array<uint32_t, 256>& Crc32Table() {
+    static const std::array<uint32_t, 256> kTable = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    return kTable;
+}
+
+inline void AppendU8(std::vector<uint8_t>& buf, uint8_t v) {
+    buf.push_back(v);
+}
+
+inline void AppendU16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+inline void AppendU32(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+inline void AppendU64(std::vector<uint8_t>& buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+    }
+}
+
+inline void AppendString(std::vector<uint8_t>& buf, const std::string& s) {
+    AppendU32(buf, static_cast<uint32_t>(s.size()));
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+
+inline void AppendBytes(std::vector<uint8_t>& buf, const void* data, size_t len) {
+    AppendU32(buf, static_cast<uint32_t>(len));
+    if (len > 0 && data != nullptr) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        buf.insert(buf.end(), p, p + len);
+    }
+}
+
+struct SliceReader {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    size_t pos = 0;
+
+    SliceReader(const uint8_t* d, size_t s) : data(d), size(s), pos(0) {}
+
+    size_t Remaining() const { return pos <= size ? (size - pos) : 0; }
+
+    bool ReadU8(uint8_t* out) {
+        if (Remaining() < 1) return false;
+        *out = data[pos++];
+        return true;
+    }
+
+    bool ReadU16(uint16_t* out) {
+        if (Remaining() < 2) return false;
+        *out = static_cast<uint16_t>(data[pos]) |
+               (static_cast<uint16_t>(data[pos + 1]) << 8);
+        pos += 2;
+        return true;
+    }
+
+    bool ReadU32(uint32_t* out) {
+        if (Remaining() < 4) return false;
+        *out = static_cast<uint32_t>(data[pos]) |
+               (static_cast<uint32_t>(data[pos + 1]) << 8) |
+               (static_cast<uint32_t>(data[pos + 2]) << 16) |
+               (static_cast<uint32_t>(data[pos + 3]) << 24);
+        pos += 4;
+        return true;
+    }
+
+    bool ReadU64(uint64_t* out) {
+        if (Remaining() < 8) return false;
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= (static_cast<uint64_t>(data[pos + i]) << (i * 8));
+        }
+        pos += 8;
+        *out = v;
+        return true;
+    }
+
+    bool ReadString(std::string* out) {
+        uint32_t len = 0;
+        if (!ReadU32(&len) || Remaining() < len) return false;
+        out->assign(reinterpret_cast<const char*>(data + pos), len);
+        pos += len;
+        return true;
+    }
+
+    bool Skip(size_t n) {
+        if (Remaining() < n) return false;
+        pos += n;
+        return true;
+    }
+};
+
+inline nlohmann::json MakeTimestampJson(uint64_t timestamp_ns) {
+    return nlohmann::json{
+        {"sec", static_cast<uint32_t>(timestamp_ns / 1000000000ULL)},
+        {"nsec", static_cast<uint32_t>(timestamp_ns % 1000000000ULL)},
+    };
+}
+
+inline uint32_t BytesPerPixelForEncoding(const std::string& enc) {
+    if (enc == "rgba8" || enc == "bgra8" || enc == "32FC1") return 4u;
+    if (enc == "rgb8" || enc == "bgr8") return 3u;
+    if (enc == "16UC1" || enc == "mono16") return 2u;
+    return 1u;
+}
+
+}  // namespace
+
+// ============================================================================
+// Crc32 & Base64
+// ============================================================================
+
+void Crc32::Update(const void* data, size_t len) {
+    if (len == 0 || data == nullptr) return;
+    const auto& table = Crc32Table();
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint32_t c = crc_;
+    for (size_t i = 0; i < len; ++i) {
+        c = table[(c ^ bytes[i]) & 0xFFu] ^ (c >> 8);
+    }
+    crc_ = c;
+}
+
+uint32_t Crc32::Compute(const void* data, size_t len) {
+    Crc32 crc;
+    crc.Update(data, len);
+    return crc.Finalize();
+}
+
+std::string Base64Encode(const uint8_t* data, size_t len) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (len == 0 || data == nullptr) return {};
+
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= len) {
+        uint32_t triple = (static_cast<uint32_t>(data[i]) << 16) |
+                          (static_cast<uint32_t>(data[i + 1]) << 8) |
+                          static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 6) & 0x3Fu]);
+        out.push_back(kAlphabet[triple & 0x3Fu]);
+        i += 3;
+    }
+    const size_t rem = len - i;
+    if (rem == 1) {
+        uint32_t triple = static_cast<uint32_t>(data[i]) << 16;
+        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2) {
+        uint32_t triple = (static_cast<uint32_t>(data[i]) << 16) |
+                          (static_cast<uint32_t>(data[i + 1]) << 8);
+        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 6) & 0x3Fu]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+// ============================================================================
+// Standard Foxglove & GS-Sim JSON Schemas
+// ============================================================================
+
+const std::string& FoxgloveRawImageSchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "foxglove.RawImage",
+  "description": "A raw image",
+  "$comment": "Generated by gs-sim-mcap-1.0",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "object",
+      "title": "time",
+      "properties": {
+        "sec": {"type": "integer", "minimum": 0},
+        "nsec": {"type": "integer", "minimum": 0, "maximum": 999999999}
+      }
+    },
+    "frame_id": {"type": "string"},
+    "width": {"type": "integer", "minimum": 0},
+    "height": {"type": "integer", "minimum": 0},
+    "encoding": {"type": "string"},
+    "step": {"type": "integer", "minimum": 0},
+    "data": {"type": "string", "contentEncoding": "base64"}
+  }
+})json";
+    return kSchema;
+}
+
+const std::string& FoxglovePointCloudSchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "foxglove.PointCloud",
+  "description": "A collection of N-dimensional points, which may contain additional fields with information like normals, intensity, etc.",
+  "$comment": "Generated by gs-sim-mcap-1.0",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "object",
+      "title": "time",
+      "properties": {
+        "sec": {"type": "integer", "minimum": 0},
+        "nsec": {"type": "integer", "minimum": 0, "maximum": 999999999}
+      }
+    },
+    "frame_id": {"type": "string"},
+    "pose": {
+      "title": "foxglove.Pose",
+      "type": "object",
+      "properties": {
+        "position": {
+          "type": "object",
+          "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+        },
+        "orientation": {
+          "type": "object",
+          "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "w": {"type": "number"}}
+        }
+      }
+    },
+    "point_stride": {"type": "integer", "minimum": 0},
+    "fields": {
+      "type": "array",
+      "items": {
+        "title": "foxglove.PackedElementField",
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "offset": {"type": "integer", "minimum": 0},
+          "type": {"type": "integer"}
+        }
+      }
+    },
+    "data": {"type": "string", "contentEncoding": "base64"}
+  }
+})json";
+    return kSchema;
+}
+
+const std::string& FoxgloveSceneUpdateSchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "foxglove.SceneUpdate",
+  "description": "An update to the entities displayed in a 3D scene",
+  "$comment": "Generated by gs-sim-mcap-1.0",
+  "type": "object",
+  "properties": {
+    "deletions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "timestamp": {
+            "type": "object",
+            "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}
+          },
+          "type": {"type": "integer"},
+          "id": {"type": "string"}
+        }
+      }
+    },
+    "entities": {
+      "type": "array",
+      "items": {
+        "title": "foxglove.SceneEntity",
+        "type": "object",
+        "properties": {
+          "timestamp": {
+            "type": "object",
+            "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}
+          },
+          "frame_id": {"type": "string"},
+          "id": {"type": "string"},
+          "lifetime": {
+            "type": "object",
+            "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}
+          },
+          "frame_locked": {"type": "boolean"},
+          "metadata": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {"key": {"type": "string"}, "value": {"type": "string"}}
+            }
+          },
+          "cubes": {"type": "array"},
+          "lines": {"type": "array"},
+          "texts": {"type": "array"}
+        }
+      }
+    }
+  }
+})json";
+    return kSchema;
+}
+
+const std::string& FoxgloveFrameTransformsSchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "foxglove.FrameTransforms",
+  "description": "An array of FrameTransform messages",
+  "$comment": "Generated by gs-sim-mcap-1.0",
+  "type": "object",
+  "properties": {
+    "transforms": {
+      "type": "array",
+      "items": {
+        "title": "foxglove.FrameTransform",
+        "type": "object",
+        "properties": {
+          "timestamp": {
+            "type": "object",
+            "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}
+          },
+          "parent_frame_id": {"type": "string"},
+          "child_frame_id": {"type": "string"},
+          "translation": {
+            "type": "object",
+            "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+          },
+          "rotation": {
+            "type": "object",
+            "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "w": {"type": "number"}}
+          }
+        }
+      }
+    }
+  }
+})json";
+    return kSchema;
+}
+
+const std::string& GsSimTelemetrySchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "gs_sim.Telemetry",
+  "description": "GS-Sim ego vehicle 4-wheel chassis, stability, and frame timing telemetry",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "object",
+      "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}
+    },
+    "step_index": {"type": "integer", "minimum": 0},
+    "sim_time_s": {"type": "number"},
+    "weather_preset": {"type": "string"},
+    "ego": {
+      "type": "object",
+      "properties": {
+        "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"},
+        "vx": {"type": "number"}, "vy": {"type": "number"}, "vz": {"type": "number"},
+        "speed_mps": {"type": "number"}, "yaw_rad": {"type": "number"},
+        "steering_rad": {"type": "number"}, "throttle": {"type": "number"},
+        "brake": {"type": "number"}, "odometer_m": {"type": "number"},
+        "gear": {"type": "string"}
+      }
+    },
+    "wheels": {
+      "type": "object",
+      "properties": {
+        "fl_radps": {"type": "number"}, "fr_radps": {"type": "number"},
+        "rl_radps": {"type": "number"}, "rr_radps": {"type": "number"},
+        "fl_slip": {"type": "number"}, "fr_slip": {"type": "number"},
+        "rl_slip": {"type": "number"}, "rr_slip": {"type": "number"}
+      }
+    },
+    "stability": {
+      "type": "object",
+      "properties": {
+        "abs_active": {"type": "boolean"},
+        "esc_active": {"type": "boolean"},
+        "tcs_active": {"type": "boolean"}
+      }
+    },
+    "timing_ms": {
+      "type": "object",
+      "properties": {
+        "step_total_ms": {"type": "number"},
+        "physics_ms": {"type": "number"},
+        "render_gpu_ms": {"type": "number"},
+        "sensor_cpu_ms": {"type": "number"},
+        "fps": {"type": "number"}
+      }
+    }
+  }
+})json";
+    return kSchema;
+}
+
+// ============================================================================
+// JSON Payload Builders
+// ============================================================================
+
+nlohmann::json BuildRawImageJson(const RawImageFrame& frame) {
+    const uint32_t stride =
+        frame.step > 0 ? frame.step : frame.width * BytesPerPixelForEncoding(frame.encoding);
+    return nlohmann::json{
+        {"timestamp", MakeTimestampJson(frame.timestamp_ns)},
+        {"frame_id", frame.frame_id},
+        {"width", frame.width},
+        {"height", frame.height},
+        {"encoding", frame.encoding},
+        {"step", stride},
+        {"data", Base64Encode(frame.data)},
+    };
+}
+
+nlohmann::json BuildPointCloudJson(const PointCloudFrame& cloud) {
+    // Pack points as little-endian float32 (x, y, z, intensity) -> 16 bytes per point.
+    constexpr uint32_t kStride = 16u;
+    std::vector<uint8_t> raw;
+    raw.reserve(cloud.points.size() * kStride);
+    auto append_f32 = [&](float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        AppendU32(raw, bits);
+    };
+    for (const auto& pt : cloud.points) {
+        append_f32(pt.x);
+        append_f32(pt.y);
+        append_f32(pt.z);
+        append_f32(pt.intensity);
+    }
+
+    // Foxglove PackedElementField::NumericType::FLOAT32 == 7.
+    nlohmann::json fields = nlohmann::json::array({
+        {{"name", "x"}, {"offset", 0}, {"type", 7}},
+        {{"name", "y"}, {"offset", 4}, {"type", 7}},
+        {{"name", "z"}, {"offset", 8}, {"type", 7}},
+        {{"name", "intensity"}, {"offset", 12}, {"type", 7}},
+    });
+
+    return nlohmann::json{
+        {"timestamp", MakeTimestampJson(cloud.timestamp_ns)},
+        {"frame_id", cloud.frame_id},
+        {"pose",
+         {
+             {"position", {{"x", cloud.pose_x}, {"y", cloud.pose_y}, {"z", cloud.pose_z}}},
+             {"orientation",
+              {{"x", cloud.pose_qx},
+               {"y", cloud.pose_qy},
+               {"z", cloud.pose_qz},
+               {"w", cloud.pose_qw}}},
+         }},
+        {"point_stride", kStride},
+        {"fields", std::move(fields)},
+        {"data", Base64Encode(raw)},
+    };
+}
+
+nlohmann::json BuildSceneUpdateJson(const SceneUpdateFrame& scene) {
+    nlohmann::json entities = nlohmann::json::array();
+    const nlohmann::json ts = MakeTimestampJson(scene.timestamp_ns);
+
+    for (const auto& box : scene.boxes) {
+        nlohmann::json cube = {
+            {"pose",
+             {
+                 {"position", {{"x", box.x}, {"y", box.y}, {"z", box.z}}},
+                 {"orientation", {{"x", box.qx}, {"y", box.qy}, {"z", box.qz}, {"w", box.qw}}},
+             }},
+            {"size", {{"x", box.size_x}, {"y", box.size_y}, {"z", box.size_z}}},
+            {"color",
+             {{"r", box.color.r}, {"g", box.color.g}, {"b", box.color.b}, {"a", box.color.a}}},
+        };
+        nlohmann::json texts = nlohmann::json::array();
+        if (!box.label.empty()) {
+            texts.push_back({
+                {"pose",
+                 {
+                     {"position",
+                      {{"x", box.x}, {"y", box.y}, {"z", box.z + box.size_z * 0.65 + 0.4}}},
+                     {"orientation", {{"x", 0.0}, {"y", 0.0}, {"z", 0.0}, {"w", 1.0}}},
+                 }},
+                {"billboard", true},
+                {"font_size", 0.45},
+                {"scale_invariant", false},
+                {"color", {{"r", 1.0}, {"g", 1.0}, {"b", 1.0}, {"a", 0.95}}},
+                {"text", box.label},
+            });
+        }
+        entities.push_back({
+            {"timestamp", ts},
+            {"frame_id", scene.frame_id},
+            {"id", box.id},
+            {"lifetime", {{"sec", 0}, {"nsec", 0}}},
+            {"frame_locked", true},
+            {"metadata", nlohmann::json::array()},
+            {"cubes", nlohmann::json::array({std::move(cube)})},
+            {"lines", nlohmann::json::array()},
+            {"texts", std::move(texts)},
+        });
+    }
+
+    for (const auto& traj : scene.trajectories) {
+        nlohmann::json pts = nlohmann::json::array();
+        for (const auto& p : traj.points) {
+            pts.push_back({{"x", p.x}, {"y", p.y}, {"z", p.z}});
+        }
+        nlohmann::json line = {
+            {"type", 0},  // LINE_STRIP
+            {"pose",
+             {
+                 {"position", {{"x", 0.0}, {"y", 0.0}, {"z", 0.0}}},
+                 {"orientation", {{"x", 0.0}, {"y", 0.0}, {"z", 0.0}, {"w", 1.0}}},
+             }},
+            {"thickness", traj.thickness},
+            {"scale_invariant", false},
+            {"points", std::move(pts)},
+            {"color",
+             {{"r", traj.color.r},
+              {"g", traj.color.g},
+              {"b", traj.color.b},
+              {"a", traj.color.a}}},
+        };
+        entities.push_back({
+            {"timestamp", ts},
+            {"frame_id", scene.frame_id},
+            {"id", traj.id},
+            {"lifetime", {{"sec", 0}, {"nsec", 0}}},
+            {"frame_locked", true},
+            {"metadata", nlohmann::json::array()},
+            {"cubes", nlohmann::json::array()},
+            {"lines", nlohmann::json::array({std::move(line)})},
+            {"texts", nlohmann::json::array()},
+        });
+    }
+
+    return nlohmann::json{
+        {"deletions", nlohmann::json::array()},
+        {"entities", std::move(entities)},
+    };
+}
+
+nlohmann::json BuildFrameTransformsJson(const FrameTransformsFrame& tf) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& item : tf.transforms) {
+        const uint64_t ts_ns = item.timestamp_ns != 0 ? item.timestamp_ns : tf.timestamp_ns;
+        arr.push_back({
+            {"timestamp", MakeTimestampJson(ts_ns)},
+            {"parent_frame_id", item.parent_frame_id},
+            {"child_frame_id", item.child_frame_id},
+            {"translation", {{"x", item.tx}, {"y", item.ty}, {"z", item.tz}}},
+            {"rotation", {{"x", item.qx}, {"y", item.qy}, {"z", item.qz}, {"w", item.qw}}},
+        });
+    }
+    return nlohmann::json{
+        {"transforms", std::move(arr)},
+    };
+}
+
+nlohmann::json BuildTelemetryJson(const TelemetryFrame& t) {
+    return nlohmann::json{
+        {"timestamp", MakeTimestampJson(t.timestamp_ns)},
+        {"step_index", t.step_index},
+        {"sim_time_s", t.sim_time_s},
+        {"weather_preset", t.weather_preset},
+        {"ego",
+         {
+             {"x", t.ego_x},
+             {"y", t.ego_y},
+             {"z", t.ego_z},
+             {"vx", t.ego_vx},
+             {"vy", t.ego_vy},
+             {"vz", t.ego_vz},
+             {"speed_mps", t.speed_mps},
+             {"yaw_rad", t.yaw_rad},
+             {"steering_rad", t.steering_rad},
+             {"throttle", t.throttle},
+             {"brake", t.brake},
+             {"odometer_m", t.odometer_m},
+             {"gear", t.gear},
+         }},
+        {"wheels",
+         {
+             {"fl_radps", t.wheel_fl_radps},
+             {"fr_radps", t.wheel_fr_radps},
+             {"rl_radps", t.wheel_rl_radps},
+             {"rr_radps", t.wheel_rr_radps},
+             {"fl_slip", t.wheel_fl_slip},
+             {"fr_slip", t.wheel_fr_slip},
+             {"rl_slip", t.wheel_rl_slip},
+             {"rr_slip", t.wheel_rr_slip},
+         }},
+        {"stability",
+         {
+             {"abs_active", t.abs_active},
+             {"esc_active", t.esc_active},
+             {"tcs_active", t.tcs_active},
+         }},
+        {"timing_ms",
+         {
+             {"step_total_ms", t.step_total_ms},
+             {"physics_ms", t.physics_ms},
+             {"render_gpu_ms", t.render_gpu_ms},
+             {"sensor_cpu_ms", t.sensor_cpu_ms},
+             {"fps", t.fps},
+         }},
+    };
+}
+
+// ============================================================================
+// McapWriter Implementation
+// ============================================================================
+
+McapWriter::~McapWriter() {
+    Close();
+}
+
+bool McapWriter::Open(const std::string& file_path,
+                      const std::string& profile,
+                      const std::string& library) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (open_) {
+        return false;
+    }
+
+    out_.open(file_path, std::ios::binary | std::ios::trunc);
+    if (!out_.is_open()) {
+        return false;
+    }
+
+    file_path_ = file_path;
+    bytes_written_ = 0;
+    data_crc_.Reset();
+    next_schema_id_ = 1;
+    next_channel_id_ = 1;
+    schemas_.clear();
+    channels_.clear();
+    message_count_ = 0;
+    message_start_time_ns_ = 0;
+    message_end_time_ns_ = 0;
+    channel_message_counts_.clear();
+    open_ = true;
+
+    // 1. Leading 8-byte Magic (included in data_section_crc per MCAP v1.0 spec)
+    if (!WriteRawBytesLocked(kMcapMagic, sizeof(kMcapMagic), /*update_data_crc=*/true)) {
+        out_.close();
+        open_ = false;
+        return false;
+    }
+
+    // 2. Header record (op 0x01)
+    std::vector<uint8_t> hdr_body;
+    AppendString(hdr_body, profile);
+    AppendString(hdr_body, library);
+    if (!WriteRecordLocked(kOpHeader, hdr_body, /*update_data_crc=*/true)) {
+        out_.close();
+        open_ = false;
+        return false;
+    }
+
+    return true;
+}
+
+bool McapWriter::Close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_) {
+        return true;
+    }
+
+    bool ok = true;
+
+    // 1. DataEnd record (op 0x0F): CRC32 of all bytes from byte 0 up to DataEnd opcode
+    const uint32_t data_crc = data_crc_.Finalize();
+    std::vector<uint8_t> data_end_body;
+    AppendU32(data_end_body, data_crc);
+    ok = ok && WriteRecordLocked(kOpDataEnd, data_end_body, /*update_data_crc=*/false);
+
+    // 2. Summary Section (grouped by opcode: Schema -> Channel -> Statistics)
+    const uint64_t summary_start = bytes_written_;
+    Crc32 summary_crc;
+
+    struct OffsetGroup {
+        uint8_t opcode = 0;
+        uint64_t start = 0;
+        uint64_t length = 0;
+    };
+    std::vector<OffsetGroup> groups;
+
+    if (!schemas_.empty()) {
+        const uint64_t g_start = bytes_written_;
+        for (const auto& s : schemas_) {
+            ok = ok && WriteRecordLocked(kOpSchema, SerializeSchemaBody(s), false, &summary_crc);
+        }
+        groups.push_back({kOpSchema, g_start, bytes_written_ - g_start});
+    }
+
+    if (!channels_.empty()) {
+        const uint64_t g_start = bytes_written_;
+        for (const auto& c : channels_) {
+            ok = ok && WriteRecordLocked(kOpChannel, SerializeChannelBody(c), false, &summary_crc);
+        }
+        groups.push_back({kOpChannel, g_start, bytes_written_ - g_start});
+    }
+
+    {
+        const uint64_t g_start = bytes_written_;
+        std::vector<uint8_t> stats_body = SerializeStatisticsBody(
+            message_count_,
+            static_cast<uint16_t>(schemas_.size()),
+            static_cast<uint32_t>(channels_.size()),
+            /*chunk_count=*/0u,
+            message_start_time_ns_,
+            message_end_time_ns_,
+            channel_message_counts_);
+        ok = ok && WriteRecordLocked(kOpStatistics, stats_body, false, &summary_crc);
+        groups.push_back({kOpStatistics, g_start, bytes_written_ - g_start});
+    }
+
+    // 3. Summary Offset Section (op 0x0E)
+    const uint64_t summary_offset_start = bytes_written_;
+    for (const auto& g : groups) {
+        std::vector<uint8_t> off_body;
+        AppendU8(off_body, g.opcode);
+        AppendU64(off_body, g.start);
+        AppendU64(off_body, g.length);
+        ok = ok && WriteRecordLocked(kOpSummaryOffset, off_body, false, &summary_crc);
+    }
+
+    // 4. Footer record (op 0x02):
+    //    summary_crc covers [summary_start .. end of summary_offset_start in Footer].
+    std::vector<uint8_t> footer_prefix;
+    AppendU8(footer_prefix, kOpFooter);
+    AppendU64(footer_prefix, 20ULL);  // 8 (summary_start) + 8 (summary_offset_start) + 4 (summary_crc)
+    AppendU64(footer_prefix, summary_start);
+    AppendU64(footer_prefix, summary_offset_start);
+    ok = ok && WriteRawBytesLocked(footer_prefix.data(), footer_prefix.size(), false, &summary_crc);
+
+    const uint32_t final_summary_crc = summary_crc.Finalize();
+    std::vector<uint8_t> crc_bytes;
+    AppendU32(crc_bytes, final_summary_crc);
+    ok = ok && WriteRawBytesLocked(crc_bytes.data(), crc_bytes.size(), false, nullptr);
+
+    // 5. Trailing 8-byte Magic
+    ok = ok && WriteRawBytesLocked(kMcapMagic, sizeof(kMcapMagic), false, nullptr);
+
+    out_.flush();
+    ok = ok && out_.good();
+    out_.close();
+    open_ = false;
+    return ok;
+}
+
+bool McapWriter::IsOpen() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return open_;
+}
+
+std::string McapWriter::FilePath() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return file_path_;
+}
+
+uint64_t McapWriter::MessageCount() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return message_count_;
+}
+
+uint64_t McapWriter::BytesWritten() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return bytes_written_;
+}
+
+uint16_t McapWriter::RegisterSchema(const std::string& name,
+                                    const std::string& encoding,
+                                    const std::string& data) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_ || next_schema_id_ == std::numeric_limits<uint16_t>::max()) {
+        return 0;
+    }
+
+    McapSchemaRecord rec{};
+    rec.id = next_schema_id_++;
+    rec.name = name;
+    rec.encoding = encoding;
+    rec.data = data;
+
+    if (!WriteRecordLocked(kOpSchema, SerializeSchemaBody(rec), /*update_data_crc=*/true)) {
+        return 0;
+    }
+    schemas_.push_back(std::move(rec));
+    return schemas_.back().id;
+}
+
+uint16_t McapWriter::RegisterChannel(uint16_t schema_id,
+                                     const std::string& topic,
+                                     const std::string& message_encoding,
+                                     const std::map<std::string, std::string>& metadata) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_ || next_channel_id_ == std::numeric_limits<uint16_t>::max()) {
+        return 0;
+    }
+
+    McapChannelRecord rec{};
+    rec.id = next_channel_id_++;
+    rec.schema_id = schema_id;
+    rec.topic = topic;
+    rec.message_encoding = message_encoding;
+    rec.metadata = metadata;
+
+    if (!WriteRecordLocked(kOpChannel, SerializeChannelBody(rec), /*update_data_crc=*/true)) {
+        return 0;
+    }
+    channels_.push_back(std::move(rec));
+    return channels_.back().id;
+}
+
+StandardChannelIds McapWriter::RegisterStandardFoxgloveChannels() {
+    StandardChannelIds ids{};
+    const uint16_t s_img =
+        RegisterSchema("foxglove.RawImage", "jsonschema", FoxgloveRawImageSchemaJson());
+    const uint16_t s_pc =
+        RegisterSchema("foxglove.PointCloud", "jsonschema", FoxglovePointCloudSchemaJson());
+    const uint16_t s_scene =
+        RegisterSchema("foxglove.SceneUpdate", "jsonschema", FoxgloveSceneUpdateSchemaJson());
+    const uint16_t s_tf =
+        RegisterSchema("foxglove.FrameTransforms", "jsonschema", FoxgloveFrameTransformsSchemaJson());
+    const uint16_t s_telem =
+        RegisterSchema("gs_sim.Telemetry", "jsonschema", GsSimTelemetrySchemaJson());
+
+    ids.raw_image = RegisterChannel(s_img, "/camera/front/image_raw", "json", {{"source", "gs-sim"}});
+    ids.point_cloud = RegisterChannel(s_pc, "/lidar/points", "json", {{"source", "gs-sim"}});
+    ids.scene_update = RegisterChannel(s_scene, "/scene/entities", "json", {{"source", "gs-sim"}});
+    ids.frame_transforms = RegisterChannel(s_tf, "/tf", "json", {{"source", "gs-sim"}});
+    ids.telemetry = RegisterChannel(s_telem, "/gs_sim/telemetry", "json", {{"source", "gs-sim"}});
+    return ids;
+}
+
+bool McapWriter::WriteMessage(uint16_t channel_id,
+                              uint32_t sequence,
+                              uint64_t log_time_ns,
+                              uint64_t publish_time_ns,
+                              const void* data,
+                              size_t size) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_ || channel_id == 0) {
+        return false;
+    }
+
+    // MCAP Message record (op 0x05):
+    //   uint16 channel_id + uint32 sequence + uint64 log_time + uint64 publish_time + raw data bytes
+    //   (data is NOT length-prefixed; its length is record_length - 22)
+    std::vector<uint8_t> header_and_fields;
+    header_and_fields.reserve(1 + 8 + 22);
+    AppendU8(header_and_fields, kOpMessage);
+    AppendU64(header_and_fields, 22ULL + static_cast<uint64_t>(size));
+    AppendU16(header_and_fields, channel_id);
+    AppendU32(header_and_fields, sequence);
+    AppendU64(header_and_fields, log_time_ns);
+    AppendU64(header_and_fields, publish_time_ns);
+
+    if (!WriteRawBytesLocked(header_and_fields.data(), header_and_fields.size(), true)) {
+        return false;
+    }
+    if (size > 0 && data != nullptr) {
+        if (!WriteRawBytesLocked(data, size, true)) {
+            return false;
+        }
+    }
+
+    if (message_count_ == 0) {
+        message_start_time_ns_ = log_time_ns;
+        message_end_time_ns_ = log_time_ns;
+    } else {
+        message_start_time_ns_ = std::min(message_start_time_ns_, log_time_ns);
+        message_end_time_ns_ = std::max(message_end_time_ns_, log_time_ns);
+    }
+    ++message_count_;
+    channel_message_counts_[channel_id] += 1;
+    return true;
+}
+
+bool McapWriter::WriteJsonMessage(uint16_t channel_id,
+                                  uint32_t sequence,
+                                  uint64_t log_time_ns,
+                                  const std::string& json_payload) {
+    return WriteMessage(channel_id, sequence, log_time_ns, log_time_ns,
+                        json_payload.data(), json_payload.size());
+}
+
+bool McapWriter::WriteRawImage(uint16_t channel_id, uint32_t sequence, const RawImageFrame& frame) {
+    const std::string payload = BuildRawImageJson(frame).dump();
+    return WriteJsonMessage(channel_id, sequence, frame.timestamp_ns, payload);
+}
+
+bool McapWriter::WritePointCloud(uint16_t channel_id, uint32_t sequence, const PointCloudFrame& cloud) {
+    const std::string payload = BuildPointCloudJson(cloud).dump();
+    return WriteJsonMessage(channel_id, sequence, cloud.timestamp_ns, payload);
+}
+
+bool McapWriter::WriteSceneUpdate(uint16_t channel_id, uint32_t sequence, const SceneUpdateFrame& scene) {
+    const std::string payload = BuildSceneUpdateJson(scene).dump();
+    return WriteJsonMessage(channel_id, sequence, scene.timestamp_ns, payload);
+}
+
+bool McapWriter::WriteFrameTransforms(uint16_t channel_id, uint32_t sequence, const FrameTransformsFrame& tf) {
+    const std::string payload = BuildFrameTransformsJson(tf).dump();
+    return WriteJsonMessage(channel_id, sequence, tf.timestamp_ns, payload);
+}
+
+bool McapWriter::WriteTelemetry(uint16_t channel_id, uint32_t sequence, const TelemetryFrame& telem) {
+    const std::string payload = BuildTelemetryJson(telem).dump();
+    return WriteJsonMessage(channel_id, sequence, telem.timestamp_ns, payload);
+}
+
+bool McapWriter::WriteRawBytesLocked(const void* data,
+                                     size_t len,
+                                     bool update_data_crc,
+                                     Crc32* extra_crc) {
+    if (len == 0) return true;
+    out_.write(static_cast<const char*>(data), static_cast<std::streamsize>(len));
+    if (!out_.good()) {
+        return false;
+    }
+    bytes_written_ += static_cast<uint64_t>(len);
+    if (update_data_crc) {
+        data_crc_.Update(data, len);
+    }
+    if (extra_crc != nullptr) {
+        extra_crc->Update(data, len);
+    }
+    return true;
+}
+
+bool McapWriter::WriteRecordLocked(uint8_t opcode,
+                                   const std::vector<uint8_t>& body,
+                                   bool update_data_crc,
+                                   Crc32* extra_crc) {
+    std::vector<uint8_t> prefix;
+    prefix.reserve(9);
+    AppendU8(prefix, opcode);
+    AppendU64(prefix, static_cast<uint64_t>(body.size()));
+    if (!WriteRawBytesLocked(prefix.data(), prefix.size(), update_data_crc, extra_crc)) {
+        return false;
+    }
+    if (!body.empty()) {
+        if (!WriteRawBytesLocked(body.data(), body.size(), update_data_crc, extra_crc)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<uint8_t> McapWriter::SerializeSchemaBody(const McapSchemaRecord& s) {
+    std::vector<uint8_t> body;
+    AppendU16(body, s.id);
+    AppendString(body, s.name);
+    AppendString(body, s.encoding);
+    AppendBytes(body, s.data.data(), s.data.size());
+    return body;
+}
+
+std::vector<uint8_t> McapWriter::SerializeChannelBody(const McapChannelRecord& c) {
+    std::vector<uint8_t> body;
+    AppendU16(body, c.id);
+    AppendU16(body, c.schema_id);
+    AppendString(body, c.topic);
+    AppendString(body, c.message_encoding);
+
+    // Map<string, string>: uint32 byte_length followed by (string key, string value) pairs
+    std::vector<uint8_t> map_bytes;
+    for (const auto& kv : c.metadata) {
+        AppendString(map_bytes, kv.first);
+        AppendString(map_bytes, kv.second);
+    }
+    AppendU32(body, static_cast<uint32_t>(map_bytes.size()));
+    body.insert(body.end(), map_bytes.begin(), map_bytes.end());
+    return body;
+}
+
+std::vector<uint8_t> McapWriter::SerializeStatisticsBody(
+    uint64_t message_count,
+    uint16_t schema_count,
+    uint32_t channel_count,
+    uint32_t chunk_count,
+    uint64_t start_time_ns,
+    uint64_t end_time_ns,
+    const std::map<uint16_t, uint64_t>& channel_message_counts) {
+    std::vector<uint8_t> body;
+    AppendU64(body, message_count);
+    AppendU16(body, schema_count);
+    AppendU32(body, channel_count);
+    AppendU32(body, 0u);  // attachment_count
+    AppendU32(body, 0u);  // metadata_count
+    AppendU32(body, chunk_count);
+    AppendU64(body, start_time_ns);
+    AppendU64(body, end_time_ns);
+
+    // Map<uint16, uint64>: uint32 byte_length (entries * 10), then (uint16 id, uint64 count)
+    AppendU32(body, static_cast<uint32_t>(channel_message_counts.size() * 10u));
+    for (const auto& kv : channel_message_counts) {
+        AppendU16(body, kv.first);
+        AppendU64(body, kv.second);
+    }
+    return body;
+}
+
+// ============================================================================
+// MCAP v1.0 Binary Verifier
+// ============================================================================
+
+bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
+    out = McapVerifySummary{};
+
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+        out.error = "failed to open file: " + path;
+        return false;
+    }
+    const std::streamoff sz = in.tellg();
+    if (sz < 0) {
+        out.error = "failed to determine file size";
+        return false;
+    }
+    out.file_size_bytes = static_cast<uint64_t>(sz);
+    if (out.file_size_bytes < 8ULL + 29ULL + 8ULL) {
+        out.error = "file too small to be a valid MCAP v1 file";
+        return false;
+    }
+
+    std::vector<uint8_t> buf(static_cast<size_t>(out.file_size_bytes));
+    in.seekg(0, std::ios::beg);
+    in.read(reinterpret_cast<char*>(buf.data()), sz);
+    if (!in.good()) {
+        out.error = "failed to read file bytes";
+        return false;
+    }
+
+    // 1. Check leading and trailing 8-byte Magic
+    out.leading_magic_ok = (std::memcmp(buf.data(), kMcapMagic, sizeof(kMcapMagic)) == 0);
+    out.trailing_magic_ok =
+        (std::memcmp(buf.data() + buf.size() - sizeof(kMcapMagic), kMcapMagic, sizeof(kMcapMagic)) == 0);
+    if (!out.leading_magic_ok) {
+        out.error = "invalid leading MCAP magic";
+        return false;
+    }
+    if (!out.trailing_magic_ok) {
+        out.error = "invalid trailing MCAP magic";
+        return false;
+    }
+
+    // 2. Parse Footer record (exact 37 bytes from end: 1 op + 8 len + 20 body + 8 magic)
+    const size_t footer_offset = buf.size() - 37u;
+    {
+        SliceReader fr(buf.data() + footer_offset, 29u);
+        uint8_t op = 0;
+        uint64_t len = 0;
+        uint32_t summary_crc = 0;
+        if (!fr.ReadU8(&op) || op != kOpFooter || !fr.ReadU64(&len) || len != 20ULL ||
+            !fr.ReadU64(&out.summary_start) || !fr.ReadU64(&out.summary_offset_start) ||
+            !fr.ReadU32(&summary_crc)) {
+            out.error = "invalid Footer record";
+            return false;
+        }
+        out.footer_ok = true;
+
+        if (out.summary_start > footer_offset ||
+            (out.summary_offset_start != 0 &&
+             (out.summary_offset_start < out.summary_start ||
+              out.summary_offset_start > footer_offset))) {
+            out.error = "Footer summary offsets out of bounds";
+            return false;
+        }
+
+        if (out.summary_start > 0 && summary_crc != 0) {
+            // CRC covers [summary_start .. end of summary_offset_start in Footer]
+            const size_t crc_end = footer_offset + 1u + 8u + 8u + 8u;
+            const uint32_t actual_summary_crc =
+                Crc32::Compute(buf.data() + out.summary_start, crc_end - out.summary_start);
+            out.summary_crc_valid = (actual_summary_crc == summary_crc);
+            if (!out.summary_crc_valid) {
+                out.error = "Footer summary_crc mismatch";
+                return false;
+            }
+        } else {
+            out.summary_crc_valid = true;
+        }
+    }
+
+    // Helper to parse a single Schema/Channel/Message record in Data section (or inside uncompressed Chunk)
+    std::set<uint16_t> seen_schemas;
+    std::set<uint16_t> seen_channels;
+    uint64_t observed_messages = 0;
+    uint64_t observed_start_ns = 0;
+    uint64_t observed_end_ns = 0;
+    std::map<uint16_t, uint64_t> observed_ch_counts;
+
+    auto handle_data_record = [&](uint8_t op, const uint8_t* body, size_t body_len) -> bool {
+        SliceReader r(body, body_len);
+        if (op == kOpSchema) {
+            uint16_t id = 0;
+            std::string name, enc;
+            uint32_t data_len = 0;
+            if (!r.ReadU16(&id) || !r.ReadString(&name) || !r.ReadString(&enc) ||
+                !r.ReadU32(&data_len) || r.Remaining() < data_len) {
+                out.error = "malformed Schema record";
+                return false;
+            }
+            if (id != 0) {
+                seen_schemas.insert(id);
+                out.schema_names[id] = name;
+            }
+        } else if (op == kOpChannel) {
+            uint16_t id = 0, schema_id = 0;
+            std::string topic, msg_enc;
+            uint32_t meta_len = 0;
+            if (!r.ReadU16(&id) || !r.ReadU16(&schema_id) || !r.ReadString(&topic) ||
+                !r.ReadString(&msg_enc) || !r.ReadU32(&meta_len) || r.Remaining() < meta_len) {
+                out.error = "malformed Channel record";
+                return false;
+            }
+            seen_channels.insert(id);
+            out.channel_topics[id] = topic;
+        } else if (op == kOpMessage) {
+            uint16_t ch_id = 0;
+            uint32_t seq = 0;
+            uint64_t log_time = 0, pub_time = 0;
+            if (!r.ReadU16(&ch_id) || !r.ReadU32(&seq) || !r.ReadU64(&log_time) ||
+                !r.ReadU64(&pub_time)) {
+                out.error = "malformed Message record";
+                return false;
+            }
+            if (seen_channels.find(ch_id) == seen_channels.end()) {
+                out.error = "Message references undeclared channel_id";
+                return false;
+            }
+            if (observed_messages == 0) {
+                observed_start_ns = log_time;
+                observed_end_ns = log_time;
+            } else {
+                observed_start_ns = std::min(observed_start_ns, log_time);
+                observed_end_ns = std::max(observed_end_ns, log_time);
+            }
+            ++observed_messages;
+            observed_ch_counts[ch_id] += 1;
+        }
+        return true;
+    };
+
+    // 3. Parse Header + Data section until DataEnd
+    size_t pos = sizeof(kMcapMagic);
+    const size_t data_limit = out.summary_start > 0 ? static_cast<size_t>(out.summary_start) : footer_offset;
+    bool first_record = true;
+
+    while (pos < data_limit) {
+        if (pos + 9u > data_limit) {
+            out.error = "truncated record header in Data section";
+            return false;
+        }
+        const size_t rec_start = pos;
+        SliceReader rh(buf.data() + pos, 9u);
+        uint8_t op = 0;
+        uint64_t body_len = 0;
+        rh.ReadU8(&op);
+        rh.ReadU64(&body_len);
+        pos += 9u;
+        if (body_len > data_limit - pos) {
+            out.error = "record body exceeds Data section bounds";
+            return false;
+        }
+        const uint8_t* body = buf.data() + pos;
+        pos += static_cast<size_t>(body_len);
+
+        if (first_record) {
+            first_record = false;
+            if (op != kOpHeader) {
+                out.error = "first record after magic must be Header (0x01)";
+                return false;
+            }
+            SliceReader hr(body, static_cast<size_t>(body_len));
+            if (!hr.ReadString(&out.profile) || !hr.ReadString(&out.library)) {
+                out.error = "malformed Header record";
+                return false;
+            }
+            out.header_ok = true;
+            continue;
+        }
+
+        if (op == kOpDataEnd) {
+            if (body_len != 4u) {
+                out.error = "DataEnd record length must be 4";
+                return false;
+            }
+            SliceReader dr(body, 4u);
+            uint32_t expected_crc = 0;
+            dr.ReadU32(&expected_crc);
+            out.data_end_ok = true;
+            if (expected_crc != 0) {
+                const uint32_t actual_crc = Crc32::Compute(buf.data(), rec_start);
+                out.data_crc_valid = (actual_crc == expected_crc);
+                if (!out.data_crc_valid) {
+                    out.error = "DataEnd data_section_crc mismatch";
+                    return false;
+                }
+            } else {
+                out.data_crc_valid = true;
+            }
+            break;
+        } else if (op == kOpChunk) {
+            ++out.chunk_count;
+            SliceReader cr(body, static_cast<size_t>(body_len));
+            uint64_t msg_start = 0, msg_end = 0, uncomp_size = 0, records_len = 0;
+            uint32_t uncomp_crc = 0;
+            std::string compression;
+            if (!cr.ReadU64(&msg_start) || !cr.ReadU64(&msg_end) || !cr.ReadU64(&uncomp_size) ||
+                !cr.ReadU32(&uncomp_crc) || !cr.ReadString(&compression) ||
+                !cr.ReadU64(&records_len) || cr.Remaining() < records_len) {
+                out.error = "malformed Chunk record";
+                return false;
+            }
+            if (compression.empty()) {
+                const uint8_t* inner = body + cr.pos;
+                if (uncomp_crc != 0) {
+                    const uint32_t actual = Crc32::Compute(inner, static_cast<size_t>(records_len));
+                    if (actual != uncomp_crc) {
+                        out.error = "Chunk uncompressed_crc mismatch";
+                        return false;
+                    }
+                }
+                size_t ipos = 0;
+                while (ipos < static_cast<size_t>(records_len)) {
+                    if (ipos + 9u > records_len) {
+                        out.error = "truncated record inside Chunk";
+                        return false;
+                    }
+                    SliceReader irh(inner + ipos, 9u);
+                    uint8_t iop = 0;
+                    uint64_t ilen = 0;
+                    irh.ReadU8(&iop);
+                    irh.ReadU64(&ilen);
+                    ipos += 9u;
+                    if (ilen > records_len - ipos) {
+                        out.error = "record body exceeds Chunk bounds";
+                        return false;
+                    }
+                    if (!handle_data_record(iop, inner + ipos, static_cast<size_t>(ilen))) {
+                        return false;
+                    }
+                    ipos += static_cast<size_t>(ilen);
+                }
+            }
+        } else {
+            if (!handle_data_record(op, body, static_cast<size_t>(body_len))) {
+                return false;
+            }
+        }
+    }
+
+    if (!out.header_ok) {
+        out.error = "missing Header record";
+        return false;
+    }
+    if (!out.data_end_ok) {
+        out.error = "missing DataEnd record";
+        return false;
+    }
+
+    out.schema_count = static_cast<uint16_t>(seen_schemas.size());
+    out.channel_count = static_cast<uint32_t>(seen_channels.size());
+    out.message_count = observed_messages;
+    out.message_start_time_ns = observed_start_ns;
+    out.message_end_time_ns = observed_end_ns;
+    out.channel_message_counts = observed_ch_counts;
+
+    // 4. Parse Summary section (if present) and verify Statistics record matches Data section
+    if (out.summary_start > 0) {
+        const size_t sum_end = out.summary_offset_start > 0
+                                   ? static_cast<size_t>(out.summary_offset_start)
+                                   : footer_offset;
+        size_t spos = static_cast<size_t>(out.summary_start);
+        while (spos < sum_end) {
+            if (spos + 9u > sum_end) {
+                out.error = "truncated record header in Summary section";
+                return false;
+            }
+            SliceReader rh(buf.data() + spos, 9u);
+            uint8_t op = 0;
+            uint64_t body_len = 0;
+            rh.ReadU8(&op);
+            rh.ReadU64(&body_len);
+            spos += 9u;
+            if (body_len > sum_end - spos) {
+                out.error = "record exceeds Summary section bounds";
+                return false;
+            }
+            const uint8_t* body = buf.data() + spos;
+            spos += static_cast<size_t>(body_len);
+
+            if (op == kOpStatistics) {
+                out.statistics_present = true;
+                SliceReader sr(body, static_cast<size_t>(body_len));
+                uint64_t st_msgs = 0, st_start = 0, st_end = 0;
+                uint16_t st_schemas = 0;
+                uint32_t st_channels = 0, st_attach = 0, st_meta = 0, st_chunks = 0, map_bytes = 0;
+                if (!sr.ReadU64(&st_msgs) || !sr.ReadU16(&st_schemas) ||
+                    !sr.ReadU32(&st_channels) || !sr.ReadU32(&st_attach) ||
+                    !sr.ReadU32(&st_meta) || !sr.ReadU32(&st_chunks) ||
+                    !sr.ReadU64(&st_start) || !sr.ReadU64(&st_end) ||
+                    !sr.ReadU32(&map_bytes) || sr.Remaining() < map_bytes ||
+                    (map_bytes % 10u) != 0) {
+                    out.error = "malformed Statistics record";
+                    return false;
+                }
+                std::map<uint16_t, uint64_t> st_ch_counts;
+                const uint32_t entries = map_bytes / 10u;
+                for (uint32_t i = 0; i < entries; ++i) {
+                    uint16_t cid = 0;
+                    uint64_t cnt = 0;
+                    sr.ReadU16(&cid);
+                    sr.ReadU64(&cnt);
+                    st_ch_counts[cid] = cnt;
+                }
+
+                out.statistics_match =
+                    (st_msgs == out.message_count &&
+                     st_schemas == out.schema_count &&
+                     st_channels == out.channel_count &&
+                     st_chunks == out.chunk_count &&
+                     st_start == out.message_start_time_ns &&
+                     st_end == out.message_end_time_ns &&
+                     st_ch_counts == out.channel_message_counts);
+                if (!out.statistics_match) {
+                    out.error = "Statistics record values do not match Data section";
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 5. Parse Summary Offset section (if present)
+    if (out.summary_offset_start > 0) {
+        size_t opos = static_cast<size_t>(out.summary_offset_start);
+        while (opos < footer_offset) {
+            if (opos + 9u > footer_offset) {
+                out.error = "truncated record in Summary Offset section";
+                return false;
+            }
+            SliceReader rh(buf.data() + opos, 9u);
+            uint8_t op = 0;
+            uint64_t body_len = 0;
+            rh.ReadU8(&op);
+            rh.ReadU64(&body_len);
+            opos += 9u;
+            if (op != kOpSummaryOffset || body_len != 17u || opos + body_len > footer_offset) {
+                out.error = "malformed SummaryOffset record";
+                return false;
+            }
+            SliceReader orr(buf.data() + opos, 17u);
+            uint8_t gop = 0;
+            uint64_t gstart = 0, glen = 0;
+            orr.ReadU8(&gop);
+            orr.ReadU64(&gstart);
+            orr.ReadU64(&glen);
+            opos += 17u;
+            if (gstart < out.summary_start || gstart + glen > out.summary_offset_start) {
+                out.error = "SummaryOffset group range out of Summary bounds";
+                return false;
+            }
+        }
+    }
+
+    out.valid = true;
+    return true;
+}
+
+}  // namespace viz
+}  // namespace gs

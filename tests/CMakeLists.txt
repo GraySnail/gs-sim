@@ -108,3 +108,47 @@ if(TARGET sim_app_nogpu_lib AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_cross_p
     )
     add_test(NAME test_cross_process_ipc COMMAND test_cross_process_ipc WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
+
+if(TARGET sim_gpu AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_multicam_overlap_svgf.cpp")
+    add_executable(test_multicam_overlap_svgf test_multicam_overlap_svgf.cpp)
+    target_link_libraries(test_multicam_overlap_svgf PRIVATE sim_gpu sim_sensors sim_assets sim_core GTest::gtest_main Threads::Threads)
+    target_compile_definitions(test_multicam_overlap_svgf PRIVATE GS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    add_test(NAME test_multicam_overlap_svgf COMMAND test_multicam_overlap_svgf WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endif()
+
+if(TARGET sim_gpu AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_bc_codec_and_streaming.cpp")
+    add_executable(test_bc_codec_and_streaming test_bc_codec_and_streaming.cpp)
+    target_link_libraries(test_bc_codec_and_streaming PRIVATE sim_gpu sim_sensors sim_assets sim_core GTest::gtest_main Threads::Threads)
+    target_compile_definitions(test_bc_codec_and_streaming PRIVATE GS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    add_test(NAME test_bc_codec_and_streaming COMMAND test_bc_codec_and_streaming WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endif()
+
+if(TARGET sim_world AND TARGET sim_collision AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_jolt_and_calibrated_dynamics.cpp")
+    add_library(fmi2_test_vehicle SHARED fmi2_test_vehicle.cpp)
+    set_target_properties(fmi2_test_vehicle PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    add_executable(test_jolt_and_calibrated_dynamics test_jolt_and_calibrated_dynamics.cpp)
+    target_link_libraries(test_jolt_and_calibrated_dynamics PRIVATE sim_world sim_collision sim_assets sim_core GTest::gtest_main Threads::Threads)
+    target_compile_definitions(test_jolt_and_calibrated_dynamics PRIVATE
+        GS_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        GS_FMI2_TEST_LIB_PATH="$<TARGET_FILE:fmi2_test_vehicle>"
+    )
+    add_dependencies(test_jolt_and_calibrated_dynamics fmi2_test_vehicle)
+    add_test(NAME test_jolt_and_calibrated_dynamics COMMAND test_jolt_and_calibrated_dynamics WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endif()
+
+if(TARGET sim_gpu AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_gpu_lidar_radar.cpp")
+    add_executable(test_gpu_lidar_radar test_gpu_lidar_radar.cpp)
+    target_link_libraries(test_gpu_lidar_radar PRIVATE sim_gpu sim_sensors sim_assets sim_core GTest::gtest_main Threads::Threads)
+    target_compile_definitions(test_gpu_lidar_radar PRIVATE GS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    add_test(NAME test_gpu_lidar_radar COMMAND test_gpu_lidar_radar WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endif()
+
+if(TARGET sim_viz AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_viz_mcap_and_ws.cpp")
+    add_executable(test_viz_mcap_and_ws test_viz_mcap_and_ws.cpp)
+    target_link_libraries(test_viz_mcap_and_ws PRIVATE sim_viz sim_io sim_core GTest::gtest_main Threads::Threads)
+    add_test(NAME test_viz_mcap_and_ws COMMAND test_viz_mcap_and_ws WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endif()

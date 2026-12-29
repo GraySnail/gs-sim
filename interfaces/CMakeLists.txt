@@ -66,3 +66,31 @@ if(UNIX AND NOT APPLE)
         LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/c_api/gs_sim_c_api.map"
     )
 endif()
+
+# ---------------------------------------------------------------------------
+# Visualization & Debugging Library (Option D: Zero-ROS Pure C++17 MCAP v1,
+# Foxglove WebSocket Server for Lichtblick, and Built-in Web Control Console)
+# Strictly ZERO Vulkan / CUDA / X11 / Wayland / ROS 2 dependencies.
+# ---------------------------------------------------------------------------
+add_library(sim_viz
+    viz/mcap_writer.cpp
+    viz/foxglove_ws_server.cpp
+    viz/web_console_server.cpp
+)
+
+target_include_directories(sim_viz PUBLIC
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(sim_viz
+    PUBLIC sim_io sim_core nlohmann_json::nlohmann_json Threads::Threads
+)
+
+set_target_properties(sim_viz PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_compile_options(sim_viz PRIVATE -Wall -Wextra)
+

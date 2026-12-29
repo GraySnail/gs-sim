@@ -105,3 +105,13 @@ set_target_properties(gs_sim_hil_receiver PROPERTIES
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
 )
+
+if(TARGET sim_viz)
+    add_executable(gs_sim_viz_bridge viz_bridge_main.cpp)
+    target_link_libraries(gs_sim_viz_bridge PRIVATE sim_viz sim_io sim_core Threads::Threads rt)
+    set_target_properties(gs_sim_viz_bridge PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+endif()
