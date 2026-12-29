@@ -1,0 +1,564 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "engine/core/math/math_types.hpp"
+#include "engine/core/time/rational_time.hpp"
+#include "engine/core/types/common_types.hpp"
+#include "simulation/sampling/state_sampling_service.hpp"
+#include "simulation/vehicle/vehicle_dynamics.hpp"
+
+namespace gs {
+
+// ---------------------------------------------------------------------------
+// 6 Motion Models & Unified IMotionModel Interface
+// ---------------------------------------------------------------------------
+
+enum class MotionModelKind : uint8_t {
+    kStatic = 0,
+    kTrajectory = 1,
+    kParametric = 2,
+    kKinematic = 3,
+    kDynamic = 4,
+    kExternal = 5,
+};
+
+enum class ScenarioActionType : uint8_t {
+    kSpeedAction = 0,
+    kLaneChangeAction = 1,
+    kLaneOffsetAction = 2,
+    kFollowTrajectoryAction = 3,
+    kTeleportAction = 4,
+    kSetStoryboardState = 5,
+};
+
+enum class ActionActivationStrategy : uint8_t {
+    kAuto = 0,
+    kAnalyticSegment = 1,     // Strategy 1: exact analytic evaluation & new segment at t
+    kSplitStep = 2,           // Strategy 2: single-actor split-step to t, keeping next regular grid
+    kFixedStepQuantized = 3,  // Strategy 3: latch at next fixed-step boundary, log quantization lag
+};
+
+struct TrajectoryWaypoint {
+    RationalTime time{};
+    Transform3f pose = Transform3f::Identity();
+    Vec3f velocity{};
+};
+
+struct ScenarioAction {
+    std::string action_id;
+    EntityId target_entity{};
+    ScenarioActionType type = ScenarioActionType::kSpeedAction;
+    ActionActivationStrategy strategy = ActionActivationStrategy::kAuto;
+
+    double target_speed_mps = 0.0;
+    double target_lateral_offset_m = 0.0;  // +Y left, -Y right for lane change / offset
+    double duration_s = 1.0;
+    std::vector<TrajectoryWaypoint> waypoints;
+    Transform3f teleport_pose = Transform3f::Identity();
+    double max_allowed_quantization_lag_ms = 10.0;
+
+    // Optional storyboard target for cascade actions.
+    std::string target_element_name;
+    std::string target_element_state;
+};
+
+struct ActionApplyResult {
+    bool accepted = false;
+    std::string action_id;
+    EntityId target_entity{};
+    ActionActivationStrategy strategy_used = ActionActivationStrategy::kAuto;
+    RationalTime requested_time{};
+    RationalTime effective_time{};
+    double quantization_lag_ms = 0.0;
+    bool exceeds_tolerance = false;
+    bool authority_changed = false;
+    std::string error;
+};
+
+class IMotionModel {
+public:
+    virtual ~IMotionModel() = default;
+
+    virtual EntityId Entity() const = 0;
+    virtual MotionModelKind Kind() const = 0;
+
+    // Next required update timestamp. Only Static may return std::nullopt.
+    virtual std::optional<RationalTime> NextUpdateTime() const = 0;
+
+    // Advance authoritative motion model to t (scheduler-only).
+    virtual MotionSegment AdvanceTo(RationalTime t) = 0;
+
+    // Apply a scenario action at boundary t.
+    virtual ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) = 0;
+
+    // Pure read-only const sampling (zero RNG consumption, zero state mutation).
+    virtual SampledActorState SampleAt(RationalTime t,
+                                       const StateSamplePolicy& policy) const = 0;
+
+    virtual bool SupportsSplitStep() const = 0;
+    virtual RationalTime UpdatePeriod() const = 0;
+    virtual RationalTime LastCommitTime() const = 0;
+    virtual bool SetUpdatePeriod(RationalTime new_period,
+                                 RationalTime handoff_time,
+                                 double f_min_hz) = 0;
+
+    virtual uint64_t PeriodicUpdateCount() const = 0;
+    virtual uint64_t SplitStepCount() const = 0;
+};
+
+// 1. StaticMotionModel
+class StaticMotionModel final : public IMotionModel {
+public:
+    StaticMotionModel(EntityId entity,
+                      const Transform3f& pose,
+                      RationalTime spawn_time = RationalTime(0, 1));
+
+    EntityId Entity() const override { return entity_; }
+    MotionModelKind Kind() const override { return MotionModelKind::kStatic; }
+    std::optional<RationalTime> NextUpdateTime() const override { return std::nullopt; }
+    MotionSegment AdvanceTo(RationalTime t) override;
+    ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
+    bool SupportsSplitStep() const override { return false; }
+    RationalTime UpdatePeriod() const override { return RationalTime(0, 1); }
+    RationalTime LastCommitTime() const override { return last_commit_time_; }
+    bool SetUpdatePeriod(RationalTime, RationalTime, double) override { return true; }
+    uint64_t PeriodicUpdateCount() const override { return update_count_; }
+    uint64_t SplitStepCount() const override { return 0; }
+
+private:
+    EntityId entity_{};
+    Transform3f pose_ = Transform3f::Identity();
+    RationalTime last_commit_time_{};
+    uint64_t update_count_ = 0;
+};
+
+// 2. TrajectoryMotionModel (time-referenced analytic trajectory; supports 120 ms analytic cut-in)
+class TrajectoryMotionModel final : public IMotionModel {
+public:
+    TrajectoryMotionModel(EntityId entity,
+                          std::vector<TrajectoryWaypoint> waypoints,
+                          RationalTime refresh_period = RationalTime::FromRateHz(40));
+
+    EntityId Entity() const override { return entity_; }
+    MotionModelKind Kind() const override { return MotionModelKind::kTrajectory; }
+    std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
+    MotionSegment AdvanceTo(RationalTime t) override;
+    ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
+    bool SupportsSplitStep() const override { return true; }
+    RationalTime UpdatePeriod() const override { return period_; }
+    RationalTime LastCommitTime() const override { return last_commit_time_; }
+    bool SetUpdatePeriod(RationalTime new_period, RationalTime handoff_time, double f_min_hz) override;
+    uint64_t PeriodicUpdateCount() const override { return periodic_updates_; }
+    uint64_t SplitStepCount() const override { return split_steps_; }
+
+private:
+    void EvalTrajectoryAt(RationalTime t, Transform3f& pose, Vec3f& vel) const;
+
+    EntityId entity_{};
+    std::vector<TrajectoryWaypoint> waypoints_;
+    RationalTime period_{};
+    RationalTime last_commit_time_{};
+    RationalTime next_update_time_{};
+    Transform3f last_pose_ = Transform3f::Identity();
+    Vec3f last_vel_{};
+    uint64_t periodic_updates_ = 0;
+    uint64_t split_steps_ = 0;
+};
+
+// 3. ParametricMotionModel (analytic SpeedAction / LaneChangeAction / LaneOffsetAction)
+class ParametricMotionModel final : public IMotionModel {
+public:
+    ParametricMotionModel(EntityId entity,
+                          const Transform3f& initial_pose,
+                          double initial_speed_mps,
+                          RationalTime refresh_period = RationalTime::FromRateHz(40));
+
+    EntityId Entity() const override { return entity_; }
+    MotionModelKind Kind() const override { return MotionModelKind::kParametric; }
+    std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
+    MotionSegment AdvanceTo(RationalTime t) override;
+    ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
+    bool SupportsSplitStep() const override { return true; }
+    RationalTime UpdatePeriod() const override { return period_; }
+    RationalTime LastCommitTime() const override { return last_commit_time_; }
+    bool SetUpdatePeriod(RationalTime new_period, RationalTime handoff_time, double f_min_hz) override;
+    uint64_t PeriodicUpdateCount() const override { return periodic_updates_; }
+    uint64_t SplitStepCount() const override { return split_steps_; }
+
+private:
+    struct ParametricSegment {
+        RationalTime t0{};
+        Vec3d p0{};
+        double yaw0 = 0.0;
+        double v0 = 0.0;
+        double v_target = 0.0;
+        double speed_duration_s = 0.0;
+        double lat_delta_m = 0.0;
+        double lat_duration_s = 0.0;
+    };
+
+    void EvalParametricAt(RationalTime t, Transform3f& pose, Vec3f& vel, Vec3f& accel) const;
+
+    EntityId entity_{};
+    std::vector<ParametricSegment> segments_;
+    RationalTime period_{};
+    RationalTime last_commit_time_{};
+    RationalTime next_update_time_{};
+    uint64_t periodic_updates_ = 0;
+    uint64_t split_steps_ = 0;
+};
+
+// 4. KinematicMotionModel (simplified kinematic follower / lane-change; supports split-step)
+class KinematicMotionModel final : public IMotionModel {
+public:
+    KinematicMotionModel(EntityId entity,
+                         const Transform3f& initial_pose,
+                         double initial_speed_mps,
+                         RationalTime step_period = RationalTime::FromRateHz(40),
+                         bool allow_split_step = true);
+
+    EntityId Entity() const override { return entity_; }
+    MotionModelKind Kind() const override { return MotionModelKind::kKinematic; }
+    std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
+    MotionSegment AdvanceTo(RationalTime t) override;
+    ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
+    bool SupportsSplitStep() const override { return allow_split_step_; }
+    RationalTime UpdatePeriod() const override { return period_; }
+    RationalTime LastCommitTime() const override { return last_commit_time_; }
+    bool SetUpdatePeriod(RationalTime new_period, RationalTime handoff_time, double f_min_hz) override;
+    uint64_t PeriodicUpdateCount() const override { return periodic_updates_; }
+    uint64_t SplitStepCount() const override { return split_steps_; }
+
+private:
+    EntityId entity_{};
+    Transform3f pose_ = Transform3f::Identity();
+    double yaw_rad_ = 0.0;
+    double speed_mps_ = 0.0;
+    double target_speed_mps_ = 0.0;
+    double lateral_remaining_m_ = 0.0;
+    double lateral_speed_mps_ = 0.0;
+    Vec3f velocity_{};
+    Vec3f accel_{};
+
+    RationalTime period_{};
+    RationalTime last_commit_time_{};
+    RationalTime next_update_time_{};
+    RationalTime next_regular_grid_time_{};
+    bool allow_split_step_ = true;
+    uint64_t periodic_updates_ = 0;
+    uint64_t split_steps_ = 0;
+};
+
+// 5. DynamicMotionModel (wraps IVehicleDynamicsModel with fixed step)
+class DynamicMotionModel final : public IMotionModel {
+public:
+    DynamicMotionModel(EntityId entity,
+                       std::unique_ptr<IVehicleDynamicsModel> dynamics,
+                       RationalTime step_period = RationalTime::FromRateHz(100));
+
+    EntityId Entity() const override { return entity_; }
+    MotionModelKind Kind() const override { return MotionModelKind::kDynamic; }
+    std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
+    MotionSegment AdvanceTo(RationalTime t) override;
+    ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
+    bool SupportsSplitStep() const override { return false; }
+    RationalTime UpdatePeriod() const override { return period_; }
+    RationalTime LastCommitTime() const override { return last_commit_time_; }
+    bool SetUpdatePeriod(RationalTime new_period, RationalTime handoff_time, double f_min_hz) override;
+    uint64_t PeriodicUpdateCount() const override { return periodic_updates_; }
+    uint64_t SplitStepCount() const override { return 0; }
+
+    void SetLatchedInput(const LatchedDomainValues& latched) { latched_ = latched; }
+    IVehicleDynamicsModel* Dynamics() { return dynamics_.get(); }
+    const IVehicleDynamicsModel* Dynamics() const { return dynamics_.get(); }
+
+private:
+    EntityId entity_{};
+    std::unique_ptr<IVehicleDynamicsModel> dynamics_;
+    LatchedDomainValues latched_{};
+    RationalTime period_{};
+    RationalTime last_commit_time_{};
+    RationalTime next_update_time_{};
+    uint64_t periodic_updates_ = 0;
+};
+
+// 6. ExternalMotionModel (fixed-step external model; Strategy 3 quantized boundary activation)
+class ExternalMotionModel final : public IMotionModel {
+public:
+    ExternalMotionModel(EntityId entity,
+                        const Transform3f& initial_pose,
+                        const Vec3f& initial_velocity,
+                        RationalTime fixed_step_period = RationalTime::FromRateHz(40));
+
+    EntityId Entity() const override { return entity_; }
+    MotionModelKind Kind() const override { return MotionModelKind::kExternal; }
+    std::optional<RationalTime> NextUpdateTime() const override { return next_update_time_; }
+    MotionSegment AdvanceTo(RationalTime t) override;
+    ActionApplyResult ApplyAction(const ScenarioAction& action, RationalTime t) override;
+    SampledActorState SampleAt(RationalTime t, const StateSamplePolicy& policy) const override;
+    bool SupportsSplitStep() const override { return false; }
+    RationalTime UpdatePeriod() const override { return period_; }
+    RationalTime LastCommitTime() const override { return last_commit_time_; }
+    bool SetUpdatePeriod(RationalTime new_period, RationalTime handoff_time, double f_min_hz) override;
+    uint64_t PeriodicUpdateCount() const override { return periodic_updates_; }
+    uint64_t SplitStepCount() const override { return 0; }
+
+    // External authoritative state push (checks gap <= 1/f_min externally via NpcLodManager).
+    void PushExternalState(RationalTime t, const Transform3f& pose, const Vec3f& velocity);
+    bool HasPendingAction() const { return pending_action_.has_value(); }
+
+private:
+    EntityId entity_{};
+    Transform3f pose_ = Transform3f::Identity();
+    Vec3f velocity_{};
+    double lateral_remaining_m_ = 0.0;
+    double lateral_speed_mps_ = 0.0;
+    std::optional<ScenarioAction> pending_action_;
+    RationalTime pending_effective_time_{};
+
+    RationalTime period_{};
+    RationalTime last_commit_time_{};
+    RationalTime next_update_time_{};
+    uint64_t periodic_updates_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Multi-Rate NPC LOD Manager
+// ---------------------------------------------------------------------------
+
+struct NpcLodProfile {
+    EntityId actor_id{};
+    double base_rate_hz = 40.0;
+    std::vector<double> allowed_tiers_hz{40.0, 50.0, 100.0};
+    double ttc_promote_s = 4.0;
+    double ttc_demote_s = 6.0;
+    double closing_speed_promote_mps = 12.0;
+    double distance_promote_m = 25.0;
+    double distance_demote_m = 45.0;
+    RationalTime min_dwell_time = RationalTime::FromMilliseconds(500);
+    bool locked_tier = false;
+    bool is_static_parked = false;
+    bool supports_handoff_reanchor = true;
+};
+
+struct ActorKinematicSummary {
+    EntityId actor_id{};
+    Vec3f position{};
+    Vec3f velocity{};
+    bool is_static = false;
+    RationalTime last_commit_time{};
+};
+
+struct LodTransitionRecord {
+    EntityId actor_id{};
+    double from_hz = 0.0;
+    double to_hz = 0.0;
+    RationalTime transition_time{};
+    RationalTime guaranteed_next_update{};
+    std::string reason;
+};
+
+struct StateGapAlert {
+    EntityId actor_id{};
+    RationalTime prev_commit{};
+    RationalTime next_commit{};
+    double actual_gap_ms = 0.0;
+    double max_allowed_gap_ms = 0.0;
+};
+
+class NpcLodManager {
+public:
+    explicit NpcLodManager(double f_min_hz = 40.0);
+
+    double FMinHz() const { return f_min_hz_; }
+    double MaxAllowedGapMs() const { return 1000.0 / f_min_hz_; }
+
+    // Load-time validation: rejects if ANY dynamic tier has rate_hz < f_min_hz_.
+    SimErrorCode RegisterActor(const NpcLodProfile& profile, std::string* error_out = nullptr);
+
+    // Activate a static parked vehicle into a dynamic tier immediately.
+    bool ActivateStaticActor(EntityId actor_id, RationalTime activation_time,
+                             double initial_rate_hz = 0.0);
+
+    // Evaluate TTC / closing speed / proximity risk, apply promotions & hysteresis+dwell demotions,
+    // and enforce handoff gap <= 1/f_min.
+    std::vector<LodTransitionRecord> EvaluateRiskAndUpdate(
+        RationalTime current_time,
+        EntityId ego_id,
+        const std::map<EntityId, ActorKinematicSummary>& actors,
+        std::map<EntityId, IMotionModel*>* models = nullptr);
+
+    // Runtime check for missing external updates (gap > 1/f_min).
+    std::optional<StateGapAlert> CheckCommitGap(EntityId actor_id,
+                                                RationalTime prev_commit,
+                                                RationalTime next_commit);
+
+    double CurrentRateHz(EntityId actor_id) const;
+    const std::vector<LodTransitionRecord>& TransitionLog() const { return transitions_; }
+    const std::vector<StateGapAlert>& GapAlerts() const { return gap_alerts_; }
+
+private:
+    struct ActorLodState {
+        NpcLodProfile profile{};
+        double current_rate_hz = 40.0;
+        RationalTime last_transition_time{};
+        bool has_transitioned = false;
+    };
+
+    double f_min_hz_ = 40.0;
+    std::map<EntityId, ActorLodState> actors_;
+    std::vector<LodTransitionRecord> transitions_;
+    std::vector<StateGapAlert> gap_alerts_;
+};
+
+// ---------------------------------------------------------------------------
+// OpenSCENARIO Condition / Trigger State Machine & Executor
+// ---------------------------------------------------------------------------
+
+enum class ComparisonRule : uint8_t {
+    kEqualTo = 0,
+    kGreaterThan = 1,
+    kGreaterOrEqual = 2,
+    kLessThan = 3,
+    kLessOrEqual = 4,
+    kNotEqualTo = 5,
+};
+
+enum class ConditionEdge : uint8_t {
+    kRising = 0,
+    kFalling = 1,
+    kRisingOrFalling = 2,
+    kNone = 3,
+};
+
+enum class ConditionKind : uint8_t {
+    kSimulationTime = 0,
+    kSpeed = 1,
+    kRelativeDistance = 2,
+    kTimeToCollision = 3,
+    kCollision = 4,
+    kStoryboardElementState = 5,
+};
+
+enum class RelativeDistanceType : uint8_t {
+    kEuclidean = 0,
+    kLongitudinal = 1,
+    kLateral = 2,
+};
+
+enum class StoryboardElementState : uint8_t {
+    kStandby = 0,
+    kRunning = 1,
+    kComplete = 2,
+    kEndTransition = 3,
+};
+
+struct ScenarioCondition {
+    std::string name;
+    ConditionKind kind = ConditionKind::kSimulationTime;
+    ComparisonRule rule = ComparisonRule::kGreaterOrEqual;
+    ConditionEdge edge = ConditionEdge::kRising;
+    RationalTime delay = RationalTime(0, 1);
+
+    // Condition parameters
+    double threshold = 0.0;
+    EntityId entity{};
+    EntityId target_entity{};
+    RelativeDistanceType distance_type = RelativeDistanceType::kEuclidean;
+    bool collision_check_interval = false;  // false = active now, true = occurred in interval
+    std::string storyboard_element_name;
+    StoryboardElementState expected_state = StoryboardElementState::kComplete;
+
+    // Persistent evaluation history (updated even when AND/OR short-circuits!)
+    bool first_eval_flag = true;
+    bool last_raw_value = false;
+    bool delay_pending = false;
+    RationalTime delay_expire_time{};
+    uint64_t eval_count = 0;
+};
+
+struct ConditionGroup {
+    std::string name;
+    std::vector<ScenarioCondition> conditions;  // Combined with logical AND
+};
+
+struct ScenarioTrigger {
+    std::string name;
+    std::vector<ConditionGroup> groups;  // Combined with logical OR
+    bool single_shot = true;
+    bool fired_once = false;
+    std::vector<ScenarioAction> actions;
+};
+
+struct ScenarioEvalContext {
+    RationalTime current_time{};
+    const StateSamplingService* sampling = nullptr;
+    StateSamplePolicy sample_policy{};
+    std::vector<CollisionEvent> active_collisions;
+    std::vector<CollisionEvent> interval_collisions;
+};
+
+struct TriggerFireLogEntry {
+    std::string trigger_name;
+    RationalTime eval_time{};
+    std::vector<ActionApplyResult> action_results;
+};
+
+struct ScenarioStepReport {
+    SimErrorCode status = SimErrorCode::kOk;
+    std::string error;
+    RationalTime eval_time{};
+    bool zero_progress_cascade_detected = false;
+    uint32_t cascade_iterations = 0;
+    std::vector<TriggerFireLogEntry> fired_triggers;
+};
+
+class ScenarioExecutor {
+public:
+    explicit ScenarioExecutor(uint32_t max_cascade_depth = 32);
+
+    void AddTrigger(ScenarioTrigger trigger);
+    void SetStoryboardElementState(const std::string& name, StoryboardElementState state);
+    StoryboardElementState GetStoryboardElementState(const std::string& name) const;
+
+    // Stage 06 evaluation: evaluates all triggers/conditions (updating every condition's
+    // history without losing edges due to short-circuiting), detects zero-progress action
+    // cascades, and executes actions on registered motion models using the configured strategy.
+    ScenarioStepReport EvaluateStage06(const ScenarioEvalContext& ctx,
+                                       std::map<EntityId, IMotionModel*>& models);
+
+    // Helper for executing a single action on a motion model with explicit strategy logging.
+    static ActionApplyResult DispatchActionToModel(const ScenarioAction& action,
+                                                   RationalTime eval_time,
+                                                   IMotionModel& model);
+
+    const std::vector<ScenarioTrigger>& Triggers() const { return triggers_; }
+    const std::vector<TriggerFireLogEntry>& FireHistory() const { return fire_history_; }
+
+private:
+    bool EvaluateRawCondition(const ScenarioCondition& cond,
+                              const ScenarioEvalContext& ctx) const;
+    bool EvaluateConditionWithHistory(ScenarioCondition& cond,
+                                      const ScenarioEvalContext& ctx);
+    bool EvaluateTrigger(ScenarioTrigger& trigger, const ScenarioEvalContext& ctx);
+    std::string BuildCascadeSignature() const;
+
+    uint32_t max_cascade_depth_ = 32;
+    std::vector<ScenarioTrigger> triggers_;
+    std::map<std::string, StoryboardElementState> storyboard_states_;
+    std::vector<TriggerFireLogEntry> fire_history_;
+};
+
+}  // namespace gs

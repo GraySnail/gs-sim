@@ -1,0 +1,358 @@
+#pragma once
+
+#include <vulkan/vulkan.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "engine/assets/mesh_asset.hpp"
+#include "engine/core/interfaces/sim_interfaces.hpp"
+#include "engine/core/math/math_types.hpp"
+#include "engine/renderer/vulkan_renderer.hpp"
+#include "engine/rhi/vulkan/vulkan_context.hpp"
+#include "sensors/camera/distortion/ray_lut.hpp"
+#include "sensors/camera/isp/pixel_format.hpp"
+#include "sensors/camera/models/camera_models.hpp"
+
+namespace gs {
+
+enum class PhotorealEnvPreset : uint8_t {
+    kDaySunny = 0,
+    kPostRainWet = 1,
+    kSunsetGolden = 2,
+    kNightRain = 3,
+};
+
+struct PhotorealEnvConfig {
+    PhotorealEnvPreset preset = PhotorealEnvPreset::kDaySunny;
+    float wetness = 0.0f;                 // [0, 1] road dampness & fBm water puddles
+    Vec3f sun_dir{0.42f, 0.28f, 0.86f};   // Unit direction TO sun (ENU +Z up)
+    Vec3f sun_color{1.0f, 0.96f, 0.90f};
+    float sun_irradiance = 4.2f;
+    float sun_angular_radius_rad = 0.016f;
+    float sun_disk_scale = 1.0f;
+
+    float exposure = 0.85f;               // Linear ISP exposure multiplier before ACES
+    float hdri_exposure = 1.0f;           // HDRI sky radiance multiplier
+    float hdri_rotation_rad = 0.0f;
+    float fog_density = 0.0008f;          // Exponential aerial perspective extinction (1/m)
+    Vec3f haze_color{0.68f, 0.78f, 0.92f};
+    float emissive_boost = 1.0f;
+    std::string hdri_path;                // Path to 2K equirectangular .hdr sky (empty = default)
+
+    uint32_t spp = 4;                     // Path-tracing samples per pixel
+    uint32_t max_bounces = 3;             // Multi-bounce path depth
+    bool enable_denoiser = true;          // 3-pass Edge-Avoiding A-Trous bilateral wavelet denoiser
+    bool enable_bloom = true;             // Separable HDR Bloom around sun / LED lights
+    float bloom_threshold = 1.6f;
+    float bloom_strength = 0.18f;
+    float vignette_strength = 0.12f;
+
+    bool enable_ddgi = true;              // Real 3-tier Vulkan compute DDGI irradiance probes
+    uint32_t ddgi_rays_per_probe = 24;
+    float ddgi_intensity = 0.65f;
+    float ddgi_hysteresis = 0.82f;
+
+    static PhotorealEnvConfig FromPreset(PhotorealEnvPreset preset,
+                                         const std::string& asset_library_dir = "");
+};
+
+struct PhotorealMeshInput {
+    uint32_t mesh_id = 0;
+    MeshGeometry geometry;
+};
+
+struct PhotorealInstanceInput {
+    uint32_t mesh_id = 0;
+    uint32_t instance_id = 0;
+    Transform3f transform = Transform3f::Identity();
+    Vec3f scale{1.0f, 1.0f, 1.0f};
+    uint32_t material_override = 0;        // 0 = use per-triangle PrimitiveMapping::material_id
+    uint32_t semantic_override = 0;        // 0 = use per-triangle PrimitiveMapping::semantic_class_id
+    Vec4f paint_tint_rgba{0.0f, 0.0f, 0.0f, 0.0f};  // a > 0 overrides/blends automotive clearcoat paint
+    uint8_t mask = 0xFFu;
+};
+
+struct PhotorealCameraView {
+    std::string camera_id;
+    CameraProjectionKind projection_kind = CameraProjectionKind::kPerspective;
+    uint32_t width = 320;
+    uint32_t height = 180;
+    CameraIntrinsics intrinsics{};         // Used when projection_kind == kPerspective
+    Vec4f brown_conrady_k{0.0f, 0.0f, 0.0f, 0.0f};  // (k1, k2, p1, p2)
+    std::shared_ptr<const RayDirectionLut> ray_lut; // Used when projection_kind == kFisheye
+    Transform3f t_world_cam = Transform3f::Identity();
+
+    PixelFormat output_format = PixelFormat::kRGB24;
+    ColorMatrix color_matrix = ColorMatrix::kBT709;
+    ColorRange color_range = ColorRange::kFull;
+    uint32_t frame_index = 0;
+
+    bool readback_hdr = true;
+    bool readback_raw_hdr = false;         // Optional pre-denoiser HDR readback for variance checks
+    bool readback_depth = true;
+    bool readback_normals = true;
+    bool readback_ids = true;
+};
+
+struct PhotorealRenderOutput {
+    bool ok = false;
+    std::string message;
+    uint32_t width = 0;
+    uint32_t height = 0;
+
+    PixelLayoutDescriptor color_layout{};
+    std::vector<uint8_t> encoded_color;    // RGB24 / RGBA32 / NV12 / YUV420 from ACES ISP
+    std::vector<Vec4f> hdr_color;          // Post-denoise (or raw) linear HDR RGBA
+    std::vector<Vec4f> raw_hdr_color;      // Pre-denoiser linear HDR RGBA (when requested)
+    std::vector<float> depth_m;            // Linear hit distance (m); 0.0 for sky / invalid
+    std::vector<Vec3f> world_normals;      // World-space shading normal
+    std::vector<uint32_t> instance_ids;    // Exact discrete instance_id (zero filtering)
+    std::vector<uint32_t> material_ids;    // Exact discrete material_id (zero filtering)
+    std::vector<uint32_t> semantic_ids;    // Exact discrete semantic_id (zero filtering)
+
+    std::array<double, static_cast<size_t>(GpuTimingStage::kCount)> stage_gpu_ms{};
+    double total_gpu_ms = 0.0;
+};
+
+struct DdgiProbeData {
+    Vec4f sh_dc{};
+    Vec4f sh_x{};
+    Vec4f sh_y{};
+    Vec4f sh_z{};
+};
+
+struct PhotorealTextureStats {
+    uint32_t pbr_slots_total = 8;
+    uint32_t pbr_base_loaded_from_disk = 0;
+    uint32_t pbr_normal_loaded_from_disk = 0;
+    uint32_t pbr_rough_loaded_from_disk = 0;
+    uint32_t max_pbr_texture_width = 0;
+    uint32_t max_pbr_texture_height = 0;
+    bool hdri_loaded_from_disk = false;
+    uint32_t hdri_width = 0;
+    uint32_t hdri_height = 0;
+    std::string active_hdri_path;
+};
+
+// High-Level Photorealistic Vulkan 1.3 Path/Ray-Traced Renderer.
+// Owns static triangle BLASes, dynamic TLAS, 2K CC0 PBR texture arrays, 2K HDRI sky,
+// real 3-tier compute DDGI irradiance cascade, photoreal_pt.comp, and denoise_isp.comp.
+class PhotorealVulkanRenderer {
+public:
+    static constexpr uint32_t kPbrTextureSlots = 8;
+    static constexpr uint32_t kDdgiGridX = 8;
+    static constexpr uint32_t kDdgiGridY = 8;
+    static constexpr uint32_t kDdgiGridZ = 4;
+    static constexpr uint32_t kDdgiProbesPerTier = kDdgiGridX * kDdgiGridY * kDdgiGridZ;
+    static constexpr uint32_t kDdgiTotalProbes = kDdgiProbesPerTier * 3;
+
+    PhotorealVulkanRenderer() = default;
+    ~PhotorealVulkanRenderer();
+
+    PhotorealVulkanRenderer(const PhotorealVulkanRenderer&) = delete;
+    PhotorealVulkanRenderer& operator=(const PhotorealVulkanRenderer&) = delete;
+
+    bool Initialize(VulkanContext* ctx,
+                    const std::string& asset_library_dir = "",
+                    const std::string& spv_dir = "",
+                    std::string* error_out = nullptr);
+    void Shutdown();
+
+    bool IsInitialized() const { return initialized_; }
+
+    // Configures lighting, wetness/puddles, HDRI sky, SPP, denoiser, bloom, and DDGI settings.
+    bool SetEnvironment(const PhotorealEnvConfig& env, std::string* error_out = nullptr);
+    const PhotorealEnvConfig& Environment() const { return env_; }
+
+    // Uploads static mesh BLASes (cached by mesh_id; unchanged meshes are not rebuilt)
+    // and builds/updates the scene TLAS + per-instance descriptors.
+    bool UploadSceneMeshesAndInstances(const std::vector<PhotorealMeshInput>& meshes,
+                                       const std::vector<PhotorealInstanceInput>& instances,
+                                       std::string* error_out = nullptr);
+
+    // Updates dynamic instance transforms / paint tints / masks via TLAS rebuild/update
+    // without touching static BLASes.
+    bool UpdateInstances(const std::vector<PhotorealInstanceInput>& instances,
+                         std::string* error_out = nullptr);
+
+    // Dispatches ddgi_update.comp on the real Vulkan TLAS for the ego-centered 3-tier cascade.
+    bool UpdateDdgiProbes(const Vec3f& ego_pos_world,
+                          bool force_reset = false,
+                          double* out_gpu_ms = nullptr,
+                          std::string* error_out = nullptr);
+
+    // Renders a single Perspective or 190-deg Fisheye camera through photoreal_pt + denoise_isp.
+    bool RenderCamera(const PhotorealCameraView& view,
+                      PhotorealRenderOutput& out,
+                      std::string* error_out = nullptr);
+
+    // Reads back current 768 DDGI probes (3 tiers x 8x8x4) for telemetry & test verification.
+    bool ReadbackDdgiProbes(std::vector<DdgiProbeData>& out_probes) const;
+
+    const PhotorealTextureStats& TextureStats() const { return tex_stats_; }
+    uint64_t BlasBuildCount() const { return blas_build_count_; }
+    uint64_t TlasBuildCount() const { return tlas_build_count_; }
+    uint64_t TlasUpdateCount() const { return tlas_update_count_; }
+    uint64_t DdgiUpdateCount() const { return ddgi_update_count_; }
+
+    static bool SaveRgb24AsPpm(const std::string& path,
+                               uint32_t width,
+                               uint32_t height,
+                               const std::vector<uint8_t>& rgb24,
+                               std::string* error_out = nullptr);
+
+private:
+    struct PackedVertex {
+        std::array<float, 4> pos_u{};
+        std::array<float, 4> norm_v{};
+        std::array<float, 4> tangent_w{};
+    };
+    static_assert(sizeof(PackedVertex) == 48, "PackedVertex size mismatch");
+
+    struct PackedTriMeta {
+        uint32_t material_id = 1;
+        uint32_t part_id = 0;
+        uint32_t semantic_id = 0;
+        uint32_t flags = 0;
+    };
+    static_assert(sizeof(PackedTriMeta) == 16, "PackedTriMeta size mismatch");
+
+    struct BlasEntry {
+        uint32_t mesh_id = 0;
+        uint64_t geom_hash = 0;
+        VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+        VkDeviceAddress device_address = 0;
+        VulkanBuffer as_buffer{};
+        VulkanBuffer blas_vert_buf{};
+        VulkanBuffer blas_idx_buf{};
+        uint32_t combined_vert_offset = 0;
+        uint32_t combined_idx_offset = 0;
+        uint32_t combined_tri_offset = 0;
+        std::vector<PackedVertex> host_verts;
+        std::vector<uint32_t> host_indices;
+        std::vector<PackedTriMeta> host_tris;
+    };
+
+    struct RenderTargets {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        VulkanImage hdr_raw{};          // rgba32f (photoreal_pt output)
+        VulkanImage hdr_ping{};         // rgba32f (A-Trous ping-pong)
+        VulkanImage hdr_pong{};         // rgba32f (A-Trous ping-pong / denoised)
+        VulkanImage bloom_h{};          // rgba32f (Bloom bright + H)
+        VulkanImage bloom_v{};          // rgba32f (Bloom V)
+        VulkanImage albedo{};           // rgba16f (denoiser guide)
+        VulkanImage normal_depth{};     // rgba32f (xyz = normal, w = linear depth)
+        VulkanImage ids{};              // rg32ui  (x = instance_id, y = mat | sem<<16)
+        VulkanImage ldr_rgba8{};        // rgba8   (ACES ISP + Vignette + sRGB)
+    };
+
+    bool CreateSamplers(std::string* error_out);
+    bool LoadPbrTextureLibrary(std::string* error_out);
+    bool LoadHdriTexture(const std::string& hdr_path, std::string* error_out);
+    bool UploadImageRgba8Mipped(const uint8_t* rgba,
+                                uint32_t width,
+                                uint32_t height,
+                                VulkanImage& out_img,
+                                std::string* error_out);
+    bool UploadImageRgba32f(const float* rgba,
+                            uint32_t width,
+                            uint32_t height,
+                            VulkanImage& out_img,
+                            std::string* error_out);
+
+    bool CreatePipelines(const std::string& spv_dir, std::string* error_out);
+    bool BuildBlasEntry(const PhotorealMeshInput& mesh, BlasEntry& out_entry, std::string* error_out);
+    bool UploadCombinedSceneBuffers(std::string* error_out);
+    bool EnsureRenderTargets(uint32_t width, uint32_t height, std::string* error_out);
+    void DestroyRenderTargets();
+    void DestroyTlas();
+    void UpdateDdgiDescriptorSet();
+    void UpdatePtDescriptorSet();
+    void UpdateDenoiseDescriptorSet(VkImageView in_hdr,
+                                    VkImageView bloom_in,
+                                    VkImageView out_hdr,
+                                    VkImageView out_ldr,
+                                    VkDescriptorSet target_set);
+
+    VulkanContext* vk_ = nullptr;
+    bool initialized_ = false;
+    std::string asset_library_dir_;
+    PhotorealEnvConfig env_{};
+    PhotorealTextureStats tex_stats_{};
+
+    // Samplers & CC0 PBR / HDRI textures.
+    VkSampler pbr_sampler_ = VK_NULL_HANDLE;
+    VkSampler hdri_sampler_ = VK_NULL_HANDLE;
+    std::array<VulkanImage, kPbrTextureSlots> tex_base_{};
+    std::array<VulkanImage, kPbrTextureSlots> tex_normal_{};
+    std::array<VulkanImage, kPbrTextureSlots> tex_rough_{};
+    VulkanImage tex_hdri_{};
+
+    // Pipelines & Descriptor sets.
+    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout ddgi_dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout ddgi_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipeline ddgi_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorSet ddgi_ds_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout pt_dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout pt_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipeline pt_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorSet pt_ds_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout denoise_dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout denoise_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipeline denoise_pipe_ = VK_NULL_HANDLE;
+    // 6 pre-allocated descriptor sets for the multi-pass denoiser + bloom + ISP chain:
+    // [0] A-Trous step 1 (raw -> ping)
+    // [1] A-Trous step 2 (ping -> pong)
+    // [2] A-Trous step 4 (pong -> ping)
+    // [3] Bloom H (denoised -> bloom_h)
+    // [4] Bloom V (bloom_h -> bloom_v)
+    // [5] ACES ISP (denoised + bloom_v -> ldr_rgba8)
+    std::array<VkDescriptorSet, 6> denoise_ds_{};
+
+    // Scene BLAS/TLAS & GPU buffers.
+    std::unordered_map<uint32_t, BlasEntry> blas_map_;
+    bool combined_geom_dirty_ = true;
+
+    VkAccelerationStructureKHR tlas_ = VK_NULL_HANDLE;
+    VulkanBuffer tlas_buf_{};
+    VulkanBuffer tlas_insts_buf_{};
+    VulkanBuffer tlas_scratch_buf_{};
+    uint32_t tlas_instance_count_ = 0;
+    VkDeviceSize tlas_update_scratch_size_ = 0;
+
+    VulkanBuffer combined_vert_buf_{};
+    VulkanBuffer combined_idx_buf_{};
+    VulkanBuffer combined_tri_buf_{};
+    VulkanBuffer inst_desc_buf_{};
+    VulkanBuffer ray_lut_buf_{};
+    VulkanBuffer ddgi_ubo_buf_{};
+    VulkanBuffer ddgi_probe_buf_{};
+    VulkanBuffer pt_ubo_buf_{};
+
+    RenderTargets targets_{};
+
+    // DDGI state.
+    bool ddgi_valid_ = false;
+    Vec3f ddgi_last_ego_{0.0f, 0.0f, 0.0f};
+    std::array<Vec4f, 3> ddgi_tier_origin_{};
+    std::array<Vec4f, 3> ddgi_tier_spacing_{};
+
+    // Counters.
+    uint64_t blas_build_count_ = 0;
+    uint64_t tlas_build_count_ = 0;
+    uint64_t tlas_update_count_ = 0;
+    uint64_t ddgi_update_count_ = 0;
+    uint64_t last_tlas_gpu_ns_ = 0;
+};
+
+}  // namespace gs

@@ -1,0 +1,1049 @@
+#include "tools/asset_compiler/map_packager.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "tools/asset_compiler/mesh_compiler.hpp"
+#include "tools/common/glb_io.hpp"
+#include "tools/common/path_safety.hpp"
+#include "tools/common/sha256.hpp"
+
+namespace gs::tools {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::atomic<uint64_t> g_staging_counter{1};
+
+fs::path MakeStagingDir(const fs::path& target_dir) {
+    uint64_t id = g_staging_counter.fetch_add(1);
+    fs::path abs_target = fs::absolute(target_dir);
+    return abs_target.parent_path() / (abs_target.filename().string() + ".staging." + std::to_string(id));
+}
+
+bool AtomicPublishDirectory(const fs::path& staging_dir, const fs::path& target_dir,
+                            std::string* error_out) {
+    std::error_code ec;
+    fs::path abs_target = fs::absolute(target_dir);
+    if (abs_target.has_parent_path()) {
+        fs::create_directories(abs_target.parent_path(), ec);
+    }
+
+    fs::path backup_dir;
+    bool had_existing = fs::exists(abs_target, ec);
+    if (had_existing) {
+        backup_dir = abs_target.parent_path() / (abs_target.filename().string() + ".backup.tmp");
+        fs::remove_all(backup_dir, ec);
+        fs::rename(abs_target, backup_dir, ec);
+        if (ec) {
+            if (error_out) *error_out = "Failed to move existing target aside for atomic publish: " + ec.message();
+            return false;
+        }
+    }
+
+    fs::rename(staging_dir, abs_target, ec);
+    if (ec) {
+        if (had_existing) {
+            std::error_code rollback_ec;
+            fs::rename(backup_dir, abs_target, rollback_ec);
+        }
+        if (error_out) *error_out = "Failed atomic rename from staging to target: " + ec.message();
+        return false;
+    }
+
+    if (had_existing) {
+        fs::remove_all(backup_dir, ec);
+    }
+    return true;
+}
+
+bool CopyFileSafely(const fs::path& src_root, const std::string& rel_src,
+                    const fs::path& dst_root, const std::string& rel_dst,
+                    std::string* error_out) {
+    std::string resolved_src;
+    if (!IsRelativePathSafeWithinRoot(src_root.string(), rel_src, &resolved_src, error_out)) {
+        return false;
+    }
+    std::string resolved_dst;
+    if (!IsRelativePathSafeWithinRoot(dst_root.string(), rel_dst, &resolved_dst, error_out)) {
+        return false;
+    }
+    std::error_code ec;
+    fs::path dp(resolved_dst);
+    if (dp.has_parent_path()) {
+        fs::create_directories(dp.parent_path(), ec);
+    }
+    fs::copy_file(resolved_src, resolved_dst, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        if (error_out) *error_out = "Failed copying '" + rel_src + "': " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool CheckNoEscapingSymlinksInTree(const fs::path& root, std::string* error_out) {
+    std::error_code ec;
+    fs::path canon_root = fs::weakly_canonical(root, ec);
+    if (ec) {
+        if (error_out) *error_out = "Unable to canonicalize root: " + root.string();
+        return false;
+    }
+    for (auto it = fs::recursive_directory_iterator(root, ec);
+         it != fs::recursive_directory_iterator(); ++it) {
+        if (it->is_symlink(ec)) {
+            fs::path target = fs::weakly_canonical(it->path(), ec);
+            if (ec || !IsPathWithinCanonicalRoot(canon_root, target)) {
+                if (error_out) {
+                    *error_out = "Symlink outside map root detected: " + it->path().string();
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::string InferFileRole(const std::string& rel) {
+    if (rel.rfind("runtime/tiles/", 0) == 0) return "tile";
+    if (rel.rfind("runtime/collision/", 0) == 0) return "collision";
+    if (rel.rfind("runtime/sensor_proxies/", 0) == 0) return "sensor_proxy";
+    if (rel.rfind("runtime/roads/", 0) == 0) return "road";
+    if (rel.rfind("runtime/semantics/", 0) == 0) return "semantics";
+    if (rel.rfind("runtime/textures/", 0) == 0) return "texture_descriptor";
+    if (rel.rfind("editor/", 0) == 0) return "editor";
+    if (rel.rfind("assets/", 0) == 0) return "asset";
+    if (rel.rfind("reports/", 0) == 0) return "report";
+    if (rel.rfind("notices/", 0) == 0) return "notice";
+    if (rel.size() >= 5 && rel.substr(rel.size() - 5) == ".xodr") return "road_source";
+    return "auxiliary";
+}
+
+const char* TextureSemanticRoleToString(TextureSemanticRole role) {
+    switch (role) {
+        case TextureSemanticRole::kBaseColor: return "base_color";
+        case TextureSemanticRole::kEmissive: return "emissive";
+        case TextureSemanticRole::kNormal: return "normal";
+        case TextureSemanticRole::kRoughnessMetallicAo: return "roughness_metallic_ao";
+    }
+    return "base_color";
+}
+
+const char* TextureCompressionFormatToString(TextureCompressionFormat fmt) {
+    switch (fmt) {
+        case TextureCompressionFormat::kBC7_SRGB: return "BC7_SRGB";
+        case TextureCompressionFormat::kBC7_UNORM: return "BC7_UNORM";
+        case TextureCompressionFormat::kBC5_UNORM: return "BC5_UNORM";
+    }
+    return "BC7_SRGB";
+}
+
+TextureSemanticRole InferTextureRoleFromPath(const std::string& path) {
+    std::string lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.find("normal") != std::string::npos || lower.find("_nrm") != std::string::npos ||
+        lower.find("_norm") != std::string::npos) {
+        return TextureSemanticRole::kNormal;
+    }
+    if (lower.find("emissive") != std::string::npos || lower.find("emit") != std::string::npos) {
+        return TextureSemanticRole::kEmissive;
+    }
+    if (lower.find("rough") != std::string::npos || lower.find("metal") != std::string::npos ||
+        lower.find("_orm") != std::string::npos || lower.find("_arm") != std::string::npos ||
+        lower.find("ao") != std::string::npos) {
+        return TextureSemanticRole::kRoughnessMetallicAo;
+    }
+    return TextureSemanticRole::kBaseColor;
+}
+
+bool HasTextureExtension(const std::string& path) {
+    std::string lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const char* ext : {".png", ".jpg", ".jpeg", ".tga", ".ktx2", ".dds", ".exr"}) {
+        std::string e(ext);
+        if (lower.size() >= e.size() &&
+            lower.compare(lower.size() - e.size(), e.size(), e) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+nlohmann::json SerializePackedTextureDescriptor(const PackedTextureDescriptor& d) {
+    nlohmann::json mips_j = nlohmann::json::array();
+    for (const auto& m : d.mips) {
+        mips_j.push_back({
+            {"level", m.level},
+            {"width", m.width},
+            {"height", m.height},
+            {"block_width", m.block_width},
+            {"block_height", m.block_height},
+            {"byte_offset", m.byte_offset},
+            {"byte_size", m.byte_size},
+        });
+    }
+    return {
+        {"texture_id", d.texture_id},
+        {"source_path", d.source_path},
+        {"source_sha256", d.source_sha256},
+        {"semantic_role", TextureSemanticRoleToString(d.semantic_role)},
+        {"compression_format", TextureCompressionFormatToString(d.format)},
+        {"color_space", d.color_space},
+        {"block_footprint", "4x4"},
+        {"bytes_per_block", 16},
+        {"base_width", d.base_width},
+        {"base_height", d.base_height},
+        {"mip_count", d.mip_count},
+        {"total_compressed_bytes", d.total_compressed_bytes},
+        {"uncompressed_rgba8_bytes", d.uncompressed_rgba8_bytes},
+        {"compression_ratio", d.compression_ratio},
+        {"mips", std::move(mips_j)},
+    };
+}
+
+bool CollectBundledFiles(const fs::path& root, nlohmann::json& files_out,
+                         std::string* error_out) {
+    files_out = nlohmann::json::array();
+    std::vector<std::string> rels;
+    std::error_code ec;
+    for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string rel = NormalizeRelativePath(fs::relative(entry.path(), root, ec).generic_string());
+        if (rel == "map.json") continue;
+        rels.push_back(rel);
+    }
+    if (ec) {
+        if (error_out) *error_out = "Error scanning staged map directory: " + ec.message();
+        return false;
+    }
+    std::sort(rels.begin(), rels.end());
+
+    for (size_t i = 0; i < rels.size(); ++i) {
+        const auto& rel = rels[i];
+        std::string resolved;
+        if (!IsRelativePathSafeWithinRoot(root.string(), rel, &resolved, error_out)) {
+            return false;
+        }
+        auto sha = ComputeFileSha256Hex(resolved, error_out);
+        if (!sha) return false;
+        uint64_t sz = fs::file_size(resolved, ec);
+        files_out.push_back({
+            {"id", "file_" + std::to_string(i)},
+            {"path", rel},
+            {"sha256", *sha},
+            {"size_bytes", sz},
+            {"role", InferFileRole(rel)},
+            {"required", true},
+        });
+    }
+    return true;
+}
+
+}  // namespace
+
+PackedTextureDescriptor BuildTextureCompressionDescriptor(const std::string& texture_id,
+                                                          const std::string& source_path,
+                                                          const std::string& source_sha256,
+                                                          TextureSemanticRole role,
+                                                          uint32_t base_width,
+                                                          uint32_t base_height) {
+    PackedTextureDescriptor desc;
+    desc.texture_id = texture_id;
+    desc.source_path = source_path;
+    desc.source_sha256 = source_sha256;
+    desc.semantic_role = role;
+    desc.base_width = std::max<uint32_t>(1u, base_width);
+    desc.base_height = std::max<uint32_t>(1u, base_height);
+
+    // Per docs/asset-specification.md:
+    // - BaseColor / Emissive: sRGB color space, BC7_SRGB (16 bytes per 4x4 block)
+    // - Normal: linear color space, BC5_UNORM (two-channel RG normal compression, 16 bytes per 4x4 block)
+    // - Roughness/Metallic/AO: linear color space, BC7_UNORM (16 bytes per 4x4 block)
+    switch (role) {
+        case TextureSemanticRole::kBaseColor:
+        case TextureSemanticRole::kEmissive:
+            desc.format = TextureCompressionFormat::kBC7_SRGB;
+            desc.color_space = "sRGB";
+            break;
+        case TextureSemanticRole::kNormal:
+            desc.format = TextureCompressionFormat::kBC5_UNORM;
+            desc.color_space = "linear";
+            break;
+        case TextureSemanticRole::kRoughnessMetallicAo:
+            desc.format = TextureCompressionFormat::kBC7_UNORM;
+            desc.color_space = "linear";
+            break;
+    }
+
+    constexpr uint64_t kBytesPerBlock = 16;  // BC7 and BC5 both use 128-bit (16-byte) 4x4 blocks.
+    uint32_t w = desc.base_width;
+    uint32_t h = desc.base_height;
+    uint32_t level = 0;
+    uint64_t offset = 0;
+    uint64_t uncompressed_total = 0;
+
+    while (true) {
+        uint32_t bw = (w + 3u) / 4u;
+        uint32_t bh = (h + 3u) / 4u;
+        uint64_t byte_size = static_cast<uint64_t>(bw) * static_cast<uint64_t>(bh) * kBytesPerBlock;
+
+        MipLevelDescriptor mip;
+        mip.level = level;
+        mip.width = w;
+        mip.height = h;
+        mip.block_width = bw;
+        mip.block_height = bh;
+        mip.byte_offset = offset;
+        mip.byte_size = byte_size;
+        desc.mips.push_back(mip);
+
+        offset += byte_size;
+        uncompressed_total += static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4u;
+
+        if (w == 1u && h == 1u) break;
+        w = std::max<uint32_t>(1u, w >> 1u);
+        h = std::max<uint32_t>(1u, h >> 1u);
+        ++level;
+    }
+
+    desc.mip_count = static_cast<uint32_t>(desc.mips.size());
+    desc.total_compressed_bytes = offset;
+    desc.uncompressed_rgba8_bytes = uncompressed_total;
+    desc.compression_ratio =
+        offset > 0 ? static_cast<double>(uncompressed_total) / static_cast<double>(offset) : 1.0;
+    return desc;
+}
+
+MapPackageResult PackageStandaloneMap(const std::string& input_dir,
+                                      const std::string& output_dir,
+                                      const MapPackageOptions& options) {
+    MapPackageResult res;
+    std::error_code ec;
+    fs::path in_root(input_dir);
+    if (!fs::is_directory(in_root, ec)) {
+        res.error = "Input map directory does not exist: " + input_dir;
+        return res;
+    }
+
+    if (!CheckNoEscapingSymlinksInTree(in_root, &res.error)) {
+        return res;
+    }
+
+    // Read editor/scene.json and roads/road_network.json
+    fs::path scene_path = in_root / "editor" / "scene.json";
+    if (!fs::exists(scene_path)) {
+        res.error = "Missing required editor/scene.json in " + input_dir;
+        return res;
+    }
+    nlohmann::json scene_j;
+    try {
+        std::ifstream ifs(scene_path);
+        ifs >> scene_j;
+    } catch (const std::exception& e) {
+        res.error = std::string("Failed parsing editor/scene.json: ") + e.what();
+        return res;
+    }
+
+    std::string map_id = options.map_id.empty()
+                             ? scene_j.value("map_id", in_root.filename().string())
+                             : options.map_id;
+    float tile_size_m = scene_j.value("tile_size_m", 256.0f);
+
+    nlohmann::json road_net_j;
+    fs::path road_net_src = in_root / "roads" / "road_network.json";
+    if (!fs::exists(road_net_src)) {
+        road_net_src = in_root / "runtime" / "roads" / "road_network.json";
+    }
+    if (!fs::exists(road_net_src)) {
+        res.error = "Missing road_network.json in input map directory";
+        return res;
+    }
+    try {
+        std::ifstream ifs(road_net_src);
+        ifs >> road_net_j;
+    } catch (const std::exception& e) {
+        res.error = std::string("Failed parsing road_network.json: ") + e.what();
+        return res;
+    }
+
+    // Create isolated atomic staging directory
+    fs::path staging = MakeStagingDir(output_dir);
+    fs::remove_all(staging, ec);
+    fs::create_directories(staging / "editor", ec);
+    fs::create_directories(staging / "assets", ec);
+    fs::create_directories(staging / "runtime" / "tiles", ec);
+    fs::create_directories(staging / "runtime" / "roads", ec);
+    fs::create_directories(staging / "runtime" / "collision", ec);
+    fs::create_directories(staging / "runtime" / "sensor_proxies", ec);
+    fs::create_directories(staging / "runtime" / "semantics", ec);
+    fs::create_directories(staging / "runtime" / "textures", ec);
+    fs::create_directories(staging / "reports", ec);
+    fs::create_directories(staging / "notices", ec);
+
+    auto cleanup_staging = [&]() {
+        std::error_code cec;
+        fs::remove_all(staging, cec);
+    };
+
+    // Copy road_network.json into runtime/roads/
+    fs::copy_file(road_net_src, staging / "runtime" / "roads" / "road_network.json",
+                  fs::copy_options::overwrite_existing, ec);
+
+    // Copy source .xodr if present and compute source_map_digest
+    std::string road_source_rel;
+    std::string source_map_digest;
+    std::string xodr_hint = scene_j.value("source_xodr", std::string(""));
+    if (!xodr_hint.empty()) {
+        std::string resolved_xodr;
+        if (!IsRelativePathSafeWithinRoot(in_root.string(), xodr_hint, &resolved_xodr, &res.error)) {
+            cleanup_staging();
+            return res;
+        }
+        if (fs::exists(resolved_xodr)) {
+            road_source_rel = NormalizeRelativePath(fs::path(xodr_hint).filename().string());
+            fs::copy_file(resolved_xodr, staging / road_source_rel,
+                          fs::copy_options::overwrite_existing, ec);
+            auto dig = ComputeFileSha256Hex((staging / road_source_rel).string(), &res.error);
+            if (!dig) {
+                cleanup_staging();
+                return res;
+            }
+            source_map_digest = *dig;
+        }
+    }
+    if (source_map_digest.empty()) {
+        auto dig = ComputeFileSha256Hex((staging / "runtime" / "roads" / "road_network.json").string(),
+                                        &res.error);
+        if (!dig) {
+            cleanup_staging();
+            return res;
+        }
+        source_map_digest = *dig;
+    }
+
+    // Copy editor files (whitebox, anchors, exclusions, generation.yaml) with path-safety check
+    for (const auto& entry : fs::directory_iterator(in_root / "editor", ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string fname = entry.path().filename().string();
+        if (fname == "scene.json") continue;  // Written after path-rewriting below
+        std::string rel = "editor/" + fname;
+        if (!CopyFileSafely(in_root, rel, staging, rel, &res.error)) {
+            cleanup_staging();
+            return res;
+        }
+    }
+
+    // Copy reports if present
+    if (fs::is_directory(in_root / "reports")) {
+        for (const auto& entry : fs::directory_iterator(in_root / "reports", ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string rel = "reports/" + entry.path().filename().string();
+            if (!CopyFileSafely(in_root, rel, staging, rel, &res.error)) {
+                cleanup_staging();
+                return res;
+            }
+        }
+    }
+
+    // Intra-map asset deduplication (if input has assets/ directory)
+    std::map<std::string, std::string> sha_to_canonical_asset;
+    std::map<std::string, std::string> orig_to_canonical_asset;
+    nlohmann::json dedup_assets_json = nlohmann::json::array();
+    if (fs::is_directory(in_root / "assets")) {
+        std::vector<fs::path> asset_files;
+        for (const auto& entry : fs::recursive_directory_iterator(in_root / "assets", ec)) {
+            if (entry.is_regular_file(ec)) asset_files.push_back(entry.path());
+        }
+        std::sort(asset_files.begin(), asset_files.end());
+        for (const auto& af : asset_files) {
+            std::string rel = NormalizeRelativePath(fs::relative(af, in_root, ec).generic_string());
+            std::string resolved;
+            if (!IsRelativePathSafeWithinRoot(in_root.string(), rel, &resolved, &res.error)) {
+                cleanup_staging();
+                return res;
+            }
+            auto sha = ComputeFileSha256Hex(resolved, &res.error);
+            if (!sha) {
+                cleanup_staging();
+                return res;
+            }
+            auto it = sha_to_canonical_asset.find(*sha);
+            if (it == sha_to_canonical_asset.end()) {
+                if (!CopyFileSafely(in_root, rel, staging, rel, &res.error)) {
+                    cleanup_staging();
+                    return res;
+                }
+                sha_to_canonical_asset[*sha] = rel;
+                orig_to_canonical_asset[rel] = rel;
+                dedup_assets_json.push_back({
+                    {"canonical_path", rel},
+                    {"sha256", *sha},
+                    {"reference_count", 1},
+                });
+            } else {
+                orig_to_canonical_asset[rel] = it->second;
+                for (auto& da : dedup_assets_json) {
+                    if (da["sha256"] == *sha) {
+                        da["reference_count"] = da["reference_count"].get<int>() + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Compile each tile: validate GLB & primitive mappings, emit LOD0/LOD1/collision/ranging proxies
+    if (!scene_j.contains("tiles") || !scene_j["tiles"].is_array() || scene_j["tiles"].empty()) {
+        res.error = "editor/scene.json contains no tiles";
+        cleanup_staging();
+        return res;
+    }
+
+    nlohmann::json chunks_json = nlohmann::json::array();
+    nlohmann::json semantics_summary = {
+        {"schema_version", 1},
+        {"map_id", map_id},
+        {"chunks", nlohmann::json::array()},
+    };
+
+    nlohmann::json rewritten_scene = scene_j;
+    rewritten_scene["tiles"] = nlohmann::json::array();
+    if (rewritten_scene.contains("instances") && rewritten_scene["instances"].is_array()) {
+        for (auto& inst : rewritten_scene["instances"]) {
+            if (inst.contains("asset_path") && inst["asset_path"].is_string()) {
+                std::string ap = NormalizeRelativePath(inst["asset_path"].get<std::string>());
+                std::string dummy;
+                if (!IsRelativePathSafeWithinRoot(in_root.string(), ap, &dummy, &res.error)) {
+                    cleanup_staging();
+                    return res;
+                }
+                auto dit = orig_to_canonical_asset.find(ap);
+                inst["asset_path"] = (dit != orig_to_canonical_asset.end()) ? dit->second : ap;
+            }
+        }
+    }
+
+    size_t total_tris = 0;
+    std::set<std::string> discovered_material_names;
+    for (const auto& t : scene_j["tiles"]) {
+        int32_t tx = t.value("tile_x", 0);
+        int32_t ty = t.value("tile_y", 0);
+        std::string chunk_id = t.value("chunk_id",
+                                       "tile_" + std::to_string(tx) + "_" + std::to_string(ty));
+        std::string src_glb_rel = t.value("glb_path", std::string(""));
+        std::string resolved_glb;
+        if (!IsRelativePathSafeWithinRoot(in_root.string(), src_glb_rel, &resolved_glb, &res.error)) {
+            cleanup_staging();
+            return res;
+        }
+
+        // Strict validation: MUST reject missing or incomplete primitive mappings before publishing!
+        AssetValidationOptions vopts;
+        vopts.category_key = "road";
+        vopts.lod_level = 0;
+        vopts.enforce_naming = false;
+        vopts.enforce_budget = false;
+        vopts.require_primitive_mappings = true;
+
+        ToolScene tile_scene;
+        auto vr = ValidateAssetFile(resolved_glb, vopts, &tile_scene);
+        if (!vr.ok) {
+            res.error = "Tile '" + chunk_id + "' failed validation: " + vr.error;
+            cleanup_staging();
+            return res;
+        }
+
+        for (const auto& mat : tile_scene.materials) {
+            if (!mat.name.empty()) {
+                discovered_material_names.insert(mat.name);
+            }
+        }
+
+        auto compiled = CompileMeshHierarchy(tile_scene, true);
+        if (!compiled.ok) {
+            res.error = "Tile '" + chunk_id + "' failed compilation: " + compiled.error;
+            cleanup_staging();
+            return res;
+        }
+
+        std::string vis_lod0_rel = "runtime/tiles/" + chunk_id + ".glb";
+        std::string vis_lod1_rel = "runtime/tiles/" + chunk_id + "_lod1.glb";
+        std::string vis_lod2_rel = "runtime/tiles/" + chunk_id + "_lod2.glb";
+        std::string col_rel = "runtime/collision/" + chunk_id + "_collision.glb";
+        std::string rng_rel = "runtime/sensor_proxies/" + chunk_id + "_ranging.glb";
+
+        if (!WriteGlb(compiled.lod0, (staging / vis_lod0_rel).string(), &res.error) ||
+            !WriteGlb(compiled.lod1, (staging / vis_lod1_rel).string(), &res.error) ||
+            !WriteGlb(compiled.lod2, (staging / vis_lod2_rel).string(), &res.error) ||
+            !WriteGlb(compiled.collision_proxy, (staging / col_rel).string(), &res.error) ||
+            !WriteGlb(compiled.ranging_proxy, (staging / rng_rel).string(), &res.error)) {
+            cleanup_staging();
+            return res;
+        }
+
+        // Copy tile meta if present
+        std::string meta_rel = t.value("meta_path", std::string(""));
+        if (!meta_rel.empty()) {
+            std::string dst_meta_rel = "runtime/tiles/" + chunk_id + ".meta.json";
+            if (!CopyFileSafely(in_root, meta_rel, staging, dst_meta_rel, &res.error)) {
+                cleanup_staging();
+                return res;
+            }
+        }
+
+        auto vis_sha = ComputeFileSha256Hex((staging / vis_lod0_rel).string(), &res.error);
+        auto col_sha = ComputeFileSha256Hex((staging / col_rel).string(), &res.error);
+        auto rng_sha = ComputeFileSha256Hex((staging / rng_rel).string(), &res.error);
+        if (!vis_sha || !col_sha || !rng_sha) {
+            cleanup_staging();
+            return res;
+        }
+
+        chunks_json.push_back({
+            {"tile_x", tx},
+            {"tile_y", ty},
+            {"chunk_id", chunk_id},
+            {"visual_path", vis_lod0_rel},
+            {"visual_lod1_path", vis_lod1_rel},
+            {"visual_lod2_path", vis_lod2_rel},
+            {"collision_path", col_rel},
+            {"ranging_path", rng_rel},
+            {"sha256", *vis_sha},
+            {"collision_sha256", *col_sha},
+            {"ranging_sha256", *rng_sha},
+            {"lod0_triangles", compiled.lod0_triangles},
+            {"lod1_triangles", compiled.lod1_triangles},
+            {"lod2_triangles", compiled.lod2_triangles},
+            {"collision_triangles", compiled.collision_triangles},
+            {"ranging_triangles", compiled.ranging_triangles},
+            {"meshlet_count", compiled.lod0_stats.meshlet_count},
+            {"acmr_before", compiled.lod0_stats.acmr_before},
+            {"acmr_after", compiled.lod0_stats.acmr_after},
+            {"required", true},
+        });
+
+        // Record semantic/part correspondence table summary
+        std::set<uint32_t> parts, mats, sems;
+        for (const auto& p : compiled.lod0.primitives) {
+            for (const auto& pm : p.primitive_mappings) {
+                parts.insert(pm.part_id);
+                mats.insert(pm.material_id);
+                sems.insert(pm.semantic_class_id);
+            }
+        }
+        semantics_summary["chunks"].push_back({
+            {"chunk_id", chunk_id},
+            {"triangle_count", compiled.lod0_triangles},
+            {"part_ids", std::vector<uint32_t>(parts.begin(), parts.end())},
+            {"material_ids", std::vector<uint32_t>(mats.begin(), mats.end())},
+            {"semantic_class_ids", std::vector<uint32_t>(sems.begin(), sems.end())},
+            {"mappings_complete", true},
+        });
+
+        rewritten_scene["tiles"].push_back({
+            {"chunk_id", chunk_id},
+            {"tile_x", tx},
+            {"tile_y", ty},
+            {"glb_path", vis_lod0_rel},
+            {"meta_path", "runtime/tiles/" + chunk_id + ".meta.json"},
+            {"triangle_count", compiled.lod0_triangles},
+        });
+
+        total_tris += compiled.lod0_triangles;
+    }
+
+    // Pack pure-CPU mipmap chains & BC7 (color/ORM) / BC5 (normal) texture compression descriptors.
+    std::vector<PackedTextureDescriptor> packed_textures;
+    for (const auto& da : dedup_assets_json) {
+        std::string canonical_path = da.value("canonical_path", std::string(""));
+        std::string sha = da.value("sha256", std::string(""));
+        if (!canonical_path.empty() &&
+            (HasTextureExtension(canonical_path) ||
+             canonical_path.find("/textures/") != std::string::npos)) {
+            TextureSemanticRole role = InferTextureRoleFromPath(canonical_path);
+            std::string tex_id = fs::path(canonical_path).stem().string();
+            packed_textures.push_back(
+                BuildTextureCompressionDescriptor(tex_id, canonical_path, sha, role, 2048u, 2048u));
+        }
+    }
+    // Always synthesize material-channel BC7 (baseColor/ORM) and BC5 (normal) mipmap descriptors
+    // for discovered tile materials so downstream GPU loaders have deterministic compression specs.
+    if (discovered_material_names.empty()) {
+        discovered_material_names.insert("road_asphalt");
+    }
+    for (const auto& mat_name : discovered_material_names) {
+        packed_textures.push_back(BuildTextureCompressionDescriptor(
+            mat_name + "_base_color", "", source_map_digest,
+            TextureSemanticRole::kBaseColor, 2048u, 2048u));
+        packed_textures.push_back(BuildTextureCompressionDescriptor(
+            mat_name + "_normal", "", source_map_digest,
+            TextureSemanticRole::kNormal, 2048u, 2048u));
+        packed_textures.push_back(BuildTextureCompressionDescriptor(
+            mat_name + "_orm", "", source_map_digest,
+            TextureSemanticRole::kRoughnessMetallicAo, 2048u, 2048u));
+    }
+
+    size_t bc7_count = 0;
+    size_t bc5_count = 0;
+    uint64_t total_compressed_tex_bytes = 0;
+    nlohmann::json packed_textures_json = nlohmann::json::array();
+    for (const auto& td : packed_textures) {
+        if (td.format == TextureCompressionFormat::kBC5_UNORM) {
+            ++bc5_count;
+        } else {
+            ++bc7_count;
+        }
+        total_compressed_tex_bytes += td.total_compressed_bytes;
+        packed_textures_json.push_back(SerializePackedTextureDescriptor(td));
+    }
+
+    nlohmann::json tex_manifest = {
+        {"schema_version", 1},
+        {"map_id", map_id},
+        {"color_format", "BC7_SRGB"},
+        {"normal_format", "BC5_UNORM"},
+        {"orm_format", "BC7_UNORM"},
+        {"bc7_texture_count", bc7_count},
+        {"bc5_texture_count", bc5_count},
+        {"total_compressed_bytes", total_compressed_tex_bytes},
+        {"textures", packed_textures_json},
+    };
+
+    // Write rewritten editor/scene.json, runtime/semantics/primitive_mappings.json,
+    // runtime/textures/texture_descriptors.json, and notices.
+    {
+        std::ofstream ofs(staging / "editor" / "scene.json");
+        ofs << rewritten_scene.dump(2) << "\n";
+    }
+    {
+        std::ofstream ofs(staging / "runtime" / "semantics" / "primitive_mappings.json");
+        ofs << semantics_summary.dump(2) << "\n";
+    }
+    {
+        std::ofstream ofs(staging / "runtime" / "textures" / "texture_descriptors.json");
+        ofs << tex_manifest.dump(2) << "\n";
+    }
+    {
+        std::ofstream ofs(staging / "notices" / "THIRD_PARTY_NOTICES.txt");
+        ofs << "Map ID: " << map_id << "\n"
+            << "Revision: " << options.revision << "\n"
+            << "Generated by gs-sim offline asset_compiler 1.1.0 (with meshoptimizer)\n"
+            << "All bundled assets verified for relative self-containment and SHA-256 integrity.\n";
+    }
+
+    nlohmann::json bundled_files;
+    if (!CollectBundledFiles(staging, bundled_files, &res.error)) {
+        cleanup_staging();
+        return res;
+    }
+
+    nlohmann::json enu_origin = road_net_j.contains("enu_origin")
+                                    ? road_net_j["enu_origin"]
+                                    : nlohmann::json{{"has_georef", false},
+                                                     {"projection", "local_enu"},
+                                                     {"elevation_datum", "ellipsoidal"}};
+
+    nlohmann::json map_json = {
+        {"format_version", 1},
+        {"schema_version", 1},
+        {"compiler_version", "1.1.0"},
+        {"map_id", map_id},
+        {"map_version", options.map_version},
+        {"revision", options.revision},
+        {"delivery_type", "full_authoring"},
+        {"acceptance_status", options.acceptance_status},
+        {"tile_size_m", tile_size_m},
+        {"enu_origin", enu_origin},
+        {"source_map_digest", source_map_digest},
+        {"road_source", road_source_rel},
+        {"road_source_sha256", road_source_rel.empty() ? "" : source_map_digest},
+        {"editor_entry", "editor/scene.json"},
+        {"runtime_entry", "runtime/roads/road_network.json"},
+        {"texture_compression", {
+            {"descriptor_path", "runtime/textures/texture_descriptors.json"},
+            {"color_format", "BC7_SRGB"},
+            {"normal_format", "BC5_UNORM"},
+            {"bc7_count", bc7_count},
+            {"bc5_count", bc5_count},
+            {"total_textures", packed_textures.size()},
+            {"total_compressed_bytes", total_compressed_tex_bytes},
+        }},
+        {"files", bundled_files},
+        {"chunks", chunks_json},
+        {"deduplicated_assets", dedup_assets_json},
+        {"notices", nlohmann::json::array({"notices/THIRD_PARTY_NOTICES.txt"})},
+    };
+
+    {
+        std::ofstream ofs(staging / "map.json");
+        ofs << map_json.dump(2) << "\n";
+    }
+
+    // Verify staged package BEFORE atomic publish!
+    auto verify_res = VerifyStandaloneMapPackage(staging.string(), false);
+    if (!verify_res.ok) {
+        res.error = "Pre-publish verification failed: " + verify_res.error;
+        cleanup_staging();
+        return res;
+    }
+
+    if (!AtomicPublishDirectory(staging, output_dir, &res.error)) {
+        cleanup_staging();
+        return res;
+    }
+
+    res.ok = true;
+    res.map_json_path = (fs::path(output_dir) / "map.json").string();
+    res.chunk_count = chunks_json.size();
+    res.bundled_file_count = bundled_files.size();
+    res.deduplicated_asset_count = dedup_assets_json.size();
+    res.total_triangles = total_tris;
+    res.packed_texture_count = packed_textures.size();
+    return res;
+}
+
+MapPackageResult ExportSlimMapPackage(const std::string& complete_map_dir,
+                                      const std::string& slim_output_dir) {
+    MapPackageResult res;
+    auto verify_in = VerifyStandaloneMapPackage(complete_map_dir, false);
+    if (!verify_in.ok) {
+        res.error = "Source map package failed verification prior to slim export: " + verify_in.error;
+        return res;
+    }
+
+    fs::path src_root(complete_map_dir);
+    nlohmann::json src_map;
+    try {
+        std::ifstream ifs(src_root / "map.json");
+        ifs >> src_map;
+    } catch (const std::exception& e) {
+        res.error = std::string("Failed reading source map.json: ") + e.what();
+        return res;
+    }
+
+    fs::path staging = MakeStagingDir(slim_output_dir);
+    std::error_code ec;
+    fs::remove_all(staging, ec);
+    fs::create_directories(staging, ec);
+
+    auto cleanup_staging = [&]() {
+        std::error_code cec;
+        fs::remove_all(staging, cec);
+    };
+
+    // Copy ONLY runtime-needed files: runtime/, notices/, road_source (.xodr if present),
+    // and runtime assets — strictly EXCLUDING editor/ and preview/!
+    if (src_map.contains("files") && src_map["files"].is_array()) {
+        for (const auto& f : src_map["files"]) {
+            std::string rel = NormalizeRelativePath(f.value("path", std::string("")));
+            if (rel.empty()) continue;
+            if (rel.rfind("editor/", 0) == 0 || rel.rfind("preview/", 0) == 0 ||
+                rel.rfind("reports/", 0) == 0) {
+                continue;  // Strip editor/preview/reports from slim runtime package!
+            }
+            if (!CopyFileSafely(src_root, rel, staging, rel, &res.error)) {
+                cleanup_staging();
+                return res;
+            }
+        }
+    }
+
+    nlohmann::json slim_files;
+    if (!CollectBundledFiles(staging, slim_files, &res.error)) {
+        cleanup_staging();
+        return res;
+    }
+
+    nlohmann::json slim_map = src_map;
+    slim_map["delivery_type"] = "runtime_slim";
+    slim_map.erase("editor_entry");
+    slim_map["files"] = slim_files;
+
+    // Recompute chunk SHA-256 digests directly from staged slim files
+    if (slim_map.contains("chunks") && slim_map["chunks"].is_array()) {
+        for (auto& c : slim_map["chunks"]) {
+            std::string vis = c.value("visual_path", std::string(""));
+            if (!vis.empty()) {
+                auto sha = ComputeFileSha256Hex((staging / vis).string(), &res.error);
+                if (!sha) { cleanup_staging(); return res; }
+                c["sha256"] = *sha;
+            }
+            std::string col = c.value("collision_path", std::string(""));
+            if (!col.empty()) {
+                auto sha = ComputeFileSha256Hex((staging / col).string(), &res.error);
+                if (!sha) { cleanup_staging(); return res; }
+                c["collision_sha256"] = *sha;
+            }
+            std::string rng = c.value("ranging_path", std::string(""));
+            if (!rng.empty()) {
+                auto sha = ComputeFileSha256Hex((staging / rng).string(), &res.error);
+                if (!sha) { cleanup_staging(); return res; }
+                c["ranging_sha256"] = *sha;
+            }
+        }
+    }
+
+    {
+        std::ofstream ofs(staging / "map.json");
+        ofs << slim_map.dump(2) << "\n";
+    }
+
+    auto verify_slim = VerifyStandaloneMapPackage(staging.string(), true);
+    if (!verify_slim.ok) {
+        res.error = "Pre-publish slim verification failed: " + verify_slim.error;
+        cleanup_staging();
+        return res;
+    }
+
+    if (!AtomicPublishDirectory(staging, slim_output_dir, &res.error)) {
+        cleanup_staging();
+        return res;
+    }
+
+    res.ok = true;
+    res.map_json_path = (fs::path(slim_output_dir) / "map.json").string();
+    res.chunk_count = slim_map.contains("chunks") ? slim_map["chunks"].size() : 0;
+    res.bundled_file_count = slim_files.size();
+    return res;
+}
+
+MapPackageResult VerifyStandaloneMapPackage(const std::string& map_dir, bool require_slim) {
+    MapPackageResult res;
+    std::error_code ec;
+    fs::path root(map_dir);
+    if (!fs::is_directory(root, ec)) {
+        res.error = "Map directory does not exist: " + map_dir;
+        return res;
+    }
+    if (!CheckNoEscapingSymlinksInTree(root, &res.error)) {
+        return res;
+    }
+
+    fs::path mj_path = root / "map.json";
+    if (!fs::exists(mj_path)) {
+        res.error = "Missing map.json in " + map_dir;
+        return res;
+    }
+
+    nlohmann::json mj;
+    try {
+        std::ifstream ifs(mj_path);
+        ifs >> mj;
+    } catch (const std::exception& e) {
+        res.error = std::string("Failed parsing map.json: ") + e.what();
+        return res;
+    }
+
+    uint32_t fmt_ver = mj.value("format_version", mj.value("schema_version", 0u));
+    if (fmt_ver != 1) {
+        res.error = "Unsupported map.json format_version: " + std::to_string(fmt_ver);
+        return res;
+    }
+    if (mj.value("map_id", std::string("")).empty() ||
+        mj.value("map_version", std::string("")).empty()) {
+        res.error = "map.json missing required map_id or map_version";
+        return res;
+    }
+
+    if (require_slim) {
+        if (mj.value("delivery_type", std::string("")) != "runtime_slim") {
+            res.error = "Expected delivery_type='runtime_slim'";
+            return res;
+        }
+        if (fs::exists(root / "editor")) {
+            res.error = "Slim runtime map directory must not contain editor/ directory";
+            return res;
+        }
+        if (mj.contains("editor_entry")) {
+            res.error = "Slim runtime map.json must not declare editor_entry";
+            return res;
+        }
+    }
+
+    auto verify_ref = [&](const std::string& rel, const std::string& expected_sha,
+                          const std::string& ctx) -> bool {
+        if (require_slim && rel.rfind("editor/", 0) == 0) {
+            res.error = "Slim map references forbidden editor/ path in " + ctx + ": " + rel;
+            return false;
+        }
+        std::string resolved;
+        if (!IsRelativePathSafeWithinRoot(root.string(), rel, &resolved, &res.error)) {
+            res.error = ctx + ": " + res.error;
+            return false;
+        }
+        if (!fs::exists(resolved)) {
+            res.error = ctx + ": Referenced file missing: " + rel;
+            return false;
+        }
+        if (!expected_sha.empty()) {
+            auto actual = ComputeFileSha256Hex(resolved, &res.error);
+            if (!actual) return false;
+            if (*actual != expected_sha) {
+                res.error = ctx + ": SHA-256 mismatch for '" + rel + "' (expected " +
+                            expected_sha + ", got " + *actual + ")";
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (mj.contains("road_source") && mj["road_source"].is_string() &&
+        !mj["road_source"].get<std::string>().empty()) {
+        if (!verify_ref(mj["road_source"].get<std::string>(),
+                        mj.value("road_source_sha256", std::string("")), "road_source")) {
+            return res;
+        }
+    }
+
+    if (mj.contains("files") && mj["files"].is_array()) {
+        for (size_t i = 0; i < mj["files"].size(); ++i) {
+            const auto& f = mj["files"][i];
+            if (!verify_ref(f.value("path", std::string("")),
+                            f.value("sha256", std::string("")),
+                            "files[" + std::to_string(i) + "]")) {
+                return res;
+            }
+        }
+        res.bundled_file_count = mj["files"].size();
+    }
+
+    if (mj.contains("chunks") && mj["chunks"].is_array()) {
+        AssetValidationOptions vopts;
+        vopts.enforce_naming = false;
+        vopts.enforce_budget = false;
+        vopts.require_primitive_mappings = true;
+
+        for (size_t i = 0; i < mj["chunks"].size(); ++i) {
+            const auto& c = mj["chunks"][i];
+            std::string vis = c.value("visual_path", std::string(""));
+            std::string col = c.value("collision_path", std::string(""));
+            std::string rng = c.value("ranging_path", std::string(""));
+            if (!verify_ref(vis, c.value("sha256", std::string("")), "chunks[" + std::to_string(i) + "].visual_path")) return res;
+            if (!verify_ref(col, c.value("collision_sha256", std::string("")), "chunks[" + std::to_string(i) + "].collision_path")) return res;
+            if (!verify_ref(rng, c.value("ranging_sha256", std::string("")), "chunks[" + std::to_string(i) + "].ranging_path")) return res;
+
+            for (const auto& glb_rel : {vis, col, rng}) {
+                auto vr = ValidateAssetFile((root / glb_rel).string(), vopts);
+                if (!vr.ok) {
+                    res.error = "Chunk GLB validation failed for '" + glb_rel + "': " + vr.error;
+                    return res;
+                }
+            }
+        }
+        res.chunk_count = mj["chunks"].size();
+    }
+
+    res.ok = true;
+    res.map_json_path = mj_path.string();
+    return res;
+}
+
+}  // namespace gs::tools

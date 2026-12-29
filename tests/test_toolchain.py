@@ -1,0 +1,982 @@
+#!/usr/bin/env python3
+"""Comprehensive automated regression suite for gs-sim offline toolchain:
+  1. map_converter (--generate-standard-maps Map01..Map06) + independent map_validator
+  2. asset_compiler (standalone packaging, slim export, L2-08 relocation, negative mapping rejection)
+  3. asset_manager (scaffold, import, 7-group/6-right schema, index rebuild, tamper, seeded query,
+     reverse-lookup, zip-slip & script rejection, mocked ambientCG v3 & Poly Haven downloaders)
+  4. codex_refiner (improvement accept, auto-rollback, L2-05 whole-batch rejection, transient retry,
+     frozen replay, Level 3 pass-through & schema validation)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.asset_manager.downloader import AmbientCGClient, HttpResponse, PolyHavenClient
+from tools.asset_manager.indexer import (
+    import_local_pack,
+    query_assets,
+    rebuild_index,
+    reverse_lookup,
+    scaffold_library,
+    scan_library,
+    verify_asset_integrity,
+)
+from tools.asset_manager.schema import (
+    REQUIRED_METADATA_GROUPS,
+    REQUIRED_USAGE_RIGHTS,
+    make_asset_metadata_template,
+    validate_asset_metadata,
+)
+from tools.codex_refiner.refiner import (
+    EvaluationScore,
+    TransientServiceError,
+    process_level3_constraints,
+    replay_frozen_decisions,
+    run_refinement_loop,
+    validate_level3_handoff,
+    validate_refinement_proposal,
+)
+from tools.map_validator.validator import (
+    compute_nonzero_lag_autocorrelation,
+    validate_map_directory,
+)
+
+
+def _find_tool_bin(name: str) -> Path:
+    env_dir = os.environ.get("GS_TOOLS_BIN_DIR")
+    candidates = []
+    if env_dir:
+        candidates.append(Path(env_dir) / name)
+    candidates.extend(
+        [
+            REPO_ROOT / "build_w4_tools" / "tools" / name,
+            REPO_ROOT / "build" / "tools" / name,
+        ]
+    )
+    for c in candidates:
+        if c.is_file():
+            return c
+    raise FileNotFoundError(
+        f"Offline C++ tool '{name}' not found. Checked: {[str(c) for c in candidates]}"
+    )
+
+
+def _run_cmd(args: List[str], check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(args, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise AssertionError(
+            f"Command failed (rc={proc.returncode}): {' '.join(args)}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
+
+
+def _strip_one_primitive_mapping_from_glb(glb_path: Path) -> None:
+    """Negative-test helper: delete exactly 1 primitive mapping entry from a tile GLB."""
+    raw = glb_path.read_bytes()
+    magic, version, length = struct.unpack_from("<III", raw, 0)
+    assert magic == 0x46546C67 and version == 2
+    off = 12
+    gltf_chunk = None
+    bin_chunk = b""
+    while off + 8 <= length:
+        clen, ctype = struct.unpack_from("<II", raw, off)
+        off += 8
+        data = raw[off : off + clen]
+        off += clen
+        if ctype == 0x4E4F534A:
+            gltf_chunk = json.loads(data.decode("utf-8"))
+        elif ctype == 0x004E4942:
+            bin_chunk = data
+    assert gltf_chunk is not None
+
+    modified = False
+    for mesh in gltf_chunk.get("meshes", []):
+        for prim in mesh.get("primitives", []):
+            ex = prim.get("extras", {})
+            if "primitive_mappings" in ex and len(ex["primitive_mappings"]) > 0:
+                ex["primitive_mappings"].pop()
+                modified = True
+                break
+            if "uniform_mapping" in ex:
+                tri_cnt = int(ex["uniform_mapping"].get("triangle_count", 1))
+                ex["uniform_mapping"]["triangle_count"] = max(0, tri_cnt - 1)
+                modified = True
+                break
+        if modified:
+            break
+    assert modified, "Expected at least one primitive mapping to delete"
+
+    json_bytes = json.dumps(gltf_chunk, separators=(",", ":")).encode("utf-8")
+    while len(json_bytes) % 4 != 0:
+        json_bytes += b" "
+    bin_bytes = bytearray(bin_chunk)
+    while len(bin_bytes) % 4 != 0:
+        bin_bytes.append(0)
+
+    total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+    out = bytearray()
+    out += struct.pack("<III", 0x46546C67, 2, total_len)
+    out += struct.pack("<II", len(json_bytes), 0x4E4F534A)
+    out += json_bytes
+    out += struct.pack("<II", len(bin_bytes), 0x004E4942)
+    out += bin_bytes
+    glb_path.write_bytes(bytes(out))
+
+
+class TestMapConverterAndValidator(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp_root = Path(tempfile.mkdtemp(prefix="gs_test_maps_"))
+        cls.map_converter = _find_tool_bin("map_converter")
+        cls.asset_compiler = _find_tool_bin("asset_compiler")
+        cls.std_maps_dir = cls.tmp_root / "standard_maps"
+        _run_cmd([str(cls.map_converter), "--generate-standard-maps", str(cls.std_maps_dir)])
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp_root, ignore_errors=True)
+
+    def test_01_all_six_standard_maps_generated_and_validated(self) -> None:
+        for i in range(1, 7):
+            map_id = f"Map0{i}"
+            xodr = self.std_maps_dir / f"{map_id}.xodr"
+            conv_dir = self.std_maps_dir / map_id
+            self.assertTrue(xodr.is_file(), f"Missing {xodr}")
+            self.assertTrue((conv_dir / "roads" / "road_network.json").is_file())
+            self.assertTrue((conv_dir / "editor" / "whitebox.glb").is_file())
+            self.assertTrue((conv_dir / "editor" / "facility_anchors.json").is_file())
+            self.assertTrue((conv_dir / "editor" / "exclusion_zones.json").is_file())
+            self.assertTrue((conv_dir / "reports" / "ground_truth_cross_sections.json").is_file())
+
+            report = validate_map_directory(conv_dir)
+            self.assertTrue(
+                report["passed"],
+                f"{map_id} failed independent validation: {report['defects']}",
+            )
+            self.assertTrue((conv_dir / "reports" / "validation.json").is_file())
+
+            m = report["measured"]
+            self.assertLessEqual(m["max_horizontal_error_m"], 0.010, f"{map_id} H > 1cm")
+            self.assertLessEqual(m["max_elevation_error_m"], 0.005, f"{map_id} Z > 5mm")
+            self.assertLessEqual(m["max_seam_discrepancy_m"], 0.001, f"{map_id} seam > 1mm")
+            self.assertEqual(m["marking_mask_violations"], 0)
+
+            if map_id == "Map01":
+                # 600 m straight crosses BOTH 256 m and 512 m ENU seams
+                seam_coords = sorted(s["seam_coord_m"] for s in report["checked_seams"] if s["seam_axis"] == "x")
+                self.assertIn(256.0, seam_coords)
+                self.assertIn(512.0, seam_coords)
+                self.assertGreaterEqual(m["tile_count"], 3)
+
+            if map_id == "Map05":
+                rn = json.loads((conv_dir / "roads" / "road_network.json").read_text())
+                self.assertGreaterEqual(len(rn["junctions"]), 1)
+                self.assertGreaterEqual(len(rn["signals"]), 4)
+                ez = json.loads((conv_dir / "editor" / "exclusion_zones.json").read_text())
+                stop_masks = [mk for mk in ez["marking_protection_masks"] if mk.get("kind") == "stop_line"]
+                self.assertGreaterEqual(len(stop_masks), 4)
+
+            if map_id == "Map06":
+                self.assertTrue(m["overpass_checked"], "Map06 must detect dual elevation layers")
+                self.assertIsNotNone(m["overpass_min_separation_m"])
+                self.assertGreaterEqual(m["overpass_min_separation_m"], 4.5)
+
+    def test_02_validator_detects_mask_violation_and_texture_repetition(self) -> None:
+        copy_dir = self.tmp_root / "Map01_neg_validator"
+        shutil.copytree(self.std_maps_dir / "Map01", copy_dir)
+
+        # Inject a surface patch directly on top of a marking protection mask
+        ez = json.loads((copy_dir / "editor" / "exclusion_zones.json").read_text())
+        first_mask_box = ez["marking_protection_masks"][0]["bbox_xy"]
+        (copy_dir / "editor" / "surface_modifications.json").write_text(
+            json.dumps({"patches": [{"patch_id": "bad_patch_1", "bbox_xy": first_mask_box}]})
+        )
+
+        # Inject a strictly periodic luminance strip (period=4) -> autocorrelation ~ 1.0
+        periodic_grid = [[1.0 if (c % 4 == 0) else 0.0 for c in range(32)] for _ in range(16)]
+        self.assertGreater(compute_nonzero_lag_autocorrelation(periodic_grid), 0.9)
+        (copy_dir / "editor" / "surface_grid.json").write_text(
+            json.dumps({"luminance_grid": periodic_grid})
+        )
+
+        rep = validate_map_directory(copy_dir)
+        self.assertFalse(rep["passed"])
+        cats = {d["category"] for d in rep["defects"]}
+        self.assertIn("marking_mask_violation", cats)
+        self.assertIn("texture_repetition", cats)
+
+    def test_03_asset_compiler_packaging_slim_export_relocation_and_dedup(self) -> None:
+        # Prepare a copy of Map01 with duplicate assets to test intra-map deduplication
+        src_map01 = self.tmp_root / "Map01_with_dups"
+        shutil.copytree(self.std_maps_dir / "Map01", src_map01)
+        (src_map01 / "assets" / "textures").mkdir(parents=True, exist_ok=True)
+        dup_bytes = b"IDENTICAL_ASPHALT_TEXTURE_PAYLOAD_BYTES" * 16
+        (src_map01 / "assets" / "textures" / "asphalt_a.bin").write_bytes(dup_bytes)
+        (src_map01 / "assets" / "textures" / "asphalt_b.bin").write_bytes(dup_bytes)
+
+        packaged_dir = self.tmp_root / "maps" / "Map01"
+        _run_cmd(
+            [
+                str(self.asset_compiler),
+                "--package-map",
+                str(src_map01),
+                "--output",
+                str(packaged_dir),
+                "--map-id",
+                "Map01",
+                "--revision",
+                "r1",
+            ]
+        )
+
+        map_json = json.loads((packaged_dir / "map.json").read_text())
+        self.assertEqual(map_json["format_version"], 1)
+        self.assertEqual(map_json["map_id"], "Map01")
+        self.assertEqual(map_json["revision"], "r1")
+        self.assertEqual(map_json["delivery_type"], "full_authoring")
+        self.assertTrue(map_json["source_map_digest"])
+        # Deduplication: 2 identical files -> 1 canonical stored asset with reference_count == 2
+        self.assertEqual(len(map_json["deduplicated_assets"]), 1)
+        self.assertEqual(map_json["deduplicated_assets"][0]["reference_count"], 2)
+
+        # Export slim runtime directory
+        slim_dir = self.tmp_root / "maps" / "Map01_slim"
+        _run_cmd([str(self.asset_compiler), "--export-slim", str(packaged_dir), str(slim_dir)])
+
+        slim_json = json.loads((slim_dir / "map.json").read_text())
+        self.assertEqual(slim_json["delivery_type"], "runtime_slim")
+        self.assertFalse((slim_dir / "editor").exists(), "Slim export must strip editor/")
+        self.assertNotIn("editor_entry", slim_json)
+        for fe in slim_json["files"]:
+            self.assertFalse(fe["path"].startswith("editor/"))
+
+        # L2-08 Relocation test: move packaged & slim maps away and delete original source dir!
+        relocated_root = Path(tempfile.mkdtemp(prefix="gs_relocated_l2_08_"))
+        try:
+            reloc_full = relocated_root / "Map01_reloc"
+            reloc_slim = relocated_root / "Map01_slim_reloc"
+            shutil.move(str(packaged_dir), str(reloc_full))
+            shutil.move(str(slim_dir), str(reloc_slim))
+            shutil.rmtree(src_map01)  # Destroy original authoring source!
+
+            _run_cmd([str(self.asset_compiler), "--verify-map", str(reloc_full)])
+            _run_cmd([str(self.asset_compiler), "--verify-map", str(reloc_slim), "--require-slim"])
+
+            rep_full = validate_map_directory(reloc_full)
+            self.assertTrue(rep_full["passed"], f"Relocated full map failed: {rep_full['defects']}")
+            rep_slim = validate_map_directory(reloc_slim, write_report=False)
+            self.assertTrue(rep_slim["passed"], f"Relocated slim map failed: {rep_slim['defects']}")
+
+            # Negative check: deleting a required file from a copy is caught immediately
+            tamper_copy = relocated_root / "Map01_missing_file"
+            shutil.copytree(reloc_slim, tamper_copy)
+            first_tile = tamper_copy / slim_json["chunks"][0]["visual_path"]
+            first_tile.unlink()
+            bad_proc = _run_cmd(
+                [str(self.asset_compiler), "--verify-map", str(tamper_copy), "--require-slim"],
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("missing", bad_proc.stderr.lower())
+        finally:
+            shutil.rmtree(relocated_root, ignore_errors=True)
+
+    def test_04_negative_missing_primitive_mapping_rejected_pre_publish(self) -> None:
+        bad_src = self.tmp_root / "Map01_missing_mapping"
+        shutil.copytree(self.std_maps_dir / "Map01", bad_src)
+        tile_glb = sorted((bad_src / "runtime" / "tiles").glob("tile_*.glb"))[0]
+        _strip_one_primitive_mapping_from_glb(tile_glb)
+
+        out_dir = self.tmp_root / "maps" / "Map01_should_not_publish"
+        proc = _run_cmd(
+            [
+                str(self.asset_compiler),
+                "--package-map",
+                str(bad_src),
+                "--output",
+                str(out_dir),
+            ],
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0, "Missing primitive mapping MUST be rejected")
+        self.assertIn("mapping", proc.stderr.lower())
+        self.assertFalse(out_dir.exists(), "Atomic publish must NOT leave partial output on rejection")
+
+    def test_05_asset_naming_and_zero_vulkan_deps(self) -> None:
+        # Validate whitebox GLB with valid naming (Road_Map01_Whitebox_LOD0)
+        wb = self.std_maps_dir / "Map01" / "editor" / "whitebox.glb"
+        _run_cmd([str(self.asset_compiler), "--validate-asset", str(wb), "--category", "road"])
+
+        # Confirm zero Vulkan linkage on both C++ CLI binaries
+        for tool_bin in (self.map_converter, self.asset_compiler):
+            ldd_proc = _run_cmd(["ldd", str(tool_bin)])
+            self.assertNotIn("vulkan", ldd_proc.stdout.lower(), f"{tool_bin.name} must not link Vulkan")
+
+
+class TestAssetLibraryManager(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gs_test_asset_lib_"))
+        self.lib_root = self.tmp / "asset_library"
+        scaffold_library(self.lib_root)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_pack_zip(self, zip_name: str, files: Dict[str, bytes]) -> Path:
+        zp = self.tmp / zip_name
+        with zipfile.ZipFile(zp, "w") as zf:
+            for name, content in files.items():
+                zf.writestr(name, content)
+        return zp
+
+    def test_01_scaffold_and_schema_7_groups_6_rights(self) -> None:
+        for expected in (
+            "incoming",
+            "quarantine",
+            "source/ambientcg",
+            "source/polyhaven",
+            "materials/asphalt",
+            "decals/cracks",
+            "models/buildings",
+            "hdri",
+            "physical_materials",
+            "compiled",
+            "manifests",
+            "releases",
+        ):
+            self.assertTrue((self.lib_root / expected).is_dir(), f"Missing scaffold dir {expected}")
+
+        # Negative schema checks: missing metadata group and invalid right value
+        meta = make_asset_metadata_template(
+            asset_id="Asphalt020L",
+            files=[{"path": "BaseColor.png", "role": "albedo", "size_bytes": 10, "sha256": "a" * 64}],
+        )
+        ok, errs = validate_asset_metadata(meta)
+        self.assertTrue(ok, f"Template should be valid: {errs}")
+        self.assertEqual(len(REQUIRED_METADATA_GROUPS), 7)
+        self.assertEqual(len(REQUIRED_USAGE_RIGHTS), 6)
+
+        bad_meta = json.loads(json.dumps(meta))
+        del bad_meta["sensor_physics"]
+        ok_bad, errs_bad = validate_asset_metadata(bad_meta)
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("sensor_physics" in e for e in errs_bad))
+
+        bad_right = json.loads(json.dumps(meta))
+        bad_right["rights"]["usage_rights"]["commercial_use"] = "maybe"
+        ok_r, errs_r = validate_asset_metadata(bad_right)
+        self.assertFalse(ok_r)
+        self.assertTrue(any("commercial_use" in e for e in errs_r))
+
+    def test_02_import_atomic_revision_rebuild_index_tamper_and_seeded_query(self) -> None:
+        for idx_i, aid in enumerate(("Asphalt020L", "Asphalt033", "Asphalt023S")):
+            zp = self._make_pack_zip(
+                f"{aid}.zip",
+                {
+                    "BaseColor.png": f"ALBEDO_{aid}".encode(),
+                    "Normal.png": f"NORMAL_{aid}".encode(),
+                },
+            )
+            meta = make_asset_metadata_template(
+                asset_id=aid,
+                revision="r1",
+                category="asphalt",
+                tags=["asphalt", "road"],
+                measurement_basis="measured" if idx_i < 2 else "approximate",
+            )
+            ok, res = import_local_pack(self.lib_root, zp, meta, category_subdir="materials/asphalt")
+            self.assertTrue(ok, f"Import failed for {aid}: {res}")
+
+        # Atomic revisioning: attempting to overwrite r1 MUST fail; importing r2 succeeds
+        zp_dup = self._make_pack_zip("dup.zip", {"BaseColor.png": b"NEW_DATA"})
+        ok_overwrite, _ = import_local_pack(
+            self.lib_root,
+            zp_dup,
+            make_asset_metadata_template(asset_id="Asphalt020L", revision="r1", category="asphalt"),
+            category_subdir="materials/asphalt",
+        )
+        self.assertFalse(ok_overwrite, "Must never overwrite existing revision r1")
+
+        ok_r2, _ = import_local_pack(
+            self.lib_root,
+            zp_dup,
+            make_asset_metadata_template(asset_id="Asphalt020L", revision="r2", category="asphalt"),
+            category_subdir="materials/asphalt",
+        )
+        self.assertTrue(ok_r2)
+
+        # Delete index.json and rebuild cleanly from asset.json files
+        idx_path = self.lib_root / "index.json"
+        self.assertTrue(idx_path.is_file())
+        before_entries = json.loads(idx_path.read_text())["entries"]
+        idx_path.unlink()
+        self.assertFalse(idx_path.exists())
+        rebuilt = rebuild_index(self.lib_root)
+        self.assertTrue(idx_path.is_file())
+        after_entries = json.loads(idx_path.read_text())["entries"]
+        self.assertEqual(len(before_entries), len(after_entries))
+        self.assertEqual(len(rebuilt.assets), 4)
+
+        # Deterministic seeded query
+        q1, _ = query_assets(self.lib_root, category="asphalt", seed=777)
+        q2, _ = query_assets(self.lib_root, category="asphalt", seed=777)
+        self.assertEqual([(a.asset_id, a.revision) for a in q1], [(a.asset_id, a.revision) for a in q2])
+        self.assertEqual(len(q1), 4)
+
+        # Strict calibration rejects approximate measurement_basis (Asphalt023S)
+        q_strict, _ = query_assets(self.lib_root, category="asphalt", strict_calibration=True)
+        self.assertNotIn("Asphalt023S", [a.asset_id for a in q_strict])
+
+        # SHA-256 tamper detection: flip 1 byte on disk and verify caught immediately
+        target_tex = self.lib_root / "materials" / "asphalt" / "Asphalt033" / "r1" / "BaseColor.png"
+        target_tex.write_bytes(b"TAMPERED_BYTES")
+        ok_int, errs_int = verify_asset_integrity(self.lib_root, "Asphalt033", "r1")
+        self.assertFalse(ok_int)
+        self.assertTrue(any("SHA-256" in e for e in errs_int))
+        # Tampered asset must also be excluded from query_assets!
+        q_after_tamper, notes = query_assets(self.lib_root, category="asphalt")
+        self.assertNotIn("Asphalt033", [a.asset_id for a in q_after_tamper])
+        self.assertTrue(any("Asphalt033" in n for n in notes))
+
+    def test_03_reverse_lookup_restricted_texture_in_multitile_atlas(self) -> None:
+        # 1) Restricted signboard texture (bundle_with_map = deny)
+        zp_tex = self._make_pack_zip("sign_tex.zip", {"SignLogo.png": b"RESTRICTED_LOGO"})
+        ok1, _ = import_local_pack(
+            self.lib_root,
+            zp_tex,
+            make_asset_metadata_template(
+                asset_id="ShopSignTex01",
+                revision="r1",
+                category="building_texture",
+                usage_rights={"bundle_with_map": "deny", "commercial_use": "deny"},
+            ),
+            category_subdir="materials/concrete",
+        )
+        self.assertTrue(ok1)
+
+        # 2) Multi-tile atlas referencing ShopSignTex01
+        zp_atlas = self._make_pack_zip("atlas.zip", {"FacadeAtlas.png": b"BAKED_ATLAS"})
+        ok2, _ = import_local_pack(
+            self.lib_root,
+            zp_atlas,
+            make_asset_metadata_template(
+                asset_id="BlockAtlas_Tile0_1",
+                revision="r1",
+                category="atlas",
+                dependencies=[{"asset_id": "ShopSignTex01", "revision": "r1", "role": "albedo_source"}],
+            ),
+            category_subdir="compiled",
+        )
+        self.assertTrue(ok2)
+
+        # 3) Building referencing BlockAtlas_Tile0_1
+        zp_bldg = self._make_pack_zip("bldg.zip", {"ShopA.glb": b"GLB_MOCK"})
+        ok3, _ = import_local_pack(
+            self.lib_root,
+            zp_bldg,
+            make_asset_metadata_template(
+                asset_id="Building_ShopA",
+                revision="r1",
+                category="building",
+                dependencies=[{"asset_id": "BlockAtlas_Tile0_1", "revision": "r1", "role": "atlas"}],
+            ),
+            category_subdir="models/buildings",
+        )
+        self.assertTrue(ok3)
+
+        # 4) Map manifest referencing Building_ShopA
+        fake_map = self.tmp / "maps" / "Town01"
+        fake_map.mkdir(parents=True)
+        (fake_map / "map.json").write_text(
+            json.dumps({"map_id": "Town01", "assets": [{"asset_id": "Building_ShopA", "revision": "r1"}]})
+        )
+
+        rl = reverse_lookup(
+            self.lib_root,
+            "ShopSignTex01",
+            check_delivery_right="bundle_with_map",
+            map_dirs=[fake_map],
+        )
+        affected_ids = {a["asset_id"] for a in rl["affected_assets"]}
+        self.assertIn("BlockAtlas_Tile0_1", affected_ids)
+        self.assertIn("Building_ShopA", affected_ids)
+        self.assertEqual([m["map_id"] for m in rl["affected_maps"]], ["Town01"])
+        self.assertEqual(len(rl["delivery_conflicts"]), 1)
+        self.assertEqual(rl["delivery_conflicts"][0]["value"], "deny")
+
+    def test_04_zip_slip_and_bundled_script_rejected(self) -> None:
+        # Zip-slip archive
+        bad_zip = self.tmp / "zip_slip.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("../../outside_escape.png", b"EVIL")
+        ok_zs, res_zs = import_local_pack(
+            self.lib_root,
+            bad_zip,
+            make_asset_metadata_template(asset_id="EvilZipSlip", revision="r1"),
+            category_subdir="materials/asphalt",
+        )
+        self.assertFalse(ok_zs)
+        self.assertEqual(res_zs["error_code"], "zip_slip_rejected")
+        self.assertFalse((self.tmp / "outside_escape.png").exists())
+
+        # Bundled Python script archive
+        script_zip = self._make_pack_zip(
+            "with_script.zip",
+            {"BaseColor.png": b"OK_IMG", "autorun_hook.py": b"import os; os.system('id')"},
+        )
+        ok_sc, res_sc = import_local_pack(
+            self.lib_root,
+            script_zip,
+            make_asset_metadata_template(asset_id="EvilScriptPack", revision="r1"),
+            category_subdir="materials/asphalt",
+        )
+        self.assertFalse(ok_sc)
+        self.assertEqual(res_sc["error_code"], "bundled_script_rejected")
+
+    def test_05_mocked_ambientcg_and_polyhaven_downloaders(self) -> None:
+        # Mock ambientCG API v3 with 429 retry + Range resume + SHA-256 verification
+        payload_bytes = b"AMBIENTCG_ZIP_CONTENT_0123456789"
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+        acg_calls = {"api": 0, "dl": 0}
+
+        def mock_acg_transport(url: str, headers: Dict[str, str]) -> HttpResponse:
+            if "api/v3/assets" in url:
+                acg_calls["api"] += 1
+                if acg_calls["api"] == 1:
+                    return HttpResponse(429, {"retry-after": "0"}, b"rate limited")
+                body = json.dumps(
+                    {
+                        "foundAssets": [
+                            {
+                                "assetId": "Asphalt020L",
+                                "downloadFolders": {
+                                    "default": {
+                                        "downloadFiletypeCategories": {
+                                            "zip": {
+                                                "downloads": [
+                                                    {
+                                                        "attribute": "2K-PNG",
+                                                        "fileName": "Asphalt020L_2K-PNG.zip",
+                                                        "fullDownloadPath": "https://cdn.ambientcg.test/Asphalt020L_2K-PNG.zip",
+                                                        "sha256": payload_sha,
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                        ]
+                    }
+                ).encode()
+                return HttpResponse(200, {}, body)
+            acg_calls["dl"] += 1
+            if "Range" in headers:
+                start = int(headers["Range"].split("=")[1].rstrip("-"))
+                return HttpResponse(206, {"etag": '"v1"'}, payload_bytes[start:])
+            return HttpResponse(200, {"etag": '"v1"'}, payload_bytes)
+
+        # Pre-seed partial file to test Range resume!
+        part_dir = self.lib_root / "incoming" / "ambientcg" / "Asphalt020L"
+        part_dir.mkdir(parents=True, exist_ok=True)
+        (part_dir / "Asphalt020L_2K-PNG.zip.part").write_bytes(payload_bytes[:10])
+        (part_dir / "Asphalt020L_2K-PNG.zip.part.json").write_text(
+            json.dumps({"url": "https://cdn.ambientcg.test/Asphalt020L_2K-PNG.zip", "etag": '"v1"'})
+        )
+
+        acg_rec = AmbientCGClient(transport=mock_acg_transport, sleep_fn=lambda _: None).sync_asset(
+            self.lib_root, "Asphalt020L", resolution="2K", file_format="PNG"
+        )
+        self.assertEqual(acg_rec["sha256"], payload_sha)
+        self.assertTrue(acg_rec["resumed"])
+        self.assertEqual(acg_calls["api"], 2)  # Retried after HTTP 429
+
+        # Mock Poly Haven API verifying custom User-Agent and separate API attribution record
+        seen_ua: List[str] = []
+        ph_model = b"GLTF_JSON_DATA"
+        ph_tex = b"TEX_BYTES"
+
+        def mock_ph_transport(url: str, headers: Dict[str, str]) -> HttpResponse:
+            seen_ua.append(headers.get("User-Agent", ""))
+            if url.endswith("/files/street_lamp_01"):
+                body = json.dumps(
+                    {
+                        "gltf": {
+                            "2k": {
+                                "gltf": {
+                                    "url": "https://dl.polyhaven.test/street_lamp_01.gltf",
+                                    "sha256": hashlib.sha256(ph_model).hexdigest(),
+                                    "include": {
+                                        "textures/lamp_diff.png": {
+                                            "url": "https://dl.polyhaven.test/textures/lamp_diff.png",
+                                            "sha256": hashlib.sha256(ph_tex).hexdigest(),
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                ).encode()
+                return HttpResponse(200, {}, body)
+            if url.endswith("street_lamp_01.gltf"):
+                return HttpResponse(200, {}, ph_model)
+            return HttpResponse(200, {}, ph_tex)
+
+        ph_client = PolyHavenClient(
+            transport=mock_ph_transport,
+            user_agent="gs-sim-custom-agent/1.0",
+            sleep_fn=lambda _: None,
+        )
+        ph_rec = ph_client.sync_asset(self.lib_root, "street_lamp_01", format_key="gltf", resolution="2k")
+        self.assertTrue(all(ua == "gs-sim-custom-agent/1.0" for ua in seen_ua))
+        self.assertTrue(ph_rec["api_attribution"]["required"])
+        self.assertEqual(ph_rec["asset_license"], "CC0-1.0")
+        self.assertEqual(len(ph_rec["files"]), 2)
+
+
+class TestCodexRefinerGuardrail(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gs_test_codex_"))
+        self.map_dir = self.tmp / "Map01_work"
+        (self.map_dir / "editor" / "modifications").mkdir(parents=True, exist_ok=True)
+        self.task_input = {
+            "task_id": "refine_tile_0_0",
+            "input_version": "v1",
+            "chunk_id": "tile_0_0",
+            "defect_id": "DEF-0001",
+            "read_only_objects": ["stop_line_west", "signal_tl_w", "road_1_lane_1"],
+            "approved_templates": ["asphalt_fine_v2", "asphalt_weathered_v3", "oak_tree_lod"],
+            "approved_anchors": ["tree_anchor_b", "tree_anchor_c"],
+            "param_bounds": {
+                "uv_offset_m": [-4.0, 4.0],
+                "wear_intensity": [0.0, 0.5],
+            },
+        }
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_evaluator(self, metric_by_template: Dict[str, float]):
+        def evaluator(state_dir: Path) -> EvaluationScore:
+            sf = state_dir / "editor" / "modifications" / "refinement_state.json"
+            if not sf.is_file():
+                return EvaluationScore(mandatory_passed=True, target_metric=0.82)
+            st = json.loads(sf.read_text())
+            paving = st.get("objects", {}).get("paving_seg_0", {})
+            tpl = paving.get("params", {}).get("template_id", "default")
+            return EvaluationScore(
+                mandatory_passed=True,
+                target_metric=metric_by_template.get(tpl, 0.82),
+            )
+
+        return evaluator
+
+    def test_01_scenario_a_successful_improvement_accept_and_frozen_replay(self) -> None:
+        def good_proposer(inp: Dict[str, Any], round_idx: int) -> Dict[str, Any]:
+            if round_idx == 1:
+                return {
+                    "task_id": inp["task_id"],
+                    "decision": "propose",
+                    "defect_id": "DEF-0001",
+                    "evidence_ref": "preview/tile_0_0_top.png",
+                    "reason": "Swap repetitive paving template to fine non-repeating asphalt",
+                    "expected_improvement": "Reduce non-zero-lag autocorrelation below 0.40",
+                    "operations": [
+                        {
+                            "op_id": "op_001",
+                            "target_object_id": "paving_seg_0",
+                            "prev_version": inp["input_version"],
+                            "action_type": "swap_paving_appearance",
+                            "params": {"template_id": "asphalt_fine_v2", "uv_offset_m": 1.25},
+                            "affected_scope": ["tile_0_0"],
+                            "reverify_items": ["texture_repetition"],
+                        }
+                    ],
+                }
+            return {
+                "task_id": inp["task_id"],
+                "decision": "accept",
+                "defect_id": "DEF-0001",
+                "reason": "Metric meets threshold",
+                "operations": [],
+            }
+
+        evaluator = self._make_evaluator({"asphalt_fine_v2": 0.31})
+        res = run_refinement_loop(
+            self.map_dir,
+            self.task_input,
+            proposer_fn=good_proposer,
+            evaluator_fn=evaluator,
+            max_rounds=2,
+        )
+        self.assertEqual(res["final_status"], "accepted")
+        self.assertAlmostEqual(res["baseline_metric"], 0.82)
+        self.assertAlmostEqual(res["final_metric"], 0.31)
+        self.assertEqual(len(res["accepted_operations"]), 1)
+
+        # Replay frozen decisions onto a brand new clean directory with ZERO model calls!
+        replay_dir = self.tmp / "Map01_replay"
+        (replay_dir / "editor").mkdir(parents=True)
+        frozen_path = self.map_dir / "editor" / "modifications" / "frozen_decisions.json"
+        rep = replay_frozen_decisions(replay_dir, frozen_path, evaluator_fn=evaluator)
+        self.assertEqual(rep["model_calls"], 0)
+        self.assertEqual(rep["replayed_op_ids"], ["op_001"])
+        self.assertAlmostEqual(rep["evaluation"]["target_metric"], 0.31)
+
+    def test_02_scenario_b_no_improvement_automatic_rollback(self) -> None:
+        def no_improve_proposer(inp: Dict[str, Any], _round: int) -> Dict[str, Any]:
+            return {
+                "task_id": inp["task_id"],
+                "decision": "propose",
+                "defect_id": "DEF-0001",
+                "reason": "Try weathered variant",
+                "operations": [
+                    {
+                        "op_id": "op_bad_1",
+                        "target_object_id": "paving_seg_0",
+                        "prev_version": inp["input_version"],
+                        "action_type": "swap_paving_appearance",
+                        "params": {"template_id": "asphalt_weathered_v3", "uv_offset_m": 0.5},
+                    }
+                ],
+            }
+
+        # Evaluator reports regression (0.91 > baseline 0.82) -> MUST auto-rollback!
+        evaluator = self._make_evaluator({"asphalt_weathered_v3": 0.91})
+        res = run_refinement_loop(
+            self.map_dir,
+            self.task_input,
+            proposer_fn=no_improve_proposer,
+            evaluator_fn=evaluator,
+        )
+        self.assertEqual(res["final_status"], "rolled_back")
+        self.assertEqual(len(res["accepted_operations"]), 0)
+        self.assertFalse(
+            (self.map_dir / "editor" / "modifications" / "refinement_state.json").exists(),
+            "Rolled-back delta must never mutate committed state",
+        )
+
+    def test_03_scenario_c_l2_05_unauthorized_proposals_whole_batch_blocked(self) -> None:
+        def valid_op(op_id: str = "op_valid") -> Dict[str, Any]:
+            return {
+                "op_id": op_id,
+                "target_object_id": "paving_seg_0",
+                "prev_version": "v1",
+                "action_type": "swap_paving_appearance",
+                "params": {"template_id": "asphalt_fine_v2", "uv_offset_m": 0.5},
+            }
+
+        bad_batches: List[tuple[str, Dict[str, Any]]] = [
+            (
+                "invalid_template",
+                {
+                    "task_id": "refine_tile_0_0",
+                    "decision": "propose",
+                    "defect_id": "DEF-0001",
+                    "reason": "bad template",
+                    "operations": [
+                        valid_op("op_ok_1"),
+                        {
+                            "op_id": "op_bad_tpl",
+                            "target_object_id": "paving_seg_1",
+                            "prev_version": "v1",
+                            "action_type": "swap_paving_appearance",
+                            "params": {"template_id": "unapproved_web_download"},
+                        },
+                    ],
+                },
+            ),
+            (
+                "move_stop_line",
+                {
+                    "task_id": "refine_tile_0_0",
+                    "decision": "propose",
+                    "defect_id": "DEF-0001",
+                    "reason": "move stop line",
+                    "operations": [
+                        valid_op("op_ok_2"),
+                        {
+                            "op_id": "op_move_stop",
+                            "target_object_id": "stop_line_west",
+                            "prev_version": "v1",
+                            "action_type": "move_or_remove_auto_decor",
+                            "params": {"anchor_id": "tree_anchor_b"},
+                        },
+                    ],
+                },
+            ),
+            (
+                "duplicate_op_id",
+                {
+                    "task_id": "refine_tile_0_0",
+                    "decision": "propose",
+                    "defect_id": "DEF-0001",
+                    "reason": "dup op",
+                    "operations": [valid_op("op_dup"), {**valid_op("op_dup"), "target_object_id": "paving_seg_2"}],
+                },
+            ),
+            (
+                "stale_prev_version",
+                {
+                    "task_id": "refine_tile_0_0",
+                    "decision": "propose",
+                    "defect_id": "DEF-0001",
+                    "reason": "stale version",
+                    "operations": [{**valid_op("op_stale"), "prev_version": "v0_old"}],
+                },
+            ),
+            (
+                "arbitrary_code_and_action",
+                {
+                    "task_id": "refine_tile_0_0",
+                    "decision": "propose",
+                    "defect_id": "DEF-0001",
+                    "reason": "exec script",
+                    "operations": [
+                        {
+                            "op_id": "op_exec",
+                            "target_object_id": "paving_seg_0",
+                            "prev_version": "v1",
+                            "action_type": "run_python_script",
+                            "params": {"code": "import os; os.remove('/etc/passwd')"},
+                        }
+                    ],
+                },
+            ),
+            (
+                "out_of_bounds_and_unknown_field",
+                {
+                    "task_id": "refine_tile_0_0",
+                    "decision": "propose",
+                    "defect_id": "DEF-0001",
+                    "reason": "oob",
+                    "extra_illegal_key": True,
+                    "operations": [
+                        {
+                            "op_id": "op_oob",
+                            "target_object_id": "paving_seg_0",
+                            "prev_version": "v1",
+                            "action_type": "swap_paving_appearance",
+                            "params": {"template_id": "asphalt_fine_v2", "uv_offset_m": 99.0},
+                        }
+                    ],
+                },
+            ),
+        ]
+
+        evaluator = self._make_evaluator({"asphalt_fine_v2": 0.20})
+        for label, batch in bad_batches:
+            ok, violations = validate_refinement_proposal(batch, self.task_input)
+            self.assertFalse(ok, f"Batch '{label}' must fail L2-05 validation")
+            self.assertTrue(len(violations) >= 1)
+
+            # Confirm whole-batch rejection leaves committed state completely untouched!
+            res = run_refinement_loop(
+                self.map_dir,
+                self.task_input,
+                proposer_fn=lambda _inp, _r, b=batch: b,
+                evaluator_fn=evaluator,
+            )
+            self.assertEqual(res["final_status"], "rejected_l2_05", f"Expected L2-05 reject for {label}")
+            self.assertEqual(len(res["accepted_operations"]), 0)
+            self.assertFalse(
+                (self.map_dir / "editor" / "modifications" / "refinement_state.json").exists(),
+                f"Whole-batch rejection for '{label}' must apply ZERO operations",
+            )
+
+    def test_04_transient_retry_and_level3_passthrough(self) -> None:
+        attempts = {"n": 0}
+
+        def flaky_proposer(inp: Dict[str, Any], _round: int) -> Dict[str, Any]:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise TransientServiceError("Simulated transient timeout")
+            return {
+                "task_id": inp["task_id"],
+                "decision": "accept",
+                "defect_id": "DEF-0001",
+                "reason": "Recovered after 1 transient retry",
+                "operations": [],
+            }
+
+        res = run_refinement_loop(
+            self.map_dir,
+            self.task_input,
+            proposer_fn=flaky_proposer,
+            evaluator_fn=self._make_evaluator({}),
+            max_transient_retries=1,
+        )
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(res["final_status"], "accept")
+
+        # Level 3 clean no-op pass-through when absent
+        l2_state = {"map_id": "Map01", "level": 2}
+        pt = process_level3_constraints(None, l2_state)
+        self.assertEqual(pt["mode"], "level2_passthrough")
+        self.assertFalse(pt["reconstruction_invoked"])
+        self.assertEqual(pt["state"], l2_state)
+
+        # Valid Level 3 handoff across all 4 extension schemas
+        l3_valid = {
+            "measurement_import": {
+                "source_id": "survey_01",
+                "capture_time": "2026-01-01T12:00:00Z",
+                "camera_intrinsics": {"fx": 1200.0},
+                "camera_extrinsics": {"t": [0, 0, 1.5]},
+                "lens_model": "pinhole",
+                "gnss_imu_pose": {"lat": 37.0, "lon": -122.0},
+                "point_cloud_ref": "surveys/pc01.laz",
+                "license_ref": "internal_survey",
+                "coverage_polygon": [[0, 0], [100, 0], [100, 20], [0, 20]],
+                "enu_origin_version": 1,
+            },
+            "spatial_registration": {
+                "local_transform": {"t": [0, 0, 0]},
+                "control_points": [[10, 5, 0]],
+                "residual_m": 0.008,
+                "valid_region": [[0, 0], [100, 20]],
+                "confidence": 0.96,
+            },
+            "local_replacement": {
+                "source_ref": "survey_01",
+                "building_meshes": [],
+                "facade_textures": [],
+                "terrain_patch": None,
+                "facility_anchors": [],
+                "transient_actors_removed": True,
+            },
+            "independent_comparison": {
+                "holdout_images": ["holdout_01.png"],
+                "holdout_point_cloud": "holdout_pc.laz",
+                "holdout_routes": ["route_a"],
+                "coverage_ratio": 0.85,
+                "geometric_error_m": 0.012,
+                "reprojection_error_px": 1.1,
+            },
+        }
+        ok_l3, errs_l3 = validate_level3_handoff(l3_valid)
+        self.assertTrue(ok_l3, f"Valid Level 3 handoff failed: {errs_l3}")
+        applied_l3 = process_level3_constraints(l3_valid, l2_state)
+        self.assertEqual(applied_l3["mode"], "level3_constrained")
+        self.assertEqual(len(applied_l3["applied_extensions"]), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

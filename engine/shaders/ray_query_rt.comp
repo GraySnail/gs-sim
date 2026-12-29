@@ -1,0 +1,274 @@
+#version 460
+#extension GL_EXT_ray_query : enable
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(set = 0, binding = 1, std140) uniform RtParamsUBO {
+    mat4 cam_to_world;
+    vec4 sun_dir_intensity;    // xyz = unit dir to sun, w = irradiance
+    vec4 sun_color_ambient;    // rgb = sun color, w = ambient strength
+    vec4 sky_color_reflect;    // rgb = sky zenith, w = reflection strength
+    vec4 ground_color_shadow;  // rgb = ground color, w = shadow ray origin bias
+    uvec4 dims_mode_mask;      // x = width/ray_count, y = height, z = mode (0=fisheye, 1=batch), w = default mask
+    uvec4 ray_masks;           // x = primary_mask, y = shadow_mask, z = reflection_mask, w = reserved
+    vec4 clip_planes;          // x = t_min, y = t_max, z = enable_shadows, w = enable_reflections
+} ubo;
+
+layout(set = 0, binding = 2, std430) readonly buffer RayLutBuffer {
+    vec4 rays[];
+} ray_lut;
+
+struct RtInstanceMeta {
+    vec4 base_color_roughness;   // rgb = albedo, w = roughness
+    vec4 metallic_reflectivity;  // x = metallic, y = reflectivity, z = emissive_scale, w = reserved
+    uvec4 geom_ids;              // x = custom_id, y = vertex_offset, z = index_offset, w = material_id
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer InstanceMetaBuffer {
+    RtInstanceMeta metas[];
+} inst_meta;
+
+layout(set = 0, binding = 4, std430) readonly buffer RtVertexBuffer {
+    vec4 positions[];
+} rt_verts;
+
+layout(set = 0, binding = 5, std430) readonly buffer RtIndexBuffer {
+    uint indices[];
+} rt_indices;
+
+struct RtBatchRayInput {
+    vec4 origin_tmin;  // xyz = origin, w = t_min
+    vec4 dir_tmax;     // xyz = dir, w = t_max
+    uvec4 mask_pad;    // x = cull_mask (0 -> default)
+};
+
+layout(set = 0, binding = 6, std430) readonly buffer BatchRayInputBuffer {
+    RtBatchRayInput rays[];
+} batch_in;
+
+struct RtBatchRayOutput {
+    vec4 normal_distance;  // xyz = world_normal, w = distance
+    uvec4 hit_ids;         // x = hit_flag, y = instance_custom_id, z = primitive_id, w = instance_id
+};
+
+layout(set = 0, binding = 7, std430) writeonly buffer BatchRayOutputBuffer {
+    RtBatchRayOutput hits[];
+} batch_out;
+
+struct RtFisheyePixel {
+    vec4 hdr_color;  // rgb = linear HDR radiance, a = 1.0
+    vec4 aux_data;   // x = hit_distance, y = shadow_vis (1=lit,0=shadow), z = refl_hit, w = refl_dist
+    uvec4 ids;       // x = custom_id, y = prim_id, z = material_id, w = refl_custom_id
+};
+
+layout(set = 0, binding = 8, std430) writeonly buffer FisheyePixelOutputBuffer {
+    RtFisheyePixel pixels[];
+} fisheye_out;
+
+vec3 ComputeHitWorldNormal(uint inst_id, uint prim_id, mat4x3 obj_to_world, vec3 ray_dir) {
+    RtInstanceMeta meta = inst_meta.metas[inst_id];
+    uint base_i = meta.geom_ids.z + prim_id * 3u;
+    uint base_v = meta.geom_ids.y;
+    uint i0 = rt_indices.indices[base_i + 0u];
+    uint i1 = rt_indices.indices[base_i + 1u];
+    uint i2 = rt_indices.indices[base_i + 2u];
+    vec3 p0 = rt_verts.positions[base_v + i0].xyz;
+    vec3 p1 = rt_verts.positions[base_v + i1].xyz;
+    vec3 p2 = rt_verts.positions[base_v + i2].xyz;
+    vec3 local_n = cross(p1 - p0, p2 - p0);
+    float len2 = dot(local_n, local_n);
+    vec3 world_n = (len2 > 1e-12) ? normalize(mat3(obj_to_world) * local_n) : vec3(0.0, 0.0, 1.0);
+    if (dot(world_n, ray_dir) > 0.0) {
+        world_n = -world_n;
+    }
+    return world_n;
+}
+
+vec3 SampleSky(vec3 dir) {
+    float up = clamp(dir.z * 0.5 + 0.5, 0.0, 1.0);
+    vec3 hemi = mix(ubo.ground_color_shadow.rgb, ubo.sky_color_reflect.rgb, up);
+    vec3 L = normalize(ubo.sun_dir_intensity.xyz);
+    float sun_align = max(dot(dir, L), 0.0);
+    float sun_disk = pow(sun_align, 64.0) * 1.2;
+    return hemi + ubo.sun_color_ambient.rgb * sun_disk;
+}
+
+void RunBatchRangingMode() {
+    if (gl_GlobalInvocationID.y != 0u) {
+        return;
+    }
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= ubo.dims_mode_mask.x) {
+        return;
+    }
+
+    RtBatchRayInput r = batch_in.rays[idx];
+    uint mask = (r.mask_pad.x != 0u) ? (r.mask_pad.x & 0xFFu) : (ubo.dims_mode_mask.w & 0xFFu);
+    vec3 ro = r.origin_tmin.xyz;
+    float t_min = max(r.origin_tmin.w, 1e-4);
+    vec3 rd = normalize(r.dir_tmax.xyz);
+    float t_max = max(r.dir_tmax.w, t_min + 1e-3);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, mask, ro, t_min, rd, t_max);
+    while (rayQueryProceedEXT(rq)) {
+    }
+
+    RtBatchRayOutput out_hit;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        uint custom_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint inst_id = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+        uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        vec3 wn = ComputeHitWorldNormal(inst_id, prim_id, o2w, rd);
+
+        out_hit.normal_distance = vec4(wn, t);
+        out_hit.hit_ids = uvec4(1u, custom_id, prim_id, inst_id);
+    } else {
+        out_hit.normal_distance = vec4(0.0);
+        out_hit.hit_ids = uvec4(0u);
+    }
+    batch_out.hits[idx] = out_hit;
+}
+
+void RunFisheyeRtMode() {
+    uint u = gl_GlobalInvocationID.x;
+    uint v = gl_GlobalInvocationID.y;
+    uint width = ubo.dims_mode_mask.x;
+    uint height = ubo.dims_mode_mask.y;
+    if (u >= width || v >= height) {
+        return;
+    }
+    uint px_idx = v * width + u;
+
+    vec4 ray_cam = ray_lut.rays[px_idx];
+    RtFisheyePixel out_px;
+    if (ray_cam.w < 0.5) {
+        out_px.hdr_color = vec4(0.0, 0.0, 0.0, 1.0);
+        out_px.aux_data = vec4(0.0);
+        out_px.ids = uvec4(0u);
+        fisheye_out.pixels[px_idx] = out_px;
+        return;
+    }
+
+    vec3 ro = (ubo.cam_to_world * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    vec3 rd = normalize(mat3(ubo.cam_to_world) * ray_cam.xyz);
+
+    uint primary_mask = ubo.ray_masks.x & 0xFFu;
+    uint shadow_mask = ubo.ray_masks.y & 0xFFu;
+    uint refl_mask = ubo.ray_masks.z & 0xFFu;
+    float t_min = max(ubo.clip_planes.x, 1e-4);
+    float t_max = max(ubo.clip_planes.y, t_min + 1.0);
+
+    rayQueryEXT rq_primary;
+    rayQueryInitializeEXT(rq_primary, topLevelAS, gl_RayFlagsOpaqueEXT, primary_mask, ro, t_min, rd, t_max);
+    while (rayQueryProceedEXT(rq_primary)) {
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq_primary, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        vec3 sky = SampleSky(rd);
+        out_px.hdr_color = vec4(max(sky, vec3(0.0)), 1.0);
+        out_px.aux_data = vec4(0.0, 1.0, 0.0, 0.0);
+        out_px.ids = uvec4(0u);
+        fisheye_out.pixels[px_idx] = out_px;
+        return;
+    }
+
+    float t_hit = rayQueryGetIntersectionTEXT(rq_primary, true);
+    uint custom_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq_primary, true);
+    uint inst_id = rayQueryGetIntersectionInstanceIdEXT(rq_primary, true);
+    uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq_primary, true);
+    mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq_primary, true);
+
+    vec3 hit_pos = ro + rd * t_hit;
+    vec3 N = ComputeHitWorldNormal(inst_id, prim_id, o2w, rd);
+    vec3 V = -rd;
+    vec3 L = normalize(ubo.sun_dir_intensity.xyz);
+    vec3 H = normalize(V + L);
+
+    RtInstanceMeta meta = inst_meta.metas[inst_id];
+    vec3 albedo = meta.base_color_roughness.rgb;
+    float roughness = clamp(meta.base_color_roughness.w, 0.05, 1.0);
+    float reflectivity = clamp(meta.metallic_reflectivity.y, 0.0, 1.0);
+    float bias = max(ubo.ground_color_shadow.w, 0.005);
+
+    // 1. Hardware RT shadow ray toward the sun.
+    float shadow_vis = 1.0;
+    float NdotL = max(dot(N, L), 0.0);
+    if (ubo.clip_planes.z > 0.5 && NdotL > 0.0) {
+        vec3 sh_ro = hit_pos + N * bias;
+        rayQueryEXT rq_shadow;
+        rayQueryInitializeEXT(rq_shadow, topLevelAS,
+                              gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                              shadow_mask, sh_ro, 0.005, L, t_max);
+        while (rayQueryProceedEXT(rq_shadow)) {
+        }
+        if (rayQueryGetIntersectionTypeEXT(rq_shadow, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            shadow_vis = 0.0;
+        }
+    }
+
+    vec3 sun_rad = ubo.sun_color_ambient.rgb * ubo.sun_dir_intensity.w;
+    float spec_pow = mix(96.0, 8.0, roughness);
+    float spec = pow(max(dot(N, H), 0.0), spec_pow) * (1.0 - roughness * 0.7) * 0.5;
+    vec3 direct = (albedo * 0.85 + vec3(spec)) * sun_rad * NdotL * shadow_vis;
+
+    float hemi_t = clamp(N.z * 0.5 + 0.5, 0.0, 1.0);
+    vec3 ambient = albedo * mix(ubo.ground_color_shadow.rgb, ubo.sky_color_reflect.rgb, hemi_t) *
+                   ubo.sun_color_ambient.w;
+    vec3 radiance = direct + ambient + albedo * meta.metallic_reflectivity.z;
+
+    // 2. 1-bounce Hardware RT reflection ray.
+    float refl_hit = 0.0;
+    float refl_dist = 0.0;
+    uint refl_custom_id = 0u;
+    if (ubo.clip_planes.w > 0.5 && reflectivity > 0.01 && ubo.sky_color_reflect.w > 0.01) {
+        vec3 refl_dir = normalize(reflect(rd, N));
+        vec3 refl_ro = hit_pos + N * bias;
+
+        rayQueryEXT rq_refl;
+        rayQueryInitializeEXT(rq_refl, topLevelAS, gl_RayFlagsOpaqueEXT,
+                              refl_mask, refl_ro, 0.005, refl_dir, t_max);
+        while (rayQueryProceedEXT(rq_refl)) {
+        }
+
+        vec3 refl_color;
+        if (rayQueryGetIntersectionTypeEXT(rq_refl, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            refl_hit = 1.0;
+            refl_dist = rayQueryGetIntersectionTEXT(rq_refl, true);
+            refl_custom_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq_refl, true);
+            uint r_inst = rayQueryGetIntersectionInstanceIdEXT(rq_refl, true);
+            uint r_prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq_refl, true);
+            mat4x3 r_o2w = rayQueryGetIntersectionObjectToWorldEXT(rq_refl, true);
+            vec3 r_N = ComputeHitWorldNormal(r_inst, r_prim, r_o2w, refl_dir);
+            RtInstanceMeta r_meta = inst_meta.metas[r_inst];
+            float r_ndotl = max(dot(r_N, L), 0.0);
+            vec3 r_amb = r_meta.base_color_roughness.rgb *
+                         mix(ubo.ground_color_shadow.rgb, ubo.sky_color_reflect.rgb,
+                             clamp(r_N.z * 0.5 + 0.5, 0.0, 1.0)) *
+                         ubo.sun_color_ambient.w;
+            refl_color = r_meta.base_color_roughness.rgb * sun_rad * r_ndotl + r_amb;
+        } else {
+            refl_color = SampleSky(refl_dir);
+        }
+
+        float w_refl = clamp(reflectivity * ubo.sky_color_reflect.w, 0.0, 0.90);
+        radiance = mix(radiance, refl_color, w_refl);
+    }
+
+    out_px.hdr_color = vec4(max(radiance, vec3(0.0)), 1.0);
+    out_px.aux_data = vec4(t_hit, shadow_vis, refl_hit, refl_dist);
+    out_px.ids = uvec4(custom_id, prim_id, meta.geom_ids.w, refl_custom_id);
+    fisheye_out.pixels[px_idx] = out_px;
+}
+
+void main() {
+    if (ubo.dims_mode_mask.z == 1u) {
+        RunBatchRangingMode();
+    } else {
+        RunFisheyeRtMode();
+    }
+}

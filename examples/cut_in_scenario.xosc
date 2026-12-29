@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OpenSCENARIO>
+  <FileHeader revMajor="1"
+              revMinor="2"
+              date="2026-12-28T00:00:00"
+              description="First Acceptance Path: Straight road NPC cut-in at 120 ms into Ego lane"
+              author="gs-sim"/>
+
+  <ParameterDeclarations>
+    <ParameterDeclaration name="EgoSpeed" parameterType="double" value="10.0"/>
+    <ParameterDeclaration name="NpcSpeed" parameterType="double" value="12.0"/>
+    <ParameterDeclaration name="CutInTriggerTime" parameterType="double" value="0.12"/>
+    <ParameterDeclaration name="CutInDuration" parameterType="double" value="1.0"/>
+    <ParameterDeclaration name="CutInMaxRelDist" parameterType="double" value="25.0"/>
+    <ParameterDeclaration name="ScenarioStopTime" parameterType="double" value="2.0"/>
+  </ParameterDeclarations>
+
+  <CatalogLocations/>
+
+  <RoadNetwork>
+    <LogicFile filepath="builtin/straight_road_v1"/>
+  </RoadNetwork>
+
+  <Entities>
+    <ScenarioObject name="Ego">
+      <Vehicle name="ego_sedan" vehicleCategory="car" mass="1650.0">
+        <BoundingBox>
+          <Center x="1.4" y="0.0" z="0.75"/>
+          <Dimensions width="1.9" length="4.5" height="1.5"/>
+        </BoundingBox>
+        <Performance maxSpeed="50.0" maxAcceleration="5.0" maxDeceleration="10.0"/>
+        <Axles>
+          <FrontAxle maxSteering="0.52" wheelDiameter="0.68" trackWidth="1.65" positionX="2.8" positionZ="0.34"/>
+          <RearAxle maxSteering="0.0" wheelDiameter="0.68" trackWidth="1.65" positionX="0.0" positionZ="0.34"/>
+        </Axles>
+        <Properties>
+          <Property name="role" value="ego"/>
+        </Properties>
+      </Vehicle>
+    </ScenarioObject>
+
+    <ScenarioObject name="NPC_CutIn">
+      <Vehicle name="npc_sedan" vehicleCategory="car" mass="1500.0">
+        <BoundingBox>
+          <Center x="1.35" y="0.0" z="0.75"/>
+          <Dimensions width="1.85" length="4.4" height="1.45"/>
+        </BoundingBox>
+        <Performance maxSpeed="45.0" maxAcceleration="4.0" maxDeceleration="9.0"/>
+        <Axles>
+          <FrontAxle maxSteering="0.52" wheelDiameter="0.66" trackWidth="1.6" positionX="2.7" positionZ="0.33"/>
+          <RearAxle maxSteering="0.0" wheelDiameter="0.66" trackWidth="1.6" positionX="0.0" positionZ="0.33"/>
+        </Axles>
+        <Properties>
+          <Property name="role" value="npc"/>
+        </Properties>
+      </Vehicle>
+    </ScenarioObject>
+  </Entities>
+
+  <Storyboard>
+    <Init>
+      <Actions>
+        <Private entityRef="Ego">
+          <PrivateAction>
+            <TeleportAction>
+              <Position>
+                <LanePosition roadId="1" laneId="-1" offset="0.0" s="10.0"/>
+              </Position>
+            </TeleportAction>
+          </PrivateAction>
+          <PrivateAction>
+            <LongitudinalAction>
+              <SpeedAction>
+                <SpeedActionDynamics dynamicsShape="step" value="0.0" dynamicsDimension="time"/>
+                <SpeedActionTarget>
+                  <AbsoluteTargetSpeed value="$EgoSpeed"/>
+                </SpeedActionTarget>
+              </SpeedAction>
+            </LongitudinalAction>
+          </PrivateAction>
+        </Private>
+
+        <Private entityRef="NPC_CutIn">
+          <PrivateAction>
+            <TeleportAction>
+              <Position>
+                <LanePosition roadId="1" laneId="-2" offset="0.0" s="25.0"/>
+              </Position>
+            </TeleportAction>
+          </PrivateAction>
+          <PrivateAction>
+            <LongitudinalAction>
+              <SpeedAction>
+                <SpeedActionDynamics dynamicsShape="step" value="0.0" dynamicsDimension="time"/>
+                <SpeedActionTarget>
+                  <AbsoluteTargetSpeed value="$NpcSpeed"/>
+                </SpeedActionTarget>
+              </SpeedAction>
+            </LongitudinalAction>
+          </PrivateAction>
+        </Private>
+      </Actions>
+    </Init>
+
+    <Story name="CutInStory">
+      <Act name="CutInAct">
+        <ManeuverGroup maximumExecutionCount="1" name="NpcCutInManeuverGroup">
+          <Actors selectTriggeringEntities="false">
+            <EntityRef entityRef="NPC_CutIn"/>
+          </Actors>
+          <Maneuver name="NpcCutInManeuver">
+            <Event name="CutInEvent" priority="overwrite" maximumExecutionCount="1">
+              <Action name="NpcLaneChangeToEgoLane">
+                <PrivateAction>
+                  <LateralAction>
+                    <LaneChangeAction targetLaneOffset="0.0">
+                      <LaneChangeActionDynamics dynamicsShape="sinusoidal" value="$CutInDuration" dynamicsDimension="time"/>
+                      <LaneChangeTarget>
+                        <AbsoluteTargetLane value="-1"/>
+                      </LaneChangeTarget>
+                    </LaneChangeAction>
+                  </LateralAction>
+                </PrivateAction>
+              </Action>
+              <StartTrigger>
+                <ConditionGroup>
+                  <Condition name="CutInTimeCondition" delay="0.0" conditionEdge="rising">
+                    <ByValueCondition>
+                      <SimulationTimeCondition value="$CutInTriggerTime" rule="greaterOrEqual"/>
+                    </ByValueCondition>
+                  </Condition>
+                  <Condition name="CutInRelativeDistanceCondition" delay="0.0" conditionEdge="none">
+                    <ByEntityCondition>
+                      <TriggeringEntities triggeringEntitiesRule="any">
+                        <EntityRef entityRef="NPC_CutIn"/>
+                      </TriggeringEntities>
+                      <EntityCondition>
+                        <RelativeDistanceCondition entityRef="Ego"
+                                                   relativeDistanceType="longitudinal"
+                                                   value="$CutInMaxRelDist"
+                                                   freespace="false"
+                                                   rule="lessThan"/>
+                      </EntityCondition>
+                    </ByEntityCondition>
+                  </Condition>
+                </ConditionGroup>
+              </StartTrigger>
+            </Event>
+          </Maneuver>
+        </ManeuverGroup>
+        <StartTrigger>
+          <ConditionGroup>
+            <Condition name="ActStartCondition" delay="0.0" conditionEdge="rising">
+              <ByValueCondition>
+                <SimulationTimeCondition value="0.0" rule="greaterOrEqual"/>
+              </ByValueCondition>
+            </Condition>
+          </ConditionGroup>
+        </StartTrigger>
+      </Act>
+    </Story>
+
+    <StopTrigger>
+      <ConditionGroup>
+        <Condition name="StopAtEndTime" delay="0.0" conditionEdge="rising">
+          <ByValueCondition>
+            <SimulationTimeCondition value="$ScenarioStopTime" rule="greaterOrEqual"/>
+          </ByValueCondition>
+        </Condition>
+      </ConditionGroup>
+      <ConditionGroup>
+        <Condition name="StopOnCollision" delay="0.0" conditionEdge="rising">
+          <ByEntityCondition>
+            <TriggeringEntities triggeringEntitiesRule="any">
+              <EntityRef entityRef="Ego"/>
+            </TriggeringEntities>
+            <EntityCondition>
+              <CollisionCondition>
+                <EntityRef entityRef="NPC_CutIn"/>
+              </CollisionCondition>
+            </EntityCondition>
+          </ByEntityCondition>
+        </Condition>
+      </ConditionGroup>
+    </StopTrigger>
+  </Storyboard>
+</OpenSCENARIO>

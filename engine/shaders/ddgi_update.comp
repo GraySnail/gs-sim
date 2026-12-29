@@ -1,0 +1,281 @@
+#version 460
+#extension GL_EXT_ray_query : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float PI = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+const uint DDGI_GRID_X = 8u;
+const uint DDGI_GRID_Y = 8u;
+const uint DDGI_GRID_Z = 4u;
+const uint DDGI_PROBES_PER_TIER = DDGI_GRID_X * DDGI_GRID_Y * DDGI_GRID_Z;  // 256
+const uint DDGI_TOTAL_PROBES = DDGI_PROBES_PER_TIER * 3u;                  // 768
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(set = 0, binding = 1, std140) uniform DdgiParamsUbo {
+    vec4 tier_origin_radius[3];    // xyz = grid min corner world pos, w = tier radius (15/50/150m)
+    vec4 tier_spacing_pad[3];      // xyz = probe spacing (sx, sy, sz), w = tier enabled
+    vec4 sun_dir_intensity;        // xyz = unit dir TO sun, w = sun irradiance
+    vec4 sun_color_emissive;       // rgb = sun color, w = emissive boost
+    vec4 hdri_params;              // x = hdri_exposure, y = hdri_rotation_rad, z = hysteresis, w = wetness
+    uvec4 config;                  // x = rays_per_probe, y = frame_seed, z = ray_mask, w = reset_flag
+} ubo;
+
+struct GpuPhotorealVertex {
+    vec4 pos_u;      // xyz = local pos, w = uv.x
+    vec4 norm_v;     // xyz = local normal, w = uv.y
+    vec4 tangent_w;  // xyz = local tangent, w = handedness
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer VertexBuffer {
+    GpuPhotorealVertex verts[];
+} vbuf;
+
+layout(set = 0, binding = 3, std430) readonly buffer IndexBuffer {
+    uint indices[];
+} ibuf;
+
+layout(set = 0, binding = 4, std430) readonly buffer TriMetaBuffer {
+    uvec4 tris[];  // x = material_id, y = part_id, z = semantic_id, w = flags
+} tbuf;
+
+struct GpuInstanceDesc {
+    mat4 model_mat;
+    mat4 normal_mat;
+    uvec4 offsets_ids;     // x = vert_offset, y = idx_offset, z = tri_offset, w = instance_id
+    uvec4 mat_info;        // x = material_override, y = semantic_override, z = part_offset, w = flags
+    vec4 paint_tint_rgba;  // rgb = paint tint, a = tint weight
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer InstanceDescBuffer {
+    GpuInstanceDesc insts[];
+} inst_buf;
+
+layout(set = 0, binding = 6) uniform sampler2D tex_hdri;
+
+struct GpuDdgiProbe {
+    vec4 sh_dc;  // rgb = SH L0 irradiance coeff, w = valid flag (1.0)
+    vec4 sh_x;   // rgb = SH L1 X coeff, w = mean hit distance
+    vec4 sh_y;   // rgb = SH L1 Y coeff, w = backfaces fraction
+    vec4 sh_z;   // rgb = SH L1 Z coeff, w = reserved
+};
+
+layout(set = 0, binding = 7, std430) buffer DdgiProbeBuffer {
+    GpuDdgiProbe probes[];
+} ddgi_buf;
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float Rand01(inout uint seed) {
+    seed = PcgHash(seed);
+    return float(seed) * (1.0 / 4294967296.0);
+}
+
+vec3 SampleHdriSky(vec3 dir) {
+    float phi = atan(dir.y, dir.x) + ubo.hdri_params.y;
+    float u = fract(phi / TWO_PI + 0.5);
+    float v = acos(clamp(dir.z, -1.0, 1.0)) / PI;
+    vec3 env = textureLod(tex_hdri, vec2(u, v), 0.0).rgb * ubo.hdri_params.x;
+    env = clamp(env, vec3(0.0), vec3(40.0));
+    return env;
+}
+
+vec3 SphericalFibonacci(uint i, uint n, float rot_phi, float rot_cos) {
+    const float golden_angle = 2.39996322972865332;
+    float z = 1.0 - (2.0 * float(i) + 1.0) / float(n);
+    z = clamp(z, -1.0, 1.0);
+    float r = sqrt(max(1.0 - z * z, 0.0));
+    float theta = golden_angle * float(i) + rot_phi;
+    vec3 d = vec3(r * cos(theta), r * sin(theta), z);
+    // Gentle deterministic rotation around Y/Z to decorrelate across frames.
+    float c = cos(rot_cos);
+    float s = sin(rot_cos);
+    return normalize(vec3(d.x * c - d.z * s, d.y, d.x * s + d.z * c));
+}
+
+void GetFastMaterialBaseAndEmissive(uint mat_id, vec4 paint_tint, out vec3 albedo, out vec3 emissive) {
+    albedo = vec3(0.35);
+    emissive = vec3(0.0);
+    float boost = max(ubo.sun_color_emissive.w, 0.1);
+    if (mat_id == 1u) {
+        albedo = mix(vec3(0.11, 0.115, 0.125), vec3(0.045, 0.05, 0.055), ubo.hdri_params.w);
+    } else if (mat_id == 2u) {
+        albedo = vec3(0.42, 0.41, 0.39);
+    } else if (mat_id == 3u || mat_id == 4u || mat_id == 14u || mat_id == 15u || mat_id == 16u) {
+        vec3 def_col = vec3(0.68, 0.70, 0.74);
+        if (mat_id == 4u) def_col = vec3(0.62, 0.07, 0.06);
+        else if (mat_id == 14u) def_col = vec3(0.08, 0.22, 0.56);
+        else if (mat_id == 15u) def_col = vec3(0.16, 0.17, 0.19);
+        else if (mat_id == 16u) def_col = vec3(0.12, 0.36, 0.24);
+        albedo = mix(def_col, paint_tint.rgb, clamp(paint_tint.a, 0.0, 1.0));
+    } else if (mat_id == 5u || mat_id == 12u) {
+        albedo = vec3(0.06, 0.09, 0.12);
+        if (mat_id == 12u) emissive = vec3(0.18, 0.16, 0.12) * boost;
+    } else if (mat_id == 6u || mat_id == 7u) {
+        albedo = vec3(0.045, 0.045, 0.05);
+    } else if (mat_id == 8u) {
+        albedo = vec3(0.70, 0.72, 0.75);
+    } else if (mat_id == 9u) {
+        albedo = vec3(1.0);
+        emissive = vec3(18.0, 17.0, 14.5) * boost;
+    } else if (mat_id == 10u) {
+        albedo = vec3(0.8, 0.05, 0.04);
+        emissive = vec3(14.0, 0.85, 0.45) * boost;
+    } else if (mat_id == 11u) {
+        albedo = vec3(0.45, 0.38, 0.32);
+    } else if (mat_id == 13u) {
+        albedo = vec3(0.16, 0.11, 0.07);
+    } else if (mat_id == 17u) {
+        albedo = vec3(0.14, 0.28, 0.10);
+    } else if (mat_id == 19u) {
+        albedo = vec3(0.1, 0.9, 0.2);
+        emissive = vec3(1.2, 16.0, 3.8) * boost;
+    } else if (mat_id == 20u) {
+        albedo = vec3(0.9, 0.1, 0.1);
+        emissive = vec3(16.0, 1.0, 0.6) * boost;
+    } else if (mat_id == 21u) {
+        albedo = vec3(0.95, 0.6, 0.1);
+        emissive = vec3(16.0, 8.8, 0.8) * boost;
+    } else if (mat_id == 22u) {
+        albedo = vec3(1.0, 0.85, 0.6);
+        emissive = vec3(14.0, 11.2, 6.8) * boost;
+    } else if (mat_id == 23u) {
+        albedo = vec3(0.16, 0.22, 0.11);
+    }
+}
+
+void main() {
+    uint probe_idx = gl_GlobalInvocationID.x;
+    if (probe_idx >= DDGI_TOTAL_PROBES) {
+        return;
+    }
+
+    uint tier = probe_idx / DDGI_PROBES_PER_TIER;
+    uint local_idx = probe_idx % DDGI_PROBES_PER_TIER;
+    uint ix = local_idx % DDGI_GRID_X;
+    uint iy = (local_idx / DDGI_GRID_X) % DDGI_GRID_Y;
+    uint iz = local_idx / (DDGI_GRID_X * DDGI_GRID_Y);
+
+    vec3 origin = ubo.tier_origin_radius[tier].xyz;
+    vec3 spacing = ubo.tier_spacing_pad[tier].xyz;
+    vec3 probe_pos = origin + vec3(float(ix), float(iy), float(iz)) * spacing;
+
+    uint rays = clamp(ubo.config.x, 8u, 64u);
+    uint ray_mask = ubo.config.z & 0xFFu;
+    uint seed = PcgHash(probe_idx * 1973u + ubo.config.y * 9277u + 1337u);
+    float rot_phi = Rand01(seed) * TWO_PI;
+    float rot_cos = (Rand01(seed) - 0.5) * 0.35;
+
+    vec3 sun_dir = normalize(ubo.sun_dir_intensity.xyz);
+    vec3 sun_rad = ubo.sun_color_emissive.rgb * ubo.sun_dir_intensity.w;
+    float max_dist = max(ubo.tier_origin_radius[tier].w * 2.5, 45.0);
+
+    vec3 sh_dc = vec3(0.0);
+    vec3 sh_x = vec3(0.0);
+    vec3 sh_y = vec3(0.0);
+    vec3 sh_z = vec3(0.0);
+    float dist_sum = 0.0;
+    float backface_count = 0.0;
+
+    // L1 SH projection weights: irradiance from directional radiance L(w)
+    // E(N) ~ (sh_dc + dot(N, vec3(sh_x, sh_y, sh_z))) with cosine lobe factors (PI and 2*PI/3).
+    float inv_rays = 1.0 / float(rays);
+
+    for (uint r = 0u; r < rays; ++r) {
+        vec3 rd = SphericalFibonacci(r, rays, rot_phi, rot_cos);
+
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, ray_mask,
+                              probe_pos, 0.04, rd, max_dist);
+        while (rayQueryProceedEXT(rq)) {
+        }
+
+        vec3 rad = vec3(0.0);
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+            float t_hit = rayQueryGetIntersectionTEXT(rq, true);
+            dist_sum += t_hit;
+
+            uint inst_id = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+            uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+            float b0 = 1.0 - bary.x - bary.y;
+
+            GpuInstanceDesc inst = inst_buf.insts[inst_id];
+            uint base_i = inst.offsets_ids.y + prim_id * 3u;
+            uint base_v = inst.offsets_ids.x;
+            uint i0 = ibuf.indices[base_i + 0u];
+            uint i1 = ibuf.indices[base_i + 1u];
+            uint i2 = ibuf.indices[base_i + 2u];
+
+            vec3 n_local = vbuf.verts[base_v + i0].norm_v.xyz * b0 +
+                           vbuf.verts[base_v + i1].norm_v.xyz * bary.x +
+                           vbuf.verts[base_v + i2].norm_v.xyz * bary.y;
+            vec3 N = normalize(mat3(inst.normal_mat) * n_local);
+            if (dot(N, rd) > 0.0) {
+                backface_count += 1.0;
+                N = -N;
+            }
+
+            uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
+            uint mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
+
+            vec3 albedo, emissive;
+            GetFastMaterialBaseAndEmissive(mat_id, inst.paint_tint_rgba, albedo, emissive);
+
+            vec3 hit_pos = probe_pos + rd * t_hit;
+            float NdotL = max(dot(N, sun_dir), 0.0);
+            float vis = 0.0;
+            if (NdotL > 0.0 && ubo.sun_dir_intensity.w > 0.001) {
+                rayQueryEXT rq_sh;
+                rayQueryInitializeEXT(rq_sh, topLevelAS,
+                                      gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                                      ray_mask, hit_pos + N * 0.03, 0.02, sun_dir, 200.0);
+                while (rayQueryProceedEXT(rq_sh)) {
+                }
+                if (rayQueryGetIntersectionTypeEXT(rq_sh, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+                    vis = 1.0;
+                }
+            }
+
+            vec3 sky_amb = SampleHdriSky(N) * 0.35;
+            rad = emissive + (albedo / PI) * (sun_rad * NdotL * vis + sky_amb * PI);
+            // Soft firefly clamp for stable GI probes.
+            rad = min(rad, vec3(25.0));
+        } else {
+            dist_sum += max_dist;
+            rad = SampleHdriSky(rd);
+            // Add moderate sun contribution into sky GI.
+            float sdot = max(dot(rd, sun_dir), 0.0);
+            rad += sun_rad * pow(sdot, 96.0) * 0.35;
+            rad = min(rad, vec3(25.0));
+        }
+
+        // Accumulate irradiance SH (hemisphere cosine convolution baked in):
+        // Integral over sphere of L(w) * max(dot(N,w),0) dw
+        // ~ (4*PI/N) * sum [ (1/4) L(w) + (1/2) (w . N) L(w) ] = PI * avg(L) + 2*PI * avg(w * L) . N
+        // Normalized to radiance-equivalent irradiance / PI so shader just multiplies by albedo:
+        // E(N)/PI = avg(L) + 2.0 * (avg(w.x * L)*N.x + avg(w.y * L)*N.y + avg(w.z * L)*N.z)
+        sh_dc += rad * inv_rays;
+        sh_x += (rad * rd.x) * (1.65 * inv_rays);
+        sh_y += (rad * rd.y) * (1.65 * inv_rays);
+        sh_z += (rad * rd.z) * (1.65 * inv_rays);
+    }
+
+    float mean_dist = dist_sum * inv_rays;
+    float bf_frac = backface_count * inv_rays;
+
+    GpuDdgiProbe prev = ddgi_buf.probes[probe_idx];
+    float h = (ubo.config.w != 0u || prev.sh_dc.w < 0.5) ? 0.0 : clamp(ubo.hdri_params.z, 0.0, 0.95);
+
+    GpuDdgiProbe out_p;
+    out_p.sh_dc = vec4(mix(sh_dc, prev.sh_dc.rgb, h), 1.0);
+    out_p.sh_x = vec4(mix(sh_x, prev.sh_x.rgb, h), mix(mean_dist, prev.sh_x.w, h));
+    out_p.sh_y = vec4(mix(sh_y, prev.sh_y.rgb, h), bf_frac);
+    out_p.sh_z = vec4(mix(sh_z, prev.sh_z.rgb, h), 0.0);
+    ddgi_buf.probes[probe_idx] = out_p;
+}

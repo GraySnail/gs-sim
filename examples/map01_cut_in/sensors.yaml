@@ -1,0 +1,48 @@
+# Sensor suite for map01_cut_in: 3 cameras (front pinhole + left/right fisheye) + chassis + LiDAR.
+schema_version: 1
+sensors:
+  chassis:
+    type: chassis
+    frequency_hz: 100
+    phase_s: 0
+    measurement: ideal
+    fields: all
+  front_cam:
+    type: camera
+    calibration: builtin/front_pinhole
+    frequency_hz: 30
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  left_fisheye:
+    type: camera
+    calibration: builtin/left_fisheye
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: fisheye
+    width: 1280
+    height: 1080
+    pixel_format: NV12
+  right_fisheye:
+    type: camera
+    calibration: builtin/right_fisheye
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: fisheye
+    width: 1280
+    height: 1080
+    pixel_format: NV12
+  roof_lidar:
+    type: lidar
+    calibration: builtin/roof_lidar
+    measurement: ideal
+    frequency_hz: 10
+    phase_s: 0
+    rotation_hz: 10
+    horizontal_fov_deg: 360
+    output: full_scan

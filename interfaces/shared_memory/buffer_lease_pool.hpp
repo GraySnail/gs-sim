@@ -1,0 +1,244 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "engine/core/platform/linux_platform.hpp"
+#include "engine/core/time/rational_time.hpp"
+#include "engine/core/types/common_types.hpp"
+
+namespace gs {
+
+enum class BufferSlotState : uint8_t {
+    kFree = 0,
+    kWriting = 1,
+    kReady = 2,
+    kInUse = 3,
+    kReleased = 4,
+};
+
+struct RetiredLeaseInfo {
+    uint32_t pool_id = 0;
+    RunBatchId run_batch = 0;
+    uint32_t slot_index = 0;
+    uint64_t lease_id = 0;
+    std::string holder_id;
+    int64_t age_ns = 0;
+};
+
+struct RetiredPoolDiagnostics {
+    size_t retired_pool_count = 0;
+    size_t retired_total_bytes = 0;
+    size_t retired_byte_budget = 0;
+    int64_t oldest_lease_age_ns = 0;
+    std::vector<RetiredLeaseInfo> outstanding_leases;
+    size_t pending_hw_fences = 0;
+};
+
+struct WriteSlotHandle {
+    RunBatchId run_batch = 0;
+    uint32_t pool_id = 0;
+    uint32_t slot_index = 0;
+    uint32_t generation = 0;
+    uint8_t* data = nullptr;
+    size_t capacity = 0;
+};
+
+// Manages versioned buffer pools with per-consumer BufferLease tracking,
+// hardware fence tracking (GPU/DMA/NIC), and Retired pool isolation on Reset/Reload (P0-3).
+class BufferLeasePoolManager {
+public:
+    BufferLeasePoolManager(size_t num_slots,
+                           size_t slot_size_bytes,
+                           size_t retired_byte_budget,
+                           RunBatchId initial_run_batch = 1,
+                           const IWallClock* clock = nullptr);
+
+    ~BufferLeasePoolManager() = default;
+
+    BufferLeasePoolManager(const BufferLeasePoolManager&) = delete;
+    BufferLeasePoolManager& operator=(const BufferLeasePoolManager&) = delete;
+
+    // Acquire a Free slot in the active pool for writing: Free -> Writing.
+    SimErrorCode AcquireForWrite(WriteSlotHandle* out);
+
+    // Commit written data: Writing -> Ready.
+    // If hw_fence_pending is true, the slot cannot return to Free until MarkHardwareDone is called.
+    SimErrorCode CommitWrite(const WriteSlotHandle& handle,
+                             size_t payload_bytes,
+                             bool hw_fence_pending = false);
+
+    // Grant an independent consumer lease on a Ready or InUse slot: Ready -> InUse.
+    SimErrorCode GrantLease(const WriteSlotHandle& handle,
+                            const std::string& holder_id,
+                            BufferLease* lease_out);
+
+    // Mark that no further leases will be granted for this published write.
+    // If zero leases were granted and no HW fence is pending, reclaims slot immediately.
+    SimErrorCode FinishPublishing(const WriteSlotHandle& handle);
+
+    // Release a consumer lease (routes to active or retired pool).
+    // - Valid release removes the consumer's lease; transitions to Released when last lease drops,
+    //   and returns to Free (incrementing generation) only once HW fence is also clear.
+    // - Duplicate release of an already-released valid lease is idempotent (returns kOk).
+    // - Forged or mismatched lease (wrong run_batch/pool_id/slot/generation/lease_id/holder)
+    //   is ignored without altering any refcount and returns kInvalidArgument.
+    SimErrorCode ReleaseLease(const BufferLease& lease, const std::string& holder_id = "");
+
+    // Clear the hardware fence (GPU/DMA/NIC completion signal) for a slot in active or retired pool.
+    // Idempotent if already cleared; mismatched identifiers are rejected.
+    SimErrorCode MarkHardwareDone(RunBatchId run_batch,
+                                  uint32_t pool_id,
+                                  uint32_t slot_index,
+                                  uint32_t generation);
+
+    // Read payload bytes safely via a currently valid lease.
+    SimErrorCode ReadSlotData(const BufferLease& lease,
+                              std::vector<uint8_t>* out,
+                              const std::string& holder_id = "") const;
+
+    // Retire the current active pool on Reset/Reload and allocate a new active pool for new_run_batch.
+    // Returns kBufferPoolExhausted if retired pool bytes exceed retired_byte_budget (blocks new run).
+    SimErrorCode RetireOnReset(RunBatchId new_run_batch);
+
+    // Retry creating a new active pool after retired pools have drained below budget.
+    SimErrorCode TryActivateNewBatch(RunBatchId new_run_batch);
+
+    // Inspection & diagnostics.
+    bool HasActivePool() const;
+    uint32_t ActivePoolId() const;
+    RunBatchId ActiveRunBatch() const;
+    size_t SlotCount() const { return num_slots_; }
+    size_t SlotSizeBytes() const { return slot_size_bytes_; }
+    size_t FreeSlotCount() const;
+    size_t RetiredPoolCount() const;
+    size_t RetiredPoolBytes() const;
+    uint64_t RetiredPoolsDestroyedCount() const;
+
+    bool GetSlotInfo(uint32_t pool_id,
+                     uint32_t slot_index,
+                     BufferSlotState* state_out,
+                     uint32_t* generation_out,
+                     size_t* active_lease_count_out,
+                     bool* hw_fence_pending_out) const;
+
+    RetiredPoolDiagnostics GetRetiredDiagnostics() const;
+
+private:
+    struct LeaseRecord {
+        std::string holder_id;
+        int64_t acquired_ns = 0;
+    };
+
+    struct Slot {
+        uint32_t slot_index = 0;
+        uint32_t generation = 1;
+        BufferSlotState state = BufferSlotState::kFree;
+        bool hw_fence_pending = false;
+        size_t payload_bytes = 0;
+        std::vector<uint8_t> storage;
+        std::unordered_map<uint64_t, LeaseRecord> active_leases;
+    };
+
+    struct ReleasedLeaseKey {
+        uint32_t slot_index = 0;
+        uint32_t generation = 0;
+        std::string holder_id;
+    };
+
+    struct PoolInstance {
+        RunBatchId run_batch = 0;
+        uint32_t pool_id = 0;
+        bool retired = false;
+        std::vector<Slot> slots;
+        // Records previously granted & released leases for idempotent duplicate release checks.
+        std::unordered_map<uint64_t, ReleasedLeaseKey> released_leases;
+        // Records cleared HW fences (slot_index, generation) for idempotent MarkHardwareDone.
+        std::unordered_set<uint64_t> cleared_hw_fences;
+    };
+
+    int64_t NowNs() const;
+    std::unique_ptr<PoolInstance> CreatePoolLocked(RunBatchId run_batch);
+    PoolInstance* FindPoolLocked(uint32_t pool_id);
+    const PoolInstance* FindPoolLocked(uint32_t pool_id) const;
+    bool IsPoolFullyIdleLocked(const PoolInstance& pool) const;
+    void TryReclaimSlotLocked(PoolInstance& pool, Slot& slot);
+    void TryDestroyRetiredPoolLocked(uint32_t pool_id);
+    size_t RetiredBytesLocked() const;
+    static uint64_t PackSlotGen(uint32_t slot_index, uint32_t generation);
+
+    size_t num_slots_ = 0;
+    size_t slot_size_bytes_ = 0;
+    size_t retired_byte_budget_ = 0;
+    const IWallClock* clock_ = nullptr;
+
+    mutable std::mutex mu_;
+    uint32_t next_pool_id_ = 1;
+    uint64_t next_lease_id_ = 1;
+    std::unique_ptr<PoolInstance> active_pool_;
+    std::unordered_map<uint32_t, std::unique_ptr<PoolInstance>> retired_pools_;
+    // Keeps minimal history of destroyed retired pool IDs/lease IDs so very late duplicate releases
+    // remain safely idempotent rather than corrupting anything.
+    std::unordered_map<uint64_t, BufferLease> destroyed_released_leases_;
+    uint64_t retired_pools_destroyed_count_ = 0;
+};
+
+// POSIX shared-memory SPSC/local ring channel wrapper (shm_open + mmap) for local low-copy IPC.
+class ShmRingChannel {
+public:
+    ShmRingChannel() = default;
+    ~ShmRingChannel();
+
+    ShmRingChannel(const ShmRingChannel&) = delete;
+    ShmRingChannel& operator=(const ShmRingChannel&) = delete;
+
+    // Create and map a new POSIX shared-memory ring buffer. Name should start with '/'.
+    SimErrorCode Create(const std::string& shm_name, uint32_t slot_count, uint32_t slot_payload_bytes);
+
+    // Open and map an existing POSIX shared-memory ring buffer.
+    SimErrorCode Open(const std::string& shm_name);
+
+    // Push a message into the ring. Returns kBufferPoolExhausted if ring is full.
+    SimErrorCode Push(const void* data, uint32_t size, uint64_t seq);
+
+    // Pop the oldest message from the ring. Returns kNotFound if ring is empty.
+    SimErrorCode Pop(std::vector<uint8_t>* out, uint64_t* seq_out);
+
+    void Close();
+    bool IsOpen() const { return mapped_ != nullptr; }
+    uint32_t SlotCount() const;
+    uint32_t SlotPayloadBytes() const;
+
+private:
+    struct RingHeader {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t slot_count;
+        uint32_t slot_stride;
+        uint32_t slot_payload_bytes;
+        uint32_t reserved;
+        std::atomic<uint64_t> write_index;
+        std::atomic<uint64_t> read_index;
+    };
+
+    struct SlotHeader {
+        uint64_t seq;
+        uint32_t payload_len;
+        uint32_t reserved;
+    };
+
+    std::string shm_name_;
+    int fd_ = -1;
+    void* mapped_ = nullptr;
+    size_t mapped_bytes_ = 0;
+    bool is_owner_ = false;
+};
+
+}  // namespace gs

@@ -1,0 +1,9 @@
+# Vehicle rig configuration for map01_cut_in bundle (10 m/s ego at 100 Hz).
+schema_version: 1
+rig:
+  ego:
+    id: ego
+    model: builtin/constant_velocity
+    speed_mps: 10
+    dynamics_hz: 100
+  sensor_config: sensors.yaml

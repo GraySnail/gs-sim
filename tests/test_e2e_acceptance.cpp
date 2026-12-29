@@ -1,0 +1,718 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "app/sim_engine_app.hpp"
+
+using namespace gs;
+namespace fs = std::filesystem;
+
+namespace {
+
+class ScopedTempDir {
+public:
+    explicit ScopedTempDir(const std::string& tag) {
+        path_ = fs::temp_directory_path() / ("gs_sim_e2e_" + tag);
+        std::error_code ec;
+        fs::remove_all(path_, ec);
+        fs::create_directories(path_);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        fs::remove_all(path_, ec);
+    }
+    const fs::path& Path() const { return path_; }
+
+private:
+    fs::path path_;
+};
+
+std::string ReadTextFile(const fs::path& p) {
+    std::ifstream ifs(p);
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    return ss.str();
+}
+
+void WriteTextFile(const fs::path& p, const std::string& content) {
+    fs::create_directories(p.parent_path());
+    std::ofstream ofs(p);
+    ofs << content;
+}
+
+void ReplaceAll(std::string& s, const std::string& from, const std::string& to) {
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+fs::path FindExamplesDir() {
+    const fs::path candidates[] = {
+        fs::path("/home/antigravity/GraySnail/gs-sim/docs/examples"),
+        fs::path("docs/examples"),
+        fs::path("../docs/examples"),
+        fs::path("../../docs/examples"),
+    };
+    for (const auto& c : candidates) {
+        if (fs::exists(c / "run.yaml")) return c;
+    }
+    return fs::path("/home/antigravity/GraySnail/gs-sim/docs/examples");
+}
+
+void CopyExamplesTo(const fs::path& dst) {
+    fs::path src = FindExamplesDir();
+    for (const char* name : {"run.yaml", "engine.yaml", "rig.yaml", "sensors.yaml"}) {
+        WriteTextFile(dst / name, ReadTextFile(src / name));
+    }
+}
+
+EffectiveConfig BuildCutInConfig(SteppingMode mode, int num_cameras) {
+    EffectiveConfig cfg{};
+    cfg.frozen = true;
+    cfg.config_version = 1;
+    cfg.config_hash = "e2e_cutin_cfg";
+
+    cfg.run.use_case = "sil";
+    cfg.run.scene = "builtin/straight_road";
+    cfg.run.map_package = "builtin/straight_road_v1";
+    cfg.run.seed = 42;
+    cfg.run.has_seed = true;
+    cfg.run.time.mode = mode;
+    if (mode == SteppingMode::kSynchronous) {
+        cfg.run.time.step_period = RationalTime(1, 30);
+        cfg.run.time.completion = CompletionLevel::kCallbackCompleted;
+        cfg.run.time.step_timeout_ms = 5000;
+    } else {
+        cfg.run.time.tick_period = RationalTime(1, 30);
+        cfg.run.time.tick_period_auto = false;
+        cfg.run.time.strict = false;
+    }
+
+    cfg.engine.sensor_backend = "mock";
+    cfg.engine.collision_enabled = true;
+    cfg.engine.state_sampling_mode = StateSamplingMode::kInterpolate;
+    cfg.engine.on_unavailable = OnUnavailablePolicy::kReportInvalid;
+    cfg.engine.monitoring_enabled = true;
+
+    cfg.rig.ego.id = "ego";
+    cfg.rig.ego.model = "builtin/constant_velocity";
+    cfg.rig.ego.speed_mps = 12.0;
+    cfg.rig.ego.has_speed_mps = true;
+    cfg.rig.ego.dynamics_hz = 100.0;
+    cfg.rig.ego.dynamics_rate_num = 100;
+    cfg.rig.ego.dynamics_rate_den = 1;
+    cfg.rig.ego.provides_analytic_segments = true;
+
+    // Always include 100 Hz chassis sensor.
+    SensorConfig chassis{};
+    chassis.id = "chassis";
+    chassis.type = SensorType::kChassis;
+    chassis.frequency_hz = 100.0;
+    chassis.frequency_num = 100;
+    chassis.frequency_den = 1;
+    chassis.phase = RationalTime(0, 1);
+    chassis.measurement = MeasurementMode::kIdeal;
+    chassis.fields = "all";
+    cfg.sensors.id_to_index[chassis.id] = cfg.sensors.sensors.size();
+    cfg.sensors.sensors.push_back(chassis);
+
+    for (int i = 0; i < num_cameras; ++i) {
+        SensorConfig cam{};
+        cam.id = (i == 0) ? "front" : ("cam_" + std::to_string(i));
+        cam.type = SensorType::kCamera;
+        cam.calibration = (i < 7) ? "builtin/front_pinhole" : "builtin/rear_fisheye";
+        cam.frequency_hz = (i < 7) ? 30.0 : 20.0;
+        cam.frequency_num = (i < 7) ? 30 : 20;
+        cam.frequency_den = 1;
+        cam.phase = RationalTime(0, 1);
+        cam.measurement = MeasurementMode::kRealistic;
+        cam.projection = (i < 7) ? CameraProjection::kPinhole : CameraProjection::kFisheye;
+        cam.width = 160;
+        cam.height = 120;
+        cam.pixel_format = (i < 7) ? PixelFormat::kRGB24 : PixelFormat::kNV12;
+        cfg.sensors.id_to_index[cam.id] = cfg.sensors.sensors.size();
+        cfg.sensors.sensors.push_back(cam);
+    }
+
+    return cfg;
+}
+
+EntityId AttachCutInScenario(SimEngineApp& app) {
+    // Spawn cut-in NPC ahead at x = 25 m, y = 3.5 m (adjacent left lane) moving East at 10 m/s.
+    EntityId npc_id{9001, 1};
+    ActorSnapshot vis{};
+    vis.entity = npc_id;
+    vis.name = "cutin_npc";
+    vis.mesh_id = BuiltinMeshId::kSedanVehicle;
+    vis.material = {BuiltinMaterialId::kCarPaint, 1};
+    vis.semantic_class_id = SemanticClassId::kVehicle;
+    vis.pose = Transform3f{{25.0f, 3.5f, 0.0f}, Quatf::Identity()};
+    vis.velocity = {10.0f, 0.0f, 0.0f};
+    vis.half_extents = {2.25f, 0.95f, 0.75f};
+
+    auto model = std::make_unique<ParametricMotionModel>(
+        npc_id, vis.pose, 10.0, RationalTime::FromRateHz(40));
+    EntityId added = app.AddNpcActor("cutin_npc", std::move(model), vis, /*enable_collision=*/true);
+
+    // OpenSCENARIO trigger: at t >= 120 ms, cut in laterally (-3.5 m) over 1.0 s.
+    ScenarioCondition cond{};
+    cond.name = "t_ge_120ms";
+    cond.kind = ConditionKind::kSimulationTime;
+    cond.rule = ComparisonRule::kGreaterOrEqual;
+    cond.edge = ConditionEdge::kRising;
+    cond.threshold = 0.12;
+
+    ConditionGroup grp{};
+    grp.name = "start_cutin";
+    grp.conditions.push_back(cond);
+
+    ScenarioAction act{};
+    act.action_id = "npc_cutin_lane_change";
+    act.target_entity = added;
+    act.type = ScenarioActionType::kLaneChangeAction;
+    act.strategy = ActionActivationStrategy::kAnalyticSegment;
+    act.target_lateral_offset_m = -3.5;
+    act.duration_s = 1.0;
+
+    ScenarioTrigger trig{};
+    trig.name = "trigger_cutin";
+    trig.groups.push_back(grp);
+    trig.single_shot = true;
+    trig.actions.push_back(act);
+    app.Scenario().AddTrigger(trig);
+
+    return added;
+}
+
+void ExpectTrajectoriesBitIdentical(const std::vector<ActorTrajectoryPoint>& a,
+                                    const std::vector<ActorTrajectoryPoint>& b) {
+    ASSERT_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        EXPECT_EQ(a[i].time, b[i].time) << "mismatch at idx=" << i;
+        EXPECT_FLOAT_EQ(a[i].pose.translation.x, b[i].pose.translation.x) << "idx=" << i;
+        EXPECT_FLOAT_EQ(a[i].pose.translation.y, b[i].pose.translation.y) << "idx=" << i;
+        EXPECT_FLOAT_EQ(a[i].pose.translation.z, b[i].pose.translation.z) << "idx=" << i;
+        EXPECT_FLOAT_EQ(a[i].velocity.x, b[i].velocity.x) << "idx=" << i;
+        EXPECT_FLOAT_EQ(a[i].velocity.y, b[i].velocity.y) << "idx=" << i;
+        EXPECT_FLOAT_EQ(a[i].velocity.z, b[i].velocity.z) << "idx=" << i;
+    }
+}
+
+}  // namespace
+
+// ============================================================================
+// 1. P1-5 Positive Example: docs/examples/run.yaml (4, 5, 7 samples; 10 ego commits)
+// ============================================================================
+
+TEST(E2EAcceptanceTest, P1_5_PositiveExampleDocsRunYaml) {
+    fs::path run_yaml = FindExamplesDir() / "run.yaml";
+    ASSERT_TRUE(fs::exists(run_yaml)) << "Missing " << run_yaml;
+
+    SimEngineApp app;
+    ConfigLoadResult loaded = app.LoadConfig(run_yaml.string());
+    ASSERT_TRUE(loaded.ok) << (loaded.diagnostics.empty() ? "" : loaded.diagnostics[0].message);
+    EXPECT_EQ(app.State(), LifecycleState::kReady);
+    EXPECT_EQ(app.ActiveBackend(), "mock");
+
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+    EXPECT_EQ(app.State(), LifecycleState::kRunning);
+
+    // Step 1: (0, 1/30 s] -> 3 chassis + 1 front = 4 samples; 3 ego commits; analytic x = 1/3 m.
+    AppStepSummary s1 = app.Step();
+    ASSERT_EQ(s1.code, SimErrorCode::kOk);
+    EXPECT_EQ(s1.t_end, RationalTime(1, 30));
+    EXPECT_EQ(s1.delivered_samples, 4u);
+    EXPECT_EQ(s1.ego_commits_in_step, 3u);
+    EXPECT_EQ(s1.total_ego_commits, 3u);
+    EXPECT_FALSE(s1.lidar_scan_completed);
+    EXPECT_TRUE(s1.ego_state_at_step_end.IsAvailable());
+    EXPECT_EQ(s1.ego_state_at_step_end.eval_method, SampleEvalMethod::kAnalytic);
+    EXPECT_NEAR(s1.ego_state_at_step_end.pose.translation.x, 1.0 / 3.0, 1e-5);
+    EXPECT_NEAR(s1.ego_state_at_step_end.pose.translation.y, 0.0, 1e-6);
+
+    // Step 2: (1/30, 2/30 s] -> 3 chassis + 1 front + 1 rear = 5 samples; 3 ego commits (total 6).
+    AppStepSummary s2 = app.Step();
+    ASSERT_EQ(s2.code, SimErrorCode::kOk);
+    EXPECT_EQ(s2.t_end, RationalTime(2, 30));
+    EXPECT_EQ(s2.delivered_samples, 5u);
+    EXPECT_EQ(s2.ego_commits_in_step, 3u);
+    EXPECT_EQ(s2.total_ego_commits, 6u);
+    EXPECT_FALSE(s2.lidar_scan_completed);
+    EXPECT_NEAR(s2.ego_state_at_step_end.pose.translation.x, 2.0 / 3.0, 1e-5);
+
+    // Step 3: (2/30, 3/30 = 1/10 s] -> 4 chassis + 1 front + 1 rear + 1 lidar = 7 samples; 4 ego commits (total 10).
+    AppStepSummary s3 = app.Step();
+    ASSERT_EQ(s3.code, SimErrorCode::kOk);
+    EXPECT_EQ(s3.t_end, RationalTime(1, 10));
+    EXPECT_EQ(s3.delivered_samples, 7u);
+    EXPECT_EQ(s3.ego_commits_in_step, 4u);
+    EXPECT_EQ(s3.total_ego_commits, 10u);
+    EXPECT_TRUE(s3.lidar_scan_completed);
+    EXPECT_NEAR(s3.ego_state_at_step_end.pose.translation.x, 1.0, 1e-5);
+
+    // Verify full LiDAR scan delivered on Step 3 and IO bridge accounted for all 16 samples.
+    ASSERT_EQ(app.LidarScans().size(), 1u);
+    EXPECT_TRUE(app.LidarScans()[0].complete);
+    EXPECT_FLOAT_EQ(app.LidarScans()[0].accumulated_azimuth_deg, 360.0f);
+    EXPECT_EQ(app.TotalEgoCommits(), 10u);
+    EXPECT_EQ(app.AllDeliveredSamples().size(), 16u);
+    EXPECT_EQ(app.Io().RegisteredStreamCount(), 4u);
+    EXPECT_EQ(app.Io().PublishedSampleCount(), 16u);
+    EXPECT_EQ(app.Io().BufferPoolFreeSlots(), 64u);
+
+    ASSERT_EQ(app.Stop(), SimErrorCode::kOk);
+    EXPECT_EQ(app.State(), LifecycleState::kStopped);
+}
+
+// ============================================================================
+// 2. P1-5 Negative Cases: Invalid configs fail before Ready with exact error codes
+// ============================================================================
+
+TEST(E2EAcceptanceTest, P1_5_AllSixNegativeCasesFailBeforeReady) {
+    // 1. TIME_MODE_CONFLICT
+    {
+        ScopedTempDir tmp("neg1_time");
+        CopyExamplesTo(tmp.Path());
+        std::string txt = ReadTextFile(tmp.Path() / "run.yaml");
+        ReplaceAll(txt, "step_period: {num: 1, den: 30}",
+                   "step_period: {num: 1, den: 30}\n    tick_period: auto");
+        WriteTextFile(tmp.Path() / "run.yaml", txt);
+
+        SimEngineApp app;
+        auto res = app.LoadConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kTimeModeConflict));
+        EXPECT_NE(app.State(), LifecycleState::kReady);
+    }
+
+    // 2. INVALID_FREQUENCY
+    {
+        ScopedTempDir tmp("neg2_freq");
+        CopyExamplesTo(tmp.Path());
+        std::string txt = ReadTextFile(tmp.Path() / "sensors.yaml");
+        ReplaceAll(txt, "frequency_hz: 30", "frequency_hz: 0");
+        WriteTextFile(tmp.Path() / "sensors.yaml", txt);
+
+        SimEngineApp app;
+        auto res = app.LoadConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kInvalidFrequency));
+        EXPECT_NE(app.State(), LifecycleState::kReady);
+    }
+
+    // 3. INVALID_PIXEL_LAYOUT (odd width 1279 with NV12)
+    {
+        ScopedTempDir tmp("neg3_pixel");
+        CopyExamplesTo(tmp.Path());
+        std::string txt = ReadTextFile(tmp.Path() / "sensors.yaml");
+        ReplaceAll(txt, "width: 1280", "width: 1279");
+        WriteTextFile(tmp.Path() / "sensors.yaml", txt);
+
+        SimEngineApp app;
+        auto res = app.LoadConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kInvalidPixelLayout));
+        EXPECT_NE(app.State(), LifecycleState::kReady);
+    }
+
+    // 4. CAUSAL_DEPENDENCY (discrete-only ego model with interpolate)
+    {
+        ScopedTempDir tmp("neg4_causal");
+        CopyExamplesTo(tmp.Path());
+        std::string txt = ReadTextFile(tmp.Path() / "rig.yaml");
+        ReplaceAll(txt, "model: builtin/constant_velocity", "model: builtin/discrete_only_test");
+        WriteTextFile(tmp.Path() / "rig.yaml", txt);
+
+        SimEngineApp app;
+        auto res = app.LoadConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kCausalDependency));
+        EXPECT_NE(app.State(), LifecycleState::kReady);
+    }
+
+    // 5. CONFIG_REFERENCE_MISSING
+    {
+        ScopedTempDir tmp("neg5_ref");
+        CopyExamplesTo(tmp.Path());
+        std::string txt = ReadTextFile(tmp.Path() / "run.yaml");
+        ReplaceAll(txt, "rig_config: rig.yaml", "rig_config: missing_rig.yaml");
+        WriteTextFile(tmp.Path() / "run.yaml", txt);
+
+        SimEngineApp app;
+        auto res = app.LoadConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kConfigReferenceMissing));
+        EXPECT_NE(app.State(), LifecycleState::kReady);
+    }
+
+    // 6. UNSUPPORTED_SCHEMA_VERSION
+    {
+        ScopedTempDir tmp("neg6_schema");
+        CopyExamplesTo(tmp.Path());
+        std::string txt = ReadTextFile(tmp.Path() / "engine.yaml");
+        ReplaceAll(txt, "schema_version: 1", "schema_version: 99");
+        WriteTextFile(tmp.Path() / "engine.yaml", txt);
+
+        SimEngineApp app;
+        auto res = app.LoadConfig((tmp.Path() / "run.yaml").string());
+        EXPECT_FALSE(res.ok);
+        EXPECT_TRUE(res.HasError(SimErrorCode::kUnsupportedSchemaVersion));
+        EXPECT_NE(app.State(), LifecycleState::kReady);
+    }
+}
+
+// ============================================================================
+// 3. First Acceptance Path: Cross-Mode Determinism + Sensor-Count Invariance
+// ============================================================================
+
+TEST(E2EAcceptanceTest, FirstAcceptancePath_CrossModeDeterminismAndSensorInvariance) {
+    const RationalTime horizon(3, 10);  // 300 ms (9 sync steps @ 30 Hz, 30 ego commits, cut-in at 120 ms)
+
+    struct ModeRunOutput {
+        std::vector<ActorTrajectoryPoint> ego_traj;
+        std::vector<ActorTrajectoryPoint> npc_traj;
+        std::vector<TriggerFireLogEntry> fires;
+    };
+
+    auto run_scenario = [&](SteppingMode mode, int num_cameras) -> ModeRunOutput {
+        VirtualWallClock vclock(0);
+        SimEngineAppOptions opts{};
+        opts.wall_clock = &vclock;
+        opts.store_mock_camera_payloads = false;  // Keep 11-cam invariance test fast
+
+        SimEngineApp app(opts);
+        EffectiveConfig cfg = BuildCutInConfig(mode, num_cameras);
+        EXPECT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+        EntityId npc_id = AttachCutInScenario(app);
+        EXPECT_EQ(app.Start(), SimErrorCode::kOk);
+        EXPECT_EQ(app.RunUntil(horizon), SimErrorCode::kOk);
+
+        ModeRunOutput out{};
+        out.ego_traj = app.EgoTrajectory();
+        out.npc_traj = app.ActorTrajectory(npc_id);
+        out.fires = app.Scenario().FireHistory();
+        return out;
+    };
+
+    // Part A: Cross-mode determinism (synchronous vs real_time vs fast) with 1 front camera.
+    auto out_sync = run_scenario(SteppingMode::kSynchronous, 1);
+    auto out_rt = run_scenario(SteppingMode::kRealTime, 1);
+    auto out_fast = run_scenario(SteppingMode::kFast, 1);
+
+    ASSERT_EQ(out_sync.ego_traj.size(), 30u);  // 100 Hz * 0.3 s
+    ASSERT_GT(out_sync.npc_traj.size(), 10u);
+    ASSERT_EQ(out_sync.fires.size(), 1u);
+    EXPECT_EQ(out_sync.fires[0].trigger_name, "trigger_cutin");
+    // Verify cut-in actually moved NPC laterally toward ego's lane (smoothstep y < 3.45 m from 3.5 m).
+    EXPECT_LT(out_sync.npc_traj.back().pose.translation.y, 3.45f);
+
+    ExpectTrajectoriesBitIdentical(out_sync.ego_traj, out_rt.ego_traj);
+    ExpectTrajectoriesBitIdentical(out_sync.ego_traj, out_fast.ego_traj);
+    ExpectTrajectoriesBitIdentical(out_sync.npc_traj, out_rt.npc_traj);
+    ExpectTrajectoriesBitIdentical(out_sync.npc_traj, out_fast.npc_traj);
+
+    ASSERT_EQ(out_rt.fires.size(), 1u);
+    ASSERT_EQ(out_fast.fires.size(), 1u);
+    EXPECT_EQ(out_sync.fires[0].eval_time, out_rt.fires[0].eval_time);
+    EXPECT_EQ(out_sync.fires[0].eval_time, out_fast.fires[0].eval_time);
+
+    // Part B: Sensor-count invariance (0 cameras vs 1 camera vs 11 cameras).
+    auto out_0cam = run_scenario(SteppingMode::kSynchronous, 0);
+    auto out_11cam = run_scenario(SteppingMode::kSynchronous, 11);
+
+    ExpectTrajectoriesBitIdentical(out_0cam.ego_traj, out_sync.ego_traj);
+    ExpectTrajectoriesBitIdentical(out_0cam.ego_traj, out_11cam.ego_traj);
+    ExpectTrajectoriesBitIdentical(out_0cam.npc_traj, out_sync.npc_traj);
+    ExpectTrajectoriesBitIdentical(out_0cam.npc_traj, out_11cam.npc_traj);
+    ASSERT_EQ(out_0cam.fires.size(), 1u);
+    ASSERT_EQ(out_11cam.fires.size(), 1u);
+    EXPECT_EQ(out_0cam.fires[0].eval_time, out_11cam.fires[0].eval_time);
+}
+
+// ============================================================================
+// 4. Closed-Loop Control Feedback (Stage 07 Latch -> Bicycle Decel -> Chassis Brake Light)
+// ============================================================================
+
+TEST(E2EAcceptanceTest, ClosedLoopBrakingControlAndChassisBrakeLightFeedback) {
+    SimEngineAppOptions opts{};
+    opts.bicycle_params.max_decel_mps2 = 8.0f;
+    opts.bicycle_params.brake_light_decel_threshold_mps2 = 0.3f;
+    opts.bicycle_params.longitudinal_actuator.pure_delay_s = 0.0;
+    opts.bicycle_params.longitudinal_actuator.time_constant_s = 0.0;
+    opts.bicycle_params.longitudinal_actuator.max_rate_per_s = 100.0f;
+    opts.bicycle_params.longitudinal_actuator.min_value = -10.0f;
+    opts.bicycle_params.longitudinal_actuator.max_value = 6.0f;
+
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, 0);
+    cfg.rig.ego.model = "builtin/kinematic_bicycle";
+    cfg.rig.ego.speed_mps = 15.0;
+    cfg.rig.ego.provides_analytic_segments = false;
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+
+    uint32_t auth_gen = app.GrantEgoControlAuthority("aeb_controller", kAllControlDomainsMask);
+    ASSERT_GT(auth_gen, 0u);
+
+    // Step 1 with zero control -> cruises at ~15 m/s with brake light OFF.
+    auto s1 = app.Step();
+    ASSERT_EQ(s1.code, SimErrorCode::kOk);
+    ASSERT_FALSE(app.ChassisSamples().empty());
+    const auto& pre_brake = app.ChassisSamples().back();
+    ASSERT_TRUE(pre_brake.body_motion.speed_mps.IsAvailable());
+    EXPECT_NEAR(*pre_brake.body_motion.speed_mps.value, 15.0f, 0.05f);
+    ASSERT_TRUE(pre_brake.lighting.brake_light_on.IsAvailable());
+    EXPECT_FALSE(*pre_brake.lighting.brake_light_on.value);
+
+    // Submit strong braking command (-5.0 m/s^2) via SimEngineApp.
+    VehicleCommand brake_cmd{};
+    brake_cmd.run_batch = app.RunBatch();
+    brake_cmd.vehicle_id = app.EgoEntity();
+    brake_cmd.source = "aeb_controller";
+    brake_cmd.authority_generation = auth_gen;
+    brake_cmd.seq = 1;
+    brake_cmd.requested_effective_time = app.Now();
+    brake_cmd.valid_until = RationalTime(1, 1);
+    brake_cmd.field_mask = ControlDomainBit(ControlDomain::kLongitudinal);
+    brake_cmd.longitudinal_mode = LongitudinalMode::kTargetAccelMps2;
+    brake_cmd.target_accel_mps2 = -5.0f;
+
+    auto sub_res = app.SubmitEgoControl(brake_cmd);
+    ASSERT_TRUE(sub_res.accepted_to_queue) << sub_res.reject_detail;
+
+    // Advance 6 steps (~200 ms) so Stage 07 latches and bicycle model decelerates cleanly.
+    auto steps = app.RunSteps(6);
+    ASSERT_EQ(steps.size(), 6u);
+    for (const auto& st : steps) {
+        ASSERT_EQ(st.code, SimErrorCode::kOk);
+    }
+
+    // Verify Stage 07 latched our braking command and actuator executed it.
+    const auto* audit = app.EgoControl()->FindAuditRecord(sub_res.audit_id);
+    ASSERT_NE(audit, nullptr);
+    EXPECT_TRUE(audit->status == CommandStatus::kLatched ||
+                audit->status == CommandStatus::kExecuted);
+    ASSERT_TRUE(audit->actual_latch_time.has_value());
+    EXPECT_TRUE(audit->actuator_first_response_time.has_value());
+
+    // Verify bicycle model decelerated and ChassisSensor reports reduced speed + brake light ON!
+    const auto& post_brake = app.ChassisSamples().back();
+    ASSERT_TRUE(post_brake.body_motion.speed_mps.IsAvailable());
+    EXPECT_LT(*post_brake.body_motion.speed_mps.value, 14.2f);
+    EXPECT_GT(*post_brake.body_motion.speed_mps.value, 13.0f);
+    ASSERT_TRUE(post_brake.lighting.brake_light_on.IsAvailable());
+    EXPECT_TRUE(*post_brake.lighting.brake_light_on.value);
+}
+
+// ============================================================================
+// 5. Real Vulkan Headless Multi-Camera E2E (Perspective RGB24 + 190° Fisheye NV12 + LiDAR)
+// ============================================================================
+
+TEST(E2EAcceptanceTest, RealVulkanHeadlessMultiCameraAndLidarAndMetrics) {
+#ifndef GS_ENABLE_VULKAN
+    GTEST_SKIP() << "Built without GS_ENABLE_VULKAN";
+#else
+    ScopedTempDir dump_dir("vulkan_frames");
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "vulkan";
+    opts.render_scale = 0.2f;  // 1920x1080 -> 384x216, 1280x1080 -> 256x216 (fast on llvmpipe)
+    opts.dump_frames_dir = dump_dir.Path().string();
+
+    SimEngineApp app(opts);
+    ASSERT_TRUE(app.IsVulkanCompiled());
+
+    fs::path run_yaml = FindExamplesDir() / "run.yaml";
+    auto loaded = app.LoadConfig(run_yaml.string());
+    ASSERT_TRUE(loaded.ok) << (loaded.diagnostics.empty() ? "" : loaded.diagnostics[0].message);
+    EXPECT_TRUE(app.IsVulkanActive());
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+
+    auto summaries = app.RunSteps(3);
+    ASSERT_EQ(summaries.size(), 3u);
+    EXPECT_EQ(summaries[0].delivered_samples, 4u);
+    EXPECT_EQ(summaries[1].delivered_samples, 5u);
+    EXPECT_EQ(summaries[2].delivered_samples, 7u);
+    EXPECT_EQ(app.TotalEgoCommits(), 10u);
+    EXPECT_TRUE(summaries[2].lidar_scan_completed);
+
+    // Inspect real Vulkan rendered front perspective (RGB24) & rear 190° fisheye (NV12) frames.
+    uint32_t front_frames = 0;
+    uint32_t rear_frames = 0;
+    for (const auto& rec : app.AllDeliveredSamples()) {
+        if (rec.sensor_type != SensorType::kCamera) continue;
+        EXPECT_TRUE(rec.rendered_by_vulkan);
+        EXPECT_GT(rec.non_black_pixels, 500u) << "Blank frame for " << rec.sensor_id;
+        EXPECT_FALSE(rec.dumped_ppm_path.empty());
+        EXPECT_TRUE(fs::exists(rec.dumped_ppm_path));
+        EXPECT_GT(fs::file_size(rec.dumped_ppm_path), rec.width * rec.height * 3u);
+
+        if (rec.sensor_id == "front") {
+            ++front_frames;
+            EXPECT_EQ(rec.pixel_format, PixelFormat::kRGB24);
+            EXPECT_EQ(rec.payload.size(), static_cast<size_t>(rec.width) * rec.height * 3u);
+        } else if (rec.sensor_id == "rear") {
+            ++rear_frames;
+            EXPECT_EQ(rec.pixel_format, PixelFormat::kNV12);
+            EXPECT_EQ(rec.payload.size(), (static_cast<size_t>(rec.width) * rec.height * 3u) / 2u);
+        }
+    }
+    EXPECT_EQ(front_frames, 3u);
+    EXPECT_EQ(rear_frames, 2u);
+
+    // Verify non-empty LiDAR hits via SceneRaycastBackend on Step 3.
+    ASSERT_EQ(app.LidarScans().size(), 1u);
+    EXPECT_TRUE(app.LidarScans()[0].complete);
+    EXPECT_GT(app.LidarScans()[0].points.size(), 50u);
+
+    // Verify valid MetricsRegistry JSON summary output.
+    std::string metrics_json = app.ExportMetricsJson();
+    ASSERT_FALSE(metrics_json.empty());
+    nlohmann::json parsed = nlohmann::json::parse(metrics_json);
+    EXPECT_TRUE(parsed.contains("counters"));
+    EXPECT_TRUE(parsed.contains("gauges"));
+    EXPECT_GE(app.Metrics().GetCounter("gpu.frames_rendered"), 5u);
+    EXPECT_EQ(app.Metrics().GetCounter("world.ego_commits"), 10u);
+
+    fs::path metrics_file = dump_dir.Path() / "metrics.json";
+    ASSERT_TRUE(app.SaveMetricsJson(metrics_file.string()));
+    EXPECT_TRUE(fs::exists(metrics_file));
+#endif
+}
+
+// ============================================================================
+// 6. 1 km x 1 km Stress Scene Benchmark Test (250 Actors + 11 Cameras 32-bit Culling)
+// ============================================================================
+
+TEST(E2EAcceptanceTest, StressScene1km250ActorsMultiCameraCullingAndTelemetry) {
+    StressBenchmarkConfig cfg{};
+    cfg.num_dynamic_vehicles = 100;
+    cfg.num_parked_vehicles = 100;
+    cfg.num_pedestrians = 50;
+    cfg.num_cameras = 11;
+    cfg.steps = 5;
+
+    StressBenchmarkResult res = SimEngineApp::RunStressBenchmark(cfg);
+    ASSERT_TRUE(res.ok) << res.error;
+    EXPECT_EQ(res.dynamic_vehicles, 100u);
+    EXPECT_EQ(res.parked_vehicles, 100u);
+    EXPECT_EQ(res.pedestrians, 50u);
+    EXPECT_EQ(res.total_actors, 250u);
+    EXPECT_EQ(res.camera_count, 11u);
+    EXPECT_EQ(res.steps_executed, 5u);
+#ifdef GS_ENABLE_VULKAN
+    EXPECT_TRUE(res.used_vulkan_culler);
+#endif
+    EXPECT_GT(res.non_zero_camera_masks, 0u);
+    EXPECT_GT(res.total_visible_instances_union, 0u);
+    EXPECT_GT(res.total_draw_calls, 0u);
+    EXPECT_GT(res.total_triangles, 0u);
+    EXPECT_TRUE(std::isfinite(res.avg_step_ms) && res.avg_step_ms >= 0.0);
+    EXPECT_TRUE(std::isfinite(res.avg_cull_ms) && res.avg_cull_ms >= 0.0);
+
+    nlohmann::json parsed = nlohmann::json::parse(res.metrics_json);
+    EXPECT_TRUE(parsed.contains("gauges"));
+    EXPECT_TRUE(parsed.contains("windows"));
+    EXPECT_DOUBLE_EQ(parsed["gauges"]["stress.total_actors"].get<double>(), 250.0);
+}
+
+// ============================================================================
+// 7. Photoreal Vulkan RT Path Tracer + Urban Street + Poly Haven glTF + DDGI + A-Trous
+// ============================================================================
+
+TEST(E2EAcceptanceTest, PhotorealVulkanMultiCameraUrbanSceneAndPreset) {
+#ifndef GS_ENABLE_VULKAN
+    GTEST_SKIP() << "Built without GS_ENABLE_VULKAN";
+#else
+    ScopedTempDir dump_dir("photoreal_frames");
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "vulkan";
+    opts.quality = "photoreal";
+    opts.rt_spp = 2;
+    opts.env_preset = "wet";
+    opts.render_scale = 0.15f;  // 1920x1080 -> 288x162, 1280x1080 -> 192x162 (fast in CI)
+    opts.dump_frames_dir = dump_dir.Path().string();
+
+    SimEngineApp app(opts);
+    ASSERT_TRUE(app.IsVulkanCompiled());
+
+    fs::path run_yaml = FindExamplesDir() / "run.yaml";
+    auto loaded = app.LoadConfig(run_yaml.string());
+    ASSERT_TRUE(loaded.ok) << (loaded.diagnostics.empty() ? "" : loaded.diagnostics[0].message);
+    EXPECT_TRUE(app.IsVulkanActive());
+    EXPECT_TRUE(app.IsPhotorealActive());
+    EXPECT_EQ(app.ActiveQuality(), "photoreal");
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+
+    auto summaries = app.RunSteps(3);
+    ASSERT_EQ(summaries.size(), 3u);
+    // Exact P1-5 sample counts & analytic ego trajectory preserved 100%!
+    EXPECT_EQ(summaries[0].delivered_samples, 4u);
+    EXPECT_EQ(summaries[1].delivered_samples, 5u);
+    EXPECT_EQ(summaries[2].delivered_samples, 7u);
+    EXPECT_NEAR(summaries[0].ego_state_at_step_end.pose.translation.x, 1.0 / 3.0, 1e-5);
+    EXPECT_NEAR(summaries[1].ego_state_at_step_end.pose.translation.x, 2.0 / 3.0, 1e-5);
+    EXPECT_NEAR(summaries[2].ego_state_at_step_end.pose.translation.x, 1.0, 1e-5);
+    EXPECT_EQ(app.TotalEgoCommits(), 10u);
+    EXPECT_TRUE(summaries[2].lidar_scan_completed);
+
+    // Inspect photoreal RT perspective (front RGB24) and 190-deg fisheye (rear NV12) frames.
+    uint32_t front_frames = 0;
+    uint32_t rear_frames = 0;
+    for (const auto& rec : app.AllDeliveredSamples()) {
+        if (rec.sensor_type != SensorType::kCamera) continue;
+        EXPECT_TRUE(rec.rendered_by_vulkan);
+        EXPECT_GT(rec.non_black_pixels, 500u) << "Blank photoreal frame for " << rec.sensor_id;
+        EXPECT_FALSE(rec.dumped_ppm_path.empty());
+        EXPECT_TRUE(fs::exists(rec.dumped_ppm_path));
+        EXPECT_GT(fs::file_size(rec.dumped_ppm_path), rec.width * rec.height * 3u);
+
+        if (rec.sensor_id == "front") {
+            ++front_frames;
+            EXPECT_EQ(rec.pixel_format, PixelFormat::kRGB24);
+            EXPECT_EQ(rec.payload.size(), static_cast<size_t>(rec.width) * rec.height * 3u);
+        } else if (rec.sensor_id == "rear") {
+            ++rear_frames;
+            EXPECT_EQ(rec.pixel_format, PixelFormat::kNV12);
+            EXPECT_EQ(rec.payload.size(), (static_cast<size_t>(rec.width) * rec.height * 3u) / 2u);
+        }
+    }
+    EXPECT_EQ(front_frames, 3u);
+    EXPECT_EQ(rear_frames, 2u);
+
+    // Verify non-zero DDGI, BLAS/TLAS, and 11-stage RT GPU metrics in MetricsRegistry.
+    std::string metrics_json = app.ExportMetricsJson();
+    ASSERT_FALSE(metrics_json.empty());
+    nlohmann::json parsed = nlohmann::json::parse(metrics_json);
+    ASSERT_TRUE(parsed.contains("gauges"));
+    ASSERT_TRUE(parsed.contains("windows"));
+    EXPECT_GE(app.Metrics().GetCounter("gpu.frames_rendered"), 5u);
+    EXPECT_GE(app.Metrics().GetCounter("gpu.photoreal.frames_rendered"), 5u);
+    EXPECT_GE(parsed["gauges"]["gpu.photoreal.ddgi_updates"].get<double>(), 1.0);
+    EXPECT_GE(parsed["gauges"]["gpu.photoreal.blas_builds"].get<double>(), 10.0);
+    EXPECT_GE(parsed["gauges"]["gpu.photoreal.tlas_builds"].get<double>(), 1.0);
+    EXPECT_GE(parsed["gauges"]["gpu.photoreal.tlas_updates"].get<double>(), 1.0);
+
+    const auto& win = parsed["windows"];
+    ASSERT_TRUE(win.contains("gpu.stage.07_ddgi_indirect_ms"));
+    ASSERT_TRUE(win.contains("gpu.stage.08_rt_reflections_ms"));
+    ASSERT_TRUE(win.contains("gpu.stage.09_denoise_ms"));
+    ASSERT_TRUE(win.contains("gpu.stage.10_distortion_and_isp_ms"));
+    EXPECT_GT(win["gpu.stage.07_ddgi_indirect_ms"]["max"].get<double>(), 0.0);
+    EXPECT_GT(win["gpu.stage.08_rt_reflections_ms"]["mean"].get<double>(), 0.0);
+    EXPECT_GT(win["gpu.stage.09_denoise_ms"]["mean"].get<double>(), 0.0);
+#endif
+}
+

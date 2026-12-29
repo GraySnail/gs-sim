@@ -1,0 +1,302 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float kPi = 3.14159265358979323846;
+
+// Precomputed per-pixel FP32 camera-frame Ray Direction LUT:
+// Vec4f{dx, dy, dz, valid (1.0 or 0.0)} directly from sim_sensors::RayDirectionLut.
+layout(set = 0, binding = 0, std430) readonly buffer RayLutBuffer {
+    vec4 rays[];
+} ray_lut;
+
+struct GpuFisheyeObb {
+    mat4 world_to_local;
+    mat4 local_to_world;
+    vec4 local_min;  // xyz = min bounds in instance local space
+    vec4 local_max;  // xyz = max bounds in instance local space
+    uvec4 ids;       // x = entity_id, y = material_index, z = material_id, w = semantic_class_id
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer InstanceObbBuffer {
+    GpuFisheyeObb instances[];
+} obb_buf;
+
+struct GpuMaterialData {
+    vec4 base_color_metallic;   // rgb = base_color, a = metallic
+    vec4 roughness_clearcoat;   // x = roughness, y = clearcoat, z = clearcoat_roughness, w = clearcoat_ior
+    vec4 glass_params;          // x = ior, y = transmission, z = absorption_coeff_inv_m, w = thickness_m
+    vec4 emissive_category;     // rgb = emissive, w = category (1 = road)
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer MaterialBuffer {
+    GpuMaterialData materials[];
+} material_buf;
+
+layout(set = 0, binding = 3, std140) uniform FisheyeUBO {
+    mat4 cam_to_world;         // T_world_cam: maps camera optical frame -> world ENU (no z<=0 clipping!)
+    vec4 sun_dir_intensity;    // xyz = unit dir to sun, w = irradiance
+    vec4 sun_color_wetness;    // rgb = sun color, w = road wetness [0, 1]
+    vec4 sky_color_fog;        // rgb = sky zenith, w = fog extinction (1/m)
+    vec4 ground_color_rain;    // rgb = ground bounce, w = water film thickness (mm)
+    uvec4 dims_count;          // x = width, y = height, z = instance_count, w = flags
+    vec4 clip_planes;          // x = t_min, y = t_max
+} ubo;
+
+layout(set = 0, binding = 4, rgba32f) writeonly uniform image2D out_color;
+layout(set = 0, binding = 5, r32f) writeonly uniform image2D out_depth;
+layout(set = 0, binding = 6, r32ui) writeonly uniform uimage2D out_instance_id;
+layout(set = 0, binding = 7, r32ui) writeonly uniform uimage2D out_material_id;
+
+float DistributionGGX(float NdotH, float roughness) {
+    float a = max(roughness * roughness, 0.002);
+    float a2 = a * a;
+    float denom = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+    return a2 / max(kPi * denom * denom, 1e-6);
+}
+
+float GeometrySchlickGGX(float NdotX, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotX / max(NdotX * (1.0 - k) + k, 1e-6);
+}
+
+float GeometrySmith(float NdotV, float NdotL, float roughness) {
+    return GeometrySchlickGGX(NdotV, roughness) * GeometrySchlickGGX(NdotL, roughness);
+}
+
+vec3 FresnelSchlick(float cosTheta, vec3 F0) {
+    float t = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float t2 = t * t;
+    return F0 + (1.0 - F0) * (t2 * t2 * t);
+}
+
+float FresnelSchlickScalar(float cosTheta, float f0) {
+    float t = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float t2 = t * t;
+    return f0 + (1.0 - f0) * (t2 * t2 * t);
+}
+
+vec3 SampleSkyEnv(vec3 dir, float roughness, vec3 sky_color, vec3 ground_color, vec3 sun_dir, vec3 sun_color) {
+    float up = clamp(dir.z * 0.5 + 0.5, 0.0, 1.0);
+    vec3 hemi = mix(ground_color, sky_color, up);
+    float sun_align = max(dot(dir, sun_dir), 0.0);
+    float spec_exp = mix(256.0, 4.0, clamp(roughness, 0.0, 1.0));
+    float sun_lobe = pow(sun_align, spec_exp) * mix(1.5, 0.08, clamp(roughness, 0.0, 1.0));
+    return hemi + sun_color * sun_lobe;
+}
+
+bool IntersectLocalAabb(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, float t_min, float t_max,
+                        out float t_hit, out vec3 local_normal) {
+    float tmin = t_min;
+    float tmax = t_max;
+    int hit_axis = -1;
+    float hit_sign = 1.0;
+
+    for (int i = 0; i < 3; ++i) {
+        float d = rd[i];
+        float o = ro[i];
+        if (abs(d) < 1e-7) {
+            if (o < bmin[i] || o > bmax[i]) {
+                return false;
+            }
+        } else {
+            float inv_d = 1.0 / d;
+            float t0 = (bmin[i] - o) * inv_d;
+            float t1 = (bmax[i] - o) * inv_d;
+            float s = -1.0;
+            if (t0 > t1) {
+                float tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+                s = 1.0;
+            }
+            if (t0 > tmin) {
+                tmin = t0;
+                hit_axis = i;
+                hit_sign = s;
+            }
+            tmax = min(tmax, t1);
+            if (tmin > tmax) {
+                return false;
+            }
+        }
+    }
+
+    if (tmin <= t_min || tmin >= t_max) {
+        return false;
+    }
+
+    t_hit = tmin;
+    local_normal = vec3(0.0);
+    if (hit_axis == 0) {
+        local_normal = vec3(hit_sign, 0.0, 0.0);
+    } else if (hit_axis == 1) {
+        local_normal = vec3(0.0, hit_sign, 0.0);
+    } else if (hit_axis == 2) {
+        local_normal = vec3(0.0, 0.0, hit_sign);
+    } else {
+        // Ray started inside box; approximate outward normal from nearest face.
+        vec3 hp = ro + rd * t_hit;
+        vec3 c = 0.5 * (bmin + bmax);
+        vec3 he = max(0.5 * (bmax - bmin), vec3(1e-4));
+        vec3 rel = (hp - c) / he;
+        vec3 arel = abs(rel);
+        if (arel.x >= arel.y && arel.x >= arel.z) local_normal = vec3(sign(rel.x), 0.0, 0.0);
+        else if (arel.y >= arel.z) local_normal = vec3(0.0, sign(rel.y), 0.0);
+        else local_normal = vec3(0.0, 0.0, sign(rel.z));
+    }
+    return true;
+}
+
+void main() {
+    uint u = gl_GlobalInvocationID.x;
+    uint v = gl_GlobalInvocationID.y;
+    uint width = ubo.dims_count.x;
+    uint height = ubo.dims_count.y;
+    if (u >= width || v >= height) {
+        return;
+    }
+
+    ivec2 coord = ivec2(u, v);
+    vec4 ray_cam = ray_lut.rays[v * width + u];
+    if (ray_cam.w < 0.5) {
+        imageStore(out_color, coord, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(out_depth, coord, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(out_instance_id, coord, uvec4(0u));
+        imageStore(out_material_id, coord, uvec4(0u));
+        return;
+    }
+
+    // Transform camera-frame ray into world ENU (supports >=190 deg FOV including z <= 0!).
+    vec3 ro_world = (ubo.cam_to_world * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    vec3 rd_world = normalize(mat3(ubo.cam_to_world) * ray_cam.xyz);
+
+    float t_min = ubo.clip_planes.x;
+    float t_best = ubo.clip_planes.y;
+    bool hit_any = false;
+    vec3 best_normal_world = vec3(0.0, 0.0, 1.0);
+    uvec4 best_ids = uvec4(0u);
+
+    uint inst_count = ubo.dims_count.z;
+    for (uint i = 0u; i < inst_count; ++i) {
+        GpuFisheyeObb inst = obb_buf.instances[i];
+        vec3 ro_local = (inst.world_to_local * vec4(ro_world, 1.0)).xyz;
+        vec3 rd_local = mat3(inst.world_to_local) * rd_world;
+
+        float t_hit = 0.0;
+        vec3 n_local = vec3(0.0, 0.0, 1.0);
+        if (IntersectLocalAabb(ro_local, rd_local, inst.local_min.xyz, inst.local_max.xyz,
+                               t_min, t_best, t_hit, n_local)) {
+            t_best = t_hit;
+            best_normal_world = normalize(mat3(inst.local_to_world) * n_local);
+            best_ids = inst.ids;
+            hit_any = true;
+        }
+    }
+
+    vec3 sky_color = ubo.sky_color_fog.rgb;
+    vec3 ground_color = ubo.ground_color_rain.rgb;
+    vec3 L = normalize(ubo.sun_dir_intensity.xyz);
+    vec3 sun_color = ubo.sun_color_wetness.rgb;
+    vec3 sun_radiance = sun_color * ubo.sun_dir_intensity.w;
+
+    if (!hit_any) {
+        vec3 bg = SampleSkyEnv(rd_world, 0.2, sky_color, ground_color, L, sun_color);
+        imageStore(out_color, coord, vec4(max(bg, vec3(0.0)), 1.0));
+        imageStore(out_depth, coord, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(out_instance_id, coord, uvec4(0u));
+        imageStore(out_material_id, coord, uvec4(0u));
+        return;
+    }
+
+    GpuMaterialData mat = material_buf.materials[best_ids.y];
+    vec3 N = best_normal_world;
+    vec3 V = -rd_world;
+    vec3 H = normalize(V + L);
+
+    float NdotV = max(dot(N, V), 1e-4);
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+
+    vec3 base_color = mat.base_color_metallic.rgb;
+    float metallic = clamp(mat.base_color_metallic.a, 0.0, 1.0);
+    float roughness = clamp(mat.roughness_clearcoat.x, 0.04, 1.0);
+    float clearcoat = clamp(mat.roughness_clearcoat.y, 0.0, 1.0);
+    float clearcoat_roughness = clamp(mat.roughness_clearcoat.z, 0.02, 1.0);
+    float clearcoat_ior = max(mat.roughness_clearcoat.w, 1.0);
+
+    float ior = max(mat.glass_params.x, 1.0);
+    float transmission = clamp(mat.glass_params.y, 0.0, 1.0);
+    float absorption_coeff = max(mat.glass_params.z, 0.0);
+    float thickness_m = max(mat.glass_params.w, 0.004);
+
+    float wetness = clamp(ubo.sun_color_wetness.w, 0.0, 1.0);
+    float category = mat.emissive_category.w;
+    if (abs(category - 1.0) < 0.5 && wetness > 0.0) {
+        base_color *= mix(1.0, 0.55, wetness);
+        roughness = mix(roughness, 0.06, wetness);
+        clearcoat = max(clearcoat, wetness * 0.65);
+        clearcoat_roughness = min(clearcoat_roughness, 0.08);
+        clearcoat_ior = 1.333;
+    }
+
+    float f0_dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    vec3 F0 = mix(vec3(f0_dielectric), base_color, metallic);
+
+    float D = DistributionGGX(NdotH, roughness);
+    float G = GeometrySmith(NdotV, NdotL, roughness);
+    vec3 F = FresnelSchlick(VdotH, F0);
+    vec3 spec_base = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 base_direct = (kD * base_color / kPi + spec_base) * sun_radiance * NdotL;
+
+    vec3 R = reflect(-V, N);
+    vec3 hemi_ambient = mix(ground_color, sky_color, clamp(N.z * 0.5 + 0.5, 0.0, 1.0));
+    vec3 F_env = FresnelSchlick(NdotV, F0);
+    vec3 env_spec_base = F_env * SampleSkyEnv(R, roughness, sky_color, ground_color, L, sun_color) * (1.0 - 0.5 * roughness);
+    vec3 radiance = base_direct + kD * base_color * hemi_ambient * 0.35 + env_spec_base * 0.35;
+
+    if (clearcoat > 0.0) {
+        float f0_cc = pow((clearcoat_ior - 1.0) / (clearcoat_ior + 1.0), 2.0);
+        float Fc_v = FresnelSchlickScalar(NdotV, f0_cc);
+        float Fc_l = FresnelSchlickScalar(NdotL, f0_cc);
+        float Fc_h = FresnelSchlickScalar(VdotH, f0_cc);
+
+        float D_cc = DistributionGGX(NdotH, clearcoat_roughness);
+        float G_cc = GeometrySmith(NdotV, NdotL, clearcoat_roughness);
+        float spec_cc = (D_cc * G_cc * Fc_h) / max(4.0 * NdotV * NdotL, 1e-4);
+
+        float base_attenuation = 1.0 - clearcoat * max(Fc_v, Fc_l);
+        vec3 env_cc = SampleSkyEnv(R, clearcoat_roughness, sky_color, ground_color, L, sun_color);
+        radiance = radiance * base_attenuation
+                 + vec3(clearcoat * spec_cc) * sun_radiance * NdotL
+                 + vec3(clearcoat * Fc_v) * env_cc * 0.65;
+    }
+
+    if (transmission > 0.0) {
+        float path_len = thickness_m / max(NdotV, 0.15);
+        float beer_lambert = exp(-absorption_coeff * path_len);
+        float f_glass = FresnelSchlickScalar(NdotV, f0_dielectric);
+        vec3 refl_glass = SampleSkyEnv(R, roughness, sky_color, ground_color, L, sun_color);
+        vec3 trans_env = SampleSkyEnv(-V, 0.05, sky_color, ground_color, L, sun_color);
+        vec3 glass_radiance = f_glass * refl_glass + (1.0 - f_glass) * beer_lambert * base_color * trans_env;
+        radiance = mix(radiance, glass_radiance, transmission);
+    }
+
+    radiance += mat.emissive_category.rgb;
+
+    float fog_ext = max(ubo.sky_color_fog.w, 0.0);
+    if (fog_ext > 0.0) {
+        float fog_trans = exp(-fog_ext * t_best);
+        vec3 fog_color = mix(ground_color, sky_color, 0.65);
+        radiance = mix(fog_color, radiance, fog_trans);
+    }
+
+    imageStore(out_color, coord, vec4(max(radiance, vec3(0.0)), 1.0));
+    imageStore(out_depth, coord, vec4(t_best, 0.0, 0.0, 0.0));
+    imageStore(out_instance_id, coord, uvec4(best_ids.x, 0u, 0u, 0u));
+    imageStore(out_material_id, coord, uvec4(best_ids.z, 0u, 0u, 0u));
+}
