@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stddef.h>
 #include <map>
 #include <memory>
 #include <optional>
@@ -15,9 +16,21 @@
 
 // ---------------------------------------------------------------------------
 // Standard FMI 2.0 Co-Simulation C ABI Definitions (Zero External Dependencies)
-// Conforms to Modelica Association FMI 2.0.x Standard Specification.
+// Conforms to Modelica Association FMI 2.0.x Standard Specification
+// (fmi2TypesPlatform.h and complete fmi2FunctionTypes.h).
+// Guarded with official Modelica FMI 2.0 include guards so downstream code can
+// include official FMI 2.0 headers in either order without ABI collisions.
 // ---------------------------------------------------------------------------
+#ifndef fmi2TypesPlatform_h
+#define fmi2TypesPlatform_h
+
+#ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifndef fmi2TypesPlatform
+#define fmi2TypesPlatform "default"
+#endif
 
 typedef void* fmi2Component;
 typedef void* fmi2ComponentEnvironment;
@@ -30,8 +43,25 @@ typedef char fmi2Char;
 typedef const fmi2Char* fmi2String;
 typedef char fmi2Byte;
 
-constexpr fmi2Boolean fmi2True = 1;
-constexpr fmi2Boolean fmi2False = 0;
+#ifndef fmi2True
+#define fmi2True 1
+#endif
+#ifndef fmi2False
+#define fmi2False 0
+#endif
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+
+#endif  // fmi2TypesPlatform_h
+
+#ifndef fmi2FunctionTypes_h
+#define fmi2FunctionTypes_h
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 typedef enum {
     fmi2OK = 0,
@@ -46,6 +76,13 @@ typedef enum {
     fmi2ModelExchange = 0,
     fmi2CoSimulation = 1,
 } fmi2Type;
+
+typedef enum {
+    fmi2DoStepStatus = 0,
+    fmi2PendingStatus = 1,
+    fmi2LastSuccessfulTime = 2,
+    fmi2Terminated = 3,
+} fmi2StatusKind;
 
 typedef void (*fmi2CallbackLogger)(fmi2ComponentEnvironment,
                                    fmi2String,
@@ -65,43 +102,118 @@ typedef struct {
     fmi2ComponentEnvironment componentEnvironment;
 } fmi2CallbackFunctions;
 
-typedef fmi2Component (*fmi2InstantiateTYPE)(fmi2String instanceName,
-                                             fmi2Type fmuType,
-                                             fmi2String fmuGUID,
-                                             fmi2String fmuResourceLocation,
-                                             const fmi2CallbackFunctions* functions,
-                                             fmi2Boolean visible,
-                                             fmi2Boolean loggingOn);
+typedef struct {
+    fmi2Boolean newDiscreteStatesNeeded;
+    fmi2Boolean terminateSimulation;
+    fmi2Boolean nominalsOfContinuousStatesChanged;
+    fmi2Boolean valuesOfContinuousStatesChanged;
+    fmi2Boolean nextEventTimeDefined;
+    fmi2Real nextEventTime;
+} fmi2EventInfo;
 
-typedef fmi2Status (*fmi2SetupExperimentTYPE)(fmi2Component c,
-                                              fmi2Boolean toleranceDefined,
-                                              fmi2Real tolerance,
-                                              fmi2Real startTime,
-                                              fmi2Boolean stopTimeDefined,
-                                              fmi2Real stopTime);
+// Common FMI 2.0 function types (official Modelica FMI 2.0.x signatures)
+typedef const char* fmi2GetTypesPlatformTYPE(void);
+typedef const char* fmi2GetVersionTYPE(void);
+typedef fmi2Status fmi2SetDebugLoggingTYPE(fmi2Component, fmi2Boolean, size_t, const fmi2String[]);
+typedef fmi2Component fmi2InstantiateTYPE(fmi2String,
+                                          fmi2Type,
+                                          fmi2String,
+                                          fmi2String,
+                                          const fmi2CallbackFunctions*,
+                                          fmi2Boolean,
+                                          fmi2Boolean);
+typedef void fmi2FreeInstanceTYPE(fmi2Component);
+typedef fmi2Status fmi2SetupExperimentTYPE(
+    fmi2Component, fmi2Boolean, fmi2Real, fmi2Real, fmi2Boolean, fmi2Real);
+typedef fmi2Status fmi2EnterInitializationModeTYPE(fmi2Component);
+typedef fmi2Status fmi2ExitInitializationModeTYPE(fmi2Component);
+typedef fmi2Status fmi2TerminateTYPE(fmi2Component);
+typedef fmi2Status fmi2ResetTYPE(fmi2Component);
+typedef fmi2Status fmi2GetRealTYPE(fmi2Component, const fmi2ValueReference[], size_t, fmi2Real[]);
+typedef fmi2Status fmi2GetIntegerTYPE(fmi2Component,
+                                      const fmi2ValueReference[],
+                                      size_t,
+                                      fmi2Integer[]);
+typedef fmi2Status fmi2GetBooleanTYPE(fmi2Component,
+                                      const fmi2ValueReference[],
+                                      size_t,
+                                      fmi2Boolean[]);
+typedef fmi2Status fmi2GetStringTYPE(fmi2Component,
+                                     const fmi2ValueReference[],
+                                     size_t,
+                                     fmi2String[]);
+typedef fmi2Status fmi2SetRealTYPE(fmi2Component,
+                                   const fmi2ValueReference[],
+                                   size_t,
+                                   const fmi2Real[]);
+typedef fmi2Status fmi2SetIntegerTYPE(fmi2Component,
+                                      const fmi2ValueReference[],
+                                      size_t,
+                                      const fmi2Integer[]);
+typedef fmi2Status fmi2SetBooleanTYPE(fmi2Component,
+                                      const fmi2ValueReference[],
+                                      size_t,
+                                      const fmi2Boolean[]);
+typedef fmi2Status fmi2SetStringTYPE(fmi2Component,
+                                     const fmi2ValueReference[],
+                                     size_t,
+                                     const fmi2String[]);
+typedef fmi2Status fmi2GetFMUstateTYPE(fmi2Component, fmi2FMUstate*);
+typedef fmi2Status fmi2SetFMUstateTYPE(fmi2Component, fmi2FMUstate);
+typedef fmi2Status fmi2FreeFMUstateTYPE(fmi2Component, fmi2FMUstate*);
+typedef fmi2Status fmi2SerializedFMUstateSizeTYPE(fmi2Component, fmi2FMUstate, size_t*);
+typedef fmi2Status fmi2SerializeFMUstateTYPE(fmi2Component, fmi2FMUstate, fmi2Byte[], size_t);
+typedef fmi2Status fmi2DeSerializeFMUstateTYPE(fmi2Component,
+                                               const fmi2Byte[],
+                                               size_t,
+                                               fmi2FMUstate*);
+typedef fmi2Status fmi2GetDirectionalDerivativeTYPE(fmi2Component,
+                                                    const fmi2ValueReference[],
+                                                    size_t,
+                                                    const fmi2ValueReference[],
+                                                    size_t,
+                                                    const fmi2Real[],
+                                                    fmi2Real[]);
 
-typedef fmi2Status (*fmi2EnterInitializationModeTYPE)(fmi2Component c);
-typedef fmi2Status (*fmi2ExitInitializationModeTYPE)(fmi2Component c);
-typedef fmi2Status (*fmi2TerminateTYPE)(fmi2Component c);
-typedef fmi2Status (*fmi2ResetTYPE)(fmi2Component c);
-typedef void (*fmi2FreeInstanceTYPE)(fmi2Component c);
+// Model Exchange FMI 2.0 function types
+typedef fmi2Status fmi2EnterEventModeTYPE(fmi2Component);
+typedef fmi2Status fmi2NewDiscreteStatesTYPE(fmi2Component, fmi2EventInfo*);
+typedef fmi2Status fmi2EnterContinuousTimeModeTYPE(fmi2Component);
+typedef fmi2Status fmi2CompletedIntegratorStepTYPE(fmi2Component,
+                                                   fmi2Boolean,
+                                                   fmi2Boolean*,
+                                                   fmi2Boolean*);
+typedef fmi2Status fmi2SetTimeTYPE(fmi2Component, fmi2Real);
+typedef fmi2Status fmi2SetContinuousStatesTYPE(fmi2Component, const fmi2Real[], size_t);
+typedef fmi2Status fmi2GetDerivativesTYPE(fmi2Component, fmi2Real[], size_t);
+typedef fmi2Status fmi2GetEventIndicatorsTYPE(fmi2Component, fmi2Real[], size_t);
+typedef fmi2Status fmi2GetContinuousStatesTYPE(fmi2Component, fmi2Real[], size_t);
+typedef fmi2Status fmi2GetNominalsOfContinuousStatesTYPE(fmi2Component, fmi2Real[], size_t);
 
-typedef fmi2Status (*fmi2SetRealTYPE)(fmi2Component c,
-                                      const fmi2ValueReference vr[],
-                                      size_t nvr,
-                                      const fmi2Real value[]);
+// Co-Simulation FMI 2.0 function types
+typedef fmi2Status fmi2SetRealInputDerivativesTYPE(fmi2Component,
+                                                   const fmi2ValueReference[],
+                                                   size_t,
+                                                   const fmi2Integer[],
+                                                   const fmi2Real[]);
+typedef fmi2Status fmi2GetRealOutputDerivativesTYPE(fmi2Component,
+                                                    const fmi2ValueReference[],
+                                                    size_t,
+                                                    const fmi2Integer[],
+                                                    fmi2Real[]);
+typedef fmi2Status fmi2DoStepTYPE(fmi2Component, fmi2Real, fmi2Real, fmi2Boolean);
+typedef fmi2Status fmi2CancelStepTYPE(fmi2Component);
+typedef fmi2Status fmi2GetStatusTYPE(fmi2Component, const fmi2StatusKind, fmi2Status*);
+typedef fmi2Status fmi2GetRealStatusTYPE(fmi2Component, const fmi2StatusKind, fmi2Real*);
+typedef fmi2Status fmi2GetIntegerStatusTYPE(fmi2Component, const fmi2StatusKind, fmi2Integer*);
+typedef fmi2Status fmi2GetBooleanStatusTYPE(fmi2Component, const fmi2StatusKind, fmi2Boolean*);
+typedef fmi2Status fmi2GetStringStatusTYPE(fmi2Component, const fmi2StatusKind, fmi2String*);
 
-typedef fmi2Status (*fmi2GetRealTYPE)(fmi2Component c,
-                                      const fmi2ValueReference vr[],
-                                      size_t nvr,
-                                      fmi2Real value[]);
-
-typedef fmi2Status (*fmi2DoStepTYPE)(fmi2Component c,
-                                     fmi2Real currentCommunicationPoint,
-                                     fmi2Real communicationStepSize,
-                                     fmi2Boolean noSetFMUStatePriorToCurrentPoint);
-
+#ifdef __cplusplus
 }  // extern "C"
+#endif
+
+#endif  // fmi2FunctionTypes_h
 
 namespace gs {
 
@@ -125,11 +237,22 @@ struct Fmi2VehicleVariableMap {
     fmi2ValueReference vr_yaw_rate = 18;
 };
 
+struct Fmi2ScalarVariable {
+    std::string name;
+    fmi2ValueReference vr = 0;
+    std::string causality;
+    std::string variability;
+    std::string initial;
+    bool is_real = false;
+};
+
 struct Fmi2ModelDescription {
+    std::string fmi_version;
     std::string model_name;
     std::string model_identifier;
     std::string guid;
     std::map<std::string, fmi2ValueReference> name_to_vr;
+    std::map<std::string, Fmi2ScalarVariable> variables;
 };
 
 struct Fmi2VehicleConfig {
@@ -165,6 +288,14 @@ public:
     bool Initialize(std::string* err_out = nullptr);
     bool IsInitialized() const { return initialized_; }
 
+    // Reset the FMU to initial state (calls fmi2Reset when available, or re-instantiates).
+    bool Reset(std::string* err_out = nullptr);
+
+    // Fault / status diagnostics from FMI 2.0 calls.
+    bool IsFaulted() const { return fmu_faulted_; }
+    fmi2Status LastStatus() const { return last_status_; }
+    const std::string& LastError() const { return last_error_; }
+
     void SetRoadFriction(float mu) { road_mu_ = mu; }
     float RoadFriction() const { return road_mu_; }
 
@@ -184,35 +315,61 @@ public:
     const Fmi2VehicleVariableMap& VariableMap() const { return config_.vr_map; }
 
 private:
+    void InitializeChassisState();
     void Shutdown();
+    bool RunInitializationSequence(std::string* err_out);
+    void RecordFmiFault(const char* op_name, fmi2Status status);
     bool ResolveLibraryPath(std::string* so_path_out,
                             std::string* resource_uri_out,
                             std::string* err_out);
 
+    EntityId vehicle_id_{};
     Fmi2VehicleConfig config_{};
     Transform3f initial_pose_ = Transform3f::Identity();
     float initial_speed_mps_ = 0.0f;
     float road_mu_ = 0.95f;
     std::string model_name_;
+    std::string model_identifier_;
+    std::string resource_uri_;
     std::string temp_extract_dir_;
+
+    // Optional variable presence & mutability flags (all true for direct .so; refined from XML)
+    bool has_road_mu_ = true;
+    bool road_mu_settable_in_step_ = true;
+    bool has_z_ = true;
+    bool has_pitch_ = true;
+    bool has_roll_ = true;
+    bool has_vy_ = true;
+    bool has_yaw_rate_ = true;
+
+    // Initial-mode output seeding flags (true for direct .so; exact/approx only for XML FMUs)
+    bool can_seed_x_ = true;
+    bool can_seed_y_ = true;
+    bool can_seed_z_ = true;
+    bool can_seed_yaw_ = true;
+    bool can_seed_vx_ = true;
 
     void* dl_handle_ = nullptr;
     fmi2Component component_ = nullptr;
     fmi2CallbackFunctions callbacks_{};
     bool initialized_ = false;
     bool terminated_ = false;
+    bool fmu_faulted_ = false;
+    bool fmu_fatal_ = false;
+    fmi2Status last_status_ = fmi2OK;
+    std::string last_error_;
 
     // Resolved FMI 2.0 C function pointers
-    fmi2InstantiateTYPE fn_instantiate_ = nullptr;
-    fmi2SetupExperimentTYPE fn_setup_experiment_ = nullptr;
-    fmi2EnterInitializationModeTYPE fn_enter_init_ = nullptr;
-    fmi2ExitInitializationModeTYPE fn_exit_init_ = nullptr;
-    fmi2SetRealTYPE fn_set_real_ = nullptr;
-    fmi2GetRealTYPE fn_get_real_ = nullptr;
-    fmi2DoStepTYPE fn_do_step_ = nullptr;
-    fmi2TerminateTYPE fn_terminate_ = nullptr;
-    fmi2FreeInstanceTYPE fn_free_instance_ = nullptr;
-    fmi2ResetTYPE fn_reset_ = nullptr;
+    fmi2InstantiateTYPE* fn_instantiate_ = nullptr;
+    fmi2SetupExperimentTYPE* fn_setup_experiment_ = nullptr;
+    fmi2EnterInitializationModeTYPE* fn_enter_init_ = nullptr;
+    fmi2ExitInitializationModeTYPE* fn_exit_init_ = nullptr;
+    fmi2SetRealTYPE* fn_set_real_ = nullptr;
+    fmi2GetRealTYPE* fn_get_real_ = nullptr;
+    fmi2DoStepTYPE* fn_do_step_ = nullptr;
+    fmi2TerminateTYPE* fn_terminate_ = nullptr;
+    fmi2FreeInstanceTYPE* fn_free_instance_ = nullptr;
+    fmi2ResetTYPE* fn_reset_ = nullptr;
 
     VehicleChassisState state_{};
 };

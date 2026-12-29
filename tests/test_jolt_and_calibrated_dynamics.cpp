@@ -1,8 +1,13 @@
+#include <dlfcn.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -545,23 +550,233 @@ TEST(CalibratedVehicleDynamicsTest, FourteenDofSquatDiveRollAbsEscAndChassisSens
 }
 
 // ===========================================================================
-// 3. FMI 2.0 Co-Simulation (.fmu / .so) Real dlopen() End-to-End Test
+// 3. FMI 2.0 Co-Simulation (.fmu / .so) Real dlopen() End-to-End & Security Tests
 // ===========================================================================
+
+namespace {
+
+uint32_t ComputeZipCrc32(const std::string& data) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (unsigned char b : data) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+void AppendLe16(std::string* out, uint16_t v) {
+    out->push_back(static_cast<char>(v & 0xFFu));
+    out->push_back(static_cast<char>((v >> 8) & 0xFFu));
+}
+
+void AppendLe32(std::string* out, uint32_t v) {
+    out->push_back(static_cast<char>(v & 0xFFu));
+    out->push_back(static_cast<char>((v >> 8) & 0xFFu));
+    out->push_back(static_cast<char>((v >> 16) & 0xFFu));
+    out->push_back(static_cast<char>((v >> 24) & 0xFFu));
+}
+
+struct ZipEntrySpec {
+    std::string name;
+    std::string data;
+    uint32_t external_attr = (0100644u << 16);
+};
+
+bool WriteStoredZip(const fs::path& zip_path, const std::vector<ZipEntrySpec>& entries) {
+    std::string out;
+    struct CentralRec {
+        uint32_t crc = 0;
+        uint32_t size = 0;
+        uint32_t offset = 0;
+    };
+    std::vector<CentralRec> recs;
+    recs.reserve(entries.size());
+
+    for (const auto& e : entries) {
+        CentralRec rec;
+        rec.crc = ComputeZipCrc32(e.data);
+        rec.size = static_cast<uint32_t>(e.data.size());
+        rec.offset = static_cast<uint32_t>(out.size());
+        recs.push_back(rec);
+
+        AppendLe32(&out, 0x04034b50u);  // Local file header signature
+        AppendLe16(&out, 20u);          // Version needed
+        AppendLe16(&out, 0u);           // Flags
+        AppendLe16(&out, 0u);           // Compression: STORED
+        AppendLe16(&out, 0u);           // Mod time
+        AppendLe16(&out, 0u);           // Mod date
+        AppendLe32(&out, rec.crc);
+        AppendLe32(&out, rec.size);
+        AppendLe32(&out, rec.size);
+        AppendLe16(&out, static_cast<uint16_t>(e.name.size()));
+        AppendLe16(&out, 0u);           // Extra length
+        out.append(e.name);
+        out.append(e.data);
+    }
+
+    const uint32_t cd_offset = static_cast<uint32_t>(out.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        const auto& rec = recs[i];
+        AppendLe32(&out, 0x02014b50u);              // Central directory header signature
+        AppendLe16(&out, static_cast<uint16_t>((3u << 8) | 20u));  // Unix + v2.0
+        AppendLe16(&out, 20u);                      // Version needed
+        AppendLe16(&out, 0u);                       // Flags
+        AppendLe16(&out, 0u);                       // Compression: STORED
+        AppendLe16(&out, 0u);                       // Mod time
+        AppendLe16(&out, 0u);                       // Mod date
+        AppendLe32(&out, rec.crc);
+        AppendLe32(&out, rec.size);
+        AppendLe32(&out, rec.size);
+        AppendLe16(&out, static_cast<uint16_t>(e.name.size()));
+        AppendLe16(&out, 0u);                       // Extra len
+        AppendLe16(&out, 0u);                       // Comment len
+        AppendLe16(&out, 0u);                       // Disk number start
+        AppendLe16(&out, 0u);                       // Internal attrs
+        AppendLe32(&out, e.external_attr);          // External attrs (Unix mode in high 16 bits)
+        AppendLe32(&out, rec.offset);
+        out.append(e.name);
+    }
+    const uint32_t cd_size = static_cast<uint32_t>(out.size()) - cd_offset;
+
+    AppendLe32(&out, 0x06054b50u);  // End of central directory signature
+    AppendLe16(&out, 0u);
+    AppendLe16(&out, 0u);
+    AppendLe16(&out, static_cast<uint16_t>(entries.size()));
+    AppendLe16(&out, static_cast<uint16_t>(entries.size()));
+    AppendLe32(&out, cd_size);
+    AppendLe32(&out, cd_offset);
+    AppendLe16(&out, 0u);
+
+    std::ofstream ofs(zip_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs.write(out.data(), static_cast<std::streamsize>(out.size()));
+    return ofs.good();
+}
+
+std::string ReadBinaryFile(const fs::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+}
+
+std::string MakeValidVehicleModelDescriptionXml(const std::string& model_id) {
+    return std::string(R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<fmiModelDescription fmiVersion="2.0" modelName="TestSedanFMU" guid="{1234-abcd}">
+  <CoSimulation modelIdentifier=")XML") +
+           model_id +
+           R"XML(" canHandleVariableCommunicationStepSize="true"/>
+  <ModelVariables>
+    <ScalarVariable name="throttle" valueReference="0" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="brake" valueReference="1" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="steer_rad" valueReference="2" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="road_mu" valueReference="3" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="x" valueReference="10" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="y" valueReference="11" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="z" valueReference="12" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="yaw" valueReference="13" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="pitch" valueReference="14" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="roll" valueReference="15" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="vx" valueReference="16" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="vy" valueReference="17" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="yaw_rate" valueReference="18" causality="output"><Real/></ScalarVariable>
+  </ModelVariables>
+</fmiModelDescription>)XML";
+}
+
+struct ScopedTempDir {
+    fs::path path;
+    explicit ScopedTempDir(const std::string& prefix) {
+        std::string tmpl = (fs::temp_directory_path() / (prefix + "_XXXXXX")).string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char* dir = ::mkdtemp(buf.data());
+        if (dir) {
+            path = fs::path(dir);
+        }
+    }
+    ~ScopedTempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    }
+};
+
+std::set<std::string> SnapshotGsFmuTempDirs() {
+    std::set<std::string> result;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(fs::temp_directory_path(), ec)) {
+        if (ec) break;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("gs_fmu_", 0) == 0) {
+            result.insert(name);
+        }
+    }
+    return result;
+}
+
+struct TestFmuDiagnostics {
+    void* handle = nullptr;
+    void (*reset_diag)() = nullptr;
+    int (*get_real_after_error)() = nullptr;
+    int (*reset_calls)() = nullptr;
+    int (*prefixed_instantiates)() = nullptr;
+    int (*terminate_after_fatal)() = nullptr;
+    int (*free_after_fatal)() = nullptr;
+    int (*road_mu_set_during_step)() = nullptr;
+    double (*last_init_road_mu)() = nullptr;
+
+    bool Open(const std::string& so_path) {
+        handle = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle) return false;
+        reset_diag = reinterpret_cast<void (*)()>(
+            ::dlsym(handle, "gs_test_fmu_reset_diagnostics"));
+        get_real_after_error = reinterpret_cast<int (*)()>(
+            ::dlsym(handle, "gs_test_fmu_get_real_after_error_count"));
+        reset_calls = reinterpret_cast<int (*)()>(
+            ::dlsym(handle, "gs_test_fmu_reset_call_count"));
+        prefixed_instantiates = reinterpret_cast<int (*)()>(
+            ::dlsym(handle, "gs_test_fmu_prefixed_instantiate_count"));
+        terminate_after_fatal = reinterpret_cast<int (*)()>(
+            ::dlsym(handle, "gs_test_fmu_terminate_after_fatal_count"));
+        free_after_fatal = reinterpret_cast<int (*)()>(
+            ::dlsym(handle, "gs_test_fmu_free_after_fatal_count"));
+        road_mu_set_during_step = reinterpret_cast<int (*)()>(
+            ::dlsym(handle, "gs_test_fmu_road_mu_set_during_step_count"));
+        last_init_road_mu = reinterpret_cast<double (*)()>(
+            ::dlsym(handle, "gs_test_fmu_last_init_road_mu"));
+        return reset_diag && get_real_after_error && reset_calls && prefixed_instantiates &&
+               terminate_after_fatal && free_after_fatal && road_mu_set_during_step &&
+               last_init_road_mu;
+    }
+
+    ~TestFmuDiagnostics() {
+        if (handle) {
+            ::dlclose(handle);
+            handle = nullptr;
+        }
+    }
+};
+
+}  // namespace
 
 TEST(Fmi2VehicleModelTest, ParseModelDescriptionXmlAndDlopenCoSimulationStep) {
     // Verify FMI 2.0 modelDescription.xml parser
     const std::string xml = R"XML(<?xml version="1.0" encoding="UTF-8"?>
 <fmiModelDescription fmiVersion="2.0" modelName="TestSedanFMU" guid="{1234-abcd}">
+  <!-- <ScalarVariable name="throttle" valueReference="999" causality="input"><Real/></ScalarVariable> -->
   <CoSimulation modelIdentifier="fmi2_test_vehicle" canHandleVariableCommunicationStepSize="true"/>
   <ModelVariables>
-    <ScalarVariable name="throttle" valueReference="0" causality="input"/>
-    <ScalarVariable name="brake" valueReference="1" causality="input"/>
-    <ScalarVariable name="steer_rad" valueReference="2" causality="input"/>
-    <ScalarVariable name="road_mu" valueReference="3" causality="input"/>
-    <ScalarVariable name="x" valueReference="10" causality="output"/>
-    <ScalarVariable name="y" valueReference="11" causality="output"/>
-    <ScalarVariable name="yaw" valueReference="13" causality="output"/>
-    <ScalarVariable name="vx" valueReference="16" causality="output"/>
+    <ScalarVariable name="throttle" valueReference="0" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="brake" valueReference="1" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="steer_rad" valueReference="2" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="road_mu" valueReference="3" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="x" valueReference="10" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="y" valueReference="11" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="yaw" valueReference="13" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="vx" valueReference="16" causality="output"><Real/></ScalarVariable>
   </ModelVariables>
 </fmiModelDescription>)XML";
 
@@ -569,6 +784,7 @@ TEST(Fmi2VehicleModelTest, ParseModelDescriptionXmlAndDlopenCoSimulationStep) {
     std::string xml_err;
     ASSERT_TRUE(gs::Fmi2VehicleDynamicsModel::ParseModelDescriptionXml(xml, &desc, &xml_err))
         << xml_err;
+    EXPECT_EQ(desc.fmi_version, "2.0");
     EXPECT_EQ(desc.model_name, "TestSedanFMU");
     EXPECT_EQ(desc.model_identifier, "fmi2_test_vehicle");
     EXPECT_EQ(desc.guid, "{1234-abcd}");
@@ -588,6 +804,7 @@ TEST(Fmi2VehicleModelTest, ParseModelDescriptionXmlAndDlopenCoSimulationStep) {
     std::string init_err;
     ASSERT_TRUE(fmu.Initialize(&init_err)) << init_err;
     ASSERT_TRUE(fmu.IsInitialized());
+    EXPECT_FALSE(fmu.IsFaulted());
 
     gs::RationalTime t(0, 1);
     const gs::RationalTime dt = gs::RationalTime::FromMilliseconds(20);
@@ -625,4 +842,560 @@ TEST(Fmi2VehicleModelTest, ParseModelDescriptionXmlAndDlopenCoSimulationStep) {
     }
 
     EXPECT_LT(fmu.State().speed_mps, v_after_accel * 0.25f);
+    EXPECT_FALSE(fmu.IsFaulted());
+}
+
+TEST(Fmi2VehicleModelTest, XmlParserHardeningVersionCommentsTypeAndRequiredVars) {
+    // 1. Reject non-2.0 fmiVersion
+    {
+        const std::string xml_v1 = R"XML(
+<fmiModelDescription fmiVersion="1.0" modelName="OldFmu" guid="{old}">
+  <CoSimulation modelIdentifier="old_fmu"/>
+</fmiModelDescription>)XML";
+        gs::Fmi2ModelDescription desc;
+        std::string err;
+        EXPECT_FALSE(gs::Fmi2VehicleDynamicsModel::ParseModelDescriptionXml(xml_v1, &desc, &err));
+        EXPECT_NE(err.find("fmiVersion"), std::string::npos);
+    }
+
+    // 2. Reject non-Real scalar variables from name_to_vr & strip comments properly
+    {
+        const std::string xml = R"XML(
+<fmiModelDescription fmiVersion="2.0" modelName="TypedFmu" guid="{typed}">
+  <!-- <CoSimulation modelIdentifier="commented_out_evil"/> -->
+  <CoSimulation modelIdentifier="real_fmu"/>
+  <ModelVariables>
+    <ScalarVariable name="throttle" valueReference="0" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="gear_int" valueReference="1" causality="input"><Integer/></ScalarVariable>
+    <ScalarVariable name="flag_bool" valueReference="2" causality="input"><Boolean/></ScalarVariable>
+    <ScalarVariable name="self_closed" valueReference="3" causality="input"/>
+  </ModelVariables>
+</fmiModelDescription>)XML";
+        gs::Fmi2ModelDescription desc;
+        std::string err;
+        ASSERT_TRUE(gs::Fmi2VehicleDynamicsModel::ParseModelDescriptionXml(xml, &desc, &err)) << err;
+        EXPECT_EQ(desc.model_identifier, "real_fmu");
+        EXPECT_EQ(desc.name_to_vr.count("throttle"), 1u);
+        EXPECT_EQ(desc.name_to_vr.count("gear_int"), 0u);
+        EXPECT_EQ(desc.name_to_vr.count("flag_bool"), 0u);
+        EXPECT_EQ(desc.name_to_vr.count("self_closed"), 0u);
+        EXPECT_FALSE(desc.variables["gear_int"].is_real);
+        EXPECT_FALSE(desc.variables["self_closed"].is_real);
+    }
+
+    // 3. Explicit diagnostic error when required variables are missing or have wrong causality
+    {
+        std::string lib_path = Fmi2TestLibraryPath();
+        ASSERT_TRUE(fs::exists(lib_path));
+        ScopedTempDir tmp("gs_fmi2_xml_req");
+        ASSERT_FALSE(tmp.path.empty());
+        fs::create_directories(tmp.path / "binaries" / "linux64");
+        fs::copy_file(lib_path, tmp.path / "binaries" / "linux64" / "fmi2_test_vehicle.so");
+
+        const std::string bad_xml = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<fmiModelDescription fmiVersion="2.0" modelName="IncompleteFmu" guid="{inc}">
+  <CoSimulation modelIdentifier="fmi2_test_vehicle"/>
+  <ModelVariables>
+    <ScalarVariable name="throttle" valueReference="0" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="brake" valueReference="1" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="steer_rad" valueReference="2" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="x" valueReference="10" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="y" valueReference="11" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="yaw" valueReference="13" causality="output"><Real/></ScalarVariable>
+  </ModelVariables>
+</fmiModelDescription>)XML";
+        std::ofstream(tmp.path / "modelDescription.xml") << bad_xml;
+
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = tmp.path.string();
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{101, 1}, cfg);
+        std::string err;
+        EXPECT_FALSE(fmu.Initialize(&err));
+        EXPECT_NE(err.find("throttle"), std::string::npos) << err;
+        EXPECT_NE(err.find("vx"), std::string::npos) << err;
+    }
+}
+
+TEST(Fmi2VehicleModelTest, ZipSlipSymlinkAndTempDirCleanupOnFailedInit) {
+    ScopedTempDir tmp("gs_fmi2_zipslip");
+    ASSERT_FALSE(tmp.path.empty());
+
+    // 1. Zip Slip rejection: "../evil.so" inside .fmu
+    {
+        const fs::path zip_slip_fmu = tmp.path / "zip_slip.fmu";
+        ASSERT_TRUE(WriteStoredZip(
+            zip_slip_fmu,
+            {
+                {"modelDescription.xml", MakeValidVehicleModelDescriptionXml("fmi2_test_vehicle")},
+                {"../evil.so", "malicious_payload"},
+            }));
+
+        const auto before_dirs = SnapshotGsFmuTempDirs();
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = zip_slip_fmu.string();
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{102, 1}, cfg);
+        std::string err;
+        EXPECT_FALSE(fmu.Initialize(&err));
+        EXPECT_FALSE(fmu.IsInitialized());
+        EXPECT_NE(err.find("Zip Slip"), std::string::npos) << err;
+        // Temp directory MUST be cleaned up immediately on failed Initialize(), before dtor!
+        EXPECT_EQ(SnapshotGsFmuTempDirs(), before_dirs);
+        EXPECT_FALSE(fs::exists(fs::temp_directory_path() / "evil.so"));
+    }
+
+    // 2. Symlink entry rejection inside .fmu
+    {
+        const fs::path symlink_fmu = tmp.path / "symlink_attack.fmu";
+        ASSERT_TRUE(WriteStoredZip(
+            symlink_fmu,
+            {
+                {"modelDescription.xml", MakeValidVehicleModelDescriptionXml("fmi2_test_vehicle")},
+                {"binaries/linux64/fmi2_test_vehicle.so", "/etc/passwd", (0120777u << 16)},
+            }));
+
+        const auto before_dirs = SnapshotGsFmuTempDirs();
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = symlink_fmu.string();
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{103, 1}, cfg);
+        std::string err;
+        EXPECT_FALSE(fmu.Initialize(&err));
+        EXPECT_NE(err.find("Symlink"), std::string::npos) << err;
+        EXPECT_EQ(SnapshotGsFmuTempDirs(), before_dirs);
+    }
+
+    // 3. Temp dir cleanup when dlopen() fails on a corrupt .so inside a zipped .fmu
+    {
+        const fs::path bad_elf_fmu = tmp.path / "bad_elf.fmu";
+        ASSERT_TRUE(WriteStoredZip(
+            bad_elf_fmu,
+            {
+                {"modelDescription.xml", MakeValidVehicleModelDescriptionXml("fmi2_test_vehicle")},
+                {"binaries/linux64/fmi2_test_vehicle.so", "NOT_A_VALID_ELF_SHARED_OBJECT"},
+            }));
+
+        const auto before_dirs = SnapshotGsFmuTempDirs();
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = bad_elf_fmu.string();
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{104, 1}, cfg);
+        std::string err;
+        EXPECT_FALSE(fmu.Initialize(&err));
+        EXPECT_NE(err.find("dlopen"), std::string::npos) << err;
+        // Verify /tmp/gs_fmu_* was removed while fmu is still alive!
+        EXPECT_EQ(SnapshotGsFmuTempDirs(), before_dirs);
+    }
+}
+
+TEST(Fmi2VehicleModelTest, ModelIdentifierPathTraversalAndSymlinkContainmentRejected) {
+    ScopedTempDir tmp("gs_fmi2_traversal");
+    ASSERT_FALSE(tmp.path.empty());
+
+    // 1. Path traversal in modelIdentifier ("../../etc/passwd") in unpacked FMU
+    {
+        const fs::path unpacked = tmp.path / "unpacked_traversal";
+        fs::create_directories(unpacked / "binaries" / "linux64");
+        std::ofstream(unpacked / "modelDescription.xml")
+            << MakeValidVehicleModelDescriptionXml("../../etc/passwd");
+
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = unpacked.string();
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{105, 1}, cfg);
+        std::string err;
+        EXPECT_FALSE(fmu.Initialize(&err));
+        EXPECT_NE(err.find("modelIdentifier"), std::string::npos) << err;
+    }
+
+    // 2. Path traversal in modelIdentifier inside zipped FMU cleans up temp dir too
+    {
+        const fs::path zip_fmu = tmp.path / "traversal_model_id.fmu";
+        ASSERT_TRUE(WriteStoredZip(
+            zip_fmu,
+            {
+                {"modelDescription.xml", MakeValidVehicleModelDescriptionXml("../../etc/passwd")},
+            }));
+
+        const auto before_dirs = SnapshotGsFmuTempDirs();
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = zip_fmu.string();
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{106, 1}, cfg);
+        std::string err;
+        EXPECT_FALSE(fmu.Initialize(&err));
+        EXPECT_NE(err.find("modelIdentifier"), std::string::npos) << err;
+        EXPECT_EQ(SnapshotGsFmuTempDirs(), before_dirs);
+    }
+
+    // 3. Symlink .so inside unpacked FMU pointing outside fmu_root is rejected before dlopen()
+    {
+        std::string lib_path = Fmi2TestLibraryPath();
+        ASSERT_TRUE(fs::exists(lib_path));
+        const fs::path unpacked = tmp.path / "symlink_escape";
+        fs::create_directories(unpacked / "binaries" / "linux64");
+        std::ofstream(unpacked / "modelDescription.xml")
+            << MakeValidVehicleModelDescriptionXml("fmi2_test_vehicle");
+        fs::create_symlink(fs::canonical(lib_path),
+                           unpacked / "binaries" / "linux64" / "fmi2_test_vehicle.so");
+
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = unpacked.string();
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{107, 1}, cfg);
+        std::string err;
+        EXPECT_FALSE(fmu.Initialize(&err));
+        EXPECT_NE(err.find("outside FMU root"), std::string::npos) << err;
+    }
+}
+
+TEST(Fmi2VehicleModelTest, ShellMetacharactersInFmuFilenameNoShellExecution) {
+    std::string lib_path = Fmi2TestLibraryPath();
+    ASSERT_TRUE(fs::exists(lib_path));
+    const std::string so_bytes = ReadBinaryFile(lib_path);
+    ASSERT_FALSE(so_bytes.empty());
+
+    ScopedTempDir tmp("gs_fmi2_shell");
+    ASSERT_FALSE(tmp.path.empty());
+
+    const std::string pid_str = std::to_string(::getpid());
+    const std::string marker1 = "gs_fmi2_cmd_inj_1_" + pid_str;
+    const std::string marker2 = "gs_fmi2_cmd_inj_2_" + pid_str;
+    std::error_code ec;
+    fs::remove(marker1, ec);
+    fs::remove(marker2, ec);
+
+    // Filename packed with shell metacharacters ($(), backticks, semicolons, quotes, spaces)
+    const fs::path tricky_fmu =
+        tmp.path / ("vehicle $(touch " + marker1 + ") `touch " + marker2 + "`;'test'.fmu");
+    ASSERT_TRUE(WriteStoredZip(
+        tricky_fmu,
+        {
+            {"modelDescription.xml", MakeValidVehicleModelDescriptionXml("fmi2_test_vehicle")},
+            {"binaries/linux64/fmi2_test_vehicle.so", so_bytes},
+        }));
+
+    const auto before_dirs = SnapshotGsFmuTempDirs();
+    {
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = tricky_fmu.string();
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{108, 1}, cfg);
+        std::string err;
+        ASSERT_TRUE(fmu.Initialize(&err)) << err;
+        EXPECT_TRUE(fmu.IsInitialized());
+
+        gs::LatchedDomainValues lv;
+        lv.has_longitudinal = true;
+        lv.longitudinal_mode = gs::LongitudinalMode::kThrottleBrakePedal;
+        lv.throttle = 0.5f;
+        fmu.Step(gs::RationalTime(0, 1), gs::RationalTime::FromMilliseconds(20), lv);
+        EXPECT_GT(fmu.State().speed_mps, 0.0f);
+    }
+
+    // Zero shell execution occurred AND temp dir was cleaned up on destruction
+    EXPECT_FALSE(fs::exists(marker1));
+    EXPECT_FALSE(fs::exists(marker2));
+    EXPECT_EQ(SnapshotGsFmuTempDirs(), before_dirs);
+    fs::remove(marker1, ec);
+    fs::remove(marker2, ec);
+}
+
+TEST(Fmi2VehicleModelTest, PrefixedSymbolResolutionFromModelIdentifier) {
+    std::string lib_path = Fmi2TestLibraryPath();
+    ASSERT_TRUE(fs::exists(lib_path));
+
+    ScopedTempDir tmp("gs_fmi2_prefixed");
+    ASSERT_FALSE(tmp.path.empty());
+    fs::create_directories(tmp.path / "binaries" / "linux64");
+    const fs::path copied_so = tmp.path / "binaries" / "linux64" / "prefixed_test_fmu.so";
+    fs::copy_file(lib_path, copied_so);
+    std::ofstream(tmp.path / "modelDescription.xml")
+        << MakeValidVehicleModelDescriptionXml("prefixed_test_fmu");
+
+    TestFmuDiagnostics diag;
+    ASSERT_TRUE(diag.Open(copied_so.string()));
+    diag.reset_diag();
+
+    gs::Fmi2VehicleConfig cfg;
+    cfg.fmu_or_so_path = tmp.path.string();
+    gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{109, 1}, cfg);
+    std::string err;
+    ASSERT_TRUE(fmu.Initialize(&err)) << err;
+    EXPECT_GE(diag.prefixed_instantiates(), 1)
+        << "Initialize() must resolve <modelIdentifier>_fmi2* symbols when exported";
+
+    gs::LatchedDomainValues lv;
+    lv.has_longitudinal = true;
+    lv.longitudinal_mode = gs::LongitudinalMode::kThrottleBrakePedal;
+    lv.throttle = 0.6f;
+    fmu.Step(gs::RationalTime(0, 1), gs::RationalTime::FromMilliseconds(20), lv);
+    EXPECT_GT(fmu.State().speed_mps, 0.0f);
+}
+
+TEST(Fmi2VehicleModelTest, Fmi2StatusHandlingDiscardErrorFatalStrictInitAndReset) {
+    std::string lib_path = Fmi2TestLibraryPath();
+    ASSERT_TRUE(fs::exists(lib_path));
+
+    TestFmuDiagnostics diag;
+    ASSERT_TRUE(diag.Open(lib_path));
+
+    const gs::RationalTime dt = gs::RationalTime::FromMilliseconds(20);
+    gs::LatchedDomainValues accel_lv;
+    accel_lv.has_longitudinal = true;
+    accel_lv.longitudinal_mode = gs::LongitudinalMode::kThrottleBrakePedal;
+    accel_lv.throttle = 0.8f;
+
+    // 1. Strict FMU rejecting output writes during init still receives road_mu separately
+    {
+        diag.reset_diag();
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = lib_path;
+        cfg.instance_name = "strict_readonly_outputs";
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{110, 1}, cfg);
+        fmu.SetRoadFriction(0.42f);
+        std::string err;
+        ASSERT_TRUE(fmu.Initialize(&err)) << err;
+        EXPECT_NEAR(diag.last_init_road_mu(), 0.42, 1e-3);
+    }
+
+    // 2. fmi2Discard handling + Reset() via fmi2Reset recovery
+    {
+        diag.reset_diag();
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = lib_path;
+        cfg.instance_name = "fault_discard_on_step2";
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{111, 1}, cfg);
+        std::string err;
+        ASSERT_TRUE(fmu.Initialize(&err)) << err;
+
+        // Step 1 succeeds
+        fmu.Step(gs::RationalTime(0, 1), dt, accel_lv);
+        EXPECT_FALSE(fmu.IsFaulted());
+        EXPECT_EQ(fmu.LastStatus(), fmi2OK);
+        const float x_after_step1 = fmu.State().pose_enu.translation.x;
+
+        // Step 2 returns fmi2Discard -> faulted, holds state, does not call fmi2GetReal
+        gs::MotionSegment seg2 = fmu.Step(dt, dt + dt, accel_lv);
+        EXPECT_TRUE(fmu.IsFaulted());
+        EXPECT_EQ(fmu.LastStatus(), fmi2Discard);
+        EXPECT_FALSE(fmu.LastError().empty());
+        EXPECT_TRUE(seg2.is_breakpoint);
+        EXPECT_FLOAT_EQ(fmu.State().pose_enu.translation.x, x_after_step1);
+        EXPECT_NE(std::find(fmu.State().fault_codes.begin(),
+                            fmu.State().fault_codes.end(),
+                            "FMI2_DISCARD"),
+                  fmu.State().fault_codes.end());
+
+        // Reset() calls fmi2Reset and clears fault state
+        ASSERT_TRUE(fmu.Reset(&err)) << err;
+        EXPECT_GE(diag.reset_calls(), 1);
+        EXPECT_FALSE(fmu.IsFaulted());
+        EXPECT_EQ(fmu.LastStatus(), fmi2OK);
+        EXPECT_TRUE(fmu.State().fault_codes.empty());
+        fmu.Step(gs::RationalTime(0, 1), dt, accel_lv);
+        EXPECT_FALSE(fmu.IsFaulted());
+        EXPECT_GT(fmu.State().speed_mps, 0.0f);
+    }
+
+    // 3. fmi2Error handling: MUST NOT call fmi2GetReal after fmi2Error, and Reset() recovers
+    {
+        diag.reset_diag();
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = lib_path;
+        cfg.instance_name = "fault_error_on_step2";
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{112, 1}, cfg);
+        std::string err;
+        ASSERT_TRUE(fmu.Initialize(&err)) << err;
+
+        fmu.Step(gs::RationalTime(0, 1), dt, accel_lv);
+        EXPECT_FALSE(fmu.IsFaulted());
+
+        fmu.Step(dt, dt + dt, accel_lv);
+        EXPECT_TRUE(fmu.IsFaulted());
+        EXPECT_EQ(fmu.LastStatus(), fmi2Error);
+        EXPECT_EQ(diag.get_real_after_error(), 0)
+            << "fmi2GetReal must NEVER be called after fmi2DoStep returns fmi2Error";
+        EXPECT_NE(std::find(fmu.State().fault_codes.begin(),
+                            fmu.State().fault_codes.end(),
+                            "FMI2_ERROR"),
+                  fmu.State().fault_codes.end());
+
+        // Additional steps while faulted must remain safe no-ops and never call fmi2GetReal
+        fmu.Step(dt + dt, dt + dt + dt, accel_lv);
+        EXPECT_EQ(diag.get_real_after_error(), 0);
+
+        // Reset() recovers via fmi2Reset
+        ASSERT_TRUE(fmu.Reset(&err)) << err;
+        EXPECT_GE(diag.reset_calls(), 1);
+        EXPECT_FALSE(fmu.IsFaulted());
+    }
+
+    // 4. fmi2Fatal handling: MUST NOT call fmi2GetReal, fmi2Reset, fmi2Terminate, or fmi2FreeInstance
+    {
+        diag.reset_diag();
+        {
+            gs::Fmi2VehicleConfig cfg;
+            cfg.fmu_or_so_path = lib_path;
+            cfg.instance_name = "fault_fatal_on_step2";
+            gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{113, 1}, cfg);
+            std::string err;
+            ASSERT_TRUE(fmu.Initialize(&err)) << err;
+
+            fmu.Step(gs::RationalTime(0, 1), dt, accel_lv);
+            fmu.Step(dt, dt + dt, accel_lv);
+            EXPECT_TRUE(fmu.IsFaulted());
+            EXPECT_EQ(fmu.LastStatus(), fmi2Fatal);
+            EXPECT_EQ(diag.get_real_after_error(), 0)
+                << "fmi2GetReal must NEVER be called after fmi2DoStep returns fmi2Fatal";
+            EXPECT_FALSE(fmu.Reset(&err));
+            EXPECT_EQ(diag.reset_calls(), 0)
+                << "fmi2Reset must NEVER be called on an instance after fmi2Fatal";
+        }
+        // After destructor (Shutdown()) runs, neither fmi2Terminate nor fmi2FreeInstance may be called
+        EXPECT_EQ(diag.terminate_after_fatal(), 0)
+            << "fmi2Terminate must NEVER be called after fmi2Fatal";
+        EXPECT_EQ(diag.free_after_fatal(), 0)
+            << "fmi2FreeInstance must NEVER be called after fmi2Fatal";
+    }
+
+    // 5. fmi2Pending handling: treated as faulted (async co-sim unsupported), no fmi2GetReal, Reset recovers
+    {
+        diag.reset_diag();
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = lib_path;
+        cfg.instance_name = "fault_pending_on_step2";
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{114, 1}, cfg);
+        std::string err;
+        ASSERT_TRUE(fmu.Initialize(&err)) << err;
+
+        fmu.Step(gs::RationalTime(0, 1), dt, accel_lv);
+        EXPECT_FALSE(fmu.IsFaulted());
+
+        gs::MotionSegment seg2 = fmu.Step(dt, dt + dt, accel_lv);
+        EXPECT_TRUE(fmu.IsFaulted());
+        EXPECT_EQ(fmu.LastStatus(), fmi2Pending);
+        EXPECT_TRUE(seg2.is_breakpoint);
+        EXPECT_EQ(diag.get_real_after_error(), 0)
+            << "fmi2GetReal must NEVER be called after fmi2DoStep returns fmi2Pending";
+        EXPECT_NE(std::find(fmu.State().fault_codes.begin(),
+                            fmu.State().fault_codes.end(),
+                            "FMI2_PENDING"),
+                  fmu.State().fault_codes.end());
+
+        ASSERT_TRUE(fmu.Reset(&err)) << err;
+        EXPECT_GE(diag.reset_calls(), 1);
+        EXPECT_FALSE(fmu.IsFaulted());
+    }
+
+    // 6. fmi2Terminate returning fmi2Fatal during Shutdown() must skip fmi2FreeInstance
+    {
+        diag.reset_diag();
+        {
+            gs::Fmi2VehicleConfig cfg;
+            cfg.fmu_or_so_path = lib_path;
+            cfg.instance_name = "fault_fatal_on_terminate";
+            gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{115, 1}, cfg);
+            std::string err;
+            ASSERT_TRUE(fmu.Initialize(&err)) << err;
+            fmu.Step(gs::RationalTime(0, 1), dt, accel_lv);
+            EXPECT_FALSE(fmu.IsFaulted());
+        }
+        EXPECT_EQ(diag.free_after_fatal(), 0)
+            << "Shutdown() must skip fmi2FreeInstance if fmi2Terminate returns fmi2Fatal";
+    }
+}
+
+TEST(Fmi2VehicleModelTest, ParameterVariabilityAndOutputInitialCompliance) {
+    std::string lib_path = Fmi2TestLibraryPath();
+    ASSERT_TRUE(fs::exists(lib_path));
+
+    const gs::RationalTime dt = gs::RationalTime::FromMilliseconds(20);
+    gs::LatchedDomainValues accel_lv;
+    accel_lv.has_longitudinal = true;
+    accel_lv.longitudinal_mode = gs::LongitudinalMode::kThrottleBrakePedal;
+    accel_lv.throttle = 0.7f;
+
+    // 1. Fixed parameter road_mu (variability="fixed") set during init ONLY, never during Step()
+    {
+        ScopedTempDir tmp("gs_fmi2_fixed_param");
+        ASSERT_FALSE(tmp.path.empty());
+        fs::create_directories(tmp.path / "binaries" / "linux64");
+        const fs::path copied_so = tmp.path / "binaries" / "linux64" / "fmi2_test_vehicle.so";
+        fs::copy_file(lib_path, copied_so);
+
+        const std::string fixed_xml = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<fmiModelDescription fmiVersion="2.0" modelName="FixedParamFMU" guid="{fixed}">
+  <CoSimulation modelIdentifier="fmi2_test_vehicle"/>
+  <ModelVariables>
+    <ScalarVariable name="throttle" valueReference="0" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="brake" valueReference="1" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="steer_rad" valueReference="2" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="road_mu" valueReference="3" causality="parameter" variability="fixed"><Real/></ScalarVariable>
+    <ScalarVariable name="x" valueReference="10" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="y" valueReference="11" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="yaw" valueReference="13" causality="output"><Real/></ScalarVariable>
+    <ScalarVariable name="vx" valueReference="16" causality="output"><Real/></ScalarVariable>
+  </ModelVariables>
+</fmiModelDescription>)XML";
+        std::ofstream(tmp.path / "modelDescription.xml") << fixed_xml;
+
+        TestFmuDiagnostics diag;
+        ASSERT_TRUE(diag.Open(copied_so.string()));
+        diag.reset_diag();
+
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = tmp.path.string();
+        cfg.instance_name = "strict_readonly_outputs";
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{116, 1}, cfg);
+        fmu.SetRoadFriction(0.55f);
+        std::string err;
+        ASSERT_TRUE(fmu.Initialize(&err)) << err;
+        EXPECT_NEAR(diag.last_init_road_mu(), 0.55, 1e-3);
+
+        fmu.Step(gs::RationalTime(0, 1), dt, accel_lv);
+        EXPECT_FALSE(fmu.IsFaulted());
+        EXPECT_EQ(diag.road_mu_set_during_step(), 0)
+            << "Fixed parameter road_mu must NOT be written during Step()";
+    }
+
+    // 2. Tunable parameter road_mu (variability="tunable") IS written during Step()
+    {
+        ScopedTempDir tmp("gs_fmi2_tunable_param");
+        ASSERT_FALSE(tmp.path.empty());
+        fs::create_directories(tmp.path / "binaries" / "linux64");
+        const fs::path copied_so = tmp.path / "binaries" / "linux64" / "fmi2_test_vehicle.so";
+        fs::copy_file(lib_path, copied_so);
+
+        const std::string tunable_xml = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<fmiModelDescription fmiVersion="2.0" modelName="TunableParamFMU" guid="{tunable}">
+  <CoSimulation modelIdentifier="fmi2_test_vehicle"/>
+  <ModelVariables>
+    <ScalarVariable name="throttle" valueReference="0" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="brake" valueReference="1" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="steer_rad" valueReference="2" causality="input"><Real/></ScalarVariable>
+    <ScalarVariable name="road_mu" valueReference="3" causality="parameter" variability="tunable"><Real/></ScalarVariable>
+    <ScalarVariable name="x" valueReference="10" causality="output" initial="exact"><Real/></ScalarVariable>
+    <ScalarVariable name="y" valueReference="11" causality="output" initial="exact"><Real/></ScalarVariable>
+    <ScalarVariable name="yaw" valueReference="13" causality="output" initial="exact"><Real/></ScalarVariable>
+    <ScalarVariable name="vx" valueReference="16" causality="output" initial="exact"><Real/></ScalarVariable>
+  </ModelVariables>
+</fmiModelDescription>)XML";
+        std::ofstream(tmp.path / "modelDescription.xml") << tunable_xml;
+
+        TestFmuDiagnostics diag;
+        ASSERT_TRUE(diag.Open(copied_so.string()));
+        diag.reset_diag();
+
+        gs::Fmi2VehicleConfig cfg;
+        cfg.fmu_or_so_path = tmp.path.string();
+        gs::Transform3f init_pose = gs::Transform3f::Identity();
+        init_pose.translation = {5.0f, 2.0f, 0.0f};
+        gs::Fmi2VehicleDynamicsModel fmu(gs::EntityId{117, 1}, cfg, init_pose, 4.0f);
+        fmu.SetRoadFriction(0.65f);
+        std::string err;
+        ASSERT_TRUE(fmu.Initialize(&err)) << err;
+        EXPECT_NEAR(diag.last_init_road_mu(), 0.65, 1e-3);
+
+        fmu.Step(gs::RationalTime(0, 1), dt, accel_lv);
+        EXPECT_FALSE(fmu.IsFaulted());
+        EXPECT_GT(diag.road_mu_set_during_step(), 0)
+            << "Tunable parameter road_mu must be written during Step()";
+        // Verify initial="exact" outputs WERE seeded with initial_pose & initial_speed_mps
+        EXPECT_GT(fmu.State().pose_enu.translation.x, 5.0f);
+        EXPECT_GT(fmu.State().speed_mps, 4.0f);
+    }
 }

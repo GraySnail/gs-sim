@@ -3,9 +3,11 @@
 // dlopen() FMU co-simulation end-to-end without any external FMI SDK dependency.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 extern "C" {
@@ -51,7 +53,19 @@ typedef struct {
     fmi2ComponentEnvironment componentEnvironment;
 } fmi2CallbackFunctions;
 
+}  // extern "C"
+
 namespace {
+
+enum class TestFaultMode {
+    kNone = 0,
+    kDiscardOnStep2 = 1,
+    kErrorOnStep2 = 2,
+    kFatalOnStep2 = 3,
+    kPendingOnStep2 = 4,
+    kStrictReadOnlyOutputs = 5,
+    kFatalOnTerminate = 6,
+};
 
 struct TestVehicleFmuState {
     // Inputs (VR 0..3)
@@ -73,13 +87,65 @@ struct TestVehicleFmuState {
 
     double sim_time = 0.0;
     bool initialized = false;
+    TestFaultMode fault_mode = TestFaultMode::kNone;
+    int step_count = 0;
+    bool in_error_state = false;
+    bool in_fatal_state = false;
 };
+
+std::atomic<int> g_get_real_after_error_count{0};
+std::atomic<int> g_reset_call_count{0};
+std::atomic<int> g_prefixed_instantiate_count{0};
+std::atomic<int> g_terminate_after_fatal_count{0};
+std::atomic<int> g_free_after_fatal_count{0};
+std::atomic<int> g_road_mu_set_during_step_count{0};
+std::atomic<double> g_last_init_road_mu{0.0};
 
 }  // namespace
 
+extern "C" {
+
 #define FMI2_EXPORT __attribute__((visibility("default")))
 
-FMI2_EXPORT fmi2Component fmi2Instantiate(fmi2String /*instanceName*/,
+FMI2_EXPORT void gs_test_fmu_reset_diagnostics() {
+    g_get_real_after_error_count.store(0);
+    g_reset_call_count.store(0);
+    g_prefixed_instantiate_count.store(0);
+    g_terminate_after_fatal_count.store(0);
+    g_free_after_fatal_count.store(0);
+    g_road_mu_set_during_step_count.store(0);
+    g_last_init_road_mu.store(0.0);
+}
+
+FMI2_EXPORT int gs_test_fmu_get_real_after_error_count() {
+    return g_get_real_after_error_count.load();
+}
+
+FMI2_EXPORT int gs_test_fmu_reset_call_count() {
+    return g_reset_call_count.load();
+}
+
+FMI2_EXPORT int gs_test_fmu_prefixed_instantiate_count() {
+    return g_prefixed_instantiate_count.load();
+}
+
+FMI2_EXPORT int gs_test_fmu_terminate_after_fatal_count() {
+    return g_terminate_after_fatal_count.load();
+}
+
+FMI2_EXPORT int gs_test_fmu_free_after_fatal_count() {
+    return g_free_after_fatal_count.load();
+}
+
+FMI2_EXPORT int gs_test_fmu_road_mu_set_during_step_count() {
+    return g_road_mu_set_during_step_count.load();
+}
+
+FMI2_EXPORT double gs_test_fmu_last_init_road_mu() {
+    return g_last_init_road_mu.load();
+}
+
+FMI2_EXPORT fmi2Component fmi2Instantiate(fmi2String instanceName,
                                           fmi2Type fmuType,
                                           fmi2String /*fmuGUID*/,
                                           fmi2String /*fmuResourceLocation*/,
@@ -89,7 +155,24 @@ FMI2_EXPORT fmi2Component fmi2Instantiate(fmi2String /*instanceName*/,
     if (fmuType != fmi2CoSimulation) {
         return nullptr;
     }
-    return new (std::nothrow) TestVehicleFmuState();
+    auto* st = new (std::nothrow) TestVehicleFmuState();
+    if (!st) return nullptr;
+    if (instanceName) {
+        if (std::strcmp(instanceName, "fault_discard_on_step2") == 0) {
+            st->fault_mode = TestFaultMode::kDiscardOnStep2;
+        } else if (std::strcmp(instanceName, "fault_error_on_step2") == 0) {
+            st->fault_mode = TestFaultMode::kErrorOnStep2;
+        } else if (std::strcmp(instanceName, "fault_fatal_on_step2") == 0) {
+            st->fault_mode = TestFaultMode::kFatalOnStep2;
+        } else if (std::strcmp(instanceName, "fault_pending_on_step2") == 0) {
+            st->fault_mode = TestFaultMode::kPendingOnStep2;
+        } else if (std::strcmp(instanceName, "strict_readonly_outputs") == 0) {
+            st->fault_mode = TestFaultMode::kStrictReadOnlyOutputs;
+        } else if (std::strcmp(instanceName, "fault_fatal_on_terminate") == 0) {
+            st->fault_mode = TestFaultMode::kFatalOnTerminate;
+        }
+    }
+    return st;
 }
 
 FMI2_EXPORT fmi2Status fmi2SetupExperiment(fmi2Component c,
@@ -111,7 +194,9 @@ FMI2_EXPORT fmi2Status fmi2EnterInitializationMode(fmi2Component c) {
 
 FMI2_EXPORT fmi2Status fmi2ExitInitializationMode(fmi2Component c) {
     if (!c) return fmi2Error;
-    static_cast<TestVehicleFmuState*>(c)->initialized = true;
+    auto* st = static_cast<TestVehicleFmuState*>(c);
+    st->initialized = true;
+    g_last_init_road_mu.store(st->road_mu);
     return fmi2OK;
 }
 
@@ -122,11 +207,20 @@ FMI2_EXPORT fmi2Status fmi2SetReal(fmi2Component c,
     if (!c || (!vr && nvr > 0) || (!value && nvr > 0)) return fmi2Error;
     auto* st = static_cast<TestVehicleFmuState*>(c);
     for (size_t i = 0; i < nvr; ++i) {
+        if (st->fault_mode == TestFaultMode::kStrictReadOnlyOutputs && vr[i] >= 10) {
+            // Strict FMI 2.0 FMU rejects writing to output variables immediately.
+            return fmi2Error;
+        }
         switch (vr[i]) {
             case 0: st->throttle = std::clamp(value[i], 0.0, 1.0); break;
             case 1: st->brake = std::clamp(value[i], 0.0, 1.0); break;
             case 2: st->steer_rad = std::clamp(value[i], -0.65, 0.65); break;
-            case 3: st->road_mu = std::clamp(value[i], 0.1, 1.5); break;
+            case 3:
+                if (st->initialized) {
+                    g_road_mu_set_during_step_count.fetch_add(1);
+                }
+                st->road_mu = std::clamp(value[i], 0.1, 1.5);
+                break;
             // Allow seeding initial pose/speed during initialization mode
             case 10: st->x = value[i]; break;
             case 11: st->y = value[i]; break;
@@ -149,6 +243,10 @@ FMI2_EXPORT fmi2Status fmi2GetReal(fmi2Component c,
                                    fmi2Real value[]) {
     if (!c || (!vr && nvr > 0) || (!value && nvr > 0)) return fmi2Error;
     auto* st = static_cast<TestVehicleFmuState*>(c);
+    if (st->in_error_state) {
+        g_get_real_after_error_count.fetch_add(1);
+        return fmi2Error;
+    }
     for (size_t i = 0; i < nvr; ++i) {
         switch (vr[i]) {
             case 0: value[i] = st->throttle; break;
@@ -176,6 +274,26 @@ FMI2_EXPORT fmi2Status fmi2DoStep(fmi2Component c,
                                   fmi2Boolean /*noSetFMUStatePriorToCurrentPoint*/) {
     if (!c || communicationStepSize < 0.0) return fmi2Error;
     auto* st = static_cast<TestVehicleFmuState*>(c);
+    ++st->step_count;
+
+    if (st->step_count == 2) {
+        if (st->fault_mode == TestFaultMode::kDiscardOnStep2) {
+            return fmi2Discard;
+        }
+        if (st->fault_mode == TestFaultMode::kErrorOnStep2) {
+            st->in_error_state = true;
+            return fmi2Error;
+        }
+        if (st->fault_mode == TestFaultMode::kFatalOnStep2) {
+            st->in_error_state = true;
+            st->in_fatal_state = true;
+            return fmi2Fatal;
+        }
+        if (st->fault_mode == TestFaultMode::kPendingOnStep2) {
+            st->in_error_state = true;
+            return fmi2Pending;
+        }
+    }
 
     constexpr double kWheelbase = 2.8;
     constexpr double kMaxDriveAccel = 4.5;
@@ -230,18 +348,97 @@ FMI2_EXPORT fmi2Status fmi2DoStep(fmi2Component c,
 
 FMI2_EXPORT fmi2Status fmi2Terminate(fmi2Component c) {
     if (!c) return fmi2Error;
+    auto* st = static_cast<TestVehicleFmuState*>(c);
+    if (st->in_fatal_state) {
+        g_terminate_after_fatal_count.fetch_add(1);
+        return fmi2Fatal;
+    }
+    if (st->fault_mode == TestFaultMode::kFatalOnTerminate) {
+        st->in_fatal_state = true;
+        return fmi2Fatal;
+    }
     return fmi2OK;
 }
 
 FMI2_EXPORT fmi2Status fmi2Reset(fmi2Component c) {
     if (!c) return fmi2Error;
+    g_reset_call_count.fetch_add(1);
     auto* st = static_cast<TestVehicleFmuState*>(c);
     *st = TestVehicleFmuState{};
     return fmi2OK;
 }
 
 FMI2_EXPORT void fmi2FreeInstance(fmi2Component c) {
-    delete static_cast<TestVehicleFmuState*>(c);
+    if (!c) return;
+    auto* st = static_cast<TestVehicleFmuState*>(c);
+    if (st->in_fatal_state) {
+        g_free_after_fatal_count.fetch_add(1);
+    }
+    delete st;
+}
+
+// Prefixed FMI 2.0 symbol aliases (testing FMI2_FUNCTION_PREFIX = prefixed_test_fmu_)
+FMI2_EXPORT fmi2Component prefixed_test_fmu_fmi2Instantiate(fmi2String instanceName,
+                                                            fmi2Type fmuType,
+                                                            fmi2String fmuGUID,
+                                                            fmi2String fmuResourceLocation,
+                                                            const fmi2CallbackFunctions* functions,
+                                                            fmi2Boolean visible,
+                                                            fmi2Boolean loggingOn) {
+    g_prefixed_instantiate_count.fetch_add(1);
+    return fmi2Instantiate(
+        instanceName, fmuType, fmuGUID, fmuResourceLocation, functions, visible, loggingOn);
+}
+
+FMI2_EXPORT fmi2Status prefixed_test_fmu_fmi2SetupExperiment(fmi2Component c,
+                                                             fmi2Boolean toleranceDefined,
+                                                             fmi2Real tolerance,
+                                                             fmi2Real startTime,
+                                                             fmi2Boolean stopTimeDefined,
+                                                             fmi2Real stopTime) {
+    return fmi2SetupExperiment(c, toleranceDefined, tolerance, startTime, stopTimeDefined, stopTime);
+}
+
+FMI2_EXPORT fmi2Status prefixed_test_fmu_fmi2EnterInitializationMode(fmi2Component c) {
+    return fmi2EnterInitializationMode(c);
+}
+
+FMI2_EXPORT fmi2Status prefixed_test_fmu_fmi2ExitInitializationMode(fmi2Component c) {
+    return fmi2ExitInitializationMode(c);
+}
+
+FMI2_EXPORT fmi2Status prefixed_test_fmu_fmi2SetReal(fmi2Component c,
+                                                     const fmi2ValueReference vr[],
+                                                     size_t nvr,
+                                                     const fmi2Real value[]) {
+    return fmi2SetReal(c, vr, nvr, value);
+}
+
+FMI2_EXPORT fmi2Status prefixed_test_fmu_fmi2GetReal(fmi2Component c,
+                                                     const fmi2ValueReference vr[],
+                                                     size_t nvr,
+                                                     fmi2Real value[]) {
+    return fmi2GetReal(c, vr, nvr, value);
+}
+
+FMI2_EXPORT fmi2Status prefixed_test_fmu_fmi2DoStep(fmi2Component c,
+                                                    fmi2Real currentCommunicationPoint,
+                                                    fmi2Real communicationStepSize,
+                                                    fmi2Boolean noSetFMUStatePriorToCurrentPoint) {
+    return fmi2DoStep(
+        c, currentCommunicationPoint, communicationStepSize, noSetFMUStatePriorToCurrentPoint);
+}
+
+FMI2_EXPORT fmi2Status prefixed_test_fmu_fmi2Terminate(fmi2Component c) {
+    return fmi2Terminate(c);
+}
+
+FMI2_EXPORT fmi2Status prefixed_test_fmu_fmi2Reset(fmi2Component c) {
+    return fmi2Reset(c);
+}
+
+FMI2_EXPORT void prefixed_test_fmu_fmi2FreeInstance(fmi2Component c) {
+    fmi2FreeInstance(c);
 }
 
 }  // extern "C"

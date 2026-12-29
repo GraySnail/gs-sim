@@ -1,16 +1,25 @@
 #include "simulation/vehicle/fmi2_vehicle_model.hpp"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <sstream>
+#include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -33,35 +42,375 @@ void Fmi2Free(void* ptr) {
     std::free(ptr);
 }
 
-std::string ExtractXmlAttribute(const std::string& tag, const std::string& attr_name) {
-    std::string pattern = attr_name + "=";
-    size_t pos = 0;
-    while ((pos = tag.find(pattern, pos)) != std::string::npos) {
-        if (pos > 0 && !std::isspace(static_cast<unsigned char>(tag[pos - 1]))) {
-            pos += pattern.size();
-            continue;
-        }
-        size_t val_start = pos + pattern.size();
-        if (val_start >= tag.size()) return {};
-        char quote = tag[val_start];
-        if (quote != '"' && quote != '\'') {
-            pos = val_start;
-            continue;
-        }
-        size_t val_end = tag.find(quote, val_start + 1);
-        if (val_end == std::string::npos) return {};
-        return tag.substr(val_start + 1, val_end - (val_start + 1));
+bool IsFmi2Success(fmi2Status status) {
+    return status == fmi2OK || status == fmi2Warning;
+}
+
+const char* Fmi2StatusToString(fmi2Status status) {
+    switch (status) {
+        case fmi2OK: return "fmi2OK";
+        case fmi2Warning: return "fmi2Warning";
+        case fmi2Discard: return "fmi2Discard";
+        case fmi2Error: return "fmi2Error";
+        case fmi2Fatal: return "fmi2Fatal";
+        case fmi2Pending: return "fmi2Pending";
     }
-    return {};
+    return "fmi2Unknown";
+}
+
+const char* Fmi2StatusToFaultCode(fmi2Status status) {
+    switch (status) {
+        case fmi2Discard: return "FMI2_DISCARD";
+        case fmi2Error: return "FMI2_ERROR";
+        case fmi2Fatal: return "FMI2_FATAL";
+        case fmi2Pending: return "FMI2_PENDING";
+        case fmi2OK:
+        case fmi2Warning:
+            return "";
+    }
+    return "FMI2_UNKNOWN_STATUS";
+}
+
+std::string TrimWhitespace(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool IsValidModelIdentifier(const std::string& id) {
+    if (id.empty() || id == "." || id == "..") {
+        return false;
+    }
+    if (id.find("..") != std::string::npos) {
+        return false;
+    }
+    for (unsigned char ch : id) {
+        const bool ok = (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= 'a' && ch <= 'z') ||
+                        (ch >= '0' && ch <= '9') ||
+                        ch == '_' || ch == '-' || ch == '.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsPathStrictlyInside(const fs::path& candidate, const fs::path& root) {
+    std::error_code ec;
+    const fs::path canon_root = fs::canonical(root, ec);
+    if (ec) {
+        return false;
+    }
+    const fs::path canon_cand = fs::weakly_canonical(candidate, ec);
+    if (ec) {
+        return false;
+    }
+    auto root_it = canon_root.begin();
+    auto cand_it = canon_cand.begin();
+    for (; root_it != canon_root.end(); ++root_it, ++cand_it) {
+        if (cand_it == canon_cand.end() || *root_it != *cand_it) {
+            return false;
+        }
+    }
+    return cand_it != canon_cand.end();
+}
+
+bool StripXmlComments(const std::string& xml, std::string* stripped, std::string* err_out) {
+    stripped->clear();
+    stripped->reserve(xml.size());
+    size_t pos = 0;
+    while (pos < xml.size()) {
+        size_t start = xml.find("<!--", pos);
+        if (start == std::string::npos) {
+            stripped->append(xml, pos, std::string::npos);
+            break;
+        }
+        stripped->append(xml, pos, start - pos);
+        size_t end = xml.find("-->", start + 4);
+        if (end == std::string::npos) {
+            if (err_out) *err_out = "Malformed XML: unclosed comment";
+            return false;
+        }
+        pos = end + 3;
+    }
+    return true;
+}
+
+size_t FindXmlTagEnd(const std::string& xml, size_t lt_pos) {
+    char in_quote = '\0';
+    for (size_t i = lt_pos + 1; i < xml.size(); ++i) {
+        char c = xml[i];
+        if (in_quote != '\0') {
+            if (c == in_quote) {
+                in_quote = '\0';
+            }
+        } else {
+            if (c == '"' || c == '\'') {
+                in_quote = c;
+            } else if (c == '>') {
+                return i;
+            }
+        }
+    }
+    return std::string::npos;
+}
+
+bool ParseXmlAttributes(const std::string& tag_body,
+                        size_t start_pos,
+                        std::map<std::string, std::string>* attrs_out) {
+    attrs_out->clear();
+    size_t i = start_pos;
+    const size_t n = tag_body.size();
+    while (i < n) {
+        while (i < n && std::isspace(static_cast<unsigned char>(tag_body[i]))) {
+            ++i;
+        }
+        if (i >= n) {
+            break;
+        }
+        size_t key_start = i;
+        while (i < n && !std::isspace(static_cast<unsigned char>(tag_body[i])) &&
+               tag_body[i] != '=') {
+            ++i;
+        }
+        std::string key = tag_body.substr(key_start, i - key_start);
+        while (i < n && std::isspace(static_cast<unsigned char>(tag_body[i]))) {
+            ++i;
+        }
+        if (i >= n || tag_body[i] != '=') {
+            return false;
+        }
+        ++i;  // skip '='
+        while (i < n && std::isspace(static_cast<unsigned char>(tag_body[i]))) {
+            ++i;
+        }
+        if (i >= n || (tag_body[i] != '"' && tag_body[i] != '\'')) {
+            return false;
+        }
+        const char quote = tag_body[i++];
+        size_t val_start = i;
+        while (i < n && tag_body[i] != quote) {
+            ++i;
+        }
+        if (i >= n) {
+            return false;
+        }
+        std::string val = tag_body.substr(val_start, i - val_start);
+        ++i;  // skip closing quote
+        if (!key.empty()) {
+            (*attrs_out)[key] = std::move(val);
+        }
+    }
+    return true;
+}
+
+bool ParseValueReference(const std::string& s, fmi2ValueReference* out) {
+    if (s.empty()) {
+        return false;
+    }
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    errno = 0;
+    char* end_ptr = nullptr;
+    unsigned long long val = std::strtoull(s.c_str(), &end_ptr, 10);
+    if (errno == ERANGE || end_ptr != s.c_str() + s.size() ||
+        val > std::numeric_limits<fmi2ValueReference>::max()) {
+        return false;
+    }
+    *out = static_cast<fmi2ValueReference>(val);
+    return true;
 }
 
 bool ExtractZipArchive(const fs::path& zip_path, const fs::path& dst_dir, std::string* err_out) {
-    // Use python3 stdlib zipfile (always available on Linux without extra dependencies).
-    std::string cmd = "python3 -c \"import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])\" \"" +
-                      zip_path.string() + "\" \"" + dst_dir.string() + "\" >/dev/null 2>&1";
-    int rc = std::system(cmd.c_str());
-    if (rc != 0) {
-        if (err_out) *err_out = "Failed to extract .fmu archive: " + zip_path.string();
+    // Safe ZIP extraction via POSIX fork() + execvp("python3", ...) with zero shell
+    // interpretation, strict Zip Slip path-containment enforcement, and symlink rejection.
+    static constexpr const char* kSafeExtractScript = R"PY(
+import os, stat, sys, zipfile
+
+def main():
+    zip_path = sys.argv[1]
+    dst_dir = os.path.realpath(sys.argv[2])
+    if not os.path.isdir(dst_dir):
+        sys.stderr.write("Destination directory does not exist\n")
+        return 2
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            name = info.filename
+            if (not name or "\x00" in name or name.startswith("/") or
+                    name.startswith("\\") or "\\" in name or os.path.isabs(name)):
+                sys.stderr.write(f"Unsafe zip member path rejected: {name}\n")
+                return 2
+
+            parts = name.split("/")
+            if parts and ":" in parts[0]:
+                sys.stderr.write(f"Unsafe drive path rejected: {name}\n")
+                return 2
+            if any(p == ".." for p in parts):
+                sys.stderr.write(f"Zip Slip path traversal rejected: {name}\n")
+                return 2
+
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == stat.S_IFLNK:
+                sys.stderr.write(f"Symlink entry rejected in FMU archive: {name}\n")
+                return 2
+            if unix_mode not in (0, stat.S_IFREG, stat.S_IFDIR):
+                sys.stderr.write(f"Special file entry rejected in FMU archive: {name}\n")
+                return 2
+
+            rel_parts = [p for p in parts if p and p != "."]
+            if info.is_dir():
+                if not rel_parts:
+                    continue
+                target = os.path.realpath(os.path.join(dst_dir, *rel_parts))
+                if not target.startswith(dst_dir + os.sep):
+                    sys.stderr.write(f"Zip Slip directory escapes destination: {name}\n")
+                    return 2
+                os.makedirs(target, exist_ok=True)
+            else:
+                if not rel_parts:
+                    sys.stderr.write(f"Empty zip member target rejected: {name}\n")
+                    return 2
+                target = os.path.realpath(os.path.join(dst_dir, *rel_parts))
+                if not target.startswith(dst_dir + os.sep):
+                    sys.stderr.write(f"Zip Slip file escapes destination: {name}\n")
+                    return 2
+                parent = os.path.dirname(target)
+                if parent != dst_dir and not parent.startswith(dst_dir + os.sep):
+                    sys.stderr.write(f"Zip Slip parent escapes destination: {name}\n")
+                    return 2
+                os.makedirs(parent, exist_ok=True)
+                real_parent = os.path.realpath(parent)
+                if real_parent != dst_dir and not real_parent.startswith(dst_dir + os.sep):
+                    sys.stderr.write(f"Symlink parent escape rejected: {name}\n")
+                    return 2
+                if os.path.islink(target) or os.path.isdir(target):
+                    sys.stderr.write(f"Refusing to overwrite symlink/directory: {name}\n")
+                    return 2
+                with zf.open(info, "r") as src:
+                    fd = os.open(
+                        target,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                        0o600,
+                    )
+                    with os.fdopen(fd, "wb") as dst:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+    return 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
+)PY";
+
+    int err_pipe[2] = {-1, -1};
+    if (::pipe2(err_pipe, O_CLOEXEC) != 0) {
+        if (err_out) *err_out = "pipe2() failed for .fmu extraction";
+        return false;
+    }
+
+    // Prepare mutable argv buffers prior to fork() so the child stays async-signal-safe.
+    std::string arg0 = "python3";
+    std::string arg1 = "-I";
+    std::string arg2 = "-c";
+    std::string arg3 = kSafeExtractScript;
+    std::string arg4 = zip_path.string();
+    std::string arg5 = dst_dir.string();
+    char* const argv[] = {
+        arg0.data(),
+        arg1.data(),
+        arg2.data(),
+        arg3.data(),
+        arg4.data(),
+        arg5.data(),
+        nullptr,
+    };
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        if (err_out) *err_out = "fork() failed for .fmu extraction";
+        return false;
+    }
+
+    if (pid == 0) {
+        // Close read end unless it aliases STDERR_FILENO (atomically replaced by dup2 below).
+        if (err_pipe[0] != STDERR_FILENO) {
+            ::close(err_pipe[0]);
+        }
+        // Redirect err_pipe[1] to STDERR_FILENO FIRST so /dev/null redirection cannot clobber it.
+        if (err_pipe[1] == STDERR_FILENO) {
+            (void)::fcntl(STDERR_FILENO, F_SETFD, 0);
+        } else {
+            (void)::dup2(err_pipe[1], STDERR_FILENO);
+            ::close(err_pipe[1]);
+        }
+        const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (devnull >= 0) {
+            if (devnull == STDIN_FILENO) {
+                (void)::fcntl(STDIN_FILENO, F_SETFD, 0);
+            } else {
+                (void)::dup2(devnull, STDIN_FILENO);
+            }
+            if (devnull == STDOUT_FILENO) {
+                (void)::fcntl(STDOUT_FILENO, F_SETFD, 0);
+            } else {
+                (void)::dup2(devnull, STDOUT_FILENO);
+            }
+            if (devnull > STDERR_FILENO) {
+                ::close(devnull);
+            }
+        }
+        ::execvp("python3", argv);
+        ::_exit(127);
+    }
+
+    ::close(err_pipe[1]);
+    std::string py_stderr;
+    char buf[512];
+    for (;;) {
+        const ssize_t n = ::read(err_pipe[0], buf, sizeof(buf));
+        if (n > 0) {
+            if (py_stderr.size() < 4096) {
+                py_stderr.append(buf, static_cast<size_t>(n));
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    ::close(err_pipe[0]);
+
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+
+    if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        if (err_out) {
+            const std::string detail = TrimWhitespace(py_stderr);
+            *err_out = "Failed to extract .fmu archive '" + zip_path.string() + "'" +
+                       (detail.empty() ? "" : (": " + detail));
+        }
         return false;
     }
     return true;
@@ -81,11 +430,28 @@ bool ResolveSymbol(void* handle,
         sym = ::dlsym(handle, sym_name.c_str());
     }
     if (!sym) {
-        if (err_out) *err_out = "Missing required FMI 2.0 symbol: " + sym_name;
+        if (err_out) {
+            *err_out = "Missing required FMI 2.0 symbol: " + sym_name +
+                       (prefix.empty() ? "" : (" (or " + prefix + "_" + sym_name + ")"));
+        }
         return false;
     }
     *out = reinterpret_cast<FnPtr>(sym);
     return true;
+}
+
+template <typename FnPtr>
+FnPtr ResolveOptionalSymbol(void* handle,
+                            const std::string& sym_name,
+                            const std::string& prefix) {
+    void* sym = nullptr;
+    if (!prefix.empty()) {
+        sym = ::dlsym(handle, (prefix + "_" + sym_name).c_str());
+    }
+    if (!sym) {
+        sym = ::dlsym(handle, sym_name.c_str());
+    }
+    return reinterpret_cast<FnPtr>(sym);
 }
 
 }  // namespace
@@ -98,36 +464,142 @@ bool Fmi2VehicleDynamicsModel::ParseModelDescriptionXml(const std::string& xml_c
         return false;
     }
 
+    std::string cleaned_xml;
+    if (!StripXmlComments(xml_content, &cleaned_xml, err_out)) {
+        return false;
+    }
+
     Fmi2ModelDescription desc;
+    bool saw_model_description = false;
+    bool in_scalar_var = false;
+    Fmi2ScalarVariable current_var;
+    bool current_var_valid = false;
+
     size_t pos = 0;
-    while (pos < xml_content.size()) {
-        size_t lt = xml_content.find('<', pos);
-        if (lt == std::string::npos) break;
-        size_t gt = xml_content.find('>', lt + 1);
-        if (gt == std::string::npos) break;
+    while (pos < cleaned_xml.size()) {
+        size_t lt = cleaned_xml.find('<', pos);
+        if (lt == std::string::npos) {
+            break;
+        }
+        size_t gt = FindXmlTagEnd(cleaned_xml, lt);
+        if (gt == std::string::npos) {
+            if (err_out) *err_out = "Malformed XML: unterminated tag";
+            return false;
+        }
 
-        std::string tag = xml_content.substr(lt + 1, gt - lt - 1);
+        std::string raw_tag = TrimWhitespace(cleaned_xml.substr(lt + 1, gt - lt - 1));
         pos = gt + 1;
+        if (raw_tag.empty()) {
+            continue;
+        }
+        // Skip XML processing instructions (<?...?>) and declarations (<!...>)
+        if (raw_tag[0] == '?' || raw_tag[0] == '!') {
+            continue;
+        }
 
-        if (tag.rfind("fmiModelDescription", 0) == 0) {
-            desc.model_name = ExtractXmlAttribute(tag, "modelName");
-            desc.guid = ExtractXmlAttribute(tag, "guid");
-        } else if (tag.rfind("CoSimulation", 0) == 0) {
-            std::string mi = ExtractXmlAttribute(tag, "modelIdentifier");
-            if (!mi.empty()) desc.model_identifier = mi;
-        } else if (tag.rfind("ScalarVariable", 0) == 0) {
-            std::string name = ExtractXmlAttribute(tag, "name");
-            std::string vr_str = ExtractXmlAttribute(tag, "valueReference");
-            if (!name.empty() && !vr_str.empty()) {
-                char* end_ptr = nullptr;
-                unsigned long vr = std::strtoul(vr_str.c_str(), &end_ptr, 10);
-                if (end_ptr != vr_str.c_str()) {
-                    desc.name_to_vr[name] = static_cast<fmi2ValueReference>(vr);
+        const bool is_closing = (raw_tag[0] == '/');
+        if (is_closing) {
+            std::string close_name = TrimWhitespace(raw_tag.substr(1));
+            if (close_name == "ScalarVariable" && in_scalar_var) {
+                if (current_var_valid) {
+                    desc.variables[current_var.name] = current_var;
+                    if (current_var.is_real) {
+                        desc.name_to_vr[current_var.name] = current_var.vr;
+                    }
                 }
+                in_scalar_var = false;
+                current_var_valid = false;
             }
+            continue;
+        }
+
+        bool self_closing = false;
+        if (!raw_tag.empty() && raw_tag.back() == '/') {
+            self_closing = true;
+            raw_tag.pop_back();
+            raw_tag = TrimWhitespace(raw_tag);
+        }
+
+        size_t name_end = 0;
+        while (name_end < raw_tag.size() &&
+               !std::isspace(static_cast<unsigned char>(raw_tag[name_end]))) {
+            ++name_end;
+        }
+        const std::string tag_name = raw_tag.substr(0, name_end);
+
+        std::map<std::string, std::string> attrs;
+        if (!ParseXmlAttributes(raw_tag, name_end, &attrs)) {
+            if (err_out) *err_out = "Malformed XML attributes in <" + tag_name + ">";
+            return false;
+        }
+
+        if (tag_name == "fmiModelDescription") {
+            saw_model_description = true;
+            if (auto it = attrs.find("fmiVersion"); it != attrs.end()) {
+                desc.fmi_version = it->second;
+            }
+            if (auto it = attrs.find("modelName"); it != attrs.end()) {
+                desc.model_name = it->second;
+            }
+            if (auto it = attrs.find("guid"); it != attrs.end()) {
+                desc.guid = it->second;
+            }
+        } else if (tag_name == "CoSimulation") {
+            if (auto it = attrs.find("modelIdentifier"); it != attrs.end() && !it->second.empty()) {
+                desc.model_identifier = it->second;
+            }
+        } else if (tag_name == "ScalarVariable") {
+            Fmi2ScalarVariable var;
+            if (auto it = attrs.find("name"); it != attrs.end()) {
+                var.name = it->second;
+            }
+            if (auto it = attrs.find("causality"); it != attrs.end() && !it->second.empty()) {
+                var.causality = it->second;
+            } else {
+                var.causality = "local";  // FMI 2.0 default causality
+            }
+            if (auto it = attrs.find("variability"); it != attrs.end()) {
+                var.variability = it->second;
+            }
+            if (auto it = attrs.find("initial"); it != attrs.end()) {
+                var.initial = it->second;
+            }
+            bool vr_ok = false;
+            if (auto it = attrs.find("valueReference"); it != attrs.end()) {
+                vr_ok = ParseValueReference(it->second, &var.vr);
+            }
+            const bool valid = !var.name.empty() && vr_ok;
+            if (self_closing) {
+                // Self-closing <ScalarVariable .../> has no <Real> child element.
+                if (valid) {
+                    var.is_real = false;
+                    desc.variables[var.name] = std::move(var);
+                }
+            } else {
+                in_scalar_var = true;
+                current_var = std::move(var);
+                current_var_valid = valid;
+            }
+        } else if (in_scalar_var && tag_name == "Real") {
+            current_var.is_real = true;
         }
     }
 
+    if (in_scalar_var) {
+        if (err_out) *err_out = "Malformed XML: unclosed <ScalarVariable>";
+        return false;
+    }
+    if (!saw_model_description) {
+        if (err_out) *err_out = "Invalid FMI 2.0 modelDescription.xml: missing <fmiModelDescription>";
+        return false;
+    }
+    if (desc.fmi_version != "2.0") {
+        if (err_out) {
+            *err_out = "Unsupported or missing fmiVersion in modelDescription.xml (expected '2.0', got '" +
+                       desc.fmi_version + "')";
+        }
+        return false;
+    }
     if (desc.model_name.empty() && desc.model_identifier.empty() && desc.name_to_vr.empty()) {
         if (err_out) *err_out = "Invalid or empty FMI 2.0 modelDescription.xml";
         return false;
@@ -137,33 +609,40 @@ bool Fmi2VehicleDynamicsModel::ParseModelDescriptionXml(const std::string& xml_c
     return true;
 }
 
-Fmi2VehicleDynamicsModel::Fmi2VehicleDynamicsModel(EntityId vehicle_id,
-                                                   const Fmi2VehicleConfig& config,
-                                                   const Transform3f& initial_pose,
-                                                   float initial_speed_mps)
-    : config_(config),
-      initial_pose_(initial_pose),
-      initial_speed_mps_(initial_speed_mps) {
-    state_.vehicle_id = vehicle_id;
-    state_.pose_enu = initial_pose;
-    Vec3f fwd = initial_pose.TransformDirection({1.0f, 0.0f, 0.0f}).Normalized();
-    state_.velocity_enu = fwd * initial_speed_mps;
-    state_.body_velocity_mps = {initial_speed_mps, 0.0f, 0.0f};
-    state_.speed_mps = std::abs(initial_speed_mps);
+void Fmi2VehicleDynamicsModel::InitializeChassisState() {
+    state_ = VehicleChassisState{};
+    state_.vehicle_id = vehicle_id_;
+    state_.pose_enu = initial_pose_;
+    Vec3f fwd = initial_pose_.TransformDirection({1.0f, 0.0f, 0.0f}).Normalized();
+    state_.velocity_enu = fwd * initial_speed_mps_;
+    state_.body_velocity_mps = {initial_speed_mps_, 0.0f, 0.0f};
+    state_.speed_mps = std::abs(initial_speed_mps_);
     state_.is_stationary = state_.speed_mps < 1e-3f;
     state_.actual_gear = GearRequest::kDrive;
+    state_.powertrain_available = true;
 
     state_.wheels.resize(4);
     float load = config_.mass_kg * 9.81f * 0.25f;
-    float w0 = initial_speed_mps / std::max(0.1f, config_.wheel_radius_m);
+    float w0 = initial_speed_mps_ / std::max(0.1f, config_.wheel_radius_m);
     for (int i = 0; i < 4; ++i) {
         state_.wheels[i].axle_index = (i < 2) ? 0 : 1;
         state_.wheels[i].side = (i % 2 == 0) ? WheelSide::kLeft : WheelSide::kRight;
-        state_.wheels[i].linear_speed_mps = initial_speed_mps;
+        state_.wheels[i].linear_speed_mps = initial_speed_mps_;
         state_.wheels[i].angular_vel_radps = w0;
         state_.wheels[i].tire_load_n = load;
         state_.wheels[i].grounded = true;
     }
+}
+
+Fmi2VehicleDynamicsModel::Fmi2VehicleDynamicsModel(EntityId vehicle_id,
+                                                   const Fmi2VehicleConfig& config,
+                                                   const Transform3f& initial_pose,
+                                                   float initial_speed_mps)
+    : vehicle_id_(vehicle_id),
+      config_(config),
+      initial_pose_(initial_pose),
+      initial_speed_mps_(initial_speed_mps) {
+    InitializeChassisState();
 }
 
 Fmi2VehicleDynamicsModel::~Fmi2VehicleDynamicsModel() {
@@ -173,16 +652,36 @@ Fmi2VehicleDynamicsModel::~Fmi2VehicleDynamicsModel() {
 bool Fmi2VehicleDynamicsModel::ResolveLibraryPath(std::string* so_path_out,
                                                   std::string* resource_uri_out,
                                                   std::string* err_out) {
+    std::error_code ec;
     fs::path input_path(config_.fmu_or_so_path);
-    if (!fs::exists(input_path)) {
+    if (!fs::exists(input_path, ec) || ec) {
         if (err_out) *err_out = "FMU or shared library path does not exist: " + config_.fmu_or_so_path;
         return false;
     }
 
-    // Case 1: Direct Linux .so file
-    if (fs::is_regular_file(input_path) && input_path.extension() == ".so") {
-        *so_path_out = fs::canonical(input_path).string();
-        *resource_uri_out = "file://" + fs::canonical(input_path.parent_path()).string();
+    model_identifier_.clear();
+
+    // Case 1: Direct Linux .so file (preserves default VR mapping for libfmi2_test_vehicle.so)
+    if (fs::is_regular_file(input_path, ec) && !ec && input_path.extension() == ".so") {
+        has_road_mu_ = true;
+        road_mu_settable_in_step_ = true;
+        has_z_ = true;
+        has_pitch_ = true;
+        has_roll_ = true;
+        has_vy_ = true;
+        has_yaw_rate_ = true;
+        can_seed_x_ = true;
+        can_seed_y_ = true;
+        can_seed_z_ = true;
+        can_seed_yaw_ = true;
+        can_seed_vx_ = true;
+        fs::path canon_so = fs::canonical(input_path, ec);
+        if (ec) {
+            if (err_out) *err_out = "Failed to canonicalize shared library path: " + input_path.string();
+            return false;
+        }
+        *so_path_out = canon_so.string();
+        *resource_uri_out = "file://" + canon_so.parent_path().string();
         if (model_name_.empty()) {
             model_name_ = input_path.stem().string();
         }
@@ -191,8 +690,13 @@ bool Fmi2VehicleDynamicsModel::ResolveLibraryPath(std::string* so_path_out,
 
     // Case 2: Zipped .fmu file -> extract to scoped temporary directory
     fs::path fmu_root = input_path;
-    if (fs::is_regular_file(input_path)) {
-        std::string tmpl = (fs::temp_directory_path() / "gs_fmu_XXXXXX").string();
+    if (fs::is_regular_file(input_path, ec) && !ec) {
+        fs::path tmp_base = fs::temp_directory_path(ec);
+        if (ec) {
+            if (err_out) *err_out = "Failed to query system temp directory for .fmu extraction";
+            return false;
+        }
+        std::string tmpl = (tmp_base / "gs_fmu_XXXXXX").string();
         std::vector<char> buf(tmpl.begin(), tmpl.end());
         buf.push_back('\0');
         char* dir = ::mkdtemp(buf.data());
@@ -207,11 +711,21 @@ bool Fmi2VehicleDynamicsModel::ResolveLibraryPath(std::string* so_path_out,
         }
     }
 
-    // Case 3: Unpacked .fmu directory with modelDescription.xml + binaries/linux64/*.so
+    // Case 3: Unpacked/extracted .fmu directory with modelDescription.xml + binaries/linux64/*.so
     fs::path xml_path = fmu_root / "modelDescription.xml";
+    if (!fs::exists(xml_path, ec) || ec || fs::is_symlink(xml_path, ec) ||
+        !IsPathStrictlyInside(xml_path, fmu_root)) {
+        if (err_out) *err_out = "Missing or unsafe modelDescription.xml in FMU: " + fmu_root.string();
+        return false;
+    }
+
     std::string model_id;
-    if (fs::exists(xml_path)) {
+    {
         std::ifstream ifs(xml_path);
+        if (!ifs.is_open()) {
+            if (err_out) *err_out = "Failed to open modelDescription.xml: " + xml_path.string();
+            return false;
+        }
         std::ostringstream ss;
         ss << ifs.rdbuf();
         Fmi2ModelDescription desc;
@@ -222,40 +736,144 @@ bool Fmi2VehicleDynamicsModel::ResolveLibraryPath(std::string* so_path_out,
         if (!desc.model_name.empty()) model_name_ = desc.model_name;
         model_id = desc.model_identifier;
 
-        auto map_vr = [&](const std::string& name, fmi2ValueReference* dst) {
-            auto it = desc.name_to_vr.find(name);
-            if (it != desc.name_to_vr.end()) *dst = it->second;
+        // Strictly validate modelIdentifier to block path traversal before any path construction.
+        if (!model_id.empty() && !IsValidModelIdentifier(model_id)) {
+            if (err_out) {
+                *err_out = "Invalid FMI 2.0 modelIdentifier (path traversal or disallowed characters): '" +
+                           model_id + "'";
+            }
+            return false;
+        }
+
+        // Map variables strictly checking <Real> type and causality; fail explicitly if required
+        // variables are missing or mismatched instead of silently keeping wrong default VRs.
+        std::vector<std::string> mapping_errors;
+
+        auto map_required = [&](const std::string& name,
+                                const std::string& expected_causality,
+                                fmi2ValueReference* dst) {
+            auto it = desc.variables.find(name);
+            if (it == desc.variables.end()) {
+                mapping_errors.push_back(name + " (missing)");
+                return;
+            }
+            if (!it->second.is_real) {
+                mapping_errors.push_back(name + " (missing <Real> child)");
+                return;
+            }
+            if (it->second.causality != expected_causality) {
+                mapping_errors.push_back(name + " (expected causality='" + expected_causality +
+                                         "', got '" + it->second.causality + "')");
+                return;
+            }
+            *dst = it->second.vr;
         };
-        map_vr("throttle", &config_.vr_map.vr_throttle);
-        map_vr("brake", &config_.vr_map.vr_brake);
-        map_vr("steer_rad", &config_.vr_map.vr_steer_rad);
-        map_vr("road_mu", &config_.vr_map.vr_road_mu);
-        map_vr("x", &config_.vr_map.vr_x);
-        map_vr("y", &config_.vr_map.vr_y);
-        map_vr("z", &config_.vr_map.vr_z);
-        map_vr("yaw", &config_.vr_map.vr_yaw);
-        map_vr("pitch", &config_.vr_map.vr_pitch);
-        map_vr("roll", &config_.vr_map.vr_roll);
-        map_vr("vx", &config_.vr_map.vr_vx);
-        map_vr("vy", &config_.vr_map.vr_vy);
-        map_vr("yaw_rate", &config_.vr_map.vr_yaw_rate);
+
+        auto map_optional_output = [&](const std::string& name,
+                                       fmi2ValueReference* dst,
+                                       bool* present_flag) {
+            auto it = desc.variables.find(name);
+            if (it == desc.variables.end()) {
+                *present_flag = false;
+                return;
+            }
+            if (!it->second.is_real) {
+                mapping_errors.push_back(name + " (missing <Real> child)");
+                return;
+            }
+            if (it->second.causality != "output") {
+                mapping_errors.push_back(name + " (expected causality='output', got '" +
+                                         it->second.causality + "')");
+                return;
+            }
+            *dst = it->second.vr;
+            *present_flag = true;
+        };
+
+        map_required("throttle", "input", &config_.vr_map.vr_throttle);
+        map_required("brake", "input", &config_.vr_map.vr_brake);
+        map_required("steer_rad", "input", &config_.vr_map.vr_steer_rad);
+
+        if (auto it = desc.variables.find("road_mu"); it != desc.variables.end()) {
+            if (!it->second.is_real) {
+                mapping_errors.push_back("road_mu (missing <Real> child)");
+            } else if (it->second.causality != "input" && it->second.causality != "parameter") {
+                mapping_errors.push_back("road_mu (expected causality='input' or 'parameter', got '" +
+                                         it->second.causality + "')");
+            } else {
+                config_.vr_map.vr_road_mu = it->second.vr;
+                has_road_mu_ = true;
+                // Per FMI 2.0 spec, only inputs and tunable parameters may be set during Step().
+                road_mu_settable_in_step_ =
+                    (it->second.causality == "input") ||
+                    (it->second.causality == "parameter" && it->second.variability == "tunable");
+            }
+        } else {
+            has_road_mu_ = false;
+            road_mu_settable_in_step_ = false;
+        }
+
+        map_required("x", "output", &config_.vr_map.vr_x);
+        map_required("y", "output", &config_.vr_map.vr_y);
+        map_required("yaw", "output", &config_.vr_map.vr_yaw);
+        map_required("vx", "output", &config_.vr_map.vr_vx);
+
+        map_optional_output("z", &config_.vr_map.vr_z, &has_z_);
+        map_optional_output("pitch", &config_.vr_map.vr_pitch, &has_pitch_);
+        map_optional_output("roll", &config_.vr_map.vr_roll, &has_roll_);
+        map_optional_output("vy", &config_.vr_map.vr_vy, &has_vy_);
+        map_optional_output("yaw_rate", &config_.vr_map.vr_yaw_rate, &has_yaw_rate_);
+
+        if (!mapping_errors.empty()) {
+            if (err_out) {
+                std::ostringstream oss;
+                oss << "FMU modelDescription.xml variable mapping failed: ";
+                for (size_t i = 0; i < mapping_errors.size(); ++i) {
+                    if (i > 0) oss << "; ";
+                    oss << mapping_errors[i];
+                }
+                *err_out = oss.str();
+            }
+            return false;
+        }
+
+        // Per FMI 2.0 spec, outputs may only be set during initialization if initial="exact"/"approx".
+        auto is_seedable_output = [&](const std::string& name) {
+            auto it = desc.variables.find(name);
+            return it != desc.variables.end() &&
+                   (it->second.initial == "exact" || it->second.initial == "approx");
+        };
+        can_seed_x_ = is_seedable_output("x");
+        can_seed_y_ = is_seedable_output("y");
+        can_seed_z_ = has_z_ && is_seedable_output("z");
+        can_seed_yaw_ = is_seedable_output("yaw");
+        can_seed_vx_ = is_seedable_output("vx");
     }
 
-    // Locate Linux x86_64 binary
+    // Locate Linux x86_64 binary strictly inside fmu_root
     fs::path bin_dir = fmu_root / "binaries" / "linux64";
-    if (!fs::exists(bin_dir)) {
+    if (!fs::exists(bin_dir, ec) || ec) {
+        ec.clear();
         bin_dir = fmu_root / "binaries" / "x86_64-linux";
     }
     fs::path so_candidate;
     if (!model_id.empty()) {
         fs::path p1 = bin_dir / (model_id + ".so");
         fs::path p2 = bin_dir / ("lib" + model_id + ".so");
-        if (fs::exists(p1)) so_candidate = p1;
-        else if (fs::exists(p2)) so_candidate = p2;
+        if (fs::exists(p1, ec) && !ec) {
+            so_candidate = p1;
+        } else {
+            ec.clear();
+            if (fs::exists(p2, ec) && !ec) {
+                so_candidate = p2;
+            }
+        }
     }
-    if (so_candidate.empty() && fs::exists(bin_dir)) {
-        for (const auto& entry : fs::directory_iterator(bin_dir)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".so") {
+    if (so_candidate.empty() && fs::exists(bin_dir, ec) && !ec && fs::is_directory(bin_dir, ec) && !ec) {
+        for (const auto& entry : fs::directory_iterator(bin_dir, ec)) {
+            if (ec) break;
+            if (!entry.is_symlink(ec) && !ec && entry.is_regular_file(ec) && !ec &&
+                entry.path().extension() == ".so") {
                 so_candidate = entry.path();
                 break;
             }
@@ -266,19 +884,145 @@ bool Fmi2VehicleDynamicsModel::ResolveLibraryPath(std::string* so_path_out,
         return false;
     }
 
-    *so_path_out = fs::canonical(so_candidate).string();
-    *resource_uri_out = "file://" + fs::canonical(fmu_root).string() + "/resources";
+    // Enforce canonical path containment inside fmu_root before dlopen()
+    if (!IsPathStrictlyInside(so_candidate, fmu_root)) {
+        if (err_out) {
+            *err_out = "Refusing to load FMU binary outside FMU root directory: " + so_candidate.string();
+        }
+        return false;
+    }
+
+    const fs::path canon_so = fs::canonical(so_candidate, ec);
+    if (ec || !IsPathStrictlyInside(canon_so, fmu_root)) {
+        if (err_out) {
+            *err_out = "Failed to canonicalize FMU binary inside FMU root: " + so_candidate.string();
+        }
+        return false;
+    }
+    const fs::path canon_root = fs::canonical(fmu_root, ec);
+    if (ec) {
+        if (err_out) *err_out = "Failed to canonicalize FMU root directory: " + fmu_root.string();
+        return false;
+    }
+
+    model_identifier_ = model_id;
+    *so_path_out = canon_so.string();
+    *resource_uri_out = "file://" + canon_root.string() + "/resources";
+    return true;
+}
+
+bool Fmi2VehicleDynamicsModel::RunInitializationSequence(std::string* err_out) {
+    fmi2Status st = fn_setup_experiment_(
+        component_, fmi2False, 0.0, config_.start_time_s, fmi2False, 0.0);
+    last_status_ = st;
+    if (!IsFmi2Success(st)) {
+        if (st == fmi2Fatal) fmu_fatal_ = true;
+        if (err_out) {
+            *err_out = std::string("fmi2SetupExperiment failed with ") + Fmi2StatusToString(st);
+        }
+        return false;
+    }
+
+    st = fn_enter_init_(component_);
+    last_status_ = st;
+    if (!IsFmi2Success(st)) {
+        if (st == fmi2Fatal) fmu_fatal_ = true;
+        if (err_out) {
+            *err_out = std::string("fmi2EnterInitializationMode failed with ") + Fmi2StatusToString(st);
+        }
+        return false;
+    }
+
+    // 1. Set input/parameter road_mu separately so strict FMI 2.0 FMUs that reject setting
+    //    output variables still receive road_mu cleanly.
+    if (has_road_mu_) {
+        const fmi2ValueReference mu_vr = config_.vr_map.vr_road_mu;
+        const fmi2Real mu_val = static_cast<fmi2Real>(road_mu_);
+        st = fn_set_real_(component_, &mu_vr, 1, &mu_val);
+        last_status_ = st;
+        if (st == fmi2Fatal || st == fmi2Error) {
+            if (st == fmi2Fatal) fmu_fatal_ = true;
+            if (err_out) {
+                *err_out = std::string("fmi2SetReal(road_mu) failed during initialization with ") +
+                           Fmi2StatusToString(st);
+            }
+            return false;
+        }
+    }
+
+    // 2. Best-effort initial pose/speed seeding:
+    //    For XML-described FMUs, only seed outputs declared with initial="exact" or "approx";
+    //    direct .so loading preserves full seeding. Only fmi2Fatal aborts initialization here.
+    Vec3f fwd = initial_pose_.TransformDirection({1.0f, 0.0f, 0.0f});
+    double init_yaw = std::atan2(static_cast<double>(fwd.y), static_cast<double>(fwd.x));
+    fmi2ValueReference init_vrs[5];
+    fmi2Real init_vals[5];
+    size_t n_init = 0;
+    auto push_init = [&](fmi2ValueReference vr, double val) {
+        init_vrs[n_init] = vr;
+        init_vals[n_init] = static_cast<fmi2Real>(val);
+        ++n_init;
+    };
+    if (can_seed_x_) {
+        push_init(config_.vr_map.vr_x, initial_pose_.translation.x);
+    }
+    if (can_seed_y_) {
+        push_init(config_.vr_map.vr_y, initial_pose_.translation.y);
+    }
+    if (has_z_ && can_seed_z_) {
+        push_init(config_.vr_map.vr_z, initial_pose_.translation.z);
+    }
+    if (can_seed_yaw_) {
+        push_init(config_.vr_map.vr_yaw, init_yaw);
+    }
+    if (can_seed_vx_) {
+        push_init(config_.vr_map.vr_vx, initial_speed_mps_);
+    }
+
+    if (n_init > 0) {
+        const fmi2Status seed_st = fn_set_real_(component_, init_vrs, n_init, init_vals);
+        if (seed_st == fmi2Fatal) {
+            last_status_ = seed_st;
+            fmu_fatal_ = true;
+            if (err_out) *err_out = "fmi2SetReal(initial state) returned fmi2Fatal";
+            return false;
+        }
+    }
+
+    st = fn_exit_init_(component_);
+    last_status_ = st;
+    if (!IsFmi2Success(st)) {
+        if (st == fmi2Fatal) fmu_fatal_ = true;
+        if (err_out) {
+            *err_out = std::string("fmi2ExitInitializationMode failed with ") + Fmi2StatusToString(st);
+        }
+        return false;
+    }
+
     return true;
 }
 
 bool Fmi2VehicleDynamicsModel::Initialize(std::string* err_out) {
     if (initialized_) return true;
 
+    // Ensure clean slate and RAII cleanup on any failure path (including temp_extract_dir_).
+    Shutdown();
+    struct InitCleanupGuard {
+        Fmi2VehicleDynamicsModel* self;
+        bool committed = false;
+        ~InitCleanupGuard() {
+            if (!committed && self) {
+                self->Shutdown();
+            }
+        }
+    } cleanup_guard{this, false};
+
     std::string so_path;
     std::string resource_uri;
     if (!ResolveLibraryPath(&so_path, &resource_uri, err_out)) {
         return false;
     }
+    resource_uri_ = resource_uri;
 
     dl_handle_ = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!dl_handle_) {
@@ -289,8 +1033,9 @@ bool Fmi2VehicleDynamicsModel::Initialize(std::string* err_out) {
         return false;
     }
 
-    // Resolve standard FMI 2.0 Co-Simulation entry points
-    const std::string prefix = "";
+    // Resolve standard FMI 2.0 Co-Simulation entry points (supports both modelIdentifier-prefixed
+    // static-style symbols and standard unprefixed dynamic symbols).
+    const std::string& prefix = model_identifier_;
     if (!ResolveSymbol(dl_handle_, "fmi2Instantiate", prefix, &fn_instantiate_, err_out) ||
         !ResolveSymbol(dl_handle_, "fmi2SetupExperiment", prefix, &fn_setup_experiment_, err_out) ||
         !ResolveSymbol(dl_handle_, "fmi2EnterInitializationMode", prefix, &fn_enter_init_, err_out) ||
@@ -300,10 +1045,9 @@ bool Fmi2VehicleDynamicsModel::Initialize(std::string* err_out) {
         !ResolveSymbol(dl_handle_, "fmi2DoStep", prefix, &fn_do_step_, err_out) ||
         !ResolveSymbol(dl_handle_, "fmi2Terminate", prefix, &fn_terminate_, err_out) ||
         !ResolveSymbol(dl_handle_, "fmi2FreeInstance", prefix, &fn_free_instance_, err_out)) {
-        Shutdown();
         return false;
     }
-    fn_reset_ = reinterpret_cast<fmi2ResetTYPE>(::dlsym(dl_handle_, "fmi2Reset"));
+    fn_reset_ = ResolveOptionalSymbol<fmi2ResetTYPE*>(dl_handle_, "fmi2Reset", prefix);
 
     callbacks_.logger = &Fmi2NoOpLogger;
     callbacks_.allocateMemory = &Fmi2Calloc;
@@ -315,74 +1059,153 @@ bool Fmi2VehicleDynamicsModel::Initialize(std::string* err_out) {
         config_.instance_name.c_str(),
         fmi2CoSimulation,
         config_.guid.c_str(),
-        resource_uri.c_str(),
+        resource_uri_.c_str(),
         &callbacks_,
         fmi2False,
         fmi2False);
     if (!component_) {
         if (err_out) *err_out = "fmi2Instantiate returned nullptr";
-        Shutdown();
         return false;
     }
 
-    if (fn_setup_experiment_(component_, fmi2False, 0.0, config_.start_time_s, fmi2False, 0.0) !=
-        fmi2OK) {
-        if (err_out) *err_out = "fmi2SetupExperiment failed";
-        Shutdown();
+    if (!RunInitializationSequence(err_out)) {
         return false;
     }
 
-    if (fn_enter_init_(component_) != fmi2OK) {
-        if (err_out) *err_out = "fmi2EnterInitializationMode failed";
-        Shutdown();
-        return false;
-    }
-
-    // Seed initial pose/speed and road friction into FMU during initialization mode.
-    Vec3f fwd = initial_pose_.TransformDirection({1.0f, 0.0f, 0.0f});
-    double init_yaw = std::atan2(static_cast<double>(fwd.y), static_cast<double>(fwd.x));
-    const fmi2ValueReference init_vrs[6] = {
-        config_.vr_map.vr_x,
-        config_.vr_map.vr_y,
-        config_.vr_map.vr_z,
-        config_.vr_map.vr_yaw,
-        config_.vr_map.vr_vx,
-        config_.vr_map.vr_road_mu,
-    };
-    const fmi2Real init_vals[6] = {
-        static_cast<fmi2Real>(initial_pose_.translation.x),
-        static_cast<fmi2Real>(initial_pose_.translation.y),
-        static_cast<fmi2Real>(initial_pose_.translation.z),
-        init_yaw,
-        static_cast<fmi2Real>(initial_speed_mps_),
-        static_cast<fmi2Real>(road_mu_),
-    };
-    // Best-effort initial state seeding (some FMUs mark outputs read-only during init).
-    (void)fn_set_real_(component_, init_vrs, 6, init_vals);
-
-    if (fn_exit_init_(component_) != fmi2OK) {
-        if (err_out) *err_out = "fmi2ExitInitializationMode failed";
-        Shutdown();
-        return false;
-    }
-
+    InitializeChassisState();
     initialized_ = true;
     terminated_ = false;
+    fmu_faulted_ = false;
+    fmu_fatal_ = false;
+    last_status_ = fmi2OK;
+    last_error_.clear();
+    cleanup_guard.committed = true;
     return true;
 }
 
-void Fmi2VehicleDynamicsModel::Shutdown() {
-    if (component_) {
-        if (initialized_ && !terminated_ && fn_terminate_) {
-            (void)fn_terminate_(component_);
+bool Fmi2VehicleDynamicsModel::Reset(std::string* err_out) {
+    if (!initialized_ || !component_) {
+        if (err_out) *err_out = "Cannot reset uninitialized FMU";
+        return false;
+    }
+    if (fmu_fatal_) {
+        const std::string msg = "Cannot reset FMU instance after fmi2Fatal";
+        last_error_ = msg;
+        if (err_out) *err_out = msg;
+        return false;
+    }
+
+    if (fn_reset_) {
+        const fmi2Status st = fn_reset_(component_);
+        last_status_ = st;
+        if (!IsFmi2Success(st)) {
+            RecordFmiFault("fmi2Reset", st);
+            if (err_out) *err_out = last_error_;
+            return false;
+        }
+    } else {
+        // Fallback when FMU does not export fmi2Reset: free and re-instantiate.
+        if (!terminated_ && !fmu_faulted_ && fn_terminate_) {
+            const fmi2Status term_st = fn_terminate_(component_);
             terminated_ = true;
+            if (term_st == fmi2Fatal) {
+                RecordFmiFault("fmi2Terminate", term_st);
+                component_ = nullptr;
+                initialized_ = false;
+                if (err_out) *err_out = last_error_;
+                return false;
+            }
         }
         if (fn_free_instance_) {
             fn_free_instance_(component_);
         }
         component_ = nullptr;
+        component_ = fn_instantiate_(
+            config_.instance_name.c_str(),
+            fmi2CoSimulation,
+            config_.guid.c_str(),
+            resource_uri_.c_str(),
+            &callbacks_,
+            fmi2False,
+            fmi2False);
+        if (!component_) {
+            initialized_ = false;
+            fmu_faulted_ = true;
+            last_status_ = fmi2Error;
+            last_error_ = "fmi2Instantiate returned nullptr during Reset()";
+            if (err_out) *err_out = last_error_;
+            return false;
+        }
+    }
+
+    std::string init_err;
+    if (!RunInitializationSequence(&init_err)) {
+        fmu_faulted_ = true;
+        last_error_ = init_err;
+        if (err_out) *err_out = init_err;
+        return false;
+    }
+
+    InitializeChassisState();
+    terminated_ = false;
+    fmu_faulted_ = false;
+    last_status_ = fmi2OK;
+    last_error_.clear();
+    return true;
+}
+
+void Fmi2VehicleDynamicsModel::RecordFmiFault(const char* op_name, fmi2Status status) {
+    last_status_ = status;
+    fmu_faulted_ = true;
+    if (status == fmi2Fatal) {
+        fmu_fatal_ = true;
+    }
+    state_.powertrain_available = false;
+    last_error_ = std::string(op_name) + " failed with " + Fmi2StatusToString(status);
+
+    const char* code = Fmi2StatusToFaultCode(status);
+    if (code[0] != '\0') {
+        if (std::find(state_.fault_codes.begin(), state_.fault_codes.end(), code) ==
+            state_.fault_codes.end()) {
+            state_.fault_codes.emplace_back(code);
+        }
+    }
+}
+
+void Fmi2VehicleDynamicsModel::Shutdown() {
+    if (component_) {
+        if (!fmu_fatal_) {
+            // Per FMI 2.0 spec: do not call fmi2Terminate after fmi2Error/fmi2Pending/fmi2Fatal,
+            // and never call fmi2FreeInstance if fmi2Terminate returns fmi2Fatal.
+            if (initialized_ && !terminated_ && !fmu_faulted_ && fn_terminate_) {
+                const fmi2Status term_st = fn_terminate_(component_);
+                terminated_ = true;
+                if (term_st == fmi2Fatal) {
+                    fmu_fatal_ = true;
+                }
+            }
+            if (!fmu_fatal_ && fn_free_instance_) {
+                fn_free_instance_(component_);
+            }
+        }
+        component_ = nullptr;
     }
     initialized_ = false;
+    terminated_ = false;
+    fmu_faulted_ = false;
+    fmu_fatal_ = false;
+    fn_instantiate_ = nullptr;
+    fn_setup_experiment_ = nullptr;
+    fn_enter_init_ = nullptr;
+    fn_exit_init_ = nullptr;
+    fn_set_real_ = nullptr;
+    fn_get_real_ = nullptr;
+    fn_do_step_ = nullptr;
+    fn_terminate_ = nullptr;
+    fn_free_instance_ = nullptr;
+    fn_reset_ = nullptr;
+    model_identifier_.clear();
+    resource_uri_.clear();
     if (dl_handle_) {
         ::dlclose(dl_handle_);
         dl_handle_ = nullptr;
@@ -403,7 +1226,7 @@ MotionSegment Fmi2VehicleDynamicsModel::Step(RationalTime t_start,
     const Transform3f pose_start = state_.pose_enu;
     const Vec3f vel_start = state_.velocity_enu;
 
-    if (!initialized_ || !component_) {
+    auto make_hold_segment = [&](bool is_breakpoint) {
         MotionSegment seg;
         seg.entity = state_.vehicle_id;
         seg.t_start = t_start;
@@ -412,7 +1235,12 @@ MotionSegment Fmi2VehicleDynamicsModel::Step(RationalTime t_start,
         seg.pose_end = pose_start;
         seg.vel_start = vel_start;
         seg.vel_end = vel_start;
+        seg.is_breakpoint = is_breakpoint;
         return seg;
+    };
+
+    if (!initialized_ || !component_ || fmu_faulted_) {
+        return make_hold_segment(fmu_faulted_);
     }
 
     // 1. Translate LatchedDomainValues into standard FMI 2.0 real inputs.
@@ -452,44 +1280,79 @@ MotionSegment Fmi2VehicleDynamicsModel::Step(RationalTime t_start,
         }
     }
 
-    const fmi2ValueReference in_vrs[4] = {
-        config_.vr_map.vr_throttle,
-        config_.vr_map.vr_brake,
-        config_.vr_map.vr_steer_rad,
-        config_.vr_map.vr_road_mu,
-    };
-    const fmi2Real in_vals[4] = {throttle, brake, steer_rad, static_cast<double>(road_mu_)};
-    (void)fn_set_real_(component_, in_vrs, 4, in_vals);
+    fmi2ValueReference in_vrs[4];
+    fmi2Real in_vals[4];
+    size_t n_in = 0;
+    in_vrs[n_in] = config_.vr_map.vr_throttle;
+    in_vals[n_in++] = throttle;
+    in_vrs[n_in] = config_.vr_map.vr_brake;
+    in_vals[n_in++] = brake;
+    in_vrs[n_in] = config_.vr_map.vr_steer_rad;
+    in_vals[n_in++] = steer_rad;
+    if (has_road_mu_ && road_mu_settable_in_step_) {
+        in_vrs[n_in] = config_.vr_map.vr_road_mu;
+        in_vals[n_in++] = static_cast<double>(road_mu_);
+    }
+
+    const fmi2Status set_st = fn_set_real_(component_, in_vrs, n_in, in_vals);
+    last_status_ = set_st;
+    if (!IsFmi2Success(set_st)) {
+        RecordFmiFault("fmi2SetReal", set_st);
+        return make_hold_segment(/*is_breakpoint=*/true);
+    }
 
     // 2. Step the FMU deterministically over exact [t0, t0 + dt].
     if (dt > 0.0) {
-        (void)fn_do_step_(component_, t0, dt, fmi2True);
+        const fmi2Status step_st = fn_do_step_(component_, t0, dt, fmi2True);
+        last_status_ = step_st;
+        if (!IsFmi2Success(step_st)) {
+            // Never call fmi2GetReal after fmi2Fatal/fmi2Error/fmi2Pending/unrecovered fmi2Discard.
+            RecordFmiFault("fmi2DoStep", step_st);
+            return make_hold_segment(/*is_breakpoint=*/true);
+        }
     }
 
-    // 3. Read outputs from FMU.
-    const fmi2ValueReference out_vrs[9] = {
-        config_.vr_map.vr_x,
-        config_.vr_map.vr_y,
-        config_.vr_map.vr_z,
-        config_.vr_map.vr_yaw,
-        config_.vr_map.vr_pitch,
-        config_.vr_map.vr_roll,
-        config_.vr_map.vr_vx,
-        config_.vr_map.vr_vy,
-        config_.vr_map.vr_yaw_rate,
-    };
+    // 3. Read outputs from FMU (only query optional variables declared by the FMU).
+    fmi2ValueReference out_vrs[9];
     fmi2Real out_vals[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    (void)fn_get_real_(component_, out_vrs, 9, out_vals);
+    size_t n_out = 0;
+    auto add_out = [&](fmi2ValueReference vr) -> size_t {
+        out_vrs[n_out] = vr;
+        return n_out++;
+    };
+    const size_t idx_x = add_out(config_.vr_map.vr_x);
+    const size_t idx_y = add_out(config_.vr_map.vr_y);
+    const size_t idx_z = has_z_ ? add_out(config_.vr_map.vr_z) : 9u;
+    const size_t idx_yaw = add_out(config_.vr_map.vr_yaw);
+    const size_t idx_pitch = has_pitch_ ? add_out(config_.vr_map.vr_pitch) : 9u;
+    const size_t idx_roll = has_roll_ ? add_out(config_.vr_map.vr_roll) : 9u;
+    const size_t idx_vx = add_out(config_.vr_map.vr_vx);
+    const size_t idx_vy = has_vy_ ? add_out(config_.vr_map.vr_vy) : 9u;
+    const size_t idx_yaw_rate = has_yaw_rate_ ? add_out(config_.vr_map.vr_yaw_rate) : 9u;
 
-    const double x = out_vals[0];
-    const double y = out_vals[1];
-    const double z = out_vals[2];
-    const double yaw = out_vals[3];
-    const double pitch = out_vals[4];
-    const double roll = out_vals[5];
-    const double vx = out_vals[6];
-    const double vy = out_vals[7];
-    const double yaw_rate = out_vals[8];
+    const fmi2Status get_st = fn_get_real_(component_, out_vrs, n_out, out_vals);
+    last_status_ = get_st;
+    if (!IsFmi2Success(get_st)) {
+        RecordFmiFault("fmi2GetReal", get_st);
+        return make_hold_segment(/*is_breakpoint=*/true);
+    }
+
+    for (size_t i = 0; i < n_out; ++i) {
+        if (!std::isfinite(out_vals[i])) {
+            RecordFmiFault("fmi2GetReal(non-finite output)", fmi2Error);
+            return make_hold_segment(/*is_breakpoint=*/true);
+        }
+    }
+
+    const double x = out_vals[idx_x];
+    const double y = out_vals[idx_y];
+    const double z = (idx_z < 9u) ? out_vals[idx_z] : 0.0;
+    const double yaw = out_vals[idx_yaw];
+    const double pitch = (idx_pitch < 9u) ? out_vals[idx_pitch] : 0.0;
+    const double roll = (idx_roll < 9u) ? out_vals[idx_roll] : 0.0;
+    const double vx = out_vals[idx_vx];
+    const double vy = (idx_vy < 9u) ? out_vals[idx_vy] : 0.0;
+    const double yaw_rate = (idx_yaw_rate < 9u) ? out_vals[idx_yaw_rate] : 0.0;
 
     Transform3f pose_end;
     pose_end.translation = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
