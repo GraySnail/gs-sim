@@ -29,6 +29,7 @@ void PrintUsage(const char* prog_name) {
               << "  --quality <fast|photoreal>   Vulkan render quality (default: fast)\n"
               << "  --rt-spp <N>                 Path-tracing samples per pixel for photoreal (default: 8)\n"
               << "  --preset <day|wet|sunset|night>\n"
+              << "  --env-preset <day|wet|sunset|night>\n"
               << "                               Environment lighting preset for photoreal (default: day)\n"
               << "  --wetness <float>            Override surface wetness [0, 1] (-1 = use preset)\n"
               << "  --asset-library <dir>        Path to CC0 asset_library directory (auto-resolved if omitted)\n"
@@ -131,13 +132,13 @@ int main(int argc, char** argv) {
                 return 2;
             }
             rt_spp = static_cast<uint32_t>(n);
-        } else if (arg == "--preset") {
+        } else if (arg == "--preset" || arg == "--env-preset") {
             const char* v = require_val(arg);
             if (!v) return 2;
             env_preset = v;
             if (env_preset != "day" && env_preset != "wet" &&
                 env_preset != "sunset" && env_preset != "night") {
-                std::cerr << "Error: --preset must be 'day', 'wet', 'sunset', or 'night'\n";
+                std::cerr << "Error: " << arg << " must be 'day', 'wet', 'sunset', or 'night'\n";
                 return 2;
             }
         } else if (arg == "--wetness") {
@@ -289,8 +290,13 @@ int main(int argc, char** argv) {
                   << " (dynamic=" << res.dynamic_vehicles
                   << ", parked=" << res.parked_vehicles
                   << ", pedestrians=" << res.pedestrians << ")\n"
+                  << "  Static env: buildings=" << res.buildings
+                  << ", trees=" << res.trees
+                  << ", roadside_props=" << res.roadside_props
+                  << " | Total instances=" << res.total_scene_instances << "\n"
                   << "  Cameras: " << res.camera_count
-                  << " | Cull backend: " << (res.used_vulkan_culler ? "MultiViewCuller(GpuScene)" : "CPU-NoGPU") << "\n"
+                  << " | Cull backend: " << (res.used_vulkan_culler ? "MultiViewCuller(GpuScene)" : "CPU-NoGPU")
+                  << " | Scope: " << res.benchmark_scope << "\n"
                   << "  Steps: " << res.steps_executed
                   << " | Visible union: " << res.total_visible_instances_union
                   << " | Draw calls: " << res.total_draw_calls
@@ -356,6 +362,8 @@ int main(int argc, char** argv) {
     std::cout << "[gs_sim] Started scene='" << app.Config().run.scene
               << "' backend='" << app.ActiveBackend()
               << "' quality='" << app.ActiveQuality()
+              << "' physics='" << (app.PhysicsBackend() ? gs::BackendKindToString(app.PhysicsBackend()->Kind()) : "native")
+              << "' ego_model='" << (app.EgoDynamics() ? app.EgoDynamics()->ModelName() : "none")
               << "' vulkan_active=" << (app.IsVulkanActive() ? "true" : "false")
               << " photoreal_active=" << (app.IsPhotorealActive() ? "true" : "false");
     if (app.IsPhotorealActive()) {

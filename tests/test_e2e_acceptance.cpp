@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -718,4 +719,386 @@ TEST(E2EAcceptanceTest, PhotorealVulkanMultiCameraUrbanSceneAndPreset) {
     EXPECT_GT(win["gpu.stage.10_distortion_and_isp_ms"]["mean"].get<double>(), 0.0);
 #endif
 }
+
+// ============================================================================
+// 8. Regression: WorldSnapshotPool 32-Slot Stability (>40 Frames w/ Vulkan + Radar + GT)
+// ============================================================================
+
+TEST(E2EAcceptanceTest, SnapshotPoolNoLeakWithRadarAndGroundTruthOver40Frames) {
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/1);
+    SensorConfig radar{};
+    radar.id = "radar_front";
+    radar.type = SensorType::kRadar;
+    radar.frequency_hz = 20.0;
+    radar.frequency_num = 20;
+    radar.frequency_den = 1;
+    radar.measurement = MeasurementMode::kIdeal;
+    cfg.sensors.id_to_index[radar.id] = cfg.sensors.sensors.size();
+    cfg.sensors.sensors.push_back(radar);
+
+    SimEngineAppOptions opts{};
+#ifdef GS_ENABLE_VULKAN
+    opts.backend_override = "vulkan";
+    opts.quality = "fast";
+    opts.render_scale = 0.05f;
+#else
+    opts.backend_override = "mock";
+#endif
+    opts.enable_ground_truth_stream = true;
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+
+    // Run 45 steps (> 32-slot WorldSnapshotPool capacity) with Camera + Radar + GroundTruth.
+    auto summaries = app.RunSteps(45);
+    ASSERT_EQ(summaries.size(), 45u);
+    for (const auto& s : summaries) {
+        ASSERT_EQ(s.code, SimErrorCode::kOk);
+    }
+
+    uint32_t cam_samples = 0;
+    uint32_t radar_samples = 0;
+    uint32_t gt_samples = 0;
+    for (const auto& rec : app.AllDeliveredSamples()) {
+        if (rec.sensor_type == SensorType::kCamera) {
+            ++cam_samples;
+            EXPECT_TRUE(rec.header.valid);
+        } else if (rec.sensor_type == SensorType::kRadar) {
+            ++radar_samples;
+            EXPECT_TRUE(rec.header.valid);
+        } else if (rec.is_ground_truth) {
+            ++gt_samples;
+            EXPECT_TRUE(rec.header.valid);
+        }
+    }
+    EXPECT_EQ(cam_samples, 45u);
+    EXPECT_GE(radar_samples, 25u);
+    EXPECT_EQ(gt_samples, 45u);
+
+    const SnapshotSlotStats pool_stats = app.SnapshotPool().Stats();
+    EXPECT_EQ(pool_stats.free_slots, pool_stats.capacity);
+    EXPECT_EQ(pool_stats.in_use_slots, 0u);
+    EXPECT_EQ(pool_stats.awaiting_gpu_slots, 0u);
+    EXPECT_EQ(app.Metrics().GetCounter("sensors.camera.snapshot_pool_exhausted"), 0u);
+}
+
+// ============================================================================
+// 9. Regression: Stage 03->04 Jolt Physics Solve & proposed_states Commit
+// ============================================================================
+
+TEST(E2EAcceptanceTest, Stage03To04JoltCollisionResponseAppliesProposedStates) {
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/0);
+    cfg.engine.physics_backend = "jolt";
+    cfg.engine.collision_enabled = true;
+    cfg.rig.ego.model = "builtin/constant_velocity";
+    cfg.rig.ego.speed_mps = 10.0;
+    cfg.rig.ego.has_speed_mps = true;
+    cfg.rig.ego.dynamics_hz = 100.0;
+    cfg.rig.ego.dynamics_rate_num = 100;
+    cfg.rig.ego.dynamics_rate_den = 1;
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "mock";
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+    ASSERT_NE(app.PhysicsBackend(), nullptr);
+    EXPECT_EQ(app.PhysicsBackend()->Kind(), BackendKind::kJoltAdapter);
+
+    // Place a solid concrete static barrier directly ahead of Ego (Ego starts at x=0, half_x=2.25).
+    ActorSnapshot barrier{};
+    barrier.mesh_id = BuiltinMeshId::kBuilding;
+    barrier.material = {BuiltinMaterialId::kConcrete, 1};
+    barrier.semantic_class_id = SemanticClassId::kBuilding;
+    barrier.pose = Transform3f{{4.0f, 0.0f, 0.0f}, Quatf::Identity()};
+    barrier.half_extents = {1.0f, 3.0f, 1.5f};
+    barrier.is_static = true;
+    EntityId barrier_id = app.AddStaticProp("collision_wall", barrier, /*enable_collision=*/true);
+    ASSERT_TRUE(barrier_id.IsValid());
+
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+    auto summaries = app.RunSteps(15);  // 0.5 s -> unblocked Ego would reach x = 5.0 m at 10 m/s
+    ASSERT_EQ(summaries.size(), 15u);
+
+    EXPECT_GT(app.Metrics().GetCounter("collision.events"), 0u);
+    EXPECT_GT(app.Metrics().GetCounter("collision.responses_applied"), 0u);
+
+    // Ego must be stopped/deflected by the barrier instead of tunneling to x = 5.0 m at 10 m/s.
+    ASSERT_NE(app.EgoDynamics(), nullptr);
+    const VehicleChassisState& st = app.EgoDynamics()->State();
+    EXPECT_LT(st.pose_enu.translation.x, 3.5f)
+        << "Ego tunneled through static barrier; proposed_states was not committed";
+    EXPECT_LT(st.velocity_enu.x, 5.0f)
+        << "Ego forward velocity was not reduced by collision response";
+}
+
+// ============================================================================
+// 10. Regression: 14-DOF CalibratedFourWheelModel & Honest ChassisCapabilityManifest
+// ============================================================================
+
+TEST(E2EAcceptanceTest, Calibrated14DofModelSelectionAndHonestChassisCapabilities) {
+    // Part A: 14-DOF model selected via config with honest capability manifest.
+    EffectiveConfig cfg14 = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/0);
+    cfg14.rig.ego.model = "calibrated/four_wheel_14dof";
+    cfg14.rig.ego.speed_mps = 10.0;
+    cfg14.rig.ego.has_speed_mps = true;
+    cfg14.rig.ego.dynamics_hz = 100.0;
+    cfg14.rig.ego.dynamics_rate_num = 100;
+    cfg14.rig.ego.dynamics_rate_den = 1;
+    cfg14.rig.ego.provides_analytic_segments = false;
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "mock";
+
+    SimEngineApp app14(opts);
+    ASSERT_EQ(app14.InitializeWithConfig(cfg14), SimErrorCode::kOk);
+    ASSERT_NE(app14.EgoDynamics(), nullptr);
+    EXPECT_EQ(app14.EgoDynamics()->ModelName(), "calibrated/four_wheel_14dof");
+    ASSERT_NE(app14.Chassis(), nullptr);
+
+    const ChassisCapabilityManifest& cap14 = app14.Chassis()->Manifest();
+    EXPECT_TRUE(cap14.IsSupported("tire_load_n"));
+    EXPECT_TRUE(cap14.IsSupported("slip_ratio"));
+    EXPECT_TRUE(cap14.IsSupported("suspension_travel_m"));
+    EXPECT_TRUE(cap14.IsSupported("abs_active"));
+    EXPECT_TRUE(cap14.IsSupported("esc_active"));
+    EXPECT_FALSE(cap14.IsSupported("rear_axle_angle_rad"));
+
+    ASSERT_EQ(app14.Start(), SimErrorCode::kOk);
+    auto steps = app14.RunSteps(3);
+    ASSERT_EQ(steps.size(), 3u);
+    const VehicleChassisState& st14 = app14.EgoDynamics()->State();
+    EXPECT_GT(st14.pose_enu.translation.x, 0.5f);
+    EXPECT_NEAR(st14.pose_enu.translation.z, 0.0f, 0.5f);
+
+    // Part B: ConstantVelocity model honestly disables unmodeled tire/suspension/ABS signals.
+    EffectiveConfig cfg_cv = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/0);
+    cfg_cv.rig.ego.model = "builtin/constant_velocity";
+
+    SimEngineApp app_cv(opts);
+    ASSERT_EQ(app_cv.InitializeWithConfig(cfg_cv), SimErrorCode::kOk);
+    ASSERT_NE(app_cv.Chassis(), nullptr);
+    const ChassisCapabilityManifest& cap_cv = app_cv.Chassis()->Manifest();
+    EXPECT_FALSE(cap_cv.IsSupported("tire_load_n"));
+    EXPECT_FALSE(cap_cv.IsSupported("slip_ratio"));
+    EXPECT_FALSE(cap_cv.IsSupported("suspension_travel_m"));
+    EXPECT_FALSE(cap_cv.IsSupported("abs_active"));
+}
+
+// ============================================================================
+// 11. Regression: Real Binary Sensor Payloads (Zero 0x5A Dummy) & GroundTruth Type
+// ============================================================================
+
+TEST(E2EAcceptanceTest, RealBinarySensorPayloadsAndGroundTruthMetadata) {
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/0);
+
+    auto add_sensor = [&](const std::string& id, SensorType type, double hz) {
+        SensorConfig sc{};
+        sc.id = id;
+        sc.type = type;
+        sc.frequency_hz = hz;
+        sc.frequency_num = static_cast<int64_t>(hz);
+        sc.frequency_den = 1;
+        sc.measurement = MeasurementMode::kIdeal;
+        if (type == SensorType::kLidar) {
+            sc.rotation_hz = hz;
+            sc.horizontal_fov_deg = 360.0;
+        }
+        cfg.sensors.id_to_index[id] = cfg.sensors.sensors.size();
+        cfg.sensors.sensors.push_back(sc);
+    };
+    add_sensor("lidar_top", SensorType::kLidar, 10.0);
+    add_sensor("radar_front", SensorType::kRadar, 20.0);
+    add_sensor("imu_main", SensorType::kImu, 50.0);
+    add_sensor("gnss_main", SensorType::kGnss, 10.0);
+    add_sensor("uss_fl", SensorType::kUltrasonic, 20.0);
+    add_sensor("uss_fr", SensorType::kUltrasonic, 20.0);
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "mock";
+    opts.enable_ground_truth_stream = true;
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+
+    // Place a static target ahead of Ego so LiDAR & Radar receive real returns.
+    ActorSnapshot target{};
+    target.mesh_id = BuiltinMeshId::kSedanVehicle;
+    target.material = {BuiltinMaterialId::kCarPaint, 1};
+    target.semantic_class_id = SemanticClassId::kVehicle;
+    target.pose = Transform3f{{15.0f, 0.0f, 0.0f}, Quatf::Identity()};
+    target.half_extents = {2.25f, 0.95f, 0.75f};
+    target.is_static = true;
+    app.AddStaticProp("target_sedan", target, /*enable_collision=*/false);
+
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+    auto summaries = app.RunSteps(4);
+    ASSERT_EQ(summaries.size(), 4u);
+
+    bool found_lidar = false;
+    bool found_gt = false;
+    bool found_chassis = false;
+    bool found_imu = false;
+    bool found_gnss = false;
+    bool found_radar = false;
+    bool found_uss = false;
+
+    for (const auto& rec : app.AllDeliveredSamples()) {
+        if (rec.sensor_type == SensorType::kLidar && rec.lidar.has_value()) {
+            found_lidar = true;
+            EXPECT_EQ(rec.output_kind, StreamOutputKind::kPointCloud);
+            ASSERT_GT(rec.lidar->points.size(), 0u);
+            const size_t expected_bytes =
+                sizeof(uint32_t) + rec.lidar->points.size() * 4u * sizeof(float);
+            ASSERT_EQ(rec.payload.size(), expected_bytes);
+
+            uint32_t decoded_count = 0;
+            std::memcpy(&decoded_count, rec.payload.data(), sizeof(uint32_t));
+            EXPECT_EQ(decoded_count, static_cast<uint32_t>(rec.lidar->points.size()));
+
+            float pt0[4] = {};
+            std::memcpy(pt0, rec.payload.data() + sizeof(uint32_t), sizeof(pt0));
+            EXPECT_FLOAT_EQ(pt0[0], rec.lidar->points[0].position_sensor.x);
+            EXPECT_FLOAT_EQ(pt0[1], rec.lidar->points[0].position_sensor.y);
+            EXPECT_FLOAT_EQ(pt0[2], rec.lidar->points[0].position_sensor.z);
+            EXPECT_FLOAT_EQ(pt0[3], rec.lidar->points[0].intensity);
+
+            bool all_0x5a = true;
+            for (uint8_t b : rec.payload) {
+                if (b != 0x5Au) {
+                    all_0x5a = false;
+                    break;
+                }
+            }
+            EXPECT_FALSE(all_0x5a) << "LiDAR payload must not be 0x5A dummy bytes";
+        } else if (rec.is_ground_truth) {
+            found_gt = true;
+            EXPECT_EQ(rec.output_kind, StreamOutputKind::kGroundTruth);
+            EXPECT_EQ(rec.sensor_type, DeliveredSensorRecord::kGroundTruthSensorType);
+            EXPECT_NE(rec.sensor_type, SensorType::kChassis);
+            EXPECT_FALSE(rec.payload.empty());
+        } else if (rec.sensor_type == SensorType::kChassis) {
+            found_chassis = true;
+            EXPECT_EQ(rec.output_kind, StreamOutputKind::kChassis);
+            EXPECT_FALSE(rec.payload.empty());
+        } else if (rec.sensor_type == SensorType::kImu) {
+            found_imu = true;
+            EXPECT_EQ(rec.output_kind, StreamOutputKind::kImu);
+            EXPECT_FALSE(rec.payload.empty());
+        } else if (rec.sensor_type == SensorType::kGnss) {
+            found_gnss = true;
+            EXPECT_EQ(rec.output_kind, StreamOutputKind::kGnss);
+            EXPECT_FALSE(rec.payload.empty());
+        } else if (rec.sensor_type == SensorType::kRadar) {
+            found_radar = true;
+            EXPECT_EQ(rec.output_kind, StreamOutputKind::kRadar);
+            EXPECT_FALSE(rec.payload.empty());
+        } else if (rec.sensor_type == SensorType::kUltrasonic) {
+            found_uss = true;
+            EXPECT_EQ(rec.output_kind, StreamOutputKind::kUltrasonic);
+            EXPECT_FALSE(rec.payload.empty());
+        }
+    }
+
+    EXPECT_TRUE(found_lidar);
+    EXPECT_TRUE(found_gt);
+    EXPECT_TRUE(found_chassis);
+    EXPECT_TRUE(found_imu);
+    EXPECT_TRUE(found_gnss);
+    EXPECT_TRUE(found_radar);
+    EXPECT_TRUE(found_uss);
+}
+
+// ============================================================================
+// 12. Regression: Checkpoint & Restore Round-Trip + Clean Reset
+// ============================================================================
+
+TEST(E2EAcceptanceTest, CheckpointRestoreRoundTripAndCleanReset) {
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/0);
+    SimEngineAppOptions opts{};
+    opts.backend_override = "mock";
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+
+    // Add a dynamic NPC moving East at 8 m/s to verify NPC timeline restoration on RestoreCheckpoint.
+    EntityId npc_id{9001, 1};
+    ActorSnapshot npc_vis{};
+    npc_vis.entity = npc_id;
+    npc_vis.name = "ckpt_npc";
+    npc_vis.mesh_id = BuiltinMeshId::kSedanVehicle;
+    npc_vis.material = {BuiltinMaterialId::kCarPaint, 1};
+    npc_vis.semantic_class_id = SemanticClassId::kVehicle;
+    npc_vis.pose = Transform3f{{25.0f, 3.75f, 0.0f}, Quatf::Identity()};
+    npc_vis.velocity = {8.0f, 0.0f, 0.0f};
+    npc_vis.half_extents = {2.25f, 0.95f, 0.75f};
+    auto npc_model = std::make_unique<ParametricMotionModel>(
+        npc_id, npc_vis.pose, 8.0, RationalTime::FromRateHz(40));
+    EntityId added_npc = app.AddNpcActor("ckpt_npc", std::move(npc_model), npc_vis, false);
+    ASSERT_EQ(added_npc, npc_id);
+
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+
+    // Step 3 steps, pause, and take a checkpoint.
+    auto s1 = app.RunSteps(3);
+    ASSERT_EQ(s1.size(), 3u);
+    ASSERT_EQ(app.Pause(), SimErrorCode::kOk);
+
+    const RationalTime t_ckpt = app.Now();
+    const float ego_x_ckpt = app.EgoDynamics()->State().pose_enu.translation.x;
+    const float npc_x_ckpt = app.SampleActorAt(npc_id, t_ckpt).pose.translation.x;
+    const WeatherPreset weather_ckpt = app.Weather().CurrentPreset();
+    EXPECT_GT(ego_x_ckpt, 0.5f);
+    EXPECT_GT(npc_x_ckpt, 25.5f);
+
+    CheckpointData cp{};
+    ASSERT_EQ(app.Checkpoint(&cp), SimErrorCode::kOk);
+    EXPECT_FALSE(cp.world_state_blob.empty());
+
+    // Resume, mutate weather & advance 5 more steps.
+    ASSERT_EQ(app.Resume(), SimErrorCode::kOk);
+    app.SetWeatherPreset(WeatherPreset::kRain);
+    EXPECT_EQ(app.Weather().CurrentPreset(), WeatherPreset::kRain);
+    auto s2 = app.RunSteps(5);
+    ASSERT_EQ(s2.size(), 5u);
+    EXPECT_GT(app.Now(), t_ckpt);
+    EXPECT_GT(app.EgoDynamics()->State().pose_enu.translation.x, ego_x_ckpt + 1.0f);
+
+    // Pause and restore checkpoint; verify logical time, ego pose, NPC pose, and weather are restored.
+    ASSERT_EQ(app.Pause(), SimErrorCode::kOk);
+    ASSERT_EQ(app.RestoreCheckpoint(cp), SimErrorCode::kOk);
+    EXPECT_EQ(app.Now(), t_ckpt);
+    EXPECT_NEAR(app.EgoDynamics()->State().pose_enu.translation.x, ego_x_ckpt, 1e-4f);
+    EXPECT_NEAR(app.SampleActorAt(npc_id, t_ckpt).pose.translation.x, npc_x_ckpt, 0.25f);
+    EXPECT_EQ(app.Weather().CurrentPreset(), weather_ckpt);
+
+    // Resume and continue stepping 2 steps (well before old t_future): both Ego AND NPC must
+    // advance immediately rather than the NPC freezing until old t_future + period.
+    ASSERT_EQ(app.Resume(), SimErrorCode::kOk);
+    const size_t npc_traj_before = app.ActorTrajectory(npc_id).size();
+    auto s3 = app.RunSteps(2);
+    ASSERT_EQ(s3.size(), 2u);
+    EXPECT_GT(app.Now(), t_ckpt);
+    EXPECT_GT(app.EgoDynamics()->State().pose_enu.translation.x, ego_x_ckpt);
+    EXPECT_GT(app.ActorTrajectory(npc_id).size(), npc_traj_before)
+        << "NPC motion model froze after RestoreCheckpoint instead of resuming at t_ckpt";
+    EXPECT_GT(app.SampleActorAt(npc_id, app.Now()).pose.translation.x, npc_x_ckpt + 0.2f);
+
+    // Clean Reset must zero time, commits, trajectories, samples, and snapshot slots.
+    ASSERT_EQ(app.Pause(), SimErrorCode::kOk);
+    ASSERT_EQ(app.Reset(), SimErrorCode::kOk);
+    EXPECT_EQ(app.Now(), RationalTime(0, 1));
+    EXPECT_EQ(app.TotalEgoCommits(), 0u);
+    EXPECT_TRUE(app.EgoTrajectory().empty());
+    EXPECT_TRUE(app.AllDeliveredSamples().empty());
+    EXPECT_EQ(app.SnapshotPool().Stats().free_slots, app.SnapshotPool().Stats().capacity);
+
+    // Verify simulation can Start() and Step() cleanly in the reset batch.
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+    AppStepSummary post_reset = app.Step();
+    EXPECT_EQ(post_reset.code, SimErrorCode::kOk);
+    EXPECT_GT(app.Now(), RationalTime(0, 1));
+}
+
 

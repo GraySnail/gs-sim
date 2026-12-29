@@ -30,18 +30,25 @@
 #include "sensors/ultrasonic/uss_sensor.hpp"
 #include "simulation/collision/collision_proxy.hpp"
 #include "simulation/control/vehicle_control.hpp"
+#include "simulation/physics/jolt_physics_backend.hpp"
 #include "simulation/physics/local_solver.hpp"
+#include "simulation/physics/physics_backend_adapter.hpp"
 #include "simulation/road/road_network.hpp"
 #include "simulation/runtime/lifecycle_controller.hpp"
 #include "simulation/sampling/state_sampling_service.hpp"
 #include "simulation/scenario/scenario_executor.hpp"
+#include "simulation/scenario/xosc_parser.hpp"
 #include "simulation/snapshot/world_snapshot.hpp"
+#include "simulation/vehicle/fmi2_vehicle_model.hpp"
+#include "simulation/vehicle/four_wheel_dynamics.hpp"
+#include "simulation/vehicle/tir_parser.hpp"
 #include "simulation/vehicle/vehicle_dynamics.hpp"
 #include "simulation/weather/weather_system.hpp"
 #include "simulation/world/ecs_world.hpp"
 
 #ifdef GS_ENABLE_VULKAN
 #include "engine/renderer/raytracing/gpu_ranging_sensor.hpp"
+#include "engine/renderer/raytracing/map_streaming_bridge.hpp"
 #include "engine/renderer/raytracing/photoreal_vulkan_renderer.hpp"
 #include "engine/renderer/vulkan_renderer.hpp"
 #endif
@@ -71,8 +78,12 @@ struct SimEngineAppOptions {
 
 // Unified delivered sensor sample record captured per step.
 struct DeliveredSensorRecord {
+    static constexpr SensorType kGroundTruthSensorType = static_cast<SensorType>(7);
+
     SensorSampleHeader header{};
     SensorType sensor_type = SensorType::kChassis;
+    StreamOutputKind output_kind = StreamOutputKind::kChassis;
+    bool is_ground_truth = false;
     std::string sensor_id;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -117,6 +128,9 @@ struct StressBenchmarkConfig {
     uint32_t num_dynamic_vehicles = 100;
     uint32_t num_parked_vehicles = 100;
     uint32_t num_pedestrians = 50;
+    uint32_t num_buildings = 200;
+    uint32_t num_trees = 1000;
+    uint32_t num_roadside_props = 2000;
     uint32_t num_cameras = 11;  // 7 perspective + 4 fisheye
     uint32_t steps = 5;
     uint64_t seed = 42;
@@ -128,7 +142,11 @@ struct StressBenchmarkResult {
     uint32_t dynamic_vehicles = 0;
     uint32_t parked_vehicles = 0;
     uint32_t pedestrians = 0;
+    uint32_t buildings = 0;
+    uint32_t trees = 0;
+    uint32_t roadside_props = 0;
     uint32_t total_actors = 0;
+    uint32_t total_scene_instances = 0;
     uint32_t camera_count = 0;
     uint32_t steps_executed = 0;
     uint64_t total_visible_instances_union = 0;
@@ -136,6 +154,7 @@ struct StressBenchmarkResult {
     uint64_t total_triangles = 0;
     uint32_t non_zero_camera_masks = 0;
     bool used_vulkan_culler = false;
+    std::string benchmark_scope;
     double avg_step_ms = 0.0;
     double avg_cull_ms = 0.0;
     std::string metrics_json;
@@ -188,6 +207,8 @@ public:
     SimErrorCode Resume();
     SimErrorCode Stop();
     SimErrorCode Reset();
+    SimErrorCode Checkpoint(CheckpointData* out);
+    SimErrorCode RestoreCheckpoint(const CheckpointData& cp);
 
     // Stepping API across all 3 modes (synchronous, real_time, fast).
     AppStepSummary Step();
@@ -212,7 +233,8 @@ public:
 
     // Pure read-only sampling & inspection.
     SampledActorState SampleActorAt(EntityId id, RationalTime t) const;
-    std::shared_ptr<const WorldSnapshot> BuildSnapshotAt(RationalTime t);
+    std::shared_ptr<const WorldSnapshot> BuildSnapshotAt(RationalTime t,
+                                                         bool requires_gpu_completion = false);
 
     // Accessors for verification, telemetry, and subsystems.
     LifecycleState State() const { return lifecycle_.State(); }
@@ -238,6 +260,8 @@ public:
 
     ScenarioExecutor& Scenario() { return scenario_executor_; }
     const ScenarioExecutor& Scenario() const { return scenario_executor_; }
+    NpcLodManager& NpcLod() { return npc_lod_manager_; }
+    const NpcLodManager& NpcLod() const { return npc_lod_manager_; }
     WeatherSystem& Weather() { return weather_system_; }
     const WeatherSystem& Weather() const { return weather_system_; }
     RoadNetwork& Road() { return road_network_; }
@@ -248,10 +272,18 @@ public:
     const MaterialDatabase& Materials() const { return material_db_; }
     CollisionSystem& Collision() { return collision_system_; }
     const CollisionSystem& Collision() const { return collision_system_; }
+    IPhysicsBackend* PhysicsBackend() { return physics_backend_.get(); }
+    const IPhysicsBackend* PhysicsBackend() const { return physics_backend_.get(); }
+    WorldSnapshotPool& SnapshotPool() { return snapshot_pool_; }
+    const WorldSnapshotPool& SnapshotPool() const { return snapshot_pool_; }
+    FaultInjectionController& Faults() { return fault_controller_; }
+    const FaultInjectionController& Faults() const { return fault_controller_; }
     VehicleControlManager* EgoControl() { return ego_control_.get(); }
     const VehicleControlManager* EgoControl() const { return ego_control_.get(); }
     IVehicleDynamicsModel* EgoDynamics() { return ego_dynamics_.get(); }
     const IVehicleDynamicsModel* EgoDynamics() const { return ego_dynamics_.get(); }
+    ChassisSensor* Chassis() { return chassis_sensor_.get(); }
+    const ChassisSensor* Chassis() const { return chassis_sensor_.get(); }
     StreamRegistry& Streams() { return stream_registry_; }
     const StreamRegistry& Streams() const { return stream_registry_; }
     LifecycleController& Lifecycle() { return lifecycle_; }
@@ -264,7 +296,8 @@ public:
     std::string ExportMetricsJson() const { return metrics_.ExportJsonSummary(); }
     bool SaveMetricsJson(const std::string& path, std::string* error_out = nullptr) const;
 
-    // Built-in 1 km x 1 km stress benchmark (100 dynamic + 100 parked + 50 pedestrians + 11 cameras).
+    // Built-in 1 km x 1 km stress benchmark (100 dynamic + 100 parked + 50 pedestrians +
+    // 200 buildings + 1,000 trees + 2,000 roadside props + 11 cameras).
     static StressBenchmarkResult RunStressBenchmark(const StressBenchmarkConfig& cfg = {});
 
 private:
@@ -275,6 +308,7 @@ private:
         uint32_t render_height = 0;
         Transform3f t_vehicle_cam = Transform3f::Identity();
         CameraIntrinsics intrinsics{};
+        Vec4f brown_conrady_k{0.0f, 0.0f, 0.0f, 0.0f};
         float max_fov_rad = 190.0f * kPiF / 180.0f;
         std::unique_ptr<ICameraModel> model;
         std::shared_ptr<const RayDirectionLut> ray_lut;
@@ -289,14 +323,24 @@ private:
         uint32_t stream_id = 0;
         std::unique_ptr<LidarSensor> sensor;
         RationalTime last_acq_time{0, 1};
+        std::optional<LidarScanOutput> last_gpu_scan;
+    };
+
+    struct ImuPrevState {
+        bool valid = false;
+        RationalTime last_time{0, 1};
+        Vec3f last_omega_world{};
     };
 
     struct NpcRuntime {
         EntityId entity{};
+        EntityId ecs_entity{};
         std::string name;
         uint64_t task_id = 0;
         std::unique_ptr<IMotionModel> model;
         ActorSnapshot visual{};
+        Transform3f initial_pose = Transform3f::Identity();
+        Vec3f initial_velocity{};
         bool collision_enabled = true;
         std::optional<RationalTime> scheduled_time;
     };
@@ -306,8 +350,21 @@ private:
     SimErrorCode OnWarmup(const EffectiveConfig& cfg, RunBatchId batch);
     SimErrorCode OnResetInitialState(RunBatchId batch);
     void OnStopBatch(RunBatchId batch, const std::string& reason);
+    std::string OnSerializeWorldState(RunBatchId batch);
+    SimErrorCode OnDeserializeWorldState(RunBatchId batch, const std::string& blob);
+    SimErrorCode OnPostRestoreWarmup(const EffectiveConfig& cfg, RunBatchId batch);
 
-    void BuildInitialWorldScene(const EffectiveConfig& cfg, RunBatchId batch);
+    SimErrorCode InitializePhysicsBackend(const EffectiveConfig& cfg);
+    void ConfigurePhysicsLayerPolicies();
+    void RegisterEntityPhysicsProxy(EntityId id, bool is_static, float mass_override = -1.0f);
+    SimErrorCode InitializeEgoDynamics(const EffectiveConfig& cfg,
+                                       const Transform3f& initial_pose,
+                                       float initial_speed_mps);
+    void SyncWeatherFromOptions();
+    void SyncEgoDynamicsSurfaceState();
+    SimErrorCode LoadXoscScenarioIfConfigured(const EffectiveConfig& cfg);
+
+    SimErrorCode BuildInitialWorldScene(const EffectiveConfig& cfg, RunBatchId batch);
     void SetupSensorsAndStreams(const EffectiveConfig& cfg, RunBatchId batch);
     void RegisterSchedulerTasks(const EffectiveConfig& cfg);
     void ScheduleNpcNextUpdate(NpcRuntime& npc);
@@ -338,6 +395,12 @@ private:
     void SyncRaycastPose(EntityId entity, const Transform3f& pose);
     DiscreteActorState BuildDiscreteState(EntityId entity) const;
     void RefreshEcsFromEgoState();
+    void RefreshEcsFromNpc(const NpcRuntime& npc);
+    void ReanchorNpcModelAt(NpcRuntime& npc,
+                            RationalTime t_anchor,
+                            const Transform3f& pose,
+                            const Vec3f& vel,
+                            const Vec3f& ang_vel);
     AppStepSummary FinalizeStepSummary(SimErrorCode code, uint64_t step_idx,
                                        RationalTime t_start, RationalTime t_end);
 
@@ -355,6 +418,7 @@ private:
     RoadNetwork road_network_{};
     EcsWorld ecs_world_{};
     CollisionSystem collision_system_{};
+    std::unique_ptr<IPhysicsBackend> physics_backend_;
     WeatherSystem weather_system_{};
     StateSamplingService sampling_service_{1, 512};
     WorldSnapshotPool snapshot_pool_{32};
@@ -370,33 +434,65 @@ private:
     RayLutCache ray_lut_cache_{};
     GroundTruthExtractor gt_extractor_{};
     CpuBoxRaycastBackend cpu_raycast_{};
+    std::optional<RationalTime> auto_interval_clamp_end_;
 
 #ifdef GS_ENABLE_VULKAN
     struct PhotorealDynamicVehicle {
         size_t instance_index = 0;
+        EntityId entity{};
+        std::string name;
         Transform3f initial_pose = Transform3f::Identity();
         Vec3f velocity{};
+    };
+
+    struct PendingPhotorealCameraTask {
+        std::string camera_id;
+        RationalTime sample_time{};
+        uint64_t occ_seq = 0;
+        SensorSampleHeader header{};
     };
 
     SimErrorCode InitializePhotorealRenderer(std::string* error_out);
     bool SetupPhotorealUrbanScene(std::string* error_out);
     bool UpdatePhotorealDynamicInstances(RationalTime t, std::string* error_out = nullptr);
+    PhotorealCameraView BuildPhotorealCameraView(const CameraRuntime& cam,
+                                                 const Transform3f& t_world_cam,
+                                                 const SampledActorState& ego_snap,
+                                                 RationalTime t) const;
+    void FinalizePhotorealCameraOutput(CameraRuntime& cam,
+                                       const SensorSampleHeader& hdr,
+                                       uint64_t occ_seq,
+                                       RationalTime t,
+                                       const Transform3f& t_world_cam,
+                                       bool render_ok,
+                                       PhotorealRenderOutput& pout,
+                                       double extra_ddgi_ms);
+    void FlushPhotorealCameraBatch(RationalTime t);
     void RecordPhotorealMetrics(const PhotorealRenderOutput& out, double extra_ddgi_ms);
 
     std::unique_ptr<VulkanRenderer> vulkan_renderer_;
     std::unique_ptr<PhotorealVulkanRenderer> photoreal_renderer_;
     std::unique_ptr<GpuRangingSensorPipeline> gpu_ranging_pipeline_;
+    std::unique_ptr<MapStreamingSceneBridge> map_streaming_bridge_;
+    bool photoreal_map_streaming_active_ = false;
     std::string resolved_asset_library_dir_;
     std::vector<PhotorealInstanceInput> photoreal_base_instances_;
     std::vector<PhotorealDynamicVehicle> photoreal_dynamic_vehicles_;
+    std::vector<Vec3f> photoreal_instance_velocities_;
+    std::vector<Vec3f> photoreal_instance_angular_velocities_;
+    std::optional<RationalTime> pending_photoreal_batch_time_;
+    std::vector<PendingPhotorealCameraTask> pending_photoreal_camera_batch_;
     uint32_t photoreal_npc_sedan_mesh_id_ = 0;
     bool photoreal_scene_uploaded_ = false;
     bool photoreal_ddgi_initialized_ = false;
-    std::optional<RationalTime> photoreal_last_sync_time_;
+    std::optional<RationalTime> photoreal_last_tlas_sync_time_;
+    std::optional<RationalTime> photoreal_last_ddgi_sync_time_;
 #endif
 
     // Ego state & control.
     EntityId ego_entity_{};
+    Transform3f initial_ego_pose_ = Transform3f::Identity();
+    float initial_ego_speed_mps_ = 0.0f;
     std::unique_ptr<VehicleControlManager> ego_control_;
     std::unique_ptr<IVehicleDynamicsModel> ego_dynamics_;
     std::unique_ptr<ChassisSensor> chassis_sensor_;
@@ -417,11 +513,14 @@ private:
     std::map<std::string, std::pair<uint32_t, std::unique_ptr<UssSensor>>> uss_sensors_;
     std::map<std::string, std::pair<uint32_t, std::unique_ptr<RadarSensor>>> radar_sensors_;
     std::map<std::string, std::pair<uint32_t, std::unique_ptr<ImuSensor>>> imu_sensors_;
+    std::map<std::string, ImuPrevState> imu_prev_state_;
     std::map<std::string, std::pair<uint32_t, std::unique_ptr<GnssSensor>>> gnss_sensors_;
+    std::map<std::string, RadarFrameOutput> last_gpu_radar_frames_;
 
-    // Per-timestamp pending physics commits.
+    // Per-timestamp pending physics commits & multi-rate active segment cache.
     std::optional<RationalTime> pending_commit_time_;
     std::vector<MotionSegment> pending_segments_;
+    std::map<EntityId, MotionSegment> active_segments_;
     std::vector<CollisionEvent> last_interval_collisions_;
 
     // Per-step accumulators & logs.
