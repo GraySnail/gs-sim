@@ -866,7 +866,7 @@ TEST(TemporalHistoryTest, SixResetEventsAndHistoryPreservingChunkOriginShift) {
 
     // 1. SceneReset clears everything & bumps world_generation.
     uint64_t gen_before = mgr.WorldGeneration();
-    mgr.HandleEvent({TemporalResetEvent::kSceneReset}, &view_table);
+    mgr.HandleEvent({TemporalResetEvent::kSceneReset, "", false}, &view_table);
     EXPECT_GT(mgr.WorldGeneration(), gen_before);
     EXPECT_FALSE(mgr.FindViewHistory(key)->denoise_valid);
     EXPECT_FALSE(mgr.FindViewHistory(key)->motion_vector_valid);
@@ -874,7 +874,7 @@ TEST(TemporalHistoryTest, SixResetEventsAndHistoryPreservingChunkOriginShift) {
 
     // 2. EgoTeleport clears reprojection & marks first-frame motion vectors invalid.
     prime_history();
-    mgr.HandleEvent({TemporalResetEvent::kEgoTeleport, "front_main"}, &view_table);
+    mgr.HandleEvent({TemporalResetEvent::kEgoTeleport, "front_main", false}, &view_table);
     EXPECT_FALSE(mgr.FindViewHistory(key)->denoise_valid);
     EXPECT_FALSE(mgr.FindViewHistory(key)->taa_valid);
     EXPECT_FALSE(mgr.FindViewHistory(key)->motion_vector_valid);
@@ -891,7 +891,7 @@ TEST(TemporalHistoryTest, SixResetEventsAndHistoryPreservingChunkOriginShift) {
 
     // 4. AbruptWeatherChange invalidates lighting/reflection/exposure/denoise, preserves motion vectors.
     prime_history();
-    mgr.HandleEvent({TemporalResetEvent::kAbruptWeatherChange}, &view_table);
+    mgr.HandleEvent({TemporalResetEvent::kAbruptWeatherChange, "", false}, &view_table);
     EXPECT_FALSE(mgr.SharedHistory().ddgi_probes_valid);
     EXPECT_FALSE(mgr.FindViewHistory(key)->reflection_valid);
     EXPECT_FALSE(mgr.FindViewHistory(key)->exposure_valid);

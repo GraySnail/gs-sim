@@ -425,7 +425,9 @@ ToolMeshPrimitive SimplifyPrimitiveWithMeshopt(const ToolMeshPrimitive& src,
     // Lock topological borders whenever road tile boundaries must be preserved OR
     // multiple part/material groups share edges inside the primitive.
     unsigned int simplify_options =
-        (lock_borders || grouped_indices.size() > 1) ? meshopt_SimplifyLockBorder : 0u;
+        (lock_borders || grouped_indices.size() > 1)
+            ? static_cast<unsigned int>(meshopt_SimplifyLockBorder)
+            : 0u;
 
     ToolMeshPrimitive simplified_prim;
     simplified_prim.name = src.name;

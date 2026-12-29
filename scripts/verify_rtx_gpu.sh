@@ -11,7 +11,10 @@
 #   4. Full CTest suite (hardware RT, SHaRC multi-camera, BC5/BC7 native block
 #      compression, GPU LiDAR/Radar, Jolt + 14-DOF/FMU, CUDA OPAQUE_FD interop)
 #   5. 1080p photorealistic renders (day, wet, sunset) with --dump-frames,
-#      --dump-lidar, and --metrics-out + 1 km x 1 km --benchmark-stress
+#      --dump-lidar, --metrics-out + 1080p 2 SPP real-time SVGF/SHaRC benchmark
+#      + Config C (7x1080p pinhole + 4x1280x1080 fisheye) multi-camera GPU
+#      benchmark + 1 km x 1 km CPU multi-view culling scene validation
+#      (--benchmark-stress, distinct from GPU camera pixel rendering)
 #   6. Structured report generation at /tmp/gs_sim_rtx3060_report/summary.json
 #      and Lichtblick / Web Console inspection instructions
 # ==============================================================================
@@ -24,12 +27,16 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ALLOW_SOFTWARE=0
 SKIP_BUILD=0
 INSTALL_DEPS=0
+SUITE="all"
 BUILD_DIR="${REPO_ROOT}/build_rtx_release"
 REPORT_DIR="/tmp/gs_sim_rtx3060_report"
 RT_SPP=16
 REALTIME_SPP=2
 RENDER_STEPS=3
 REALTIME_STEPS=5
+CONFIG_C_SPP=2
+CONFIG_C_STEPS=3
+CONFIG_C_SCALE=""
 CONFIG_PATH="${REPO_ROOT}/docs/examples/run.yaml"
 
 RTX_APT_PACKAGES=(
@@ -48,11 +55,18 @@ Options:
   --install-deps        Install required Ubuntu 24.04 build/Vulkan/C++ dependencies via apt
   --allow-software      Allow running on Mesa Lavapipe (llvmpipe) software Vulkan
                         (by default, exits with error if real NVIDIA GPU is missing)
+  --suite <mode>        Benchmark suite to run: all (default), default, or config_c
+                          all      : 1080p presets + 2 SPP realtime + Config C 11-cam GPU + CPU stress
+                          default  : 1080p presets + 2 SPP realtime + CPU stress
+                          config_c : Config C (7x1080p + 4x1280x1080) 11-cam GPU + CPU stress
   --build-dir <dir>     CMake Release build directory (default: build_rtx_release)
   --report-dir <dir>    Output directory for report & artifacts (default: /tmp/gs_sim_rtx3060_report)
   --rt-spp <N>          Path-tracing samples per pixel for 1080p quality renders (default: 16)
   --realtime-spp <N>    Path-tracing SPP for 1080p real-time SVGF/SHaRC benchmark (default: 2)
   --steps <N>           Simulation steps per preset render (default: 3)
+  --config-c-spp <N>    Path-tracing SPP for Config C 11-camera GPU benchmark (default: 2)
+  --config-c-steps <N>  Simulation steps for Config C 11-camera GPU benchmark (default: 3)
+  --config-c-scale <F>  Resolution scale for Config C GPU benchmark (default: 1.0 on RTX, 0.25 on llvmpipe)
   --skip-build          Skip CMake configure/build and reuse existing build directory
   -h, --help            Show this help message
 EOF
@@ -72,6 +86,14 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
+    --suite)
+      SUITE="$2"
+      if [[ "${SUITE}" != "all" && "${SUITE}" != "default" && "${SUITE}" != "config_c" ]]; then
+        echo "[ERROR] Invalid --suite value '${SUITE}' (expected: all, default, or config_c)" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
     --build-dir)
       BUILD_DIR="$2"
       shift 2
@@ -90,6 +112,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --steps)
       RENDER_STEPS="$2"
+      shift 2
+      ;;
+    --config-c-spp)
+      CONFIG_C_SPP="$2"
+      shift 2
+      ;;
+    --config-c-steps)
+      CONFIG_C_STEPS="$2"
+      shift 2
+      ;;
+    --config-c-scale)
+      CONFIG_C_SCALE="$2"
       shift 2
       ;;
     -h|--help)
@@ -280,9 +314,9 @@ if [[ "${CTEST_EXIT}" -ne 0 ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Step 5: 1080p Photoreal Renders (day, wet, sunset) + Stress Benchmark
+# Step 5: GPU Camera Renders (1080p Presets / Config C 11-Cam) & CPU Stress Check
 # ------------------------------------------------------------------------------
-log_step "5/6 Running 1080p Photorealistic Renders (day, wet, sunset) & Stress Benchmark"
+log_step "5/6 Running GPU Photorealistic Benchmarks (suite=${SUITE}) & 1 km CPU Multi-View Culling Validation"
 
 SERVER_HELP="$("${SERVER_BIN}" --help 2>&1 || true)"
 HAS_DUMP_LIDAR=0
@@ -290,34 +324,38 @@ if echo "${SERVER_HELP}" | grep -q -- "--dump-lidar"; then
   HAS_DUMP_LIDAR=1
 fi
 
-PRESETS=("day" "wet" "sunset")
-for PRESET in "${PRESETS[@]}"; do
-  OUT_DIR="${REPORT_DIR}/renders/${PRESET}"
-  LIDAR_DIR="${OUT_DIR}/lidar"
-  METRICS_JSON="${OUT_DIR}/metrics.json"
-  mkdir -p "${OUT_DIR}" "${LIDAR_DIR}"
+RT2_DIR="${REPORT_DIR}/renders/realtime_2spp"
+RT2_METRICS_JSON="${RT2_DIR}/metrics.json"
 
-  echo "  -> Rendering 1080p preset='${PRESET}' (spp=${RT_SPP}, steps=${RENDER_STEPS})..."
-  CMD=(
-    "${SERVER_BIN}"
-    --config "${CONFIG_PATH}"
-    --backend vulkan
-    --quality photoreal
-    --preset "${PRESET}"
-    --rt-spp "${RT_SPP}"
-    --render-scale 1.0
-    --steps "${RENDER_STEPS}"
-    --dump-frames "${OUT_DIR}"
-    --metrics-out "${METRICS_JSON}"
-  )
-  if [[ "${HAS_DUMP_LIDAR}" -eq 1 ]]; then
-    CMD+=(--dump-lidar "${LIDAR_DIR}")
-  fi
+if [[ "${SUITE}" == "all" || "${SUITE}" == "default" ]]; then
+  PRESETS=("day" "wet" "sunset")
+  for PRESET in "${PRESETS[@]}"; do
+    OUT_DIR="${REPORT_DIR}/renders/${PRESET}"
+    LIDAR_DIR="${OUT_DIR}/lidar"
+    METRICS_JSON="${OUT_DIR}/metrics.json"
+    mkdir -p "${OUT_DIR}" "${LIDAR_DIR}"
 
-  "${CMD[@]}" >"${REPORT_DIR}/logs/render_${PRESET}.log" 2>&1
+    echo "  -> [GPU Camera+LiDAR] Rendering 1080p preset='${PRESET}' (spp=${RT_SPP}, steps=${RENDER_STEPS})..."
+    CMD=(
+      "${SERVER_BIN}"
+      --config "${CONFIG_PATH}"
+      --backend vulkan
+      --quality photoreal
+      --env-preset "${PRESET}"
+      --rt-spp "${RT_SPP}"
+      --render-scale 1.0
+      --steps "${RENDER_STEPS}"
+      --dump-frames "${OUT_DIR}"
+      --metrics-out "${METRICS_JSON}"
+    )
+    if [[ "${HAS_DUMP_LIDAR}" -eq 1 ]]; then
+      CMD+=(--dump-lidar "${LIDAR_DIR}")
+    fi
 
-  # Convert any dumped PPM frames to PNG for direct viewing if Pillow is available
-  python3 - "${OUT_DIR}" <<'PYEOF' || true
+    "${CMD[@]}" >"${REPORT_DIR}/logs/render_${PRESET}.log" 2>&1
+
+    # Convert any dumped PPM frames to PNG for direct viewing if Pillow is available
+    python3 - "${OUT_DIR}" <<'PYEOF' || true
 import sys
 from pathlib import Path
 
@@ -332,24 +370,215 @@ for ppm in sorted(out_dir.glob("*.ppm")):
     with Image.open(ppm) as im:
         im.save(png)
 PYEOF
-done
+  done
 
-RT2_DIR="${REPORT_DIR}/renders/realtime_2spp"
-RT2_METRICS_JSON="${RT2_DIR}/metrics.json"
-mkdir -p "${RT2_DIR}"
-echo "  -> Benchmarking 1080p real-time mode (spp=${REALTIME_SPP}, SVGF+SHaRC, steps=${REALTIME_STEPS}, zero disk dump)..."
-"${SERVER_BIN}" \
-  --config "${CONFIG_PATH}" \
-  --backend vulkan \
-  --quality photoreal \
-  --preset day \
-  --rt-spp "${REALTIME_SPP}" \
-  --render-scale 1.0 \
-  --steps "${REALTIME_STEPS}" \
-  --metrics-out "${RT2_METRICS_JSON}" >"${REPORT_DIR}/logs/render_realtime_2spp.log" 2>&1
+  mkdir -p "${RT2_DIR}"
+  echo "  -> [GPU Camera] Benchmarking 1080p real-time mode (spp=${REALTIME_SPP}, SVGF+SHaRC, steps=${REALTIME_STEPS}, zero disk dump)..."
+  "${SERVER_BIN}" \
+    --config "${CONFIG_PATH}" \
+    --backend vulkan \
+    --quality photoreal \
+    --env-preset day \
+    --rt-spp "${REALTIME_SPP}" \
+    --render-scale 1.0 \
+    --steps "${REALTIME_STEPS}" \
+    --metrics-out "${RT2_METRICS_JSON}" >"${REPORT_DIR}/logs/render_realtime_2spp.log" 2>&1
+fi
+
+CONFIG_C_DIR="${REPORT_DIR}/config_c"
+CONFIG_C_METRICS_JSON="${REPORT_DIR}/renders/config_c/metrics.json"
+EFFECTIVE_CONFIG_C_SCALE="${CONFIG_C_SCALE}"
+if [[ -z "${EFFECTIVE_CONFIG_C_SCALE}" ]]; then
+  if [[ "${VULKAN_IS_NVIDIA}" -eq 1 ]]; then
+    EFFECTIVE_CONFIG_C_SCALE="1.0"
+  else
+    EFFECTIVE_CONFIG_C_SCALE="0.25"
+  fi
+fi
+
+if [[ "${SUITE}" == "all" || "${SUITE}" == "config_c" ]]; then
+  mkdir -p "${CONFIG_C_DIR}" "${REPORT_DIR}/renders/config_c"
+
+  cat >"${CONFIG_C_DIR}/run.yaml" <<'EOF'
+# Generated Config C (7x1080p pinhole + 4x1280x1080 fisheye) multi-camera GPU benchmark
+schema_version: 1
+run:
+  engine_config: engine.yaml
+  rig_config: rig.yaml
+  use_case: sil
+  scene: builtin/straight_road
+  map_package: builtin/straight_road_v1
+  time:
+    mode: synchronous
+    step_period: {num: 1, den: 20}
+    completion: CallbackCompleted
+    step_timeout_ms: 30000
+  seed: 42
+EOF
+
+  cat >"${CONFIG_C_DIR}/engine.yaml" <<'EOF'
+schema_version: 1
+engine:
+  scheduler:
+    time_representation: rational
+    logical_tick: auto
+  simulation:
+    collision: true
+    state_sampling:
+      default_mode: interpolate
+      on_unavailable: report_invalid
+  sensor_backend: vulkan
+  monitoring:
+    enabled: true
+EOF
+
+  cat >"${CONFIG_C_DIR}/rig.yaml" <<'EOF'
+schema_version: 1
+rig:
+  ego:
+    id: ego
+    model: builtin/constant_velocity
+    speed_mps: 10
+    dynamics_hz: 100
+  sensor_config: sensors_config_c.yaml
+EOF
+
+  cat >"${CONFIG_C_DIR}/sensors_config_c.yaml" <<'EOF'
+# Config C full camera suite: 7x 1920x1080 pinhole + 4x 1280x1080 fisheye (20,044,800 px/step)
+schema_version: 1
+sensors:
+  chassis:
+    type: chassis
+    frequency_hz: 100
+    phase_s: 0
+    measurement: ideal
+    fields: all
+  cam_front_wide:
+    type: camera
+    calibration: builtin/front_pinhole
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  cam_front_narrow:
+    type: camera
+    calibration: builtin/front_pinhole
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  cam_front_left:
+    type: camera
+    calibration: builtin/left_pinhole
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  cam_front_right:
+    type: camera
+    calibration: builtin/right_pinhole
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  cam_side_left:
+    type: camera
+    calibration: builtin/left_pinhole
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  cam_side_right:
+    type: camera
+    calibration: builtin/right_pinhole
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  cam_rear_tele:
+    type: camera
+    calibration: builtin/rear_pinhole
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: pinhole
+    width: 1920
+    height: 1080
+    pixel_format: RGB24
+  cam_fisheye_front:
+    type: camera
+    calibration: builtin/front_fisheye
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: fisheye
+    width: 1280
+    height: 1080
+    pixel_format: NV12
+  cam_fisheye_rear:
+    type: camera
+    calibration: builtin/rear_fisheye
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: fisheye
+    width: 1280
+    height: 1080
+    pixel_format: NV12
+  cam_fisheye_left:
+    type: camera
+    calibration: builtin/left_fisheye
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: fisheye
+    width: 1280
+    height: 1080
+    pixel_format: NV12
+  cam_fisheye_right:
+    type: camera
+    calibration: builtin/right_fisheye
+    frequency_hz: 20
+    phase_s: 0
+    measurement: realistic
+    projection: fisheye
+    width: 1280
+    height: 1080
+    pixel_format: NV12
+EOF
+
+  echo "  -> [GPU Multi-Cam Config C] Benchmarking 11 cameras (7x1080p pinhole + 4x1280x1080 fisheye, spp=${CONFIG_C_SPP}, scale=${EFFECTIVE_CONFIG_C_SCALE}, steps=${CONFIG_C_STEPS}, zero disk dump)..."
+  "${SERVER_BIN}" \
+    --config "${CONFIG_C_DIR}/run.yaml" \
+    --backend vulkan \
+    --quality photoreal \
+    --env-preset day \
+    --rt-spp "${CONFIG_C_SPP}" \
+    --render-scale "${EFFECTIVE_CONFIG_C_SCALE}" \
+    --steps "${CONFIG_C_STEPS}" \
+    --metrics-out "${CONFIG_C_METRICS_JSON}" >"${REPORT_DIR}/logs/render_config_c.log" 2>&1
+fi
 
 STRESS_LOG="${REPORT_DIR}/logs/benchmark_stress.log"
-echo "  -> Running 1 km x 1 km stress benchmark (--benchmark-stress)..."
+echo "  -> [CPU Multi-View Culling & 1 km Scene Validation] Running --benchmark-stress (CPU motion + 11-camera visibility culling only; no GPU pixel shading)..."
 "${SERVER_BIN}" --benchmark-stress >"${STRESS_LOG}" 2>&1
 cat "${STRESS_LOG}"
 
@@ -380,7 +609,7 @@ fi
 log_step "6/6 Writing Summary Report (${REPORT_DIR}/summary.json)"
 
 SUMMARY_JSON="${REPORT_DIR}/summary.json"
-python3 - "${REPORT_DIR}" "${SUMMARY_JSON}" "${GPU_NAME}" "${DRIVER_VERSION}" "${VRAM_TOTAL_MB}" "${VRAM_PEAK_MB}" "${VULKAN_DEVICE_NAME}" "${VULKAN_IS_NVIDIA}" "${CTEST_LOG}" "${STRESS_LOG}" "${MCAP_SAMPLE_PATH}" "${RT2_METRICS_JSON}" <<'PYEOF'
+python3 - "${REPORT_DIR}" "${SUMMARY_JSON}" "${GPU_NAME}" "${DRIVER_VERSION}" "${VRAM_TOTAL_MB}" "${VRAM_PEAK_MB}" "${VULKAN_DEVICE_NAME}" "${VULKAN_IS_NVIDIA}" "${CTEST_LOG}" "${STRESS_LOG}" "${MCAP_SAMPLE_PATH}" "${RT2_METRICS_JSON}" "${CONFIG_C_METRICS_JSON}" "${SUITE}" "${CONFIG_C_SPP}" "${EFFECTIVE_CONFIG_C_SCALE}" <<'PYEOF'
 import datetime
 import json
 import re
@@ -400,7 +629,11 @@ from pathlib import Path
     stress_log_s,
     mcap_sample,
     rt2_metrics_s,
-) = sys.argv[1:13]
+    config_c_metrics_s,
+    suite_mode,
+    config_c_spp_s,
+    config_c_scale_s,
+) = sys.argv[1:17]
 
 report_dir = Path(report_dir_s)
 ctest_text = Path(ctest_log_s).read_text(encoding="utf-8", errors="replace") if Path(ctest_log_s).is_file() else ""
@@ -444,6 +677,14 @@ if rt2_file.is_file():
     except json.JSONDecodeError:
         rt2_data = {"raw_error": "invalid_json"}
 
+config_c_data = None
+config_c_file = Path(config_c_metrics_s)
+if config_c_file.is_file():
+    try:
+        config_c_data = json.loads(config_c_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        config_c_data = {"raw_error": "invalid_json"}
+
 mcap_files = sorted(str(p) for p in report_dir.rglob("*.mcap"))
 if mcap_sample and mcap_sample not in mcap_files and Path(mcap_sample).is_file():
     mcap_files.append(mcap_sample)
@@ -451,6 +692,7 @@ if mcap_sample and mcap_sample not in mcap_files and Path(mcap_sample).is_file()
 summary = {
     "schema_version": 1,
     "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "suite": suite_mode,
     "gpu": {
         "name": gpu_name,
         "driver_version": driver_ver,
@@ -465,7 +707,17 @@ summary = {
         "metrics_path": str(rt2_file) if rt2_file.is_file() else None,
         "metrics": rt2_data,
     },
-    "benchmark_stress": {
+    "config_c_multicam_benchmark": {
+        "description": "GPU photoreal multi-camera benchmark: 7x 1920x1080 pinhole + 4x 1280x1080 fisheye (20.04M native px/step)",
+        "spp": int(config_c_spp_s) if str(config_c_spp_s).isdigit() else 0,
+        "render_scale": float(config_c_scale_s),
+        "config_path": str(report_dir / "config_c" / "run.yaml"),
+        "metrics_path": str(config_c_file) if config_c_file.is_file() else None,
+        "metrics": config_c_data,
+    },
+    "benchmark_stress_cpu_culling": {
+        "scope": "cpu_motion_plus_gpu_scene_multiview_culling_no_pixel_shading",
+        "note": "CPU 1 km x 1 km scene motion & 11-camera visibility culling validation (distinct from GPU camera pixel rendering).",
         "log_path": stress_log_s,
         "tail": stress_text.strip().splitlines()[-15:],
     },
@@ -477,6 +729,7 @@ summary = {
 
 Path(summary_path_s).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 print(json.dumps({
+    "suite": summary["suite"],
     "gpu": summary["gpu"],
     "ctest": summary["ctest"],
     "summary_json": summary_path_s,
@@ -487,13 +740,15 @@ echo ""
 echo "================================================================================"
 echo "  GS-Sim Local RTX Hardware Verification PASSED!"
 echo "================================================================================"
+echo "  Suite Mode     : ${SUITE}"
 echo "  Summary Report : ${SUMMARY_JSON}"
 echo "  1080p Renders  : ${REPORT_DIR}/renders/{day,wet,sunset}/"
+echo "  Config C Bench : ${REPORT_DIR}/renders/config_c/metrics.json"
 echo ""
 echo "  How to inspect generated .mcap / .pcd / .png artifacts in Lichtblick:"
 echo "    1. Desktop / Web Lichtblick (https://lichtblick-suite.github.io/lichtblick/):"
 echo "       - Drag-and-drop any generated .mcap file from ${REPORT_DIR}/"
-echo "         (or record live via: ${VIZ_BRIDGE_BIN} --uds /tmp/gs_sim.sock --record-mcap ${REPORT_DIR}/live.mcap)"
+echo "         (or record live via: ${VIZ_BRIDGE_BIN} --uds /tmp/gs_sim.sock --observer-only --bind 127.0.0.1 --mcap-out ${REPORT_DIR}/live.mcap)"
 echo "       - Or connect Lichtblick directly to the live WebSocket bridge served by gs_sim_viz_bridge."
 echo "    2. LiDAR / Radar Point Clouds (.pcd):"
 echo "       - Located under ${REPORT_DIR}/renders/{day,wet,sunset}/lidar/*.pcd"
