@@ -21,6 +21,7 @@ struct ToolVertex {
     Vec3f position{};
     Vec3f normal{0.0f, 0.0f, 1.0f};
     Vec2f uv{};
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 };
 
 struct ToolPrimitiveMapping {
@@ -37,6 +38,11 @@ struct ToolMaterial {
     float base_color[4] = {0.5f, 0.5f, 0.5f, 1.0f};
     float metallic = 0.0f;
     float roughness = 0.85f;
+    std::string pbr_preset;
+    float uv_scale = 1.0f;
+    std::string base_color_uri;
+    std::string normal_uri;
+    std::string orm_uri;
 };
 
 struct ToolMeshPrimitive {
@@ -45,6 +51,7 @@ struct ToolMeshPrimitive {
     std::vector<ToolVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<ToolPrimitiveMapping> primitive_mappings;  // One per triangle (indices.size() / 3)
+    bool has_vertex_color = false;
 };
 
 struct ToolScene {
@@ -107,6 +114,22 @@ inline bool WriteGlb(const ToolScene& scene, const std::string& out_path,
     gltf["scene"] = 0;
     gltf["scenes"] = nlohmann::json::array({{{"nodes", nlohmann::json::array({0})}}});
 
+    nlohmann::json images_json = nlohmann::json::array();
+    nlohmann::json textures_json = nlohmann::json::array();
+    std::vector<std::string> image_uris;
+    auto add_texture_uri = [&](const std::string& uri) -> int {
+        for (size_t i = 0; i < image_uris.size(); ++i) {
+            if (image_uris[i] == uri) {
+                return static_cast<int>(i);
+            }
+        }
+        int idx = static_cast<int>(image_uris.size());
+        image_uris.push_back(uri);
+        images_json.push_back({{"uri", uri}});
+        textures_json.push_back({{"source", idx}});
+        return idx;
+    };
+
     nlohmann::json materials_json = nlohmann::json::array();
     if (scene.materials.empty()) {
         materials_json.push_back({
@@ -119,15 +142,40 @@ inline bool WriteGlb(const ToolScene& scene, const std::string& out_path,
         });
     } else {
         for (const auto& mat : scene.materials) {
-            materials_json.push_back({
+            nlohmann::json pbr = {
+                {"baseColorFactor", {mat.base_color[0], mat.base_color[1], mat.base_color[2], mat.base_color[3]}},
+                {"metallicFactor", mat.metallic},
+                {"roughnessFactor", mat.roughness},
+            };
+            if (!mat.base_color_uri.empty()) {
+                pbr["baseColorTexture"] = {{"index", add_texture_uri(mat.base_color_uri)}};
+            }
+            if (!mat.orm_uri.empty()) {
+                pbr["metallicRoughnessTexture"] = {{"index", add_texture_uri(mat.orm_uri)}};
+            }
+            nlohmann::json mat_j = {
                 {"name", mat.name},
-                {"pbrMetallicRoughness", {
-                    {"baseColorFactor", {mat.base_color[0], mat.base_color[1], mat.base_color[2], mat.base_color[3]}},
-                    {"metallicFactor", mat.metallic},
-                    {"roughnessFactor", mat.roughness},
-                }},
-            });
+                {"pbrMetallicRoughness", std::move(pbr)},
+            };
+            if (!mat.normal_uri.empty()) {
+                mat_j["normalTexture"] = {{"index", add_texture_uri(mat.normal_uri)}};
+            }
+            nlohmann::json mat_extras = nlohmann::json::object();
+            if (!mat.pbr_preset.empty()) {
+                mat_extras["gs_pbr_preset"] = mat.pbr_preset;
+            }
+            if (!mat.pbr_preset.empty() || std::abs(mat.uv_scale - 1.0f) > 1e-6f) {
+                mat_extras["gs_uv_scale"] = mat.uv_scale;
+            }
+            if (!mat_extras.empty()) {
+                mat_j["extras"] = std::move(mat_extras);
+            }
+            materials_json.push_back(std::move(mat_j));
         }
+    }
+    if (!images_json.empty()) {
+        gltf["images"] = std::move(images_json);
+        gltf["textures"] = std::move(textures_json);
     }
     gltf["materials"] = materials_json;
 
@@ -198,6 +246,25 @@ inline bool WriteGlb(const ToolScene& scene, const std::string& out_path,
             {"type", "VEC2"},
         });
 
+        int col_acc = -1;
+        if (prim.has_vertex_color) {
+            detail::PadTo4(bin, 0);
+            size_t col_offset = bin.size();
+            for (const auto& v : prim.vertices) {
+                detail::AppendBytes(bin, v.color, sizeof(v.color));
+            }
+            size_t col_len = bin.size() - col_offset;
+            int col_bv = static_cast<int>(buffer_views.size());
+            buffer_views.push_back({{"buffer", 0}, {"byteOffset", col_offset}, {"byteLength", col_len}, {"target", 34962}});
+            col_acc = static_cast<int>(accessors.size());
+            accessors.push_back({
+                {"bufferView", col_bv},
+                {"componentType", 5126},
+                {"count", prim.vertices.size()},
+                {"type", "VEC4"},
+            });
+        }
+
         detail::PadTo4(bin, 0);
         size_t idx_offset = bin.size();
         detail::AppendBytes(bin, prim.indices.data(), prim.indices.size() * sizeof(uint32_t));
@@ -212,12 +279,17 @@ inline bool WriteGlb(const ToolScene& scene, const std::string& out_path,
             {"type", "SCALAR"},
         });
 
+        nlohmann::json attrs = {
+            {"POSITION", pos_acc},
+            {"NORMAL", nrm_acc},
+            {"TEXCOORD_0", uv_acc},
+        };
+        if (col_acc >= 0) {
+            attrs["COLOR_0"] = col_acc;
+        }
+
         nlohmann::json prim_j = {
-            {"attributes", {
-                {"POSITION", pos_acc},
-                {"NORMAL", nrm_acc},
-                {"TEXCOORD_0", uv_acc},
-            }},
+            {"attributes", std::move(attrs)},
             {"indices", idx_acc},
             {"material", std::clamp(prim.material_index, 0, static_cast<int>(materials_json.size()) - 1)},
             {"mode", 4},
@@ -485,6 +557,23 @@ inline bool ReadGltfOrGlb(const std::string& file_path, ToolScene* scene_out,
         }
     }
 
+    auto resolve_texture_uri = [&](int tex_idx) -> std::string {
+        if (tex_idx < 0 || !gltf.contains("textures") || !gltf["textures"].is_array() ||
+            static_cast<size_t>(tex_idx) >= gltf["textures"].size()) {
+            return {};
+        }
+        int img_idx = gltf["textures"][tex_idx].value("source", -1);
+        if (img_idx < 0 || !gltf.contains("images") || !gltf["images"].is_array() ||
+            static_cast<size_t>(img_idx) >= gltf["images"].size()) {
+            return {};
+        }
+        const auto& img = gltf["images"][img_idx];
+        if (img.contains("uri") && img["uri"].is_string()) {
+            return img["uri"].get<std::string>();
+        }
+        return {};
+    };
+
     if (gltf.contains("materials") && gltf["materials"].is_array()) {
         for (const auto& m : gltf["materials"]) {
             ToolMaterial tm;
@@ -499,6 +588,24 @@ inline bool ReadGltfOrGlb(const std::string& file_path, ToolScene* scene_out,
                 }
                 tm.metallic = pbr.value("metallicFactor", 0.0f);
                 tm.roughness = pbr.value("roughnessFactor", 0.85f);
+                if (pbr.contains("baseColorTexture") && pbr["baseColorTexture"].is_object()) {
+                    tm.base_color_uri = resolve_texture_uri(pbr["baseColorTexture"].value("index", -1));
+                }
+                if (pbr.contains("metallicRoughnessTexture") && pbr["metallicRoughnessTexture"].is_object()) {
+                    tm.orm_uri = resolve_texture_uri(pbr["metallicRoughnessTexture"].value("index", -1));
+                }
+            }
+            if (m.contains("normalTexture") && m["normalTexture"].is_object()) {
+                tm.normal_uri = resolve_texture_uri(m["normalTexture"].value("index", -1));
+            }
+            if (m.contains("extras") && m["extras"].is_object()) {
+                const auto& mex = m["extras"];
+                if (mex.contains("gs_pbr_preset") && mex["gs_pbr_preset"].is_string()) {
+                    tm.pbr_preset = mex["gs_pbr_preset"].get<std::string>();
+                }
+                if (mex.contains("gs_uv_scale") && mex["gs_uv_scale"].is_number()) {
+                    tm.uv_scale = mex["gs_uv_scale"].get<float>();
+                }
             }
             scene_out->materials.push_back(std::move(tm));
         }
@@ -574,8 +681,30 @@ inline bool ReadGltfOrGlb(const std::string& file_path, ToolScene* scene_out,
                           get_view(prim["attributes"]["TEXCOORD_0"].get<int>(), uv_ptr, uv_count, uv_comp, uv_stride) &&
                           uv_comp == 5126 && uv_count == pos_count;
 
+            const uint8_t* col_ptr = nullptr;
+            size_t col_count = 0, col_stride = 0;
+            int col_comp = 0;
+            size_t col_num_comps = 4;
+            bool has_col = false;
+            if (prim["attributes"].contains("COLOR_0")) {
+                int col_acc_idx = prim["attributes"]["COLOR_0"].get<int>();
+                if (get_view(col_acc_idx, col_ptr, col_count, col_comp, col_stride) &&
+                    col_count == pos_count &&
+                    (col_comp == 5126 || col_comp == 5121 || col_comp == 5123)) {
+                    std::string col_type = accessors[col_acc_idx].value("type", "VEC4");
+                    if (col_type == "VEC4") {
+                        col_num_comps = 4;
+                        has_col = true;
+                    } else if (col_type == "VEC3") {
+                        col_num_comps = 3;
+                        has_col = true;
+                    }
+                }
+            }
+
             ToolMeshPrimitive out_prim;
             out_prim.material_index = prim.value("material", 0);
+            out_prim.has_vertex_color = has_col;
             out_prim.vertices.reserve(pos_count);
             for (size_t i = 0; i < pos_count; ++i) {
                 float p[3];
@@ -598,7 +727,31 @@ inline bool ReadGltfOrGlb(const std::string& file_path, ToolScene* scene_out,
                     std::memcpy(t, uv_ptr + i * uv_stride, 8);
                     uv = {t[0], t[1]};
                 }
-                out_prim.vertices.push_back({pos, nrm, uv});
+
+                ToolVertex tv;
+                tv.position = pos;
+                tv.normal = nrm;
+                tv.uv = uv;
+                if (has_col) {
+                    const uint8_t* csrc = col_ptr + i * col_stride;
+                    if (col_comp == 5126) {
+                        std::memcpy(tv.color, csrc, col_num_comps * sizeof(float));
+                    } else if (col_comp == 5121) {
+                        for (size_t k = 0; k < col_num_comps; ++k) {
+                            tv.color[k] = static_cast<float>(csrc[k]) / 255.0f;
+                        }
+                    } else if (col_comp == 5123) {
+                        for (size_t k = 0; k < col_num_comps; ++k) {
+                            uint16_t u16 = 0;
+                            std::memcpy(&u16, csrc + k * 2, 2);
+                            tv.color[k] = static_cast<float>(u16) / 65535.0f;
+                        }
+                    }
+                    if (col_num_comps == 3) {
+                        tv.color[3] = 1.0f;
+                    }
+                }
+                out_prim.vertices.push_back(tv);
             }
 
             if (prim.contains("indices")) {

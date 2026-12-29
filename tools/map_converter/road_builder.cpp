@@ -36,28 +36,223 @@ constexpr uint32_t kMatCurbConcrete = 4;
 constexpr uint32_t kMatSidewalkConcrete = 5;
 constexpr uint32_t kMatBridgeDeck = 6;
 
+enum class SurfaceDetailKind : uint8_t {
+    kNone = 0,
+    kPatch = 1,
+    kCrack = 2,
+    kManhole = 3,
+    kDrain = 4,
+};
+
+struct SurfaceDetailStats {
+    uint32_t patch_count = 0;
+    uint32_t crack_count = 0;
+    uint32_t manhole_count = 0;
+    uint32_t drain_count = 0;
+};
+
 struct DoubleVertex {
     Vec3d pos{};
     Vec3d normal{0.0, 0.0, 1.0};
     double u = 0.0;
     double v = 0.0;
+    double col[4] = {1.0, 1.0, 1.0, 1.0};
 };
 
 struct WorldTriangle {
     DoubleVertex v[3];
-    int material_index = 0;  // 0=asphalt, 1=sidewalk, 2=curb, 3=white_mark, 4=yellow_mark, 5=bridge
+    int material_index = 0;  // 0=asphalt, 1=sidewalk, 2=curb, 3=white_mark, 4=yellow_mark, 5=bridge, 6=patch, 7=crack, 8=manhole, 9=drain
     ToolPrimitiveMapping mapping{};
+    SurfaceDetailKind detail_kind = SurfaceDetailKind::kNone;
+    uint32_t detail_instance_id = 0;
 };
 
-std::vector<ToolMaterial> MakeWhiteboxMaterials() {
-    return {
-        {"mat_asphalt_road",       {0.18f, 0.19f, 0.21f, 1.0f}, 0.0f, 0.88f},
-        {"mat_sidewalk_concrete",  {0.62f, 0.62f, 0.60f, 1.0f}, 0.0f, 0.85f},
-        {"mat_curb_stone",         {0.48f, 0.48f, 0.46f, 1.0f}, 0.0f, 0.80f},
-        {"mat_marking_white",      {0.94f, 0.94f, 0.92f, 1.0f}, 0.0f, 0.55f},
-        {"mat_marking_yellow",     {0.92f, 0.76f, 0.15f, 1.0f}, 0.0f, 0.55f},
-        {"mat_bridge_deck",        {0.26f, 0.28f, 0.34f, 1.0f}, 0.0f, 0.82f},
+std::vector<ToolMaterial> MakeRoadPbrMaterials() {
+    auto make_mat = [](const char* name,
+                       float r, float g, float b, float a,
+                       float metallic, float roughness,
+                       const char* preset, float uv_scale) {
+        ToolMaterial m;
+        m.name = name;
+        m.base_color[0] = r;
+        m.base_color[1] = g;
+        m.base_color[2] = b;
+        m.base_color[3] = a;
+        m.metallic = metallic;
+        m.roughness = roughness;
+        m.pbr_preset = preset;
+        m.uv_scale = uv_scale;
+        return m;
     };
+    return {
+        make_mat("mat_asphalt_road",      0.20f, 0.21f, 0.23f, 1.0f, 0.00f, 0.86f, "asphalt_road",      1.0f),
+        make_mat("mat_sidewalk_concrete", 0.60f, 0.59f, 0.56f, 1.0f, 0.00f, 0.84f, "sidewalk_concrete", 1.0f),
+        make_mat("mat_curb_stone",        0.48f, 0.47f, 0.45f, 1.0f, 0.00f, 0.80f, "curb_stone",        1.0f),
+        make_mat("mat_marking_white",     0.93f, 0.93f, 0.90f, 1.0f, 0.00f, 0.54f, "marking_white",     1.0f),
+        make_mat("mat_marking_yellow",    0.91f, 0.75f, 0.16f, 1.0f, 0.00f, 0.54f, "marking_yellow",    1.0f),
+        make_mat("mat_bridge_deck",       0.28f, 0.30f, 0.35f, 1.0f, 0.00f, 0.82f, "bridge_deck",       1.0f),
+        make_mat("mat_asphalt_patch",     0.13f, 0.14f, 0.15f, 1.0f, 0.00f, 0.72f, "asphalt_patch",     1.5f),
+        make_mat("mat_crack_tar",         0.06f, 0.06f, 0.07f, 1.0f, 0.00f, 0.38f, "crack_tar",         2.0f),
+        make_mat("mat_manhole_iron",      0.22f, 0.21f, 0.20f, 1.0f, 0.75f, 0.48f, "manhole_iron",      1.0f),
+        make_mat("mat_storm_drain",       0.26f, 0.27f, 0.28f, 1.0f, 0.70f, 0.52f, "storm_drain_grate", 1.0f),
+    };
+}
+
+uint64_t SplitMix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+double UnitHash(uint64_t a, uint64_t b, uint64_t c = 0ULL) {
+    uint64_t h = SplitMix64(a ^ (b * 0x9e3779b97f4a7c15ULL) ^ (c * 0xbf58476d1ce4e5b9ULL));
+    return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+double Hash2D(int64_t ix, int64_t iy, uint64_t seed) {
+    uint64_t h = seed ^ (static_cast<uint64_t>(ix) * 0x9e3779b97f4a7c15ULL) ^
+                 (static_cast<uint64_t>(iy) * 0xbf58476d1ce4e5b9ULL);
+    h = SplitMix64(h);
+    return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+double ValueNoise2D(double x, double y, uint64_t seed) {
+    int64_t ix = static_cast<int64_t>(std::floor(x));
+    int64_t iy = static_cast<int64_t>(std::floor(y));
+    double fx = x - static_cast<double>(ix);
+    double fy = y - static_cast<double>(iy);
+    double ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    double uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+    double v00 = Hash2D(ix, iy, seed);
+    double v10 = Hash2D(ix + 1, iy, seed);
+    double v01 = Hash2D(ix, iy + 1, seed);
+    double v11 = Hash2D(ix + 1, iy + 1, seed);
+    double a = v00 + (v10 - v00) * ux;
+    double b = v01 + (v11 - v01) * ux;
+    return a + (b - a) * uy;
+}
+
+double Fbm2D(double x, double y, uint64_t seed, int octaves = 3) {
+    double sum = 0.0;
+    double amp = 0.5;
+    double freq = 1.0;
+    double norm = 0.0;
+    for (int i = 0; i < octaves; ++i) {
+        sum += amp * ValueNoise2D(x * freq, y * freq,
+                                  seed + static_cast<uint64_t>(i) * 0x517cc1b727220a95ULL);
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.03;
+    }
+    return (norm > 0.0) ? (sum / norm) : 0.5;
+}
+
+void ComputeDrivingSurfaceColor(int64_t road_id, int32_t lane_id,
+                                double s, double t_rel,
+                                const Vec3d& world_pos,
+                                bool is_outermost_driving,
+                                bool on_bridge,
+                                double out_col[4]) {
+    constexpr uint64_t kSeedAgeLow = 0x243f6a8885a308d3ULL;
+    constexpr uint64_t kSeedAgeMid = 0x13198a2e03707344ULL;
+    constexpr uint64_t kSeedTire = 0xa4093822299f31d0ULL;
+    constexpr uint64_t kSeedPuddle = 0x082efa98ec4e6c89ULL;
+    constexpr uint64_t kSeedGrime = 0x452821e638d01377ULL;
+
+    const double road_age_bias = 0.12 * (UnitHash(static_cast<uint64_t>(road_id), 1ULL) - 0.5);
+    const double fbm_low = Fbm2D(world_pos.x * 0.025, world_pos.y * 0.025, kSeedAgeLow, 3);
+    const double fbm_mid = Fbm2D(world_pos.x * 0.14 + 17.3, world_pos.y * 0.14 - 9.1, kSeedAgeMid, 3);
+    const double r_age = std::clamp(0.15 + 0.50 * fbm_low + 0.30 * fbm_mid + road_age_bias, 0.0, 1.0);
+
+    // Twin tire tracks at t_rel = 0.28 and 0.72 + subtle center oil strip at t_rel = 0.50
+    const double d_left = (t_rel - 0.28) / 0.105;
+    const double d_right = (t_rel - 0.72) / 0.105;
+    const double d_oil = (t_rel - 0.50) / 0.095;
+    const double left_rut = std::exp(-0.5 * d_left * d_left);
+    const double right_rut = std::exp(-0.5 * d_right * d_right);
+    const double rut_peak = std::max(left_rut, right_rut);
+    const double oil_strip = 0.26 * std::exp(-0.5 * d_oil * d_oil);
+    const double lane_y_seed = static_cast<double>(road_id * 13 + lane_id * 7) * 0.37;
+    const double long_mod = 0.72 + 0.28 * ValueNoise2D(s * 0.045, lane_y_seed, kSeedTire);
+    const double g_tire = std::clamp((0.86 * rut_peak + oil_strip) * long_mod, 0.0, 1.0);
+
+    // Micro-depression + rut pooling + curb-gutter retention
+    const double dep_noise = Fbm2D(world_pos.x * 0.09 + 31.7, world_pos.y * 0.09 + 11.3, kSeedPuddle, 3);
+    const double gutter_frac = is_outermost_driving ? std::clamp((t_rel - 0.65) / 0.35, 0.0, 1.0) : 0.0;
+    const double gutter_bias = 0.42 * gutter_frac * gutter_frac;
+    const double b_puddle = std::clamp(0.42 * dep_noise + 0.22 * rut_peak + gutter_bias, 0.0, 1.0);
+
+    // Curb-edge grime, inner-edge dirt, expansion joints, organic grime noise
+    const double curb_frac = is_outermost_driving ? std::clamp((t_rel - 0.68) / 0.32, 0.0, 1.0) : 0.0;
+    const double inner_frac = std::clamp((0.18 - t_rel) / 0.18, 0.0, 1.0);
+    const double joint_period = on_bridge ? 12.0 : 24.0;
+    const double j_phase = std::fmod(std::abs(s), joint_period);
+    const double j_dist = std::min(j_phase, joint_period - j_phase);
+    const double joint_dark = std::exp(-0.5 * (j_dist / 0.35) * (j_dist / 0.35)) * (on_bridge ? 0.45 : 0.16);
+    const double grime_noise = Fbm2D(world_pos.x * 0.18 - 5.2, world_pos.y * 0.18 + 23.4, kSeedGrime, 2);
+    const double a_grime = std::clamp(
+        0.52 * std::pow(curb_frac, 1.7) + 0.16 * inner_frac * inner_frac + joint_dark + 0.22 * grime_noise,
+        0.0, 1.0);
+
+    out_col[0] = r_age;
+    out_col[1] = g_tire;
+    out_col[2] = b_puddle;
+    out_col[3] = a_grime;
+}
+
+void ComputeSidewalkCurbColor(double s, double t_rel,
+                              const Vec3d& world_pos,
+                              bool is_curb_riser,
+                              double riser_h_frac,
+                              double out_col[4]) {
+    constexpr uint64_t kSeedConcrete = 0xbe5466cf34e90c6cULL;
+    constexpr uint64_t kSeedGrime = 0xc0ac29b7c97c50ddULL;
+
+    const double fbm = Fbm2D(world_pos.x * 0.08 + 3.1, world_pos.y * 0.08 - 7.4, kSeedConcrete, 3);
+    const double r_age = std::clamp(0.25 + 0.55 * fbm, 0.0, 1.0);
+
+    double g_wear = 0.08;
+    if (!is_curb_riser) {
+        const double d_ped = (t_rel - 0.50) / 0.24;
+        g_wear = std::clamp(0.32 * std::exp(-0.5 * d_ped * d_ped), 0.0, 1.0);
+    }
+
+    const double b_puddle = is_curb_riser
+        ? std::clamp(0.50 * (1.0 - riser_h_frac) + 0.20 * fbm, 0.0, 1.0)
+        : std::clamp(0.18 + 0.35 * (1.0 - t_rel) * fbm, 0.0, 1.0);
+
+    const double slab_phase = std::fmod(std::abs(s), 2.0);
+    const double slab_dist = std::min(slab_phase, 2.0 - slab_phase);
+    const double slab_joint = 0.28 * std::exp(-0.5 * (slab_dist / 0.08) * (slab_dist / 0.08));
+    const double grime_n = Fbm2D(world_pos.x * 0.20, world_pos.y * 0.20, kSeedGrime, 2);
+    const double base_grime = is_curb_riser ? (0.48 * (1.0 - riser_h_frac) + 0.14) : (0.12 + 0.24 * (1.0 - t_rel));
+    const double a_grime = std::clamp(base_grime + slab_joint + 0.18 * grime_n, 0.0, 1.0);
+
+    out_col[0] = r_age;
+    out_col[1] = g_wear;
+    out_col[2] = b_puddle;
+    out_col[3] = a_grime;
+}
+
+void ComputeMarkingColor(double s, double t,
+                         const Vec3d& world_pos,
+                         bool is_broken,
+                         double out_col[4]) {
+    constexpr uint64_t kSeedMarkAge = 0x3f84d5b5b5470917ULL;
+    constexpr uint64_t kSeedMarkWear = 0x9216d5d98979fb1bULL;
+
+    const double fbm_age = Fbm2D(world_pos.x * 0.12, world_pos.y * 0.12, kSeedMarkAge, 2);
+    const double wear_noise = Fbm2D(s * 0.08 + 5.7, t * 0.45 - 2.3, kSeedMarkWear, 3);
+    const double r_age = std::clamp(0.30 + 0.45 * fbm_age, 0.0, 1.0);
+    const double g_tire = std::clamp((is_broken ? 0.62 : 0.34) * wear_noise, 0.0, 1.0);
+    const double b_puddle = std::clamp(0.12 + 0.22 * fbm_age, 0.0, 1.0);
+    const double a_wear = std::clamp(0.12 + (is_broken ? 0.62 : 0.42) * wear_noise, 0.0, 1.0);
+
+    out_col[0] = r_age;
+    out_col[1] = g_tire;
+    out_col[2] = b_puddle;
+    out_col[3] = a_wear;
 }
 
 double TriArea(const Vec3d& a, const Vec3d& b, const Vec3d& c) {
@@ -73,7 +268,9 @@ double TriArea(const Vec3d& a, const Vec3d& b, const Vec3d& c) {
 
 void EmitTriangle(std::vector<WorldTriangle>& out,
                   const DoubleVertex& a, const DoubleVertex& b, const DoubleVertex& c,
-                  int mat_idx, const ToolPrimitiveMapping& mapping) {
+                  int mat_idx, const ToolPrimitiveMapping& mapping,
+                  SurfaceDetailKind detail_kind = SurfaceDetailKind::kNone,
+                  uint32_t detail_instance_id = 0) {
     Vec3d ab = b.pos - a.pos;
     Vec3d ac = c.pos - a.pos;
     Vec3d cr{
@@ -87,6 +284,8 @@ void EmitTriangle(std::vector<WorldTriangle>& out,
     WorldTriangle tri;
     tri.material_index = mat_idx;
     tri.mapping = mapping;
+    tri.detail_kind = detail_kind;
+    tri.detail_instance_id = detail_instance_id;
     // Enforce outward +Z winding
     if (cr.z >= 0.0) {
         tri.v[0] = a;
@@ -108,6 +307,9 @@ DoubleVertex LerpVertex(const DoubleVertex& a, const DoubleVertex& b, double t) 
     out.normal = (nl > 1e-12) ? (n * (1.0 / nl)) : Vec3d{0.0, 0.0, 1.0};
     out.u = a.u + (b.u - a.u) * t;
     out.v = a.v + (b.v - a.v) * t;
+    for (int c = 0; c < 4; ++c) {
+        out.col[c] = a.col[c] + (b.col[c] - a.col[c]) * t;
+    }
     return out;
 }
 
@@ -282,6 +484,7 @@ void EmitRoadMarkStrip(std::vector<WorldTriangle>& tris,
     if (mark.type == "none" || mark.type.empty()) return;
     double half_w = std::max(0.04, 0.5 * mark.width);
     bool is_yellow = (mark.color == "yellow");
+    bool is_broken = (mark.type == "broken");
     int mat_idx = is_yellow ? 4 : 3;
     uint32_t mat_id = is_yellow ? kMatMarkingYellow : kMatMarkingWhite;
 
@@ -305,6 +508,10 @@ void EmitRoadMarkStrip(std::vector<WorldTriangle>& tris,
         DoubleVertex v0r{p0r, n0, a / 4.0, (ta - half_w) / 4.0};
         DoubleVertex v1l{p1l, n1, b / 4.0, (tb + half_w) / 4.0};
         DoubleVertex v1r{p1r, n1, b / 4.0, (tb - half_w) / 4.0};
+        ComputeMarkingColor(a, ta + half_w, p0l, is_broken, v0l.col);
+        ComputeMarkingColor(a, ta - half_w, p0r, is_broken, v0r.col);
+        ComputeMarkingColor(b, tb + half_w, p1l, is_broken, v1l.col);
+        ComputeMarkingColor(b, tb - half_w, p1r, is_broken, v1r.col);
 
         ToolPrimitiveMapping pm;
         pm.part_id = part_id;
@@ -333,7 +540,7 @@ void EmitRoadMarkStrip(std::vector<WorldTriangle>& tris,
         });
     };
 
-    if (mark.type == "broken") {
+    if (is_broken) {
         constexpr double kPeriod = 9.0;
         constexpr double kDash = 3.0;
         double k0 = std::floor(s0 / kPeriod);
@@ -350,6 +557,369 @@ void EmitRoadMarkStrip(std::vector<WorldTriangle>& tris,
     }
 }
 
+void EmitRoadSurfaceDetails(std::vector<WorldTriangle>& tris,
+                            const XodrRoad& road,
+                            double sec_start, double sec_end,
+                            const std::vector<double>& samples,
+                            const std::vector<int32_t>& strip_elev_layers,
+                            uint32_t& next_part_id,
+                            uint32_t& next_detail_id,
+                            SurfaceDetailStats& stats) {
+    constexpr double kDetailZOffset = 0.003;  // +3 mm lift: avoids z-fighting, stays < 5 mm tolerance
+    const double sec_len = sec_end - sec_start;
+    if (sec_len < 14.0) return;
+
+    // Verify all underlying road strips overlapping [s_lo, s_hi] (with safety margin)
+    // share the exact same elevation_layer as the road mesh, so no detail overlay can
+    // straddle a bridge/layer transition and create a false overpass_clearance defect.
+    auto resolve_uniform_elev_layer = [&](double s_lo, double s_hi, int32_t* out_layer) -> bool {
+        if (samples.size() < 2 || strip_elev_layers.size() + 1 != samples.size()) return false;
+        const double q_lo = s_lo - 0.5;
+        const double q_hi = s_hi + 0.5;
+        bool found = false;
+        int32_t layer = 0;
+        for (size_t k = 0; k + 1 < samples.size(); ++k) {
+            if (samples[k + 1] < q_lo || samples[k] > q_hi) continue;
+            if (!found) {
+                layer = strip_elev_layers[k];
+                found = true;
+            } else if (strip_elev_layers[k] != layer) {
+                return false;  // Straddles an elevation layer transition; skip detail here
+            }
+        }
+        if (!found) return false;
+        if (out_layer) *out_layer = layer;
+        return true;
+    };
+
+    const double s_probe = 0.5 * (sec_start + sec_end);
+    EvaluatedCrossSection cs_probe = EvaluateCrossSection(road, s_probe);
+    std::vector<int32_t> driving_lanes;
+    int32_t outer_left_driving = 0;
+    int32_t outer_right_driving = 0;
+    for (const auto& l : cs_probe.lanes) {
+        if (l.type != "driving" || l.width < 1.8) continue;
+        driving_lanes.push_back(l.lane_id);
+        if (l.lane_id > 0 && l.lane_id > outer_left_driving) outer_left_driving = l.lane_id;
+        if (l.lane_id < 0 && l.lane_id < outer_right_driving) outer_right_driving = l.lane_id;
+    }
+    if (driving_lanes.empty()) return;
+
+    auto find_lane_at = [&](double s, int32_t lane_id, EvaluatedLaneSlice* out_lane,
+                            bool* out_on_bridge) -> bool {
+        double s_clamped = std::clamp(s, sec_start + 1e-4, sec_end - 1e-4);
+        EvaluatedCrossSection cs = EvaluateCrossSection(road, s_clamped);
+        bool br = IsRoadPointOnBridge(road, s_clamped) || (cs.ref_pose.z > 3.0);
+        if (out_on_bridge) *out_on_bridge = br;
+        for (const auto& l : cs.lanes) {
+            if (l.lane_id == lane_id && l.type == "driving" && l.width >= 1.8) {
+                *out_lane = l;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto make_detail_vert = [&](double s, double t, double h, double u, double v,
+                                const double col[4]) -> DoubleVertex {
+        DoubleVertex dv;
+        dv.pos = EvaluateRoadPoint(road, s, t, h + kDetailZOffset);
+        dv.normal = EvaluateSurfaceNormal(road, s, t);
+        dv.u = u;
+        dv.v = v;
+        for (int c = 0; c < 4; ++c) dv.col[c] = col[c];
+        return dv;
+    };
+
+    const uint64_t rkey = static_cast<uint64_t>(road.id) + 10007ULL;
+
+    for (int32_t lid : driving_lanes) {
+        const uint64_t lkey = static_cast<uint64_t>(static_cast<int64_t>(lid) + 64);
+        const bool is_outer = (lid == outer_left_driving || lid == outer_right_driving);
+
+        // 1. Deterministic asphalt repair patches (every ~35-55 m)
+        {
+            uint32_t patch_part_id = next_part_id++;
+            double s = sec_start + 12.0 + 18.0 * UnitHash(rkey, lkey, 101ULL);
+            uint64_t idx = 0;
+            while (s + 4.5 < sec_end - 4.0) {
+                const double patch_len = 2.2 + 2.0 * UnitHash(rkey, lkey, 1000ULL + idx * 7ULL);
+                const double t_center_rel = 0.36 + 0.28 * UnitHash(rkey, lkey, 1001ULL + idx * 7ULL);
+                const double half_w_rel = 0.16 + 0.09 * UnitHash(rkey, lkey, 1002ULL + idx * 7ULL);
+                const double taper0 = (UnitHash(rkey, lkey, 1003ULL + idx * 7ULL) - 0.5) * 0.05;
+                const double taper1 = (UnitHash(rkey, lkey, 1004ULL + idx * 7ULL) - 0.5) * 0.05;
+
+                const double s_pts[3] = {s, s + 0.5 * patch_len, s + patch_len};
+                const double w_scale[3] = {
+                    std::clamp(half_w_rel + taper0, 0.12, 0.28),
+                    half_w_rel,
+                    std::clamp(half_w_rel + taper1, 0.12, 0.28),
+                };
+
+                DoubleVertex v_a[3], v_b[3];
+                int32_t elev_layer = 0;
+                bool valid = resolve_uniform_elev_layer(s_pts[0], s_pts[2], &elev_layer);
+                for (int k = 0; valid && k < 3; ++k) {
+                    EvaluatedLaneSlice ls;
+                    bool br = false;
+                    if (!find_lane_at(s_pts[k], lid, &ls, &br)) {
+                        valid = false;
+                        break;
+                    }
+                    double tr_a = std::clamp(t_center_rel - w_scale[k], 0.14, 0.86);
+                    double tr_b = std::clamp(t_center_rel + w_scale[k], 0.14, 0.86);
+                    double ta = ls.t_inner + (ls.t_outer - ls.t_inner) * tr_a;
+                    double tb = ls.t_inner + (ls.t_outer - ls.t_inner) * tr_b;
+                    double ha = ls.h_inner + (ls.h_outer - ls.h_inner) * tr_a;
+                    double hb = ls.h_inner + (ls.h_outer - ls.h_inner) * tr_b;
+
+                    double col_a[4], col_b[4];
+                    Vec3d pa = EvaluateRoadPoint(road, s_pts[k], ta, ha + kDetailZOffset);
+                    Vec3d pb = EvaluateRoadPoint(road, s_pts[k], tb, hb + kDetailZOffset);
+                    ComputeDrivingSurfaceColor(road.id, lid, s_pts[k], tr_a, pa, is_outer, br, col_a);
+                    ComputeDrivingSurfaceColor(road.id, lid, s_pts[k], tr_b, pb, is_outer, br, col_b);
+                    // Fresh patch has lower age (R) and slightly higher tar-edge grime (A)
+                    col_a[0] = std::clamp(col_a[0] * 0.45, 0.0, 1.0);
+                    col_b[0] = std::clamp(col_b[0] * 0.45, 0.0, 1.0);
+                    col_a[3] = std::clamp(col_a[3] + 0.25, 0.0, 1.0);
+                    col_b[3] = std::clamp(col_b[3] + 0.25, 0.0, 1.0);
+
+                    v_a[k] = make_detail_vert(s_pts[k], ta, ha, (s_pts[k] - s) / 2.0, 0.0, col_a);
+                    v_b[k] = make_detail_vert(s_pts[k], tb, hb, (s_pts[k] - s) / 2.0, 1.0, col_b);
+                }
+
+                if (valid) {
+                    uint32_t did = next_detail_id++;
+                    ToolPrimitiveMapping pm;
+                    pm.part_id = patch_part_id;
+                    pm.material_id = kMatAsphalt;
+                    pm.semantic_class_id = kSemRoad;
+                    pm.source_road_id = road.id;
+                    pm.source_lane_id = lid;
+                    pm.elevation_layer = elev_layer;
+
+                    for (int k = 0; k < 2; ++k) {
+                        EmitTriangle(tris, v_a[k], v_a[k + 1], v_b[k + 1], 6, pm,
+                                     SurfaceDetailKind::kPatch, did);
+                        EmitTriangle(tris, v_a[k], v_b[k + 1], v_b[k], 6, pm,
+                                     SurfaceDetailKind::kPatch, did);
+                    }
+                    stats.patch_count++;
+                }
+
+                s += 35.0 + 20.0 * UnitHash(rkey, lkey, 1005ULL + idx * 7ULL);
+                ++idx;
+            }
+        }
+
+        // 2. Deterministic tar-sealed transverse & longitudinal crack strips (every ~24-42 m)
+        {
+            uint32_t crack_part_id = next_part_id++;
+            double s = sec_start + 7.5 + 16.0 * UnitHash(rkey, lkey, 201ULL);
+            uint64_t idx = 0;
+            while (s + 5.5 < sec_end - 3.5) {
+                const bool is_transverse = ((idx + static_cast<uint64_t>(std::abs(lid))) % 2ULL == 0ULL);
+                const double half_w = 0.024 + 0.010 * UnitHash(rkey, lkey, 2000ULL + idx * 11ULL);
+                constexpr int kPts = 5;
+                double s_node[kPts];
+                double t_rel_node[kPts];
+
+                if (is_transverse) {
+                    double tr0 = 0.16 + 0.14 * UnitHash(rkey, lkey, 2001ULL + idx * 11ULL);
+                    double tr1 = 0.66 + 0.18 * UnitHash(rkey, lkey, 2002ULL + idx * 11ULL);
+                    double diag = (UnitHash(rkey, lkey, 2003ULL + idx * 11ULL) - 0.5) * 1.4;
+                    for (int k = 0; k < kPts; ++k) {
+                        double f = static_cast<double>(k) / static_cast<double>(kPts - 1);
+                        double jitter = (UnitHash(rkey, lkey, 2004ULL + idx * 11ULL + static_cast<uint64_t>(k)) - 0.5) * 0.28;
+                        s_node[k] = s + diag * f + jitter;
+                        t_rel_node[k] = std::clamp(tr0 + (tr1 - tr0) * f, 0.15, 0.85);
+                    }
+                } else {
+                    double clen = 2.6 + 2.2 * UnitHash(rkey, lkey, 2001ULL + idx * 11ULL);
+                    double tr_base = (UnitHash(rkey, lkey, 2002ULL + idx * 11ULL) < 0.5) ? 0.30 : 0.70;
+                    for (int k = 0; k < kPts; ++k) {
+                        double f = static_cast<double>(k) / static_cast<double>(kPts - 1);
+                        double meander = (UnitHash(rkey, lkey, 2004ULL + idx * 11ULL + static_cast<uint64_t>(k)) - 0.5) * 0.08;
+                        s_node[k] = s + clen * f;
+                        t_rel_node[k] = std::clamp(tr_base + meander, 0.16, 0.84);
+                    }
+                }
+
+                double s_min = s_node[0], s_max = s_node[0];
+                for (int k = 1; k < kPts; ++k) {
+                    s_min = std::min(s_min, s_node[k]);
+                    s_max = std::max(s_max, s_node[k]);
+                }
+
+                DoubleVertex vl[kPts], vr[kPts];
+                double t_val[kPts], h_val[kPts];
+                int32_t elev_layer = 0;
+                bool valid = resolve_uniform_elev_layer(s_min - half_w, s_max + half_w, &elev_layer);
+                for (int k = 0; valid && k < kPts; ++k) {
+                    EvaluatedLaneSlice ls;
+                    if (!find_lane_at(s_node[k], lid, &ls, nullptr)) {
+                        valid = false;
+                        break;
+                    }
+                    t_val[k] = ls.t_inner + (ls.t_outer - ls.t_inner) * t_rel_node[k];
+                    h_val[k] = ls.h_inner + (ls.h_outer - ls.h_inner) * t_rel_node[k];
+                }
+
+                if (valid) {
+                    const double tar_col[4] = {0.08, 0.15, 0.30, 0.85};
+                    for (int k = 0; k < kPts; ++k) {
+                        int k0 = std::max(0, k - 1);
+                        int k1 = std::min(kPts - 1, k + 1);
+                        double ds = s_node[k1] - s_node[k0];
+                        double dt = t_val[k1] - t_val[k0];
+                        double len = std::hypot(ds, dt);
+                        if (len < 1e-6) {
+                            ds = 1.0;
+                            dt = 0.0;
+                            len = 1.0;
+                        }
+                        double ps = (-dt / len) * half_w;
+                        double pt = (ds / len) * half_w;
+                        double u_coord = static_cast<double>(k) * 0.5;
+                        vl[k] = make_detail_vert(s_node[k] + ps, t_val[k] + pt, h_val[k], u_coord, 0.0, tar_col);
+                        vr[k] = make_detail_vert(s_node[k] - ps, t_val[k] - pt, h_val[k], u_coord, 1.0, tar_col);
+                    }
+
+                    uint32_t did = next_detail_id++;
+                    ToolPrimitiveMapping pm;
+                    pm.part_id = crack_part_id;
+                    pm.material_id = kMatAsphalt;
+                    pm.semantic_class_id = kSemRoad;
+                    pm.source_road_id = road.id;
+                    pm.source_lane_id = lid;
+                    pm.elevation_layer = elev_layer;
+
+                    for (int k = 0; k + 1 < kPts; ++k) {
+                        EmitTriangle(tris, vl[k], vl[k + 1], vr[k + 1], 7, pm,
+                                     SurfaceDetailKind::kCrack, did);
+                        EmitTriangle(tris, vl[k], vr[k + 1], vr[k], 7, pm,
+                                     SurfaceDetailKind::kCrack, did);
+                    }
+                    stats.crack_count++;
+                }
+
+                s += 24.0 + 18.0 * UnitHash(rkey, lkey, 2009ULL + idx * 11ULL);
+                ++idx;
+            }
+        }
+
+        // 3. Deterministic cast-iron utility manholes (every ~40-60 m, non-bridge, non-junction)
+        if (road.junction_id < 0) {
+            uint32_t mh_part_id = next_part_id++;
+            double s = sec_start + 16.0 + 22.0 * UnitHash(rkey, lkey, 301ULL);
+            uint64_t idx = 0;
+            constexpr double kRadius = 0.35;
+            constexpr int kSides = 8;
+
+            while (s + 1.0 < sec_end - 4.0) {
+                EvaluatedLaneSlice ls;
+                int32_t elev_layer = 0;
+                bool on_bridge = false;
+                if (resolve_uniform_elev_layer(s - kRadius, s + kRadius, &elev_layer) &&
+                    elev_layer == 0 &&
+                    find_lane_at(s, lid, &ls, &on_bridge) && !on_bridge && ls.width >= 2.2) {
+                    const double t_rel_c = 0.44 + 0.12 * UnitHash(rkey, lkey, 3000ULL + idx * 5ULL);
+                    const double t_c = ls.t_inner + (ls.t_outer - ls.t_inner) * t_rel_c;
+                    const double h_c = ls.h_inner + (ls.h_outer - ls.h_inner) * t_rel_c;
+                    const double t_lo = std::min(ls.t_inner, ls.t_outer) + 0.20;
+                    const double t_hi = std::max(ls.t_inner, ls.t_outer) - 0.20;
+
+                    if (t_c - kRadius >= t_lo && t_c + kRadius <= t_hi) {
+                        const double center_col[4] = {0.35, 0.45, 0.25, 0.55};
+                        const double rim_col[4] = {0.42, 0.35, 0.35, 0.72};
+                        DoubleVertex vc = make_detail_vert(s, t_c, h_c, 0.5, 0.5, center_col);
+                        DoubleVertex vrim[kSides];
+                        for (int k = 0; k < kSides; ++k) {
+                            double ang = (2.0 * kPiD * static_cast<double>(k)) / static_cast<double>(kSides);
+                            double ca = std::cos(ang);
+                            double sa = std::sin(ang);
+                            vrim[k] = make_detail_vert(s + kRadius * ca, t_c + kRadius * sa, h_c,
+                                                       0.5 + 0.5 * ca, 0.5 + 0.5 * sa, rim_col);
+                        }
+
+                        uint32_t did = next_detail_id++;
+                        ToolPrimitiveMapping pm;
+                        pm.part_id = mh_part_id;
+                        pm.material_id = kMatAsphalt;
+                        pm.semantic_class_id = kSemRoad;
+                        pm.source_road_id = road.id;
+                        pm.source_lane_id = lid;
+                        pm.elevation_layer = elev_layer;
+
+                        for (int k = 0; k < kSides; ++k) {
+                            EmitTriangle(tris, vc, vrim[k], vrim[(k + 1) % kSides], 8, pm,
+                                         SurfaceDetailKind::kManhole, did);
+                        }
+                        stats.manhole_count++;
+                    }
+                }
+
+                s += 40.0 + 20.0 * UnitHash(rkey, lkey, 3001ULL + idx * 5ULL);
+                ++idx;
+            }
+        }
+
+        // 4. Deterministic curb-side storm drain grates along outer road edges (every ~25-35 m)
+        if (is_outer && road.junction_id < 0) {
+            uint32_t drain_part_id = next_part_id++;
+            double s = sec_start + 9.0 + 14.0 * UnitHash(rkey, lkey, 401ULL);
+            uint64_t idx = 0;
+            constexpr double kHalfLen = 0.38;
+            constexpr double kInset = 0.06;
+            constexpr double kGrateW = 0.42;
+
+            while (s + kHalfLen < sec_end - 3.5) {
+                EvaluatedLaneSlice ls0, ls1;
+                int32_t elev_layer = 0;
+                if (resolve_uniform_elev_layer(s - kHalfLen, s + kHalfLen, &elev_layer) &&
+                    find_lane_at(s - kHalfLen, lid, &ls0, nullptr) &&
+                    find_lane_at(s + kHalfLen, lid, &ls1, nullptr) &&
+                    ls0.width >= 2.0 && ls1.width >= 2.0) {
+                    const double inward0 = (ls0.t_outer > ls0.t_inner) ? -1.0 : 1.0;
+                    const double inward1 = (ls1.t_outer > ls1.t_inner) ? -1.0 : 1.0;
+                    const double t0_out = ls0.t_outer + inward0 * kInset;
+                    const double t0_in = ls0.t_outer + inward0 * (kInset + kGrateW);
+                    const double t1_out = ls1.t_outer + inward1 * kInset;
+                    const double t1_in = ls1.t_outer + inward1 * (kInset + kGrateW);
+
+                    const double h0_out = ls0.h_outer;
+                    const double h0_in = ls0.h_outer + (ls0.h_inner - ls0.h_outer) * ((kInset + kGrateW) / ls0.width);
+                    const double h1_out = ls1.h_outer;
+                    const double h1_in = ls1.h_outer + (ls1.h_inner - ls1.h_outer) * ((kInset + kGrateW) / ls1.width);
+
+                    const double drain_in_col[4] = {0.38, 0.20, 0.68, 0.65};
+                    const double drain_out_col[4] = {0.42, 0.15, 0.85, 0.82};
+                    DoubleVertex v0i = make_detail_vert(s - kHalfLen, t0_in, h0_in, 0.0, 0.0, drain_in_col);
+                    DoubleVertex v0o = make_detail_vert(s - kHalfLen, t0_out, h0_out, 0.0, 1.0, drain_out_col);
+                    DoubleVertex v1i = make_detail_vert(s + kHalfLen, t1_in, h1_in, 1.0, 0.0, drain_in_col);
+                    DoubleVertex v1o = make_detail_vert(s + kHalfLen, t1_out, h1_out, 1.0, 1.0, drain_out_col);
+
+                    uint32_t did = next_detail_id++;
+                    ToolPrimitiveMapping pm;
+                    pm.part_id = drain_part_id;
+                    pm.material_id = kMatCurbConcrete;
+                    pm.semantic_class_id = kSemCurb;
+                    pm.source_road_id = road.id;
+                    pm.source_lane_id = lid;
+                    pm.elevation_layer = elev_layer;
+
+                    EmitTriangle(tris, v0i, v1i, v1o, 9, pm, SurfaceDetailKind::kDrain, did);
+                    EmitTriangle(tris, v0i, v1o, v0o, 9, pm, SurfaceDetailKind::kDrain, did);
+                    stats.drain_count++;
+                }
+
+                s += 25.0 + 10.0 * UnitHash(rkey, lkey, 4001ULL + idx * 5ULL);
+                ++idx;
+            }
+        }
+    }
+}
+
 void AddWorldTriangleToScene(ToolScene& scene, const WorldTriangle& wt,
                              const Vec3d& origin_offset) {
     // Group into one primitive per material_index so GLB stays compact while preserving
@@ -361,9 +931,11 @@ void AddWorldTriangleToScene(ToolScene& scene, const WorldTriangle& wt,
         p.name = (p.material_index < static_cast<int>(scene.materials.size()))
                      ? scene.materials[p.material_index].name
                      : ("prim_" + std::to_string(p.material_index));
+        p.has_vertex_color = true;
         scene.primitives.push_back(std::move(p));
     }
     auto& prim = scene.primitives[mi];
+    prim.has_vertex_color = true;
     uint32_t base = static_cast<uint32_t>(prim.vertices.size());
     for (int k = 0; k < 3; ++k) {
         Vec3d lp = wt.v[k].pos - origin_offset;
@@ -373,6 +945,9 @@ void AddWorldTriangleToScene(ToolScene& scene, const WorldTriangle& wt,
                      static_cast<float>(wt.v[k].normal.y),
                      static_cast<float>(wt.v[k].normal.z)};
         tv.uv = {static_cast<float>(wt.v[k].u), static_cast<float>(wt.v[k].v)};
+        for (int c = 0; c < 4; ++c) {
+            tv.color[c] = static_cast<float>(std::clamp(wt.v[k].col[c], 0.0, 1.0));
+        }
         prim.vertices.push_back(tv);
     }
     prim.indices.push_back(base + 0);
@@ -558,6 +1133,8 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
     };
 
     uint32_t next_part_id = 1;
+    uint32_t next_detail_id = 1;
+    SurfaceDetailStats surface_stats{};
 
     for (const auto& road : map.roads) {
         nlohmann::json road_j = {
@@ -637,6 +1214,7 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
 
             // Build cross-section mesh strips
             // Slightly inset s at section ends by 1e-9 when evaluating so we stay strictly inside section si
+            std::vector<int32_t> strip_elev_layers(samples.size() > 1 ? samples.size() - 1 : 0, 0);
             for (size_t k = 0; k + 1 < samples.size(); ++k) {
                 double s0 = samples[k];
                 double s1 = samples[k + 1];
@@ -676,6 +1254,7 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                 double smid = 0.5 * (s0 + s1);
                 bool on_bridge = IsRoadPointOnBridge(road, smid);
                 int32_t elev_layer = EvaluateElevationLayer(road, smid);
+                strip_elev_layers[k] = elev_layer;
 
                 // Center road marking
                 EmitRoadMarkStrip(all_world_tris, road, s0, s1,
@@ -685,6 +1264,14 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
 
                 std::map<int32_t, const EvaluatedLaneSlice*> m1;
                 for (const auto& l : c1.lanes) m1[l.lane_id] = &l;
+
+                int32_t outer_left_driving = 0;
+                int32_t outer_right_driving = 0;
+                for (const auto& l : c0.lanes) {
+                    if (l.type != "driving" || l.width < 1e-4) continue;
+                    if (l.lane_id > 0 && l.lane_id > outer_left_driving) outer_left_driving = l.lane_id;
+                    if (l.lane_id < 0 && l.lane_id < outer_right_driving) outer_right_driving = l.lane_id;
+                }
 
                 for (const auto& l0 : c0.lanes) {
                     auto it1 = m1.find(l0.lane_id);
@@ -723,23 +1310,58 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                     pm.source_lane_id = l0.lane_id;
                     pm.elevation_layer = elev_layer;
 
-                    Vec3d p0_in = l0.p_inner + Vec3d{0.0, 0.0, jz0};
-                    Vec3d p0_out = l0.p_outer + Vec3d{0.0, 0.0, jz0};
-                    Vec3d p1_in = l1.p_inner + Vec3d{0.0, 0.0, jz1};
-                    Vec3d p1_out = l1.p_outer + Vec3d{0.0, 0.0, jz1};
+                    const bool is_driving = (l0.type == "driving");
+                    const bool is_outer_driving =
+                        is_driving && (l0.lane_id == outer_left_driving || l0.lane_id == outer_right_driving);
+                    const bool is_sidewalk_or_curb =
+                        (l0.type == "sidewalk" || l0.type == "curb" || l0.type == "border");
 
-                    DoubleVertex v0_in{p0_in, l0.normal, s0 / 4.0, l0.t_inner / 4.0};
-                    DoubleVertex v0_out{p0_out, l0.normal, s0 / 4.0, l0.t_outer / 4.0};
-                    DoubleVertex v1_in{p1_in, l1.normal, s1 / 4.0, l1.t_inner / 4.0};
-                    DoubleVertex v1_out{p1_out, l1.normal, s1 / 4.0, l1.t_outer / 4.0};
+                    auto fill_lane_vert = [&](double s_val, const EvaluatedLaneSlice& ls,
+                                              double t_rel, double jz) -> DoubleVertex {
+                        Vec3d p = ls.p_inner + (ls.p_outer - ls.p_inner) * t_rel + Vec3d{0.0, 0.0, jz};
+                        double t_val = ls.t_inner + (ls.t_outer - ls.t_inner) * t_rel;
+                        DoubleVertex dv{p, ls.normal, s_val / 4.0, t_val / 4.0};
+                        if (is_sidewalk_or_curb) {
+                            ComputeSidewalkCurbColor(s_val, t_rel, p, false, 1.0, dv.col);
+                        } else {
+                            ComputeDrivingSurfaceColor(road.id, ls.lane_id, s_val, t_rel, p,
+                                                       is_outer_driving, on_bridge, dv.col);
+                        }
+                        return dv;
+                    };
 
                     if (l0.width < 1e-4) {
                         // Widening from zero: emit single clean triangle
+                        DoubleVertex v0_in = fill_lane_vert(s0, l0, 0.0, jz0);
+                        DoubleVertex v1_in = fill_lane_vert(s1, l1, 0.0, jz1);
+                        DoubleVertex v1_out = fill_lane_vert(s1, l1, 1.0, jz1);
                         EmitTriangle(all_world_tris, v0_in, v1_in, v1_out, mat_idx, pm);
                     } else if (l1.width < 1e-4) {
                         // Pinching to zero: emit single clean triangle
+                        DoubleVertex v0_in = fill_lane_vert(s0, l0, 0.0, jz0);
+                        DoubleVertex v0_out = fill_lane_vert(s0, l0, 1.0, jz0);
+                        DoubleVertex v1_in = fill_lane_vert(s1, l1, 0.0, jz1);
                         EmitTriangle(all_world_tris, v0_in, v0_out, v1_in, mat_idx, pm);
+                    } else if (is_driving && l0.width >= 1.5 && l1.width >= 1.5) {
+                        // Subdivide driving lanes laterally so twin tire-track ruts & center oil strip
+                        // resolve cleanly in lane-local COLOR_0 while keeping exact boundary endpoints!
+                        static constexpr double kLaneSubStops[] = {0.0, 0.14, 0.28, 0.50, 0.72, 0.86, 1.0};
+                        constexpr size_t kNumStops = sizeof(kLaneSubStops) / sizeof(kLaneSubStops[0]);
+                        DoubleVertex row0[kNumStops];
+                        DoubleVertex row1[kNumStops];
+                        for (size_t j = 0; j < kNumStops; ++j) {
+                            row0[j] = fill_lane_vert(s0, l0, kLaneSubStops[j], jz0);
+                            row1[j] = fill_lane_vert(s1, l1, kLaneSubStops[j], jz1);
+                        }
+                        for (size_t j = 0; j + 1 < kNumStops; ++j) {
+                            EmitTriangle(all_world_tris, row0[j], row1[j], row1[j + 1], mat_idx, pm);
+                            EmitTriangle(all_world_tris, row0[j], row1[j + 1], row0[j + 1], mat_idx, pm);
+                        }
                     } else {
+                        DoubleVertex v0_in = fill_lane_vert(s0, l0, 0.0, jz0);
+                        DoubleVertex v0_out = fill_lane_vert(s0, l0, 1.0, jz0);
+                        DoubleVertex v1_in = fill_lane_vert(s1, l1, 0.0, jz1);
+                        DoubleVertex v1_out = fill_lane_vert(s1, l1, 1.0, jz1);
                         EmitTriangle(all_world_tris, v0_in, v1_in, v1_out, mat_idx, pm);
                         EmitTriangle(all_world_tris, v0_in, v1_out, v0_out, mat_idx, pm);
                     }
@@ -748,6 +1370,8 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                     if (l0.type == "sidewalk" && l0.h_inner > 0.02) {
                         Vec3d base0 = EvaluateRoadPoint(road, s0, l0.t_inner, jz0);
                         Vec3d base1 = EvaluateRoadPoint(road, s1, l1.t_inner, jz1);
+                        Vec3d p0_in = l0.p_inner + Vec3d{0.0, 0.0, jz0};
+                        Vec3d p1_in = l1.p_inner + Vec3d{0.0, 0.0, jz1};
                         Vec3d riser_n = (l0.lane_id > 0)
                                             ? Vec3d{std::sin(c0.ref_pose.hdg), -std::cos(c0.ref_pose.hdg), 0.0}
                                             : Vec3d{-std::sin(c0.ref_pose.hdg), std::cos(c0.ref_pose.hdg), 0.0};
@@ -755,6 +1379,10 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                         DoubleVertex rb1{base1, riser_n, s1 / 4.0, 0.0};
                         DoubleVertex rt0{p0_in, riser_n, s0 / 4.0, l0.h_inner / 4.0};
                         DoubleVertex rt1{p1_in, riser_n, s1 / 4.0, l1.h_inner / 4.0};
+                        ComputeSidewalkCurbColor(s0, 0.0, base0, true, 0.0, rb0.col);
+                        ComputeSidewalkCurbColor(s1, 0.0, base1, true, 0.0, rb1.col);
+                        ComputeSidewalkCurbColor(s0, 0.0, p0_in, true, 1.0, rt0.col);
+                        ComputeSidewalkCurbColor(s1, 0.0, p1_in, true, 1.0, rt1.col);
                         ToolPrimitiveMapping curb_pm = pm;
                         curb_pm.material_id = kMatCurbConcrete;
                         curb_pm.semantic_class_id = kSemCurb;
@@ -775,6 +1403,11 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                     }
                 }
             }
+
+            // Emit deterministic geometry-anchored surface details (patches, tar cracks, manholes, storm drains)
+            EmitRoadSurfaceDetails(all_world_tris, road, sec_start, sec_end,
+                                   samples, strip_elev_layers,
+                                   next_part_id, next_detail_id, surface_stats);
         }
 
         // Record drivable bounding exclusion zone for this road
@@ -955,12 +1588,29 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
         road_network["junctions"].push_back(std::move(jj));
     }
 
+    auto make_surface_variation_json = [](uint32_t patches, uint32_t cracks,
+                                          uint32_t manholes, uint32_t drains) {
+        return nlohmann::json{
+            {"enabled", true},
+            {"color0_channels", {"asphalt_blend", "tire_wear", "puddle_bias", "grime_wear"}},
+            {"patch_count", patches},
+            {"crack_count", cracks},
+            {"manhole_count", manholes},
+            {"drain_count", drains},
+        };
+    };
+
     // Build combined whitebox GLB (world ENU coordinates)
     ToolScene whitebox;
     whitebox.unit = "meters";
     whitebox.coord_frame = "enu";
     whitebox.asset_name = "Road_" + map_id + "_Whitebox_LOD0";
-    whitebox.materials = MakeWhiteboxMaterials();
+    whitebox.materials = MakeRoadPbrMaterials();
+    whitebox.extra_metadata = {
+        {"surface_variation", make_surface_variation_json(
+            surface_stats.patch_count, surface_stats.crack_count,
+            surface_stats.manhole_count, surface_stats.drain_count)},
+    };
     for (const auto& wt : all_world_tris) {
         AddWorldTriangleToScene(whitebox, wt, {0.0, 0.0, 0.0});
     }
@@ -1008,6 +1658,8 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                     sub.v[2] = poly[i + 1];
                     sub.material_index = wt.material_index;
                     sub.mapping = wt.mapping;
+                    sub.detail_kind = wt.detail_kind;
+                    sub.detail_instance_id = wt.detail_instance_id;
                     tile_tris[{tx, ty}].push_back(sub);
                 }
             }
@@ -1038,18 +1690,22 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
         tile_scene.unit = "meters";
         tile_scene.coord_frame = "enu";
         tile_scene.asset_name = "Road_" + map_id + "_" + chunk_id + "_LOD0";
-        tile_scene.materials = MakeWhiteboxMaterials();
-        tile_scene.extra_metadata = {
-            {"tile_x", tx},
-            {"tile_y", ty},
-            {"tile_size_m", options.tile_size_m},
-            {"tile_origin_enu", {origin_x, origin_y, 0.0}},
-        };
+        tile_scene.materials = MakeRoadPbrMaterials();
 
         nlohmann::json boundary_verts = nlohmann::json::array();
         std::set<std::tuple<int64_t, int64_t, int64_t>> seen_bverts;
+        std::set<uint32_t> tile_patches, tile_cracks, tile_manholes, tile_drains;
 
         for (const auto& wt : tris) {
+            if (wt.detail_instance_id != 0) {
+                switch (wt.detail_kind) {
+                    case SurfaceDetailKind::kPatch: tile_patches.insert(wt.detail_instance_id); break;
+                    case SurfaceDetailKind::kCrack: tile_cracks.insert(wt.detail_instance_id); break;
+                    case SurfaceDetailKind::kManhole: tile_manholes.insert(wt.detail_instance_id); break;
+                    case SurfaceDetailKind::kDrain: tile_drains.insert(wt.detail_instance_id); break;
+                    case SurfaceDetailKind::kNone: break;
+                }
+            }
             AddWorldTriangleToScene(tile_scene, wt, {origin_x, origin_y, 0.0});
             for (int k = 0; k < 3; ++k) {
                 const auto& p = wt.v[k].pos;
@@ -1074,6 +1730,18 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                 }
             }
         }
+
+        tile_scene.extra_metadata = {
+            {"tile_x", tx},
+            {"tile_y", ty},
+            {"tile_size_m", options.tile_size_m},
+            {"tile_origin_enu", {origin_x, origin_y, 0.0}},
+            {"surface_variation", make_surface_variation_json(
+                static_cast<uint32_t>(tile_patches.size()),
+                static_cast<uint32_t>(tile_cracks.size()),
+                static_cast<uint32_t>(tile_manholes.size()),
+                static_cast<uint32_t>(tile_drains.size()))},
+        };
 
         std::string rel_glb = "runtime/tiles/" + chunk_id + ".glb";
         std::string rel_meta = "runtime/tiles/" + chunk_id + ".meta.json";

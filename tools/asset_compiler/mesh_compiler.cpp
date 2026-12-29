@@ -22,7 +22,7 @@ namespace {
 
 static_assert(offsetof(ToolVertex, position) == 0,
               "ToolVertex::position must be at byte offset 0 for meshoptimizer");
-static_assert(sizeof(ToolVertex) == 8 * sizeof(float),
+static_assert(sizeof(ToolVertex) == 12 * sizeof(float),
               "ToolVertex must be tightly packed without padding for meshopt_generateVertexRemap");
 
 constexpr uint32_t kVertexCacheSize = 16;
@@ -71,6 +71,7 @@ ToolMeshPrimitive WeldDuplicateVertices(const ToolMeshPrimitive& src) {
     ToolMeshPrimitive welded;
     welded.name = src.name;
     welded.material_index = src.material_index;
+    welded.has_vertex_color = src.has_vertex_color;
     welded.vertices.resize(unique_verts);
     welded.indices.resize(src.indices.size());
     welded.primitive_mappings = src.primitive_mappings;
@@ -225,6 +226,7 @@ ToolScene BuildCollisionProxyScene(const ToolScene& src) {
         ToolMeshPrimitive p;
         p.name = prim.name + "_col";
         p.material_index = prim.material_index;
+        p.has_vertex_color = prim.has_vertex_color;
         p.vertices = prim.vertices;
 
         size_t n_tris = prim.indices.size() / 3;
@@ -315,6 +317,7 @@ ToolMeshPrimitive OptimizePrimitiveWithMeshopt(const ToolMeshPrimitive& src,
     ToolMeshPrimitive out;
     out.name = src.name;
     out.material_index = src.material_index;
+    out.has_vertex_color = src.has_vertex_color;
     out.indices.reserve(welded.indices.size());
     if (has_mappings) {
         out.primitive_mappings.reserve(n_tris);
@@ -432,6 +435,7 @@ ToolMeshPrimitive SimplifyPrimitiveWithMeshopt(const ToolMeshPrimitive& src,
     ToolMeshPrimitive simplified_prim;
     simplified_prim.name = src.name;
     simplified_prim.material_index = src.material_index;
+    simplified_prim.has_vertex_color = src.has_vertex_color;
     simplified_prim.vertices = welded.vertices;
 
     for (const auto& kv : grouped_indices) {
