@@ -222,18 +222,21 @@ Level 2 的[自动精修](ai-agent-blender-map-pipeline.md#ai-agent-自动精修
 
 ## 资产离线编译
 
-建议用 [cgltf](https://github.com/jkuhlmann/cgltf) 读取 [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html)，用 [meshoptimizer](https://github.com/zeux/meshoptimizer) 重排及简化网格。保留简化前后的图元对应表。
+离线资产编译器 `asset_compiler`（`tools/asset_compiler/`）采用标准 [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) 读写器（`tools/common/glb_io.hpp`）、[meshoptimizer](https://github.com/zeux/meshoptimizer) 网格重排/简化以及单路径 `.gstex` BC5/BC7 纹理编码器（`engine/assets/bc_codec.{hpp,cpp}`），并在整个编译链路中强制维持 1-to-1 图元映射与防篡改校验。
 
-1. **导入**　接收可编辑源文件、glTF/GLB、物理材质引用、许可及语义清单。记录源哈希、编译器版本、轴向和米制转换。 程序生成的环境网格直接接收地图转换器的几何和源映射，无需手工导出再导入。
+1. **导入与 `primitive_mappings.json` 伴随文件往返保真**　接收可编辑源文件、glTF/GLB、物理材质引用、许可及语义清单，记录源哈希、编译器版本、轴向和米制转换。由于 **Blender 4.0.2** 的 `io_scene_gltf2` 在导入/导出往返中可能剥离自定义逐三角形 `extras.primitive_mappings`，工具链在跨 Blender 流程中采用**伴随映射文件（`<tile>.primitive_mappings.json` / `whitebox.primitive_mappings.json`）**保真机制：`map_converter` 同步写出 GLB 与伴随 JSON，`tools/map_generator/orchestrator.py` 沿 Blender 导出阶段透传该伴随文件，`asset_compiler`（`map_packager.cpp`）在执行严格 `require_primitive_mappings = true` 校验前自动装载伴随文件回填逐三角形映射，并最终汇总写出 `runtime/semantics/primitive_mappings.json`。
 2. **校验**　检查单位、枢轴、退化面、法线、切线、UV、贴图色彩空间及缺失材料。对车道线保留几何或区域查询信息。道路按曲率和坡度细分，单独生成视觉及物理接触面。
 3. **分层**　生成或导入 LOD、街区 HLOD、简化碰撞体和[光追代理](rendering-architecture.md#光追独立-lod)。锁定标志、灯具、路缘高度、护栏开孔等关键轮廓。按屏幕误差测试换级和滞回。
-4. **优化**　网格重排、索引压缩、实例去重和可选 Meshlet 构建后，重建图元到原始部件及材质的映射。颜色贴图生成 mipmap，候选 BC7；法线候选 BC5。透明裁剪植被同时检查覆盖率和重复着色。
-5. **打包**　按地图块输出几何、纹理、材质表、实例表、代理、边界及依赖清单。缓存键包含源内容、编译选项、工具与目标格式版本。设备相关缓存失配时重建，保留可重建的原始网格。
-6. **验收**　加载运行时包，比较处理前后的尺寸、语义 ID、材料映射、接触高度与固定射线命中。生成各级三角形、纹理及显存报告。缺失来源、映射丢失或单位错误阻止发布，超预算记录审批依据。
+4. **优化与单路径 `.gstex` BC5/BC7 纹理编译**　`mesh_compiler.cpp` 按 `(road_id, lane_id, part_id, material_id, semantic_id)` 分组键（`MappingGroupKey`）执行 `meshoptimizer` 顶点焊接、缓存/过绘优化与 LOD 简化，确保每个输出三角形的 `primitive_mappings` 始终保持严格 1-to-1 对应。全部材质与地图贴图统一编译为**单路径 `.gstex`（`GSTX` v1 容器 + 全载荷 SHA-256 摘要）块压缩纹理**，运行时不再维护并行未压缩纹理路径：
+   - **BaseColor / Albedo：** `BC7_SRGB`（`VK_FORMAT_BC7_SRGB_BLOCK`），在线性空间盒滤降采样后重编码回 sRGB 生成完整 Mipmap 链；
+   - **合并 ORM：** `BC7_UNORM`（`VK_FORMAT_BC7_UNORM_BLOCK`），固定通道打包 **`R = AO, G = Roughness, B = Metallic`**，线性 Mipmap；
+   - **切线空间法线：** `BC5_UNORM`（`VK_FORMAT_BC5_UNORM_BLOCK`），两通道 BC4 存储 X/Y，各级 Mipmap 逐像素重归一化法线，着色器重建 Z 分量。
+5. **打包**　按地图块输出几何、`.gstex` 纹理、材质表、实例表、代理、`runtime/semantics/primitive_mappings.json`、边界及依赖清单。缓存键包含源内容、编译选项、工具与目标格式版本。设备相关缓存失配时重建，保留可重建的原始网格。
+6. **验收**　加载运行时包，比较处理前后的尺寸、语义 ID、材料映射、接触高度与固定射线命中。生成各级三角形、`.gstex` 压缩率（4:1）及显存报告。缺失来源、伴随映射丢失或单位错误阻止发布，超预算记录审批依据。
 
-地图转换器验证相邻块边缘及道路拓扑，资产编译器负责单项资源，基准工具负责整城加载尖峰和跨镜头回放。三者共享资产 ID 和版本清单。
+地图转换器验证相邻块边缘及道路拓扑，资产编译器负责单项资源与 `.gstex` 打包，基准工具负责整城加载尖峰和跨镜头回放。三者共享资产 ID 和版本清单。
 
-每次构建输出 manifest，至少包含资产 ID、源哈希、依赖版本、各 LOD 的三角形数与相对路径、代理到部件的映射、材质版本及工具链版本。缓存命中仍校验清单和数据校验值。构建失败时不发布半套文件。更改一个共享材质后，仅依赖该版本的包应失效；删除一条图元映射的负例必须在入库前被拒绝。
+每次构建输出 manifest，至少包含资产 ID、源哈希、依赖版本、各 LOD 的三角形数与相对路径、代理到部件的映射、`primitive_mappings_verified` 校验标记、材质版本及工具链版本。缓存命中仍校验清单和数据校验值。构建失败时不发布半套文件。更改一个共享材质后，仅依赖该版本的包应失效；删除一条图元映射的负例必须在入库前被拒绝。
 
 ## 资产入库验收
 

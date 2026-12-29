@@ -2,31 +2,39 @@
 
 [返回总体设计](sim-engine-design.md) · v1.0 · [HIL 逐路传输](hil-architecture.md) · [底盘与控制](vehicle-control.md) · [生命周期](operations.md#生命周期管理)
 
-本章给出初步接口，先固定时序、权限和缓冲所有权。首个原型采用 Linux 无窗口服务器和 C++17 客户端，旧工程经 C ABI 接入。传输协议与设备板卡型号待实机确认。
+本章定义服务端与客户端通信协议、多客户端并发角色模型、缓冲所有权与公开 C ABI 契约。GS-Sim 已实现 Linux 无窗口跨进程 IPC 服务端（`SimIpcServer`）、零 GPU 独立客户端 CLI（`gs_sim_client`、`gs_sim_hil_receiver`、`gs_sim_viz_bridge`）及严格 C11/C++14 兼容的版本化共享库 **`libgs_sim_c_api.so.1.0.0`**。
 
 ## 接入角色与通道
 
 ~~~mermaid
 flowchart LR
-    C["推进客户端"] -->|会话、配置、同步 Step| I["服务端接口"]
+    C["推进客户端 (kAdvancingClient)"] -->|会话、配置、同步 Step| I["SimIpcServer 服务端接口"]
     D["算法 PC 或域控制器"] -->|车辆命令| I
+    O["只读观察端 / 可视化桥 (kObserver)"] -->|非阻塞订阅| I
     I -->|带时戳输入| R["运行时与世界系统"]
     R --> S["传感器与输出队列"]
     S -->|按传感器 ID 逐样本推送| D
     S -->|独立订阅回调| C
+    S -->|有界非阻塞广播| O
     R -->|只读状态和事件| E["外部评价系统"]
     S -->|交付记录| E
     I -->|步完成清单与最终状态| C
     C -->|参与端屏障确认| I
 ~~~
 
-每个会话协商接口版本、运行批次、能力、角色、时钟基准、有效配置版本和数据布局。单个客户端可以拥有多种角色。同步运行最多一个推进者，车辆控制按车辆和控制域授权。观察者不能推进或写入车辆。外部评价端按授权读取事实。未授权的算法端收不到真值。
+**并发多客户端会话模型（`SimIpcServer`）：**
+- 服务端（`app/ipc_server.{hpp,cpp}`）在单个共享 `SimEngineApp` 上支持**并发多客户端接入**：同一时刻最多允许一个活跃的推进者会话（`ClientRole::kAdvancingClient`，再次请求推进角色将被显式拒绝以防并发抢占步进），同时允许多个并发只读观察端（`ClientRole::kObserver`，如 `gs_sim_viz_bridge --observer-only` 或外部评价端）通过独立有界非阻塞出站队列并行订阅实时遥测与传感器流，**绝不阻塞主推进循环或同步完成屏障**。
+- 每个会话协商接口版本、运行批次、能力、角色、时钟基准、有效配置版本和数据布局。车辆控制按车辆和控制域授权。未授权的算法端收不到真值。
 
-| 通道 | 初步实现 | 交互约束 |
+| 通道 | 当前实现 | 交互约束 |
 |---|---|---|
-| 会话和命令 | 本机进程内接口或 Unix 域套接字，跨机先用独立 TCP 连接，长度前缀和版本化消息 | 请求 ID、运行批次、超时、错误码与幂等处理。高频车辆控制与大块数据分队列 |
-| 传感器数据 | 本机共享内存环形缓冲，GPU 共享按能力启用。跨机先做独立数据连接验证，按台架需要适配分片传输或注入板卡 | 逐路独立订阅，SDK 每次回调交付一个样本。台架需要组帧时由专用接收适配器按采样时间重组。缓冲描述符携带槽位、代次、大小和布局，完成后释放 |
-| 事件与诊断 | 独立订阅流，按时间、通道和车辆过滤 | 运行状态、故障、接触、控制锁存、采样和交付记录。慢消费者不能阻塞世界推进，缺口显式标记 |
+| 会话和命令 | Unix 域套接字（`UnixDomainSocketServer`）或 TCP（`TcpLoopbackServer`），固定宽度长度前缀与版本化消息 | 请求 ID、运行批次、超时、错误码与幂等处理。高频车辆控制与大块数据分队列 |
+| 传感器数据（无 64 KiB 截断） | 本机 POSIX 共享内存环形缓冲（`ShmRingChannel`，默认每槽 **8 MiB** 且按需自动扩容），GPU 共享经动态 `dlopen("libcuda.so.1")` + `OPAQUE_FD` 按能力启用；跨机内联载荷上限 **16 MiB**、HIL 分片 MTU **256 KiB** | **全量相机图像、高密 LiDAR 点云与 Radar 帧均完整无截断传输**（彻底消除 64 KiB 载荷截断限制）。逐路独立订阅，SDK 每次回调交付一个样本；缓冲描述符携带槽位、代次、大小和布局，完成后释放 |
+| 事件与诊断 | 独立订阅流，按时间、通道和车辆过滤；可视化端由 `gs_sim_viz_bridge` 桥接至 Foxglove WS / MCAP v1.0 / Web 控制台 | 运行状态、故障、接触、控制锁存、采样和交付记录。慢消费者不能阻塞世界推进，缺口显式标记 |
+
+**公开 C ABI 向前兼容契约（`interfaces/c_api/gs_sim_c_api.h`）：**
+- 编译为版本化动态库 `libgs_sim_c_api.so.1.0.0`（`-fvisibility=hidden` + 链接器版本脚本 `gs_sim_c_api.map`，仅导出 `gs_sim_*` 符号、零 C++ `_Z*` 符号泄漏），严格兼容 C11 与 `-std=c++14`。
+- **向前兼容 `struct_size` 校验：** 所有公开选项与状态结构体均以 `uint32_t struct_size` 作为首字段；服务端/C ABI 入口显式验证调用方传入的 `struct_size`（拒绝过小或非法结构体尺寸，同时为未来追加尾字段保持二进制向前兼容）。
 
 网络消息使用固定宽度字段，明确单位、字节序及负载长度。禁止直接传进程内指针或依赖编译器的结构体布局。仿真时间以有理数或带约定舍入规则的整数时间戳传输，不能用网络到达时刻替代采样时刻。
 
@@ -34,7 +42,7 @@ flowchart LR
 
 | 接口组 | 建议操作 | 约束 |
 |---|---|---|
-| 建立会话 | Connect、GetCapabilities、AcquireRole、Disconnect | 返回会话 ID、版本和允许操作。角色冲突须明确拒绝 |
+| 建立会话 | Connect、GetCapabilities、AcquireRole、Disconnect | 返回会话 ID、版本和允许操作。角色冲突（如重复请求 `kAdvancingClient`）须明确拒绝 |
 | 生命周期 | Load、GetStatus、Start、Pause、Resume、Stop、Reset、Reload、Checkpoint | Load 校验地图包、场景、模型及因果依赖。Ready 公布推进参数、发布计划和标定版本。并发操作按[生命周期矩阵](operations.md#生命周期操作矩阵)处理 |
 | 时间 | Step、GetStepStatus、GetTime | 仅同步模式接受 Step。其他模式可等待或订阅时间进度 |
 | 对象 | ListActors、GetActor、Spawn、Destroy | 写操作须授权并进入调度队列。状态引用附带对象代次 |
@@ -74,10 +82,10 @@ const auto status = client.Step();  // 默认成功时，本步应到样本的�
 共享内存、GPU 导出、零拷贝 SDK 和传输缓冲共用 `BufferLease`。字段为 run_id、pool_id、slot_index、generation、lease_id。槽位代次与订阅代次各自维护。每个消费者持有独立租约，释放时核对完整标识及持有人。
 
 - 正常路径为 `Free → Writing → Ready → InUse → Released → Free`。写入完成并满足可见性条件才可交付。所有读者归还且 GPU、DMA、网卡或编码器的相关完成信号均满足后才可复用，复用前递增代次。远端收件确认不代表本地硬件已停止访问。
-- [Reset 或 Reload](operations.md#生命周期操作矩阵)先停止旧池发放，排空或将仍有引用的池标为 `Retired`。新批次不能从退役池分配。旧批次合法 Release 仅路由到原池，重复释放幂等，伪造或不匹配的租约不得改变引用计数。最后一个消费者和硬件释放后销毁旧池。
-- 回收超时或设备失联时隔离未确认安全的资源，报告持有人、字节数和最老租约年龄。退役池总量达到预算则阻止新批次启动并进入故障处理，禁止强制覆盖或无界增配。
+- [Reset 或 Reload](operations.md#生命周期操作矩阵)先停止旧池发放，排空或将仍有引用的池标为 `Retired`（并在 IPC 层调用 `ReclaimLeasesForOldRunLocked` 回收旧运行批次挂起租约）。新批次不能从退役池分配。旧批次合法 Release 仅路由到原池，重复释放幂等，伪造或不匹配的租约不得改变引用计数。最后一个消费者和硬件释放后销毁旧池。
+- **SHM 崩溃与 TTL 自动租约回收：** 当客户端进程异常崩溃、主动断开或长时间停滞未归还租约时，`BufferLeasePoolManager` 与 `SimIpcServer` 分别通过 **按客户端会话回收（`ReclaimClientLeases(client_id)`）** 与 **TTL 超期回收（`ReclaimExpiredLeases(now_ns, ttl_ns)`）** 释放孤儿 SHM 槽位并累计 `TotalReclaimedLeases()` 遥测计数，同时递增槽位代次以拒绝迟到旧句柄；对于硬件 DMA 尚未确认结束的槽位仍保持隔离保护，绝不强制覆写硬件在用内存。退役池总量达到预算时阻止新批次启动并进入故障处理。
 
-**回归。** 回调持有槽时 Reset，新池复用相同槽号。延迟旧 Release、重复一次并推迟 DMA 完成，检查新池引用不变，旧池仅在最后一个完成信号到达后回收一次。
+**回归。** 回调持有槽时 Reset，新池复用相同槽号。延迟旧 Release、重复一次并推迟 DMA 完成，检查新池引用不变，旧池仅在最后一个完成信号到达后回收一次；另模拟客户端进程崩溃与 TTL 超期，确认 SHM 槽位可靠回收且不影响活跃会话。
 
 ## 同步完成屏障
 

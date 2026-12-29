@@ -32,7 +32,9 @@
 | 单向响应 | 动态车碰静态护栏或规定轨迹物体。仅对允许受力的对象应用响应 |
 | 双向响应 | 双方模型均支持接触求解。将同时接触的连通对象组成局部求解组，统一推进到 TOI，按质量、惯量、摩擦和恢复系数求解，再处理剩余区间 |
 
-多车连撞按 TOI 分批，容差内的接触按稳定顺序共同求解。每次响应后更新相关扫掠体并复查新候选，必要时扩展求解组。持续接触维护接触缓存，限制零时间重复迭代。记录子步和求解次数，保持无关对象的原始相位。求解器返回候选结果，由唯一权威方提交。禁止外部和内部求解器重复应用冲量。
+多车连撞按 TOI 分批，容差内的接触按稳定顺序共同求解。每次响应后更新相关扫掠体并复查新候选，必要时扩展求解组。持续接触维护接触缓存，限制零时间重复迭代。记录子步和求解次数，保持无关对象的原始相位。
+
+**阶段 03→04 权威回写与速度间断分离。** 阶段 03 物理求解器只输出按 `EntityId` 排序的候选结果 `proposed_states`（`ProposedEntityState`），绝不直接改写世界状态或动力学内部状态。阶段 04 由唯一权威提交方按确定性顺序消费 `proposed_states`，对发生碰撞响应的实体调用 `CommitSolvedState(pose, velocity, angular_velocity)` 同步主车与 NPC 动力学状态，并写回世界快照。碰撞冲量引起的速度跳变单独以 `has_velocity_discontinuity = true` 标记（位置保持连续，后续仍参与 CCD 扫掠与轨迹分段），与瞬移/生成产生的位置跳变 `is_breakpoint = true` 严格分离——禁止将碰撞速度跳变混同为瞬移断点，也禁止跨 `has_velocity_discontinuity` 做状态平滑。禁止外部和内部求解器重复应用冲量。
 
 如果固定步长外部模型无法拆步或不提供有效区间，配置阶段明确仅报告、按约定边界接收事件或拒绝要求精确响应的用例。仅能事后获得端点时，检测结果标明轨迹假设及可用时间，不能用于承诺即时闭环响应。禁止回写已交付的历史快照。
 
@@ -40,7 +42,7 @@
 
 以运行批次、对象对及代次、接触序号和事件阶段去重。记录 Begin、Stay、End，携带部件、接触点、约定从 A 指向 B 的法线、相对法向速度、材质、检测方式、TOI、提交时刻及精度标志。仅在求解器提供时记录冲量。多个部件接触聚合为对象对，最后一个接触消失才结束。销毁时关闭已有接触并记录原因。
 
-按[同刻执行阶段](simulation-runtime.md#同刻执行阶段)，阶段 02～04 完成上一物理区间的检测、响应和状态提交。阶段 06 的[场景条件](scenario-system.md#openscenario-条件评估与动作生效)读取已提交的接触。阶段 08 对生成和瞬移额外检查落点，记录新接触供后续评估，不回到阶段 03 重算。阶段 09 之后只读。响应引起的速度跳变在历史中分段，禁止跨断点平滑。
+按[同刻执行阶段](simulation-runtime.md#同刻执行阶段)，阶段 02～04 完成上一物理区间的检测、响应与权威状态回写（阶段 03 输出 `proposed_states` → 阶段 04 统一提交并调用 `CommitSolvedState`）。**阶段 05 外部位姿输入与碰撞时序约定**：阶段 05 注入的外部位姿源若仅作被动位姿跟踪（仅检测），其重叠与接触在下一区间边界参与常规检测；若参与耦合碰撞检测/响应，则在下一物理区间的**阶段 03 之前（pre-Stage-03 区间构建边界）**完成运动段构造与接触求解，不回退重算当前刻已提交的阶段 03。阶段 06 的[场景条件](scenario-system.md#openscenario-条件评估与动作生效)读取阶段 04 已提交的接触。阶段 08 对生成和瞬移额外检查落点（标记 `is_breakpoint`），记录新接触供后续评估，不回到阶段 03 重算。阶段 09 之后只读。碰撞响应引起的速度跳变通过 `has_velocity_discontinuity` 在运动段历史中分段，禁止跨断点平滑。
 
 场景执行器分别读取当前接触集合及上次评估以来的事件。按已锁定的 OpenSCENARIO 版本及执行器语义映射 CollisionCondition。若用例要求捕获两次评估间已结束的碰撞，单独启用区间事件判定并记录模式。迟到事件保留原接触时间和实际可见时间，不倒推已执行的场景动作。
 
@@ -51,6 +53,11 @@
 - **确定性。** 固定输入，切换线程数、相机组合和视觉 LOD，比较接触对、顺序、时间及场景判定。主车与 NPC 局部同步时核对无关对象的积分序列。关闭响应后验证脚本轨迹不变。
 - **负载。** 在 201 个对象的[场景基线](scenario-system.md#多速率-npc-计算量)上分别测量稀疏道路、密集路口和连撞。记录候选对数、精检测次数、CCD 迭代、局部子步、CPU P99 与最坏耗时及 HIL 超期。超预算不得跳过检测或将 NPC 降至场景规定的最低更新频率以下。
 
-## 候选实现
+## 物理后端锁定：Jolt Physics v5.2.0
 
-评估 [Jolt Physics](https://github.com/jrouwe/JoltPhysics) 和 [PhysX](https://github.com/NVIDIA-Omniverse/PhysX) 的形状查询和接触求解接口。通过 C++17 适配层隔离后端，用上述用例验证时间控制、外部状态所有权和重放一致性后再锁定版本。
+GS-Sim 已锁定 **[Jolt Physics v5.2.0](https://github.com/jrouwe/JoltPhysics)** 作为 `IPhysicsBackend` 与 `IRaycastBackend` 的**唯一生产级刚体碰撞与射线查询后端**（实现位于 `simulation/physics/jolt_physics_backend.{hpp,cpp}`，通过 `simulation/collision/CMakeLists.txt` 以 `FetchContent` 或离线 `GS_JOLT_SOURCE_DIR` 集成）。
+
+- **严格封装与零依赖泄漏：** `Jolt` 仅作为 `PRIVATE` 依赖链接进 `sim_collision`，Jolt 头文件与宏不向 `sim_world`、`sim_runtime`、`gs_sim_c_api` 或任何下游目标暴露；同时 `sim_collision` 保持零 Vulkan/CUDA/窗口依赖。
+- **跨平台确定性构建：** 强制启用 `CROSS_PLATFORM_DETERMINISTIC=ON` 与 `-fPIC`，并通过确定性接触监听器（`DeterministicContactListener`）按规范化 `(EntityId, PartId)` 顺序归并与输出接触事件及 `proposed_states`。
+- **与主车动力学耦合：** 主车 14-DOF 模型通过 Jolt 射线查询回调（`GroundContactQueryFn`）获取车轮下方的 3D 路面高度、法线与附着系数缩放，刚体碰撞与车轮接地分层处理，避免双求解器重复积分。
+- **后端配置与回归基线：** `engine.yaml` 中 `physics_backend` 默认值为 `"jolt"`（锁定唯一后端）；`simulation/physics/local_solver.{hpp,cpp}` 仅作为隔离单元测试的轻量解析对照基准，不再作为并行生产物理后端演进。

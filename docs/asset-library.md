@@ -2,9 +2,9 @@
 
 [返回总体设计](sim-engine-design.md) · v1.0 开发基线 · [3D 资产制作规范](asset-specification.md) · [AI Agent 与 Blender 自动制图](ai-agent-blender-map-pipeline.md)
 
-**首版决策。** 用 ambientCG 建立道路实拍材质和损伤贴花库，用 Poly Haven 建立建筑模块、道路设施、植被与照明参考库。其他来源按单项补齐。每项素材在内部只做一次来源核验、标准化和分级验收，多张地图按固定版本复用。Level 2 的日常制图不依赖公网素材站，也不要求逐图人工选材。
+**首版决策。** 用 ambientCG 建立道路实拍材质和损伤贴花库，用 Poly Haven 建立建筑模块、道路设施、植被与照明参考库，大型二进制资产统一托管于独立外部仓库 **`GraySnail/gs-sim-assets`**（由主仓库根目录 `assets.lock.json` 锁定版本，当前锁定位点 **`gs-sim-assets@v1.0.0`**，共 **21 项资产 / 100 个文件 / 约 146.8 MiB**）。`asset_library/` 在主仓库中保持 `.gitignore` 隔离，通过 `python3 tools/asset_manager/sync_assets.py` 拉取与 `--verify-only` 执行全量 SHA-256 校验。每项素材在内部只做一次来源核验、标准化和分级验收，多张地图按固定版本复用。Level 2 的日常制图不依赖公网素材站，也不要求逐图人工选材。
 
-本文定义从外部资源到内部可用模板的流程。[资产制作规范](asset-specification.md#统一交付要求)规定成品质量，[自动制图专项](ai-agent-blender-map-pipeline.md#素材库与编辑层)规定模板如何进入地图。下列链接是候选目录，尚未下载、购买、导入或实测。文件格式、面数和配图以实际取得的具体版本复核。
+本文定义从外部资源到内部可用模板的流程。[资产制作规范](asset-specification.md#统一交付要求)规定成品质量与 `.gstex` BC5/BC7 编译规范，[自动制图专项](ai-agent-blender-map-pipeline.md#素材库与编辑层)规定模板如何进入地图。下节同时记录**已锁定的 `gs-sim-assets@v1.0.0` 生产基线库存（21 项资产 / 100 个文件）**与后续扩充候选目录。
 
 [来源选型](#来源选型) · [首批素材目录](#首批素材目录) · [许可与交付](#许可与交付) · [内部资产库](#内部资产库) · [自动下载](#自动下载) · [预处理](#预处理) · [验收入库与版本管理](#验收入库与版本管理) · [首批建设与回归](#首批建设与回归)
 
@@ -24,14 +24,26 @@
 
 ## 首批素材目录
 
-以下 32 个条目链接到素材或套件的详情页，另列两个分类入口。优先保存长期可追溯的详情页与来源 ID。带有效期的下载地址仅在实际获取时解析。标注的覆盖尺寸指一份纹理对应的实物范围，不能直接当成道路宽度或单个物件尺寸。
+### 已锁定生产基线库存（`gs-sim-assets@v1.0.0`：21 项资产 / 100 个文件）
+
+主仓库通过 `assets.lock.json`（commit `05287c95246070e399a8d27cd1727bf0b48d28e8`）锁定以下 **21 项已验收资产（共 100 个受控文件，总计 153,959,997 B ≈ 146.8 MiB）**，可通过 `python3 tools/asset_manager/sync_assets.py --verify-only` 一键校验完整性：
+
+| 资产分类 | 数量 | 已锁定 `asset_id` 列表 |
+|---|---:|---|
+| 道路与建筑 PBR 材质 | 7 | `Asphalt020L`、`Asphalt033`、`Bricks075A`、`Concrete040`、`ph_asphalt_02`、`ph_concrete_pavement`、`ph_plastered_wall` |
+| 2K HDRI 天空光照 | 6 | `sky_sunny_partly_cloudy`、`sky_overcast_wet`、`sky_sunset_golden`、`sky_night_clear`、`urban_street_01`、`urban_street_02` |
+| 车辆与交通/道路 3D 模型（GLB） | 7 | `Vehicle_SedanA_Body_LOD0`、`Vehicle_SuvA_Body_LOD0`、`Traffic_GantryLight_Main_LOD0`、`Traffic_RoadSign_Main_LOD0`、`concrete_road_barrier_02`、`fire_hydrant`、`street_lamp_01` |
+| 五域物理材质库 | 1 | `builtin_5domain_v1` |
+| **合计** | **21** | 另含 `examples/Map01/Map01.xodr` 及 `manifests/` 来源授权清单，共计 **100 个受控文件** |
+
+以下 32 个条目为持续扩充的候选详情页目录，另列两个分类入口。优先保存长期可追溯的详情页与来源 ID。带有效期的下载地址仅在实际获取时解析。标注的覆盖尺寸指一份纹理对应的实物范围，不能直接当成道路宽度或单个物件尺寸。
 
 ### 路面与局部细节
 
 | 素材链接 | 来源与制作方式 | 建议用途和预处理 |
 |---|---|---|
-| [Asphalt 020 L](https://ambientcg.com/view?id=Asphalt020L) | ambientCG，摄影测量，约 4.6 × 4.6 m | 深色平整底材，作为新铺路起点 |
-| [Asphalt 033](https://ambientcg.com/view?id=Asphalt033) | ambientCG，摄影测量，约 2.5 × 2.5 m | 粗颗粒道路，核对近场颗粒尺度 |
+| [Asphalt 020 L](https://ambientcg.com/view?id=Asphalt020L) | ambientCG，摄影测量，约 4.6 × 4.6 m | 深色平整底材，作为新铺路起点（已入库） |
+| [Asphalt 033](https://ambientcg.com/view?id=Asphalt033) | ambientCG，摄影测量，约 2.5 × 2.5 m | 粗颗粒道路，核对近场颗粒尺度（已入库） |
 | [Asphalt 023 S](https://ambientcg.com/view?id=Asphalt023S) | ambientCG，摄影测量，约 1.25 × 1.25 m | 平滑灰色沥青，避免大面积重复 |
 | [Asphalt 019](https://ambientcg.com/view?id=Asphalt019) | ambientCG，程序化 | 老化路面变体，分离明显重复的损伤 |
 | [Asphalt Damage 001](https://ambientcg.com/view?id=AsphaltDamage001) | ambientCG，摄影测量，约 1.2 × 1.2 m | 单处裂纹和破损，提取有效区域 |
@@ -40,9 +52,9 @@
 | [Manhole Cover 007](https://ambientcg.com/view?id=ManholeCover007) | ambientCG，摄影测量 | 排水设施变体，井盖与路面材质分区 |
 | [Road Lines 009](https://ambientcg.com/view?id=RoadLines009) | ambientCG，程序化 | 提取漆面边缘与磨损遮罩 |
 | [Road Lines 011](https://ambientcg.com/view?id=RoadLines011) | ambientCG，程序化 | 标线外观变体，不改源线型和可识别区域 |
-| [Concrete 040](https://ambientcg.com/view?id=Concrete040) | ambientCG，摄影测量，约 1.4 × 1.4 m | 混凝土基底，板缝按项目几何单独生成 |
+| [Concrete 040](https://ambientcg.com/view?id=Concrete040) | ambientCG，摄影测量，约 1.4 × 1.4 m | 混凝土基底，板缝按项目几何单独生成（已入库） |
 | [Asphalt 01](https://polyhaven.com/a/asphalt_01) | Poly Haven | 粗糙、磨损沥青，检查色差及平铺效果 |
-| [Asphalt 02](https://polyhaven.com/a/asphalt_02) | Poly Haven | 带细裂纹的灰色沥青，限制重复出现的显著特征 |
+| [Asphalt 02](https://polyhaven.com/a/asphalt_02) | Poly Haven | 带细裂纹的灰色沥青，限制重复出现的显著特征（已入库 `ph_asphalt_02`） |
 | [Asphalt Texture Covered by Bitumen](https://www.texturecan.com/details/263/) | TextureCan，程序化 | 沥青封缝、补丁及新旧材质交界 |
 
 补充检索入口为 TextureCan 的 [Motorway](https://www.texturecan.com/tag/Motorway/) 和 [Bitumen](https://www.texturecan.com/tag/Bitumen/)。分类页只用于发现候选。正式记录必须落到具体素材页与文件版本。
@@ -56,15 +68,15 @@
 | [Modular Urban Apartments Facade](https://polyhaven.com/a/modular_urban_apartments_facade) | 11.8 万 | 住宅窗、门、转角和墙板拆分成有拼接锚点的模块 |
 | [Modular Factory Facade](https://polyhaven.com/a/modular_factory_facade) | 17.5 万 | 厂房、库房和装卸口，区分真实开口与贴图窗 |
 | [Concrete Road Barrier](https://polyhaven.com/a/concrete_road_barrier) | 8.1 万 | 隔离墩母版，重建低模和独立碰撞体 |
-| [Concrete Road Barrier 02](https://polyhaven.com/a/concrete_road_barrier_02) | 4.3 万 | 隔离墩变体，测量端部与拼接间隙 |
-| [Street Lamp 01](https://polyhaven.com/a/street_lamp_01) | 3.1 万 | 装饰型立灯，分离灯罩与发光区 |
+| [Concrete Road Barrier 02](https://polyhaven.com/a/concrete_road_barrier_02) | 4.3 万 | 隔离墩变体，测量端部与拼接间隙（已入库） |
+| [Street Lamp 01](https://polyhaven.com/a/street_lamp_01) | 3.1 万 | 装饰型立灯，分离灯罩与发光区（已入库） |
 | [Street Lamp 02](https://polyhaven.com/a/street_lamp_02) | 2 万 | 壁挂灯，保留墙面安装基准，不作道路立杆 |
-| [Fire Hydrant](https://polyhaven.com/a/fire_hydrant) | 8.6 万 | 消防栓，简化细节并保持近场轮廓 |
+| [Fire Hydrant](https://polyhaven.com/a/fire_hydrant) | 8.6 万 | 消防栓，简化细节并保持近场轮廓（已入库） |
 | [Tree Small 02](https://polyhaven.com/a/tree_small_02) | 500 万 | 小树母版，先检查已有 LOD，再评估重建树冠 |
 | [Fir Tree 01](https://polyhaven.com/a/fir_tree_01) | 800 万 | 冷杉，核对地区适用性、针叶覆盖和稀疏代理 |
 | [Pine Tree 01](https://polyhaven.com/a/pine_tree_01) | 1,700 万 | 松树母版，优先离线烘焙与远景替身 |
-| [Urban Street 01](https://polyhaven.com/a/urban_street_01) | HDRI | 阴天城市光照及粗糙度对照 |
-| [Urban Street 02](https://polyhaven.com/a/urban_street_02) | HDRI | 街道反射与曝光对照 |
+| [Urban Street 01](https://polyhaven.com/a/urban_street_01) | HDRI | 阴天城市光照及粗糙度对照（已入库） |
+| [Urban Street 02](https://polyhaven.com/a/urban_street_02) | HDRI | 街道反射与曝光对照（已入库） |
 | [Urban Courtyard 02](https://polyhaven.com/a/urban_courtyard_02) | HDRI | 庭院反射与建筑材质对照 |
 
 HDRI 默认用于离线材质验收。若作为环境光源，须核对太阳方向、亮度与动态天空，避免重复直射光。全景中拍到的车辆、楼房和标志不能充当可交互对象或测距依据。
@@ -92,16 +104,16 @@ HDRI 默认用于离线材质验收。若作为环境光源，须核对太阳方
 
 **依赖追溯。** 一栋楼使用的窗框、墙面、店招、字体与贴图各有来源。减面、烘焙、图集和街区合并均保存全部父项，地图发布前遍历实际引用的完整依赖集合。若其中一张店招贴图不允许目标交付，替换该贴图并重新烘焙受影响的图集，重新验证后才能放行。不得仅删除署名记录或将混合产物统一标为 CC0。
 
-**与 AI Agent 的边界。** 按[精修任务约束](ai-agent-blender-map-pipeline.md#工作方式)只提供允许外发的证据。禁止在预览、任务日志或交付物中夹带受限源文件、付费凭据和访问令牌。素材能用于内部渲染，不代表允许将原始文件发往外部服务。
+**与 AI Agent 的边界。** 按[精修任务约束](ai-agent-blender-map-pipeline.md#工作方式与可插拔后端)只提供允许外发的证据。禁止在预览、任务日志或交付物中夹带受限源文件、付费凭据和访问令牌。素材能用于内部渲染，不代表允许将原始文件发往外部服务。
 
 ## 内部资产库
 
 ### 目录与持有关系
 
-**公共素材库是本地制作工具的可选输入。** 素材和元数据都保存在文件目录中。取消 SQLite，不需要数据库服务、上传素材或联网注册。新建地图可从 `asset_library/` 选材，已有[独立地图目录](asset-specification.md#独立地图目录)可直接打开、编辑、重建和迁移，无需配置公共库。工具开发顺序见[独立开发计划](map-toolchain-development-plan.md)。
+**公共素材库是本地制作工具的可选输入（独立外部仓库 `GraySnail/gs-sim-assets`，在主仓库 `.gitignore`）。** 素材和元数据都保存在文件目录中。取消 SQLite，不需要数据库服务、上传素材或联网注册。新建地图可从 `asset_library/` 选材，已有[独立地图目录](asset-specification.md#独立地图目录)可直接打开、编辑、重建和迁移，无需配置公共库。工具开发顺序见[独立开发计划](map-toolchain-development-plan.md)。
 
 ~~~text
-asset_library/
+asset_library/                      由 tools/asset_manager/sync_assets.py 按 assets.lock.json 同步
 ├── incoming/                         临时下载和授权导入区
 ├── quarantine/                       授权不明、损坏或验收失败
 ├── source/                           按来源、外部 ID 和修订保存的只读原件

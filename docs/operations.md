@@ -8,14 +8,14 @@
 
 | 建议文件 | 顶层节点 | 拥有的参数 |
 |---|---|---|
-| [engine.yaml](examples/engine.yaml) | engine | 调度算法、内部刻度策略、物理、渲染、资源池、日志及监控 |
-| [rig.yaml](examples/rig.yaml) | rig | 主车模型、动力学频率、安装基准和 sensor_config 文件引用 |
-| [sensors.yaml](examples/sensors.yaml) | sensors | 传感器 ID 到设备配置的映射，每个实例分别声明频率、相位、安装与标定引用、测量模式和设备特有参数 |
-| [run.yaml](examples/run.yaml) | run | 选择工程和车辆配置、场景、天气、种子、使用场景、推进模式、时间授权参数和台架契约 |
+| [engine.yaml](examples/engine.yaml) | engine | 调度算法、内部刻度策略、`physics_backend`（默认 `"jolt"`）、`sensor_backend`、`map_streaming_enabled`、`hil_{compute,delivery,ack,control}_deadline_ms`、完整 `state_sampling` 层级（`default_mode`、`interpolation.{position,orientation}`、`extrapolation.{model,max_horizon_ms}`、`groups.<name>.{mode,max_horizon_ms,max_horizon_ms_by_role}`、`on_unavailable`）、碰撞及监控开关 |
+| [rig.yaml](examples/rig.yaml) | rig | 主车模型（`ego.id`、`ego.model`、`ego.dynamics_hz`、`ego.calibration_yaml`、`ego.tir_file`、`ego.fmu_file`）、安装基准和 `sensor_config` 文件引用 |
+| [sensors.yaml](examples/sensors.yaml) | sensors | 传感器 ID 到设备配置的映射，每个实例分别声明频率、相位、安装与标定引用、测量模式和设备特有参数（相机含 `projection`、宽高、`pixel_format` 及 `enable_rolling_shutter` / `row_readout_time_s` / `enable_auto_exposure` / `exposure_ev`；LiDAR 含 `rotation_hz`、`horizontal_fov_deg`、`output`） |
+| [run.yaml](examples/run.yaml) | run | 选择工程和车辆配置、场景、`map_package`、`expected_map_version`、天气、种子、使用场景、推进模式、时间授权参数、严格标定开关和台架契约 |
 
-**唯一来源。** 传感器的 `frequency_hz` 和 `phase_s` 只在所选 sensors.yaml 的实例中声明。相机还包含投影、分辨率和像素布局，底盘包含信号选择，LiDAR 的发布频率与机械转速分别配置。禁止在 engine、rig、run 的调度节点或命令行重复设置设备频率。需要改变传感器方案时更换引用并重新校验。NPC 更新策略归场景模型管理。
+**唯一来源。** 传感器的 `frequency_hz` 和 `phase_s` 只在所选 sensors.yaml 的实例中声明。相机还包含投影、分辨率、像素布局、滚动快门及自动曝光参数，底盘包含信号选择，LiDAR 的发布频率与机械转速分别配置。禁止在 engine、rig、run 的调度节点或命令行重复设置设备频率。需要改变传感器方案时更换引用并重新校验。NPC 更新策略归场景模型管理。
 
-**配置优先级。** 在各自拥有的字段范围内，依次应用内置非时序默认值、工程基础值、所选配置档、实例值及允许覆盖的启动参数。禁止跨域覆盖。每个周期实例显式给出频率，不能从外部 Step、邻近设备或文档算例推导缺失值。重复 ID、未知字段、引用环、文件缺失和单位冲突在加载时报告。
+**配置优先级与严格未知键拒绝。** 在各自拥有的字段范围内，依次应用内置非时序默认值、工程基础值、所选配置档、实例值及允许覆盖的启动参数。禁止跨域覆盖。每个周期实例显式给出频率，不能从外部 Step、邻近设备或文档算例推导缺失值。加载器（`LoadEffectiveConfig`，`engine/assets/config_loader.{hpp,cpp}`）对顶层节点、嵌套字段以及按传感器类型划分的设备键执行**严格未知键拒绝（strict unknown-key rejection）**，任何拼写错误或未登记字段均在加载阶段报错并附带文件与完整字段路径；同时拦截重复 ID、引用环、文件缺失和单位冲突。
 
 **时间配置。** 周期单位为秒，num 和 den 为正整数。同步模式指定外部固定步长。实时与 Fast 使用服务器推进参数。内部逻辑刻度可用作计算优化，和外部授权区间分别记录。
 
@@ -35,16 +35,16 @@
 
 ## 最小联调配置
 
-从 [run.yaml](examples/run.yaml) 解析上表中的四份文件，作为 v1.0 无 GPU、单机 SIL 的最小正例。以下内置资源是首版实现和测试所需的约定，当前尚无运行程序。频率、步长与超时均为本例参数。
+从 [run.yaml](examples/run.yaml) 解析上表中的四份文件，作为 v1.0 无 GPU、单机 SIL 的最小正例（可直接通过 `gs_sim_nogpu` / `gs_sim_server` 及 CTest 回归套件运行验证）。频率、步长与超时均为本例参数。
 
 | 配置位置 | 必填项及约束 | 省略时的行为 |
 |---|---|---|
-| 四个文件 | `schema_version: 1`，且各有唯一对应顶层节点 | 缺失或未知版本拒绝。文档版本与配置版本独立，显式迁移后重新验证 |
+| 四个文件 | `schema_version: 1`，且各有唯一对应顶层节点 | 缺失或未知版本拒绝。未知顶层或嵌套键均直接报错。文档版本与配置版本独立，显式迁移后重新验证 |
 | run | engine_config、rig_config、scene、map_package、use_case、seed 和 time.mode | 无隐式场景、地图或随机种子。各模式参数见下节 |
-| engine | 本例显式指定 sensor_backend 为 mock、调度表示 rational、logical_tick 为 auto、碰撞和监控开关、state_sampling 的 default_mode 与 on_unavailable | 示例显式给值。采样无法满足时不自动改用另一策略 |
-| rig | ego.id、ego.model、正的 dynamics_hz、sensor_config。匀速模型要求有限的 speed_mps | 不能推导动力学频率 |
-| sensors | 每个设备有唯一键、type、正的 frequency_hz、phase_s、measurement。底盘指定 fields，外部感知设备指定 calibration | 相位显式给出，范围为 [0, 周期)。标定含安装外参及所需设备参数 |
-| 各设备专属项 | 相机声明 projection、正整数宽高、pixel_format。整圈 LiDAR 声明 rotation_hz、horizontal_fov_deg 和 output | 本例整圈模式要求 360° 且每转交付一次。未知布局拒绝 |
+| engine | `sensor_backend`（`mock`/`cpu`/`vulkan`）、`physics_backend`（默认 `jolt`）、调度表示 `rational`、`logical_tick`、碰撞与流送及监控开关、`state_sampling` 完整层级与 `on_unavailable`、`hil_*_deadline_ms`（严格 HIL 必填） | 采样无法满足时不自动改用另一策略；严格 HIL 缺失截止上限则拒绝启动 |
+| rig | `ego.id`、`ego.model`、正的 `dynamics_hz`、`sensor_config`；匀速模型要求有限 `speed_mps`，14-DOF 标定模型可选 `calibration_yaml` / `tir_file`，FMI 2.0 模型指定 `fmu_file` | 不能推导动力学频率 |
+| sensors | 每个设备有唯一键、`type`、正的 `frequency_hz`、`phase_s`、`measurement`。底盘指定 `fields`，外部感知设备指定 `calibration` | 相位显式给出，范围为 [0, 周期)。标定含安装外参及所需设备参数 |
+| 各设备专属项 | 相机声明 `projection`、正整数宽高、`pixel_format`，可选 `enable_rolling_shutter`、`row_readout_time_s`、`enable_auto_exposure`、`exposure_ev`；整圈 LiDAR 声明 `rotation_hz`、`horizontal_fov_deg` 和 `output` | 整圈模式要求 360° 且每转交付一次。按设备类型校验专属键，未知字段或未知布局拒绝 |
 
 **内置资源。** `builtin/straight_road_v1` 是静态直路测试包，`builtin/straight_road` 使用该包，不含其他动态参与者。`builtin/constant_velocity` 从 ENU 原点沿东向以 10 m/s 匀速前进，按配置提交状态并提供无副作用的解析运动段。前后相机与车顶 LiDAR 的 builtin 标定分别绑定相应投影、尺寸、安装和扫描参数。mock 只产生符合布局的确定性测试负载，保留流、序号和时间，不宣称真实成像或测距，正式 HIL 禁用。
 
@@ -80,14 +80,14 @@ tick_period: auto
 strict: false
 ~~~
 
-`strict` 只用于 real_time，缺省为 false。普通运行按[非严格节拍](simulation-runtime.md#默认非严格模式)保留每帧，过载时取消节拍等待，恢复后保持新的墙钟映射。正式 HIL 验收显式设为 true，启动前核对台架的[计算、交付、确认与控制时限](hil-architecture.md#四类截止时间)、容差和测点。若缺少必需时限，拒绝以严格模式启动。严格模式违约时报告并停止新授权，不自动降级。Fast 不读取这两组专属参数。
+`strict` 只用于 real_time，缺省为 false。普通运行按[非严格节拍](simulation-runtime.md#默认非严格模式)保留每帧，过载时取消节拍等待，恢复后保持新的墙钟映射。正式 HIL 验收显式设为 true，启动前核对台架的[计算、交付、确认与控制时限](hil-architecture.md#四类截止时间)（`hil_compute_deadline_ms`、`hil_delivery_deadline_ms`、`hil_ack_deadline_ms`、`hil_control_deadline_ms`）、容差和测点。若缺少必需时限，拒绝以严格模式启动。严格模式违约时报告并停止新授权，不自动降级。Fast 不读取这两组专属参数。
 
 ## 配置校验与变更
 
-1. 加载时验证结构、类型和版本。仅对有明确定义的旧版执行迁移，保留迁移报告。校验相机标定、坐标轴、高程基准、ID 唯一性、场景指定的 NPC 频率下限和外部模型能力。
-2. 结合频率、相位、采样窗口、时间推进屏障、传感器组、像素布局、接收能力、显存及链路预算检查跨模块冲突。错误报告字段路径、来源和冲突值。相机仅接受[四种输出格式](sensor-system.md#相机像素格式与交付)。例如未定义的格式、NV12 或 YUV420 使用奇数宽高、40 Hz NPC 套用 8 ms 窗口且无法覆盖 30 Hz 采样都应提前拒绝。
-3. Ready 前冻结有效配置，保存版本、配置来源、场景与标定引用、实际设备和启动覆盖。运行时仅日志级别、统计订阅等诊断项可即时调整。天气和控制通过带时间的事件改变。频率、标定、输出布局、推进模式、完成等级和严格开关在停止或重载后重新校验。设备或后端变更需要重建相关上下文。
-4. 回归验证只替换传感器配置不会修改外部步长或动力学周期，覆盖优先级可追踪，非法配置无法进入 Ready，重放可恢复相同配置。
+1. 加载时验证结构、类型、版本并执行严格未知键拒绝。仅对有明确定义的旧版执行迁移，保留迁移报告。校验相机标定、坐标轴、高程基准、ID 唯一性、场景指定的 NPC 频率下限和外部模型能力。
+2. 结合频率、相位、`state_sampling` 完整层级与按角色外推窗口、时间推进屏障、传感器组、像素布局、接收能力、显存及链路预算检查跨模块冲突。错误报告字段路径、来源和冲突值。相机仅接受[四种输出格式](sensor-system.md#相机像素格式与交付)。例如未定义的格式、NV12 或 YUV420 使用奇数宽高、40 Hz NPC 套用 8 ms 窗口且无法覆盖 30 Hz 采样都应提前拒绝。
+3. **冻结与确定性哈希（`RecomputeConfigHash`）：** Ready 前冻结 `EffectiveConfig`，保存版本、配置来源、场景与标定引用、实际设备和启动覆盖。调用方在冻结前施加允许的运行时启动覆盖后，必须通过 **`RecomputeConfigHash(EffectiveConfig&)`** 基于全部生效字段确定性重算 `config_hash`，确保配置指纹与实际生效参数完全一致、便于重放审计与跨进程校验。运行时仅日志级别、统计订阅等诊断项可即时调整；天气和控制通过带时间的事件改变。频率、标定、输出布局、推进模式、完成等级和严格开关在停止或重载后重新校验。设备或后端变更需要重建相关上下文。
+4. 回归验证只替换传感器配置不会修改外部步长或动力学周期，覆盖优先级与 `config_hash` 可追踪，未知键与非法配置无法进入 Ready，重放可恢复相同配置。
 
 ## 统一性能监控
 

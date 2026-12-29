@@ -160,15 +160,19 @@ OpenDRIVE 地图同时用于道路几何查询和[基础环境 Mesh 生成](asse
 | 相对距离、到达位置、预计碰撞时间 | 在同一逻辑时刻查询相关对象和道路坐标。快速穿越小区域时验证区间内漏检风险 |
 | 碰撞 | 消费[接触事件](physics-system.md#碰撞事件与场景判定)，按执行器语义区分当前接触与区间内发生过接触 |
 
-对每个 Condition 保存上次逻辑值、首次评估标志、conditionEdge、delay 历史及待到期事件。同一 ConditionGroup 内按与关系组合，多个组按或关系组合。即使组合结果已确定，也要维护其他条件下一次边沿判定所需的历史。场景重启、动作冲突、优先级及并发控制域按锁定版本的语义处理。
+对每个 Condition 保存上次逻辑值、首次评估标志、conditionEdge、delay 历史及待到期事件。同一 ConditionGroup 内按与关系组合，多个组按或关系组合。即使组合结果已确定，也要维护其他条件下一次边沿判定所需的历史。场景重启、动作冲突、优先级及并发控制域按已锁定的 **OpenSCENARIO XML 1.2 / 1.3** 兼容语义处理。
 
-**同刻事件顺序**　遵循[运行时统一阶段表](simulation-runtime.md#同刻执行阶段)。阶段 04～05 提供运动、接触与离散状态，阶段 06 读取一致状态并完成条件评估、动作冲突处理和控制权交接。动作按类型进入阶段 07 的控制锁存或阶段 08 的结构变更，阶段 09 发布变更后的快照。场景执行器不得绕过调度器直接改写快照。仅传感器到期时不额外运行场景评估或权威积分。若多个动作在同刻级联，按执行器约定处理并检测无进展循环。
+**运行时触发时刻求值与 Event 持续期生命周期：**
+- **触发时刻动态求值（Runtime Trigger-Time Evaluation）：** `ScenarioExecutor`（`simulation/scenario/scenario_executor.{hpp,cpp}`）在触发器真正点火时刻（而非 XML 静态加载时刻）依据实时车辆状态与道路拓扑解析相对动作目标：`resolve_speed_at_trigger`（按当前速度/参考车速度与 `TransitionDynamics` 的速率/距离维度求算实际持续时间）、`resolve_lane_change_at_trigger`、`resolve_lane_offset_at_trigger`，以及 `FollowTrajectoryAction` 相对触发时刻重定位路径点时间。
+- **Event 持续期与完成状态机（`PendingEventCompletion`）：** 每个触发后的 Event 按其内部动作的最长有效持续期（`duration_s`）进入活动期并登记 `PendingEventCompletion`，在动作持续期满时精确发布 `completeState`，驱动下游依赖 `StoryboardElementStateCondition` 的级联触发器，避免瞬时误判动作立即结束。
 
-**Cut-in 示例**　主车和场景逻辑均为 100 Hz，NPC 为 40 Hz。场景在 120 ms 检测到变道条件，NPC 相邻常规更新点是 100 和 125 ms。记录条件评估时间、动作请求时间和实际生效时间。
+**同刻事件顺序与阶段 06 拆步边界约束：** 遵循[运行时统一阶段表](simulation-runtime.md#同刻执行阶段)的 **11 阶段单调递增顺序**（绝不倒退回阶段 02/03 重算）。阶段 04～05 提供运动、接触与离散状态，阶段 06 读取一致状态并完成条件评估、动作冲突处理和控制权交接。动作按类型进入阶段 07 的控制锁存或阶段 08 的结构变更，阶段 09 发布变更后的快照。场景执行器不得绕过调度器直接改写快照。仅传感器到期时不额外运行场景评估或权威积分。若多个动作在同刻级联，按执行器约定处理并检测无进展循环。
 
-1. 对可直接求值的轨迹，在 120 ms 取得姿态和速度，从该时刻建立新的变道段。
-2. 对允许拆分步长的模型，可只将相关对象推进到 120 ms 并应用命令，保留下一个常规时间点。
-3. 对固定步长外部模型，按其输入锁存约定处理。若仅在下一个边界接收，则生效于 125 ms，记录 5 ms 量化延迟。若超过用例容差，报告配置不满足要求。
+**Cut-in 拆步边界示例（维持 11 阶段单调性）：** 主车和场景逻辑均为 100 Hz，NPC 为 40 Hz。场景在 120 ms 的阶段 06 检测到变道条件，NPC 相邻常规更新点是 100 ms 和 125 ms。记录条件评估时间、动作请求时间和实际生效时间：
+
+1. **解析/轨迹模型：** 在 120 ms 的阶段 06/08 直接按已有解析运动段求得 120 ms 瞬时姿态与速度，自该时刻切分并建立下一段变道曲线（不回退阶段 02/03，仍遵循 11 阶段单调推进）。
+2. **允许拆步的运动模型：** 阶段 06 仅登记动作意图与目标生效边界；拆步推进严格在阶段 07/08 或下一调度子边界（120 ms 边界衔接至下一个常规周期点 125 ms）按单调阶段顺序执行，绝不违反同刻 11 阶段单调递增规则，也不打断无关 NPC 的相位。
+3. **固定步长外部模型：** 按其输入锁存约定处理。若仅在下一个常规边界接收，则生效于 125 ms，记录 5 ms 量化延迟。若超过用例容差，报告配置不满足要求。
 
 其余无耦合 NPC 不加步。以相对速度 30 m/s 为例，持续越过阈值后按 20 Hz 检查，单是等待下一次检查就可能多行驶近 1.5 m；100 Hz 下约为 0.3 m。短于检查周期的条件还可能被完全漏掉。验收分别测量检测误差、动作生效延迟与传感器交付延迟。
 
@@ -182,18 +186,18 @@ OpenDRIVE 地图同时用于道路几何查询和[基础环境 Mesh 生成](asse
 | 更改分辨率、视觉 LOD、内插与外推 | 允许观测变化，场景查询和权威状态不受影响 |
 | 100 Hz 主车与 40、50 Hz 两辆独立 NPC | 无事件加步时，(0, 1 s] 内分别更新 100、40、50 次。解析轨迹另计权威刷新和只读查询 |
 | 远场降级、红灯停车、静态车激活、外部缺报 | 以 40 Hz 为例，低于该场景下限的动态档位加载失败，合法切换前后间隔均 ≤ 25 ms，缺报可定位到对象和时间 |
-| 120 ms 变道、同刻多动作、短时过阈值、重复触发和延迟 | 核对条件历史、执行优先级、请求与生效时间，检查漏触发及重复动作 |
+| 120 ms 变道、同刻多动作、短时过阈值、重复触发和延迟 | 核对条件历史、运行时触发求值、`PendingEventCompletion` 持续期、执行优先级、请求与生效时间，检查漏触发及重复动作 |
 | 高风险对象局部同步、运动模型切换 | 位置和姿态连续，碰撞冲量只应用一次，无关对象保持原周期 |
 | SIL 重放与 HIL 实时运行 | 相同输入回放验证确定性。真实闭环若观测变化引起控制输入变化，先找出输入分歧，再用固定输入复测；HIL 超期独立判定 |
 
-集成前需确认现有 esmini 的版本、支持的 XML 范围、状态写入方、步长约束及事件日志精度。以上是设计契约和待执行用例，不代表已完成接口集成或台架验收。
+`simulation/scenario/xosc_parser.{hpp,cpp}`、`scenario_executor.{hpp,cpp}` 与 `esmini_adapter.{hpp,cpp}` 已实现原生 OpenSCENARIO XML 1.2 / 1.3 解析、触发器状态机及 esmini 兼容适配，并由 `test_xosc_parser` 与 `test_world_vehicle_scenario` 回归覆盖。
 
 ## 项目与标准
 
-- [esmini](https://github.com/esmini/esmini) 沿用现有解析能力。[ScenarioRunner](https://github.com/carla-simulator/scenario_runner) 与 [openPASS](https://eclipse.dev/openpass/) 用于研究测试组织和交通参与者建模。
-- [Jolt Physics](https://github.com/jrouwe/JoltPhysics) 与 [PhysX](https://github.com/NVIDIA-Omniverse/PhysX) 是碰撞与动力学候选。交互交通可评估 IDM 跟驰和 MOBIL 变道。既有动力学提供权威状态时不再重复积分。
-- 下列标准条目用于对照语义。实际测试清单须固定一套 XML 版本和执行器版本。
-
-- [ASAM OpenSCENARIO XML 1.3.0 控制器](https://publications.pages.asam.net/standards/ASAM_OpenSCENARIO/ASAM_OpenSCENARIO_XML/v1.3.0/06_general_concepts/06_06_controllers.html)
-- [ASAM OpenSCENARIO XML 1.3.0 条件与触发器](https://publications.pages.asam.net/standards/ASAM_OpenSCENARIO/ASAM_OpenSCENARIO_XML/v1.3.0/07_components_scenario/07_06_conditions_triggers.html)
-- [ASAM OpenSCENARIO XML 1.4.0 FollowTrajectoryAction](https://publications.pages.asam.net/standards/ASAM_OpenSCENARIO/ASAM_OpenSCENARIO_XML/v1.4.0/generated/content/FollowTrajectoryAction.html)
+- **OpenSCENARIO XML 1.2 / 1.3 兼容目标：** 原生解析器与 `esmini_adapter` 对齐 ASAM OpenSCENARIO XML **1.2 / 1.3** 核心 Storyboard、条件边沿、触发器、相对动作与轨迹语义，加载不支持的扩展标签时显式报错定位。
+- [esmini](https://github.com/esmini/esmini) 通过 `esmini_adapter` 提供兼容接入。[ScenarioRunner](https://github.com/carla-simulator/scenario_runner) 与 [openPASS](https://eclipse.dev/openpass/) 用于参考测试组织与交通参与者建模。
+- **物理与动力学锁定：** 碰撞与刚体求解已锁定 **[Jolt Physics v5.2.0](https://github.com/jrouwe/JoltPhysics)** 为唯一后端（见[物理系统](physics-system.md)）；主车采用 14-DOF 标定模型或 FMI 2.0 FMU，NPC 采用 `NpcLodManager` 分级运动学/简化动力学（IDM/MOBIL 交互交通），外部模型提供权威状态时不再重复积分。
+- 标准参考条目：
+  - [ASAM OpenSCENARIO XML 1.2 / 1.3.0 控制器](https://publications.pages.asam.net/standards/ASAM_OpenSCENARIO/ASAM_OpenSCENARIO_XML/v1.3.0/06_general_concepts/06_06_controllers.html)
+  - [ASAM OpenSCENARIO XML 1.2 / 1.3.0 条件与触发器](https://publications.pages.asam.net/standards/ASAM_OpenSCENARIO/ASAM_OpenSCENARIO_XML/v1.3.0/07_components_scenario/07_06_conditions_triggers.html)
+  - [ASAM OpenSCENARIO XML FollowTrajectoryAction 参考](https://publications.pages.asam.net/standards/ASAM_OpenSCENARIO/ASAM_OpenSCENARIO_XML/v1.3.0/07_components_scenario/07_04_actions.html)
