@@ -35,6 +35,7 @@ void PrintUsage(const char* prog_name) {
               << "  --mode <synchronous|real_time|fast>\n"
               << "                               Override stepping mode\n"
               << "  --dump-frames <dir>          Dump rendered Vulkan camera frames as PPM files\n"
+              << "  --dump-lidar <dir>           Dump completed LiDAR scans as .pcd point clouds\n"
               << "  --render-scale <float>       Camera resolution scale factor (default: 1.0)\n"
               << "  --metrics-out <path>         Export MetricsRegistry JSON summary to file\n"
               << "  --benchmark-stress           Run built-in 1 km x 1 km stress benchmark\n"
@@ -73,6 +74,7 @@ int main(int argc, char** argv) {
     std::string asset_library_dir;
     std::string mode_str;
     std::string dump_frames_dir;
+    std::string dump_lidar_dir;
     float render_scale = 1.0f;
     std::string metrics_out_path;
     bool run_stress = false;
@@ -160,6 +162,10 @@ int main(int argc, char** argv) {
             const char* v = require_val(arg);
             if (!v) return 2;
             dump_frames_dir = v;
+        } else if (arg == "--dump-lidar") {
+            const char* v = require_val(arg);
+            if (!v) return 2;
+            dump_lidar_dir = v;
         } else if (arg == "--render-scale") {
             const char* v = require_val(arg);
             if (!v) return 2;
@@ -230,6 +236,7 @@ int main(int argc, char** argv) {
         scfg.app_options.asset_library_dir = asset_library_dir;
         scfg.app_options.render_scale = render_scale;
         scfg.app_options.dump_frames_dir = dump_frames_dir;
+        scfg.app_options.dump_lidar_dir = dump_lidar_dir;
         if (!mode_str.empty()) {
             gs::SteppingMode mode{};
             if (!ParseSteppingMode(mode_str, mode)) {
@@ -317,6 +324,7 @@ int main(int argc, char** argv) {
     opts.asset_library_dir = asset_library_dir;
     opts.render_scale = render_scale;
     opts.dump_frames_dir = dump_frames_dir;
+    opts.dump_lidar_dir = dump_lidar_dir;
     if (!mode_str.empty()) {
         gs::SteppingMode mode{};
         if (!ParseSteppingMode(mode_str, mode)) {

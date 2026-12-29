@@ -18,6 +18,13 @@ struct LidarBeamSpec {
     float time_offset_s = 0.0f;  // Relative to scan start.
 };
 
+enum class LidarEchoSelectionMode : uint8_t {
+    kAllOrdered = 0,
+    kStrongest = 1,
+    kLast = 2,
+    kDualStrongestLast = 3,
+};
+
 struct LidarConfig {
     std::string sensor_id = "lidar";
     float wavelength_nm = 905.0f;  // 905 nm or 1550 nm
@@ -35,6 +42,14 @@ struct LidarConfig {
     // Optional explicit one-way atmospheric transmittance T(R) override if >= 0;
     // when < 0 (default), computes exp(-env.fog_extinction_inv_m * R).
     float fixed_one_way_transmittance = -1.0f;
+    // Per-beam divergence, motion distortion, and echo selection settings.
+    float beam_divergence_rad = 0.002f;  // Full-angle beam divergence (~2 mrad)
+    uint32_t sub_rays_per_beam = 1;      // 1 = center ray; 5 = center + 4 circumferential cone sub-rays
+    bool enable_motion_distortion = false;
+    bool output_deskewed_points = false;
+    float scan_period_s = 0.1f;          // Full scan duration in seconds (10 Hz default)
+    LidarEchoSelectionMode echo_selection_mode = LidarEchoSelectionMode::kAllOrdered;
+    uint8_t ranging_cull_mask = 0xFFu;   // Acceleration structure instance mask for ranging proxies
     Transform3f mount_t_vehicle_sensor = Transform3f::Identity();
     std::vector<LidarBeamSpec> firing_table;
 };
@@ -74,6 +89,9 @@ struct LidarScanOutput {
     std::vector<LidarBeamDiagnostic> invalid_beams;
 };
 
+// Rigid pose interpolation (linear translation + shortest-arc quaternion SLERP).
+Transform3f InterpolatePose(const Transform3f& start, const Transform3f& end, float alpha);
+
 // Reference diffuse LiDAR echo model:
 // E_rx = K * E_tx * rho(lambda) * max(0, cos(theta)) * T(R)^2 / R^2
 float ComputeLidarDiffuseEchoEnergy(float system_k,
@@ -96,7 +114,7 @@ public:
 
     const LidarConfig& Config() const { return config_; }
 
-    // Evaluates all beams in config.firing_table for a full scan.
+    // Evaluates all beams in config.firing_table for a full scan at a single pose.
     LidarScanOutput CaptureFullScan(const Transform3f& vehicle_pose_world,
                                     const DynamicSurfaceState& env_state,
                                     const IRaycastBackend& raycast,
@@ -104,6 +122,19 @@ public:
                                     const SensorSampleHeader& header,
                                     uint64_t scenario_seed = 0,
                                     FaultInjectionController* faults = nullptr);
+
+    // Evaluates all beams with per-beam pose interpolation between vehicle_pose_start and
+    // vehicle_pose_end using alpha = clamp(beam.time_offset_s / scan_period_s, 0, 1).
+    // Produces true rotating LiDAR motion skew when output_deskewed_points == false,
+    // or motion-compensated (deskewed) points in scan-start sensor frame when true.
+    LidarScanOutput CaptureFullScanWithMotion(const Transform3f& vehicle_pose_start,
+                                              const Transform3f& vehicle_pose_end,
+                                              const DynamicSurfaceState& env_state,
+                                              const IRaycastBackend& raycast,
+                                              const IMaterialDatabase* materials,
+                                              const SensorSampleHeader& header,
+                                              uint64_t scenario_seed = 0,
+                                              FaultInjectionController* faults = nullptr);
 
     // Cross-step partial scan accumulator (e.g. 10 Hz LiDAR stepped at 30 Hz => 120 deg/step).
     // Returns complete=false while accumulating; on reaching horizontal_fov_deg returns complete=true
@@ -120,9 +151,18 @@ public:
 
     void ResetAccumulator();
 
+    // Exports a LiDAR scan to standard PCL .pcd v0.7 format (ASCII or binary)
+    // with fields: x y z intensity ring echo_index rel_time.
+    static bool SaveScanAsPcd(const std::string& path,
+                              const LidarScanOutput& scan,
+                              bool binary = false,
+                              std::string* error_out = nullptr);
+
 private:
     void TraceBeams(const std::vector<size_t>& beam_indices,
-                    const Transform3f& vehicle_pose_world,
+                    const Transform3f& vehicle_pose_start,
+                    const Transform3f& vehicle_pose_end,
+                    bool use_motion_interp,
                     const DynamicSurfaceState& env_state,
                     const IRaycastBackend& raycast,
                     const IMaterialDatabase* materials,

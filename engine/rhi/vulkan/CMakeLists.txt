@@ -13,8 +13,12 @@ set(GS_VK13_SHADER_FILES
     multiview_pbr.vert
     multiview_pbr.frag
     ddgi_update.comp
+    sharc_resolve.comp
+    svgf_temporal.comp
     photoreal_pt.comp
     denoise_isp.comp
+    lidar_rt.comp
+    radar_rt.comp
 )
 
 set(GS_SPV_OUTPUTS)
@@ -56,6 +60,8 @@ add_library(sim_gpu
     ../../renderer/raytracing/rt_backend.cpp
     ../../renderer/raytracing/vulkan_rt_pipeline.cpp
     ../../renderer/raytracing/photoreal_vulkan_renderer.cpp
+    ../../renderer/raytracing/map_streaming_bridge.cpp
+    ../../renderer/raytracing/gpu_ranging_sensor.cpp
     ../../renderer/raster/multiview_pass.cpp
     ../../renderer/lighting/lighting_system.cpp
     ../../renderer/vulkan_renderer.cpp

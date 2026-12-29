@@ -1,0 +1,342 @@
+#version 460
+#extension GL_EXT_ray_query : enable
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float TWO_PI = 6.28318530718;
+const float INV_LN10 = 0.4342944819;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(set = 0, binding = 1, std140) uniform RadarUbo {
+    mat4 t_world_sensor;    // sensor-to-world rigid transform
+    mat4 t_sensor_world;    // world-to-sensor rigid transform
+    vec4 sensor_vel_world;  // xyz = sensor velocity in world ENU (m/s), w = frequency_hz
+    vec4 fov_range;         // x = half_hfov_rad, y = half_vfov_rad, z = min_range_m, w = max_range_m
+    vec4 gain_params;       // x = reference_tx_gain_db, y = default_rcs_dbm2, z = min_intensity_db, w = specular_threshold
+    vec4 noise_params;      // x = range_std_m, y = az_std_rad, z = vel_std_mps, w = intensity_std_db
+    uvec4 grid_flags;       // x = az_bins, y = el_bins, z = realistic_mode, w = rng_seed
+    uvec4 scene_flags;      // x = ranging_cull_mask, y = material_count, z = instance_count, w = ego_instance_id
+} ubo;
+
+struct GpuPhotorealVertex {
+    vec4 pos_u;      // xyz = local pos, w = uv.x
+    vec4 norm_v;     // xyz = local normal, w = uv.y
+    vec4 tangent_w;  // xyz = local tangent, w = handedness
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer VertexBuffer {
+    GpuPhotorealVertex verts[];
+} vbuf;
+
+layout(set = 0, binding = 3, std430) readonly buffer IndexBuffer {
+    uint indices[];
+} ibuf;
+
+layout(set = 0, binding = 4, std430) readonly buffer TriMetaBuffer {
+    uvec4 tris[];  // x = material_id, y = part_id, z = semantic_id, w = flags
+} tbuf;
+
+struct GpuInstanceDesc {
+    mat4 model_mat;
+    mat4 normal_mat;
+    uvec4 offsets_ids;     // x = vert_offset, y = idx_offset, z = tri_offset, w = instance_id
+    uvec4 mat_info;        // x = material_override, y = semantic_override, z = part_offset, w = flags
+    vec4 paint_tint_rgba;  // rgb = paint tint, a = tint weight
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer InstanceDescBuffer {
+    GpuInstanceDesc insts[];
+} inst_buf;
+
+struct GpuRadarMaterial {
+    vec4 rcs_spec_atten_refl;  // x = rcs_dbm2, y = specularity [0,1], z = attenuation_db, w = reflectance [0,1]
+};
+
+layout(set = 0, binding = 6, std430) readonly buffer RadarMaterialTable {
+    GpuRadarMaterial mats[];
+} radar_mat_buf;
+
+struct GpuInstanceVelocity {
+    vec4 vel_world_xyz;  // xyz = linear velocity in world ENU (m/s)
+    vec4 ang_vel_xyz;    // xyz = angular velocity in world ENU (rad/s)
+};
+
+layout(set = 0, binding = 7, std430) readonly buffer InstanceVelocityBuffer {
+    GpuInstanceVelocity vels[];
+} vel_buf;
+
+struct GpuRadarHit {
+    vec4 range_az_el_vel;       // x = range_m, y = azimuth_rad, z = elevation_rad, w = radial_velocity_mps
+    vec4 intensity_d1_d2_rcs;   // x = intensity_db, y = d1_m, z = d2_m (0 for direct), w = rcs_dbm2
+    uvec4 meta;                 // x = valid (0/1), y = is_multipath (0/1), z = target_instance_id, w = reflector_instance_id
+};
+
+layout(set = 0, binding = 8, std430) writeonly buffer RadarHitBuffer {
+    GpuRadarHit hits[];
+} hit_buf;
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+float Log10(float x) {
+    return log(max(x, 1e-6)) * INV_LN10;
+}
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float Rand01(inout uint seed) {
+    seed = PcgHash(seed);
+    return float(seed) * (1.0 / 4294967296.0);
+}
+
+float RandGaussian(inout uint seed) {
+    float u1 = max(Rand01(seed), 1e-7);
+    float u2 = Rand01(seed);
+    return sqrt(-2.0 * log(u1)) * cos(TWO_PI * u2);
+}
+
+GpuRadarMaterial LookupRadarMaterial(uint mat_id) {
+    uint count = ubo.scene_flags.y;
+    if (count == 0u) {
+        GpuRadarMaterial def_m;
+        def_m.rcs_spec_atten_refl = vec4(ubo.gain_params.y, 0.15, 8.0, 0.4);
+        return def_m;
+    }
+    uint slot = (mat_id < count) ? mat_id : 0u;
+    return radar_mat_buf.mats[slot];
+}
+
+GpuInstanceVelocity LookupInstanceVelocity(uint inst_idx) {
+    uint count = ubo.scene_flags.z;
+    if (inst_idx < count) {
+        return vel_buf.vels[inst_idx];
+    }
+    GpuInstanceVelocity z;
+    z.vel_world_xyz = vec4(0.0);
+    z.ang_vel_xyz = vec4(0.0);
+    return z;
+}
+
+void UnpackHitGeometry(uint inst_idx, uint prim_id, vec2 bary, vec3 rd,
+                       out vec3 normal_world, out uint mat_id, out uint inst_id, out vec3 inst_origin) {
+    float b0 = 1.0 - bary.x - bary.y;
+    GpuInstanceDesc inst = inst_buf.insts[inst_idx];
+    uint base_v = inst.offsets_ids.x;
+    uint base_i = inst.offsets_ids.y + prim_id * 3u;
+    uint i0 = ibuf.indices[base_i + 0u];
+    uint i1 = ibuf.indices[base_i + 1u];
+    uint i2 = ibuf.indices[base_i + 2u];
+
+    GpuPhotorealVertex v0 = vbuf.verts[base_v + i0];
+    GpuPhotorealVertex v1 = vbuf.verts[base_v + i1];
+    GpuPhotorealVertex v2 = vbuf.verts[base_v + i2];
+
+    vec3 e1 = v1.pos_u.xyz - v0.pos_u.xyz;
+    vec3 e2 = v2.pos_u.xyz - v0.pos_u.xyz;
+    vec3 geom_local_n = cross(e1, e2);
+    mat3 nmat = mat3(inst.normal_mat);
+    vec3 geom_N = (dot(geom_local_n, geom_local_n) > 1e-12)
+                      ? normalize(nmat * geom_local_n)
+                      : vec3(0.0, 0.0, 1.0);
+    vec3 local_n = v0.norm_v.xyz * b0 + v1.norm_v.xyz * bary.x + v2.norm_v.xyz * bary.y;
+    vec3 smooth_N = (dot(local_n, local_n) > 1e-12) ? normalize(nmat * local_n) : geom_N;
+
+    if (dot(geom_N, rd) > 0.0) {
+        geom_N = -geom_N;
+    }
+    if (dot(smooth_N, geom_N) < 0.0) {
+        smooth_N = -smooth_N;
+    }
+
+    uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
+    mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
+    inst_id = inst.offsets_ids.w;
+    inst_origin = inst.model_mat[3].xyz;
+    normal_world = smooth_N;
+}
+
+void ClearHit(uint slot) {
+    hit_buf.hits[slot].range_az_el_vel = vec4(0.0);
+    hit_buf.hits[slot].intensity_d1_d2_rcs = vec4(0.0);
+    hit_buf.hits[slot].meta = uvec4(0u);
+}
+
+// ============================================================================
+// Main GPU SBR 2-Bounce Multipath Radar Kernel
+// ============================================================================
+
+void main() {
+    uint u = gl_GlobalInvocationID.x;
+    uint v = gl_GlobalInvocationID.y;
+    uint az_bins = ubo.grid_flags.x;
+    uint el_bins = ubo.grid_flags.y;
+    if (u >= az_bins || v >= el_bins) {
+        return;
+    }
+
+    uint ray_idx = v * az_bins + u;
+    uint slot_direct = ray_idx * 2u + 0u;
+    uint slot_mp = ray_idx * 2u + 1u;
+    ClearHit(slot_direct);
+    ClearHit(slot_mp);
+
+    float fx = (az_bins > 1u) ? (float(u) / float(az_bins - 1u)) * 2.0 - 1.0 : 0.0;
+    float fy = (el_bins > 1u) ? (float(v) / float(el_bins - 1u)) * 2.0 - 1.0 : 0.0;
+    float az = fx * ubo.fov_range.x;
+    float el = fy * ubo.fov_range.y;
+    float min_range = ubo.fov_range.z;
+    float max_range = ubo.fov_range.w;
+    float min_intensity_db = ubo.gain_params.z;
+    float spec_thresh = ubo.gain_params.w;
+    uint cull_mask = ubo.scene_flags.x & 0xFFu;
+    uint ego_id = ubo.scene_flags.w;
+    bool realistic = (ubo.grid_flags.z != 0u);
+
+    vec3 dir_sensor = normalize(vec3(
+        cos(el) * cos(az),
+        cos(el) * sin(az),
+        sin(el)
+    ));
+    vec3 ro = (ubo.t_world_sensor * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    vec3 rd = normalize(mat3(ubo.t_world_sensor) * dir_sensor);
+
+    // Two-way antenna gain pattern.
+    float ant_resp = max(1e-3, cos(az) * cos(el));
+    float ant_gain_db = 20.0 * Log10(ant_resp);
+
+    // ------------------------------------------------------------------------
+    // Bounce 1: Direct Path
+    // ------------------------------------------------------------------------
+    rayQueryEXT rq1;
+    rayQueryInitializeEXT(rq1, topLevelAS, gl_RayFlagsOpaqueEXT, cull_mask,
+                          ro, max(0.05, min_range), rd, max_range);
+    while (rayQueryProceedEXT(rq1)) {
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq1, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return;
+    }
+
+    float d1 = rayQueryGetIntersectionTEXT(rq1, true);
+    uint inst_idx1 = rayQueryGetIntersectionInstanceIdEXT(rq1, true);
+    uint prim_id1 = rayQueryGetIntersectionPrimitiveIndexEXT(rq1, true);
+    vec2 bary1 = rayQueryGetIntersectionBarycentricsEXT(rq1, true);
+
+    vec3 normal1, inst_origin1;
+    uint mat_id1, inst_id1;
+    UnpackHitGeometry(inst_idx1, prim_id1, bary1, rd, normal1, mat_id1, inst_id1, inst_origin1);
+
+    vec3 hit_pos1 = ro + rd * d1;
+    GpuRadarMaterial m1 = LookupRadarMaterial(mat_id1);
+    GpuInstanceVelocity v1 = LookupInstanceVelocity(inst_idx1);
+
+    vec3 r_arm1 = hit_pos1 - inst_origin1;
+    vec3 v_surf1 = v1.vel_world_xyz.xyz + cross(v1.ang_vel_xyz.xyz, r_arm1);
+    float radial_vel1 = dot(v_surf1 - ubo.sensor_vel_world.xyz, rd);
+
+    float cos_inc1 = max(0.0, dot(normal1, -rd));
+    float inc_gain_db1 = 10.0 * Log10(max(cos_inc1, 1e-3));
+    float range_loss_db1 = 40.0 * Log10(max(1.0, d1));
+    float intensity_db1 = ubo.gain_params.x + m1.rcs_spec_atten_refl.x +
+                          ant_gain_db + inc_gain_db1 - range_loss_db1;
+
+    uint seed = PcgHash(ray_idx * 1664525u ^ ubo.grid_flags.w ^ 0xA511E9B3u);
+
+    if (d1 >= min_range && d1 <= max_range && (ego_id == 0u || inst_id1 != ego_id)) {
+        float meas_r = d1;
+        float meas_az = az;
+        float meas_v = radial_vel1;
+        float meas_i = intensity_db1;
+        if (realistic) {
+            if (ubo.noise_params.x > 0.0) meas_r = max(min_range, meas_r + RandGaussian(seed) * ubo.noise_params.x);
+            if (ubo.noise_params.y > 0.0) meas_az += RandGaussian(seed) * ubo.noise_params.y;
+            if (ubo.noise_params.z > 0.0) meas_v += RandGaussian(seed) * ubo.noise_params.z;
+            if (ubo.noise_params.w > 0.0) meas_i += RandGaussian(seed) * ubo.noise_params.w;
+        }
+        if (meas_i >= min_intensity_db) {
+            hit_buf.hits[slot_direct].range_az_el_vel = vec4(meas_r, meas_az, el, meas_v);
+            hit_buf.hits[slot_direct].intensity_d1_d2_rcs = vec4(meas_i, d1, 0.0, m1.rcs_spec_atten_refl.x);
+            hit_buf.hits[slot_direct].meta = uvec4(1u, 0u, inst_id1, 0u);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Bounce 2: Specular Multipath / SBR Ghost Target
+    // ------------------------------------------------------------------------
+    float specularity1 = m1.rcs_spec_atten_refl.y;
+    if (specularity1 <= spec_thresh) {
+        return;
+    }
+
+    vec3 rd2 = normalize(reflect(rd, normal1));
+    vec3 ro2 = hit_pos1 + normal1 * 0.015;
+    float t_max2 = max(0.2, 2.0 * max_range - d1);
+
+    rayQueryEXT rq2;
+    rayQueryInitializeEXT(rq2, topLevelAS, gl_RayFlagsOpaqueEXT, cull_mask,
+                          ro2, 0.15, rd2, t_max2);
+    while (rayQueryProceedEXT(rq2)) {
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq2, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return;
+    }
+
+    float d2 = rayQueryGetIntersectionTEXT(rq2, true);
+    uint inst_idx2 = rayQueryGetIntersectionInstanceIdEXT(rq2, true);
+    uint prim_id2 = rayQueryGetIntersectionPrimitiveIndexEXT(rq2, true);
+    vec2 bary2 = rayQueryGetIntersectionBarycentricsEXT(rq2, true);
+
+    vec3 normal2, inst_origin2;
+    uint mat_id2, inst_id2;
+    UnpackHitGeometry(inst_idx2, prim_id2, bary2, rd2, normal2, mat_id2, inst_id2, inst_origin2);
+
+    if (ego_id != 0u && inst_id2 == ego_id) {
+        return;
+    }
+
+    vec3 hit_pos2 = ro2 + rd2 * d2;
+    GpuRadarMaterial m2 = LookupRadarMaterial(mat_id2);
+    GpuInstanceVelocity v2 = LookupInstanceVelocity(inst_idx2);
+
+    vec3 r_arm2 = hit_pos2 - inst_origin2;
+    vec3 v_surf2 = v2.vel_world_xyz.xyz + cross(v2.ang_vel_xyz.xyz, r_arm2);
+
+    // Effective multipath apparent range: 0.5 * (d1 + d2) along Bounce-1 azimuth/elevation.
+    float mp_range = 0.5 * (d1 + d2);
+    // Two-segment Doppler radial projection (reduces to dot(v_target, rd2) for static reflector & sensor).
+    float radial_vel2 = dot(v_surf2 - v_surf1, rd2) + dot(v_surf1 - ubo.sensor_vel_world.xyz, rd);
+
+    float cos_inc2 = max(0.0, dot(normal2, -rd2));
+    float inc_gain_db2 = 10.0 * Log10(max(cos_inc2, 1e-3));
+    float mp_atten_db = max(0.0, m1.rcs_spec_atten_refl.z) +
+                        max(0.0, -10.0 * Log10(max(specularity1, 1e-3)));
+    float total_one_way_path = max(1.0, d1 + d2);
+    float range_loss_db2 = 40.0 * Log10(total_one_way_path);
+    float intensity_db2 = ubo.gain_params.x + m2.rcs_spec_atten_refl.x +
+                          ant_gain_db + inc_gain_db2 - range_loss_db2 - mp_atten_db;
+
+    if (mp_range >= min_range && mp_range <= max_range) {
+        float meas_r = mp_range;
+        float meas_az = az;
+        float meas_v = radial_vel2;
+        float meas_i = intensity_db2;
+        if (realistic) {
+            if (ubo.noise_params.x > 0.0) meas_r = max(min_range, meas_r + RandGaussian(seed) * ubo.noise_params.x);
+            if (ubo.noise_params.y > 0.0) meas_az += RandGaussian(seed) * ubo.noise_params.y;
+            if (ubo.noise_params.z > 0.0) meas_v += RandGaussian(seed) * ubo.noise_params.z;
+            if (ubo.noise_params.w > 0.0) meas_i += RandGaussian(seed) * ubo.noise_params.w;
+        }
+        if (meas_i >= min_intensity_db) {
+            hit_buf.hits[slot_mp].range_az_el_vel = vec4(meas_r, meas_az, el, meas_v);
+            hit_buf.hits[slot_mp].intensity_d1_d2_rcs = vec4(meas_i, d1, d2, m2.rcs_spec_atten_refl.x);
+            hit_buf.hits[slot_mp].meta = uvec4(1u, 1u, inst_id2, inst_id1);
+        }
+    }
+}

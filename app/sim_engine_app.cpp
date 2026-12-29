@@ -335,6 +335,10 @@ SimEngineApp::SimEngineApp(SimEngineAppOptions options)
 
 SimEngineApp::~SimEngineApp() {
 #ifdef GS_ENABLE_VULKAN
+    if (gpu_ranging_pipeline_) {
+        gpu_ranging_pipeline_->Shutdown();
+        gpu_ranging_pipeline_.reset();
+    }
     if (photoreal_renderer_) {
         photoreal_renderer_->Shutdown();
         photoreal_renderer_.reset();
@@ -1277,6 +1281,17 @@ SimErrorCode SimEngineApp::InitializePhotorealRenderer(std::string* error_out) {
     if (!photoreal_scene_uploaded_) {
         if (!SetupPhotorealUrbanScene(error_out)) {
             return SimErrorCode::kHardwareCapabilityMissing;
+        }
+    }
+
+    if (!gpu_ranging_pipeline_) {
+        gpu_ranging_pipeline_ = std::make_unique<GpuRangingSensorPipeline>();
+        std::string range_err;
+        if (!gpu_ranging_pipeline_->Initialize(&vulkan_renderer_->Context(), "", &range_err)) {
+            gpu_ranging_pipeline_.reset();
+        } else {
+            gpu_ranging_pipeline_->UploadMaterialTables(&material_db_,
+                                                        weather_system_.GlobalSurfaceState());
         }
     }
 
@@ -2376,7 +2391,36 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
             if (!hdr_opt.has_value()) continue;
 
             LidarScanOutput scan = partial;
-            if (!scan.complete) {
+            bool traced_on_gpu = false;
+#ifdef GS_ENABLE_VULKAN
+            if (photoreal_active_ && photoreal_renderer_ && photoreal_renderer_->IsInitialized() &&
+                gpu_ranging_pipeline_ && gpu_ranging_pipeline_->IsInitialized() &&
+                photoreal_renderer_->TlasHandle() != VK_NULL_HANDLE) {
+                UpdatePhotorealDynamicInstances(inst.window_end);
+                GpuRangingSceneBindings bindings{};
+                bindings.tlas = photoreal_renderer_->TlasHandle();
+                bindings.verts = photoreal_renderer_->VertexBuffer();
+                bindings.indices = photoreal_renderer_->IndexBuffer();
+                bindings.tris = photoreal_renderer_->TriMetaBuffer();
+                bindings.insts = photoreal_renderer_->InstanceDescBuffer();
+                bindings.inst_count = photoreal_renderer_->ActiveInstanceCount();
+
+                auto ego_start = SampleActorAt(ego_entity_, inst.window_start);
+                auto ego_end_s = SampleActorAt(ego_entity_, inst.window_end);
+                double lidar_gpu_ms = 0.0;
+                LidarScanOutput gpu_scan;
+                if (gpu_ranging_pipeline_->TraceLidarScan(
+                        bindings, lr.sensor->Config(), ego_start.pose, ego_end_s.pose,
+                        weather_system_.GlobalSurfaceState(), *hdr_opt,
+                        effective_config_.run.seed, gpu_scan, &lidar_gpu_ms)) {
+                    scan = std::move(gpu_scan);
+                    traced_on_gpu = true;
+                    metrics_.RecordSample("sensors.lidar.gpu_ms", lidar_gpu_ms);
+                    lr.sensor->ResetAccumulator();
+                }
+            }
+#endif
+            if (!traced_on_gpu && !scan.complete) {
                 // Capture remaining full scan if float rounding left < 0.01 deg unaccumulated.
                 scan = lr.sensor->CaptureFullScan(
                     ego_snap.pose, weather_system_.GlobalSurfaceState(),
@@ -2387,6 +2431,14 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
             scan.header = *hdr_opt;
             scan.complete = true;
             scan.accumulated_azimuth_deg = static_cast<float>(lr.cfg.horizontal_fov_deg);
+
+            if (!options_.dump_lidar_dir.empty()) {
+                std::error_code ec;
+                fs::create_directories(options_.dump_lidar_dir, ec);
+                fs::path pcd_path = fs::path(options_.dump_lidar_dir) /
+                                    (sid + "_seq" + std::to_string(scan.header.sequence) + ".pcd");
+                LidarSensor::SaveScanAsPcd(pcd_path.string(), scan, /*binary=*/false);
+            }
 
             std::vector<uint8_t> compact_buf(std::min<size_t>(scan.points.size() * 16, 4096), 0x5A);
             io_bridge_.PublishSamplePayload(sid, compact_buf, &scan.header.lease);

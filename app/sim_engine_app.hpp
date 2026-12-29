@@ -41,6 +41,7 @@
 #include "simulation/world/ecs_world.hpp"
 
 #ifdef GS_ENABLE_VULKAN
+#include "engine/renderer/raytracing/gpu_ranging_sensor.hpp"
 #include "engine/renderer/raytracing/photoreal_vulkan_renderer.hpp"
 #include "engine/renderer/vulkan_renderer.hpp"
 #endif
@@ -56,6 +57,7 @@ struct SimEngineAppOptions {
     bool tick_period_auto_override = false;
     float render_scale = 1.0f;     // Camera render scale (rounded to even dims >= 16)
     std::string dump_frames_dir;   // Optional directory to dump Vulkan camera PPM frames
+    std::string dump_lidar_dir;    // Optional directory to dump LiDAR point clouds as .pcd files
     std::string quality = "fast";  // "fast" (raster/compute) or "photoreal" (Vulkan RT Path Tracer)
     uint32_t rt_spp = 8;           // Path-tracing samples per pixel for quality == "photoreal"
     std::string env_preset = "day";  // "day", "wet", "sunset", "night"
@@ -381,6 +383,7 @@ private:
 
     std::unique_ptr<VulkanRenderer> vulkan_renderer_;
     std::unique_ptr<PhotorealVulkanRenderer> photoreal_renderer_;
+    std::unique_ptr<GpuRangingSensorPipeline> gpu_ranging_pipeline_;
     std::string resolved_asset_library_dir_;
     std::vector<PhotorealInstanceInput> photoreal_base_instances_;
     std::vector<PhotorealDynamicVehicle> photoreal_dynamic_vehicles_;
