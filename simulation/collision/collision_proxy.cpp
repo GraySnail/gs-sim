@@ -284,8 +284,9 @@ CollisionPolicy CollisionPairMatrix::ResolvePolicy(const CollisionProxy& a,
         policy = MinPolicy(policy, CollisionPolicy::kDetectOnly);
     }
 
-    // If either body is static (or zero inverse mass), downgrade TwoWayResponse -> OneWayResponse.
-    if ((a.is_static || b.is_static) && policy == CollisionPolicy::kTwoWayResponse) {
+    // If either body is static or scripted/non-movable, downgrade TwoWayResponse -> OneWayResponse.
+    if ((a.is_static || b.is_static || !a.IsMovable() || !b.IsMovable()) &&
+        policy == CollisionPolicy::kTwoWayResponse) {
         policy = CollisionPolicy::kOneWayResponse;
     }
 

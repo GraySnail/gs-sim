@@ -217,9 +217,15 @@ private:
     ChunkedStaticBvh static_bvh_;
     DynamicSpatialHash dynamic_hash_;
     CollisionEventManager event_manager_;
+    struct PersistentContactImpulse {
+        float normal_impulse = 0.0f;
+        Vec3f normal_a_to_b{};
+        bool is_resting = false;
+    };
+
     std::map<EntityId, MotionSegment> registered_segments_;
     std::map<ProxyPairKey, double> checked_until_cache_;
-    std::map<ProxyPairKey, float> persistent_impulse_cache_;
+    std::map<ProxyPairKey, PersistentContactImpulse> persistent_impulse_cache_;
 };
 
 }  // namespace gs

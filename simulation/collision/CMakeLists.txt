@@ -21,13 +21,33 @@ set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
 set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-FetchContent_Declare(
-    JoltPhysics
-    GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
-    GIT_TAG v5.2.0
-    GIT_SHALLOW TRUE
-    SOURCE_SUBDIR Build
-)
+set(GS_JOLT_SOURCE_DIR "" CACHE PATH "Optional local path to JoltPhysics source tree for offline builds")
+if(GS_JOLT_SOURCE_DIR)
+    if(EXISTS "${GS_JOLT_SOURCE_DIR}/Build/CMakeLists.txt")
+        FetchContent_Declare(
+            JoltPhysics
+            SOURCE_DIR "${GS_JOLT_SOURCE_DIR}"
+            SOURCE_SUBDIR Build
+        )
+    elseif(EXISTS "${GS_JOLT_SOURCE_DIR}/CMakeLists.txt")
+        FetchContent_Declare(
+            JoltPhysics
+            SOURCE_DIR "${GS_JOLT_SOURCE_DIR}"
+        )
+    else()
+        message(FATAL_ERROR
+            "GS_JOLT_SOURCE_DIR='${GS_JOLT_SOURCE_DIR}' does not exist or does not contain "
+            "Build/CMakeLists.txt or CMakeLists.txt")
+    endif()
+else()
+    FetchContent_Declare(
+        JoltPhysics
+        GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+        GIT_TAG v5.2.0
+        GIT_SHALLOW TRUE
+        SOURCE_SUBDIR Build
+    )
+endif()
 FetchContent_MakeAvailable(JoltPhysics)
 
 add_library(sim_collision

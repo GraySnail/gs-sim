@@ -9,15 +9,19 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/CompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -30,6 +34,9 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
+
+#include "simulation/collision/narrowphase_ccd.hpp"
 
 namespace gs {
 
@@ -137,12 +144,29 @@ inline Quatf FromJoltQuat(JPH::QuatArg q) {
     return Quatf{q.GetX(), q.GetY(), q.GetZ(), q.GetW()}.Normalized();
 }
 
+inline uint64_t PackEntityId(EntityId e) {
+    return (static_cast<uint64_t>(e.id) << 32) | static_cast<uint64_t>(e.generation);
+}
+
+inline EntityId UnpackEntityId(uint64_t packed) {
+    return EntityId{static_cast<uint32_t>(packed >> 32),
+                    static_cast<uint32_t>(packed & 0xFFFFFFFFu)};
+}
+
 struct ProxyRecord {
     CollisionProxy proxy{};
     Transform3f world_pose = Transform3f::Identity();
+};
+
+struct EntityBodyRecord {
     JPH::BodyID body_id{};
     JPH::RefConst<JPH::Shape> shape{};
-    uint64_t canonical_index = 0;
+    Transform3f world_pose = Transform3f::Identity();
+    uint32_t single_part_id = 0;
+    bool is_compound = false;
+    bool is_static_body = false;
+    bool all_triggers = false;
+    float total_mass = 1500.0f;
 };
 
 struct ContactMaterialProps {
@@ -185,7 +209,8 @@ ContactMaterialProps ResolveMaterialProps(const SolverConfig& cfg,
     return out;
 }
 
-JPH::RefConst<JPH::Shape> BuildJoltShape(const CollisionProxy& proxy) {
+// Build primitive Jolt shape WITHOUT applying proxy.local_transform (used for CompoundShape children).
+JPH::RefConst<JPH::Shape> BuildJoltBaseShape(const CollisionProxy& proxy) {
     JPH::RefConst<JPH::Shape> base_shape;
 
     switch (proxy.shape_type) {
@@ -268,8 +293,13 @@ JPH::RefConst<JPH::Shape> BuildJoltShape(const CollisionProxy& proxy) {
         JPH::BoxShapeSettings fallback(JPH::Vec3(0.5f, 0.5f, 0.5f), 0.01f);
         base_shape = fallback.Create().Get();
     }
+    return base_shape;
+}
 
-    // Apply proxy local transform if non-identity.
+// Build single-proxy Jolt shape, wrapping non-identity local_transform when not kStaticMesh.
+JPH::RefConst<JPH::Shape> BuildJoltSingleShape(const CollisionProxy& proxy) {
+    JPH::RefConst<JPH::Shape> base_shape = BuildJoltBaseShape(proxy);
+
     const Vec3f& lt = proxy.local_transform.translation;
     const Quatf lq = proxy.local_transform.rotation.Normalized();
     bool has_offset = lt.LengthSq() > 1e-12f || std::abs(lq.w) < 0.999999f;
@@ -283,56 +313,170 @@ JPH::RefConst<JPH::Shape> BuildJoltShape(const CollisionProxy& proxy) {
     return base_shape;
 }
 
-class IgnoreSingleBodyFilter final : public JPH::BodyFilter {
+class IgnoreBodySetFilter final : public JPH::BodyFilter {
 public:
-    explicit IgnoreSingleBodyFilter(JPH::BodyID ignore_id) : ignore_id_(ignore_id) {}
+    explicit IgnoreBodySetFilter(const std::unordered_set<uint32_t>& ignored)
+        : ignored_(ignored) {}
+
     bool ShouldCollide(const JPH::BodyID& inBodyID) const override {
-        return inBodyID != ignore_id_;
+        return ignored_.find(inBodyID.GetIndexAndSequenceNumber()) == ignored_.end();
     }
     bool ShouldCollideLocked(const JPH::Body& inBody) const override {
-        return inBody.GetID() != ignore_id_;
+        return ignored_.find(inBody.GetID().GetIndexAndSequenceNumber()) == ignored_.end();
     }
 
 private:
-    JPH::BodyID ignore_id_;
+    const std::unordered_set<uint32_t>& ignored_;
 };
+
+// Runtime evaluation helper for a MotionSegment over its clamped [eff_start, eff_end] window.
+struct SegmentRuntime {
+    const MotionSegment* seg = nullptr;
+    RationalTime eff_end_rt{};
+    double seg_t0 = 0.0;
+    double seg_t1 = 0.0;
+    double eff_start = 0.0;
+    double eff_end = 0.0;
+    bool has_accel = false;
+    bool use_kinematic_only = false;
+    bool activated = false;
+    bool captured = false;
+
+    Transform3f captured_pose{};
+    Vec3f captured_vel{};
+    Vec3f captured_ang_vel{};
+
+    Transform3f EvalPose(double t_s) const {
+        if (seg->is_breakpoint) {
+            return seg->pose_end;
+        }
+        if (use_kinematic_only) {
+            double elapsed = std::max(0.0, t_s - seg_t0);
+            float ef = static_cast<float>(elapsed);
+            Transform3f out = seg->pose_start;
+            out.translation = seg->pose_start.translation +
+                              seg->vel_start * ef +
+                              seg->accel * (0.5f * ef * ef);
+            float omega_mag = seg->angular_vel.Length();
+            if (omega_mag > 1e-6f && elapsed > 1e-9) {
+                Quatf dq = Quatf::FromAxisAngle(seg->angular_vel / omega_mag, omega_mag * ef);
+                out.rotation = (dq * seg->pose_start.rotation).Normalized();
+            }
+            return out;
+        }
+        return EvaluateMotionSegmentPose(*seg, t_s);
+    }
+
+    Vec3f EvalVel(double t_s) const {
+        if (seg->is_breakpoint) {
+            return seg->vel_end;
+        }
+        if (use_kinematic_only) {
+            double elapsed = std::max(0.0, t_s - seg_t0);
+            return seg->vel_start + seg->accel * static_cast<float>(elapsed);
+        }
+        return EvaluateMotionSegmentVelocity(*seg, t_s);
+    }
+
+    Vec3f EvalAngularVel() const {
+        if (seg->is_breakpoint) {
+            return seg->angular_vel;
+        }
+        if (use_kinematic_only) {
+            return seg->angular_vel;
+        }
+        return EvaluateMotionSegmentAngularVelocity(*seg);
+    }
+};
+
+Aabb3f ComputeShapeSweptWorldAabb(const JPH::Shape* shape,
+                                  const Transform3f& pose0,
+                                  const Transform3f& pose1,
+                                  float extra_margin) {
+    JPH::Mat44 m0 = JPH::Mat44::sRotationTranslation(ToJoltQuat(pose0.rotation),
+                                                     ToJoltVec3(pose0.translation));
+    JPH::Mat44 m1 = JPH::Mat44::sRotationTranslation(ToJoltQuat(pose1.rotation),
+                                                     ToJoltVec3(pose1.translation));
+    JPH::AABox b0 = shape->GetWorldSpaceBounds(m0.PreTranslated(shape->GetCenterOfMass()),
+                                               JPH::Vec3::sReplicate(1.0f));
+    JPH::AABox b1 = shape->GetWorldSpaceBounds(m1.PreTranslated(shape->GetCenterOfMass()),
+                                               JPH::Vec3::sReplicate(1.0f));
+    Aabb3f out;
+    out.Expand(FromJoltVec3(b0.mMin));
+    out.Expand(FromJoltVec3(b0.mMax));
+    out.Expand(FromJoltVec3(b1.mMin));
+    out.Expand(FromJoltVec3(b1.mMax));
+    if (extra_margin > 0.0f) {
+        out.ExpandMargin(extra_margin);
+    }
+    return out;
+}
 
 }  // namespace
 
 struct JoltPhysicsBackend::Impl {
-    // Deterministic contact listener collecting observations during Jolt PhysicsSystem::Update.
+    // Deterministic contact listener collecting and deduplicating observations during Jolt Update.
     class DeterministicContactListener final : public JPH::ContactListener {
     public:
         explicit DeterministicContactListener(Impl* owner) : owner_(owner) {}
 
         void BeginStep(double step_t_start_s,
-                       double step_dt_s,
                        const DynamicSurfaceState& surface_state,
-                       const std::map<ProxyPairKey, double>& precomputed_tois) {
-            step_t_start_s_ = step_t_start_s;
-            step_dt_s_ = step_dt_s;
+                       const std::map<ProxyPairKey, double>& precomputed_tois,
+                       const std::set<EntityId>& segmented_entities) {
+            current_substep_t_start_s_ = step_t_start_s;
             surface_state_ = surface_state;
             precomputed_tois_ = &precomputed_tois;
-            observations_.clear();
+            segmented_entities_ = &segmented_entities;
+            active_slice_entities_ = nullptr;
+            dedup_observations_.clear();
             colliding_entities_.clear();
+        }
+
+        void SetSubstepSlice(double substep_t_start_s,
+                             const std::set<EntityId>* active_slice_entities) {
+            current_substep_t_start_s_ = substep_t_start_s;
+            active_slice_entities_ = active_slice_entities;
         }
 
         JPH::ValidateResult OnContactValidate(
             const JPH::Body& inBody1,
             const JPH::Body& inBody2,
             JPH::RVec3Arg /*inBaseOffset*/,
-            const JPH::CollideShapeResult& /*inCollisionResult*/) override {
-            const ProxyRecord* rec1 = owner_->FindRecordByUserData(inBody1.GetUserData());
-            const ProxyRecord* rec2 = owner_->FindRecordByUserData(inBody2.GetUserData());
+            const JPH::CollideShapeResult& inCollisionResult) override {
+            EntityId eid1 = UnpackEntityId(inBody1.GetUserData());
+            EntityId eid2 = UnpackEntityId(inBody2.GetUserData());
+
+            // Gate inactive multi-rate segmented bodies outside their [eff_start, eff_end] slice.
+            if (segmented_entities_ && active_slice_entities_) {
+                if (segmented_entities_->count(eid1) > 0 && active_slice_entities_->count(eid1) == 0) {
+                    return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
+                }
+                if (segmented_entities_->count(eid2) > 0 && active_slice_entities_->count(eid2) == 0) {
+                    return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
+                }
+            }
+
+            const EntityBodyRecord* eb1 = owner_->FindEntityBody(eid1);
+            const EntityBodyRecord* eb2 = owner_->FindEntityBody(eid2);
+            const bool any_compound = (eb1 && eb1->is_compound) || (eb2 && eb2->is_compound);
+
+            const ProxyRecord* rec1 =
+                owner_->ResolveProxy(eid1, inBody1.GetShape(), inCollisionResult.mSubShapeID1);
+            const ProxyRecord* rec2 =
+                owner_->ResolveProxy(eid2, inBody2.GetShape(), inCollisionResult.mSubShapeID2);
             if (!rec1 || !rec2) {
-                return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
+                return any_compound ? JPH::ValidateResult::RejectContact
+                                    : JPH::ValidateResult::RejectAllContactsForThisBodyPair;
             }
             CollisionPolicy pol =
                 owner_->pair_matrix_.ResolvePolicy(rec1->proxy, rec2->proxy);
             if (pol == CollisionPolicy::kIgnore) {
-                return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
+                return any_compound ? JPH::ValidateResult::RejectContact
+                                    : JPH::ValidateResult::RejectAllContactsForThisBodyPair;
             }
-            return JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
+            return any_compound ? JPH::ValidateResult::AcceptContact
+                                : JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
         }
 
         void OnContactAdded(const JPH::Body& inBody1,
@@ -349,7 +493,15 @@ struct JoltPhysicsBackend::Impl {
             RecordContact(inBody1, inBody2, inManifold, ioSettings);
         }
 
-        const std::vector<RawContactObservation>& Observations() const { return observations_; }
+        std::vector<RawContactObservation> DeduplicatedObservations() const {
+            std::vector<RawContactObservation> out;
+            out.reserve(dedup_observations_.size());
+            for (const auto& kv : dedup_observations_) {
+                out.push_back(kv.second);
+            }
+            return out;
+        }
+
         const std::set<EntityId>& CollidingEntities() const { return colliding_entities_; }
 
     private:
@@ -357,13 +509,29 @@ struct JoltPhysicsBackend::Impl {
                            const JPH::Body& inBody2,
                            const JPH::ContactManifold& inManifold,
                            JPH::ContactSettings& ioSettings) {
-            const ProxyRecord* rec1 = owner_->FindRecordByUserData(inBody1.GetUserData());
-            const ProxyRecord* rec2 = owner_->FindRecordByUserData(inBody2.GetUserData());
+            EntityId eid1 = UnpackEntityId(inBody1.GetUserData());
+            EntityId eid2 = UnpackEntityId(inBody2.GetUserData());
+
+            if (segmented_entities_ && active_slice_entities_) {
+                if ((segmented_entities_->count(eid1) > 0 && active_slice_entities_->count(eid1) == 0) ||
+                    (segmented_entities_->count(eid2) > 0 && active_slice_entities_->count(eid2) == 0)) {
+                    ioSettings.mIsSensor = true;
+                    return;
+                }
+            }
+
+            const ProxyRecord* rec1 =
+                owner_->ResolveProxy(eid1, inBody1.GetShape(), inManifold.mSubShapeID1);
+            const ProxyRecord* rec2 =
+                owner_->ResolveProxy(eid2, inBody2.GetShape(), inManifold.mSubShapeID2);
             if (!rec1 || !rec2) return;
 
             CollisionPolicy pol =
                 owner_->pair_matrix_.ResolvePolicy(rec1->proxy, rec2->proxy);
-            if (pol == CollisionPolicy::kIgnore) return;
+            if (pol == CollisionPolicy::kIgnore) {
+                ioSettings.mIsSensor = true;
+                return;
+            }
 
             ContactMaterialProps mat = ResolveMaterialProps(
                 owner_->config_, owner_->material_db_,
@@ -374,17 +542,46 @@ struct JoltPhysicsBackend::Impl {
             const bool is_detect_only =
                 (pol == CollisionPolicy::kDetectOnly) ||
                 CollisionPairMatrix::IsTriggerPair(rec1->proxy, rec2->proxy);
+            bool both_immovable = false;
             if (is_detect_only) {
                 ioSettings.mIsSensor = true;
             } else if (pol == CollisionPolicy::kOneWayResponse) {
-                if (!rec1->proxy.is_static && !rec2->proxy.is_static) {
-                    // Canonical one-way response: lighter/higher-ID body yields, heavier resists.
-                    if (rec1->proxy.mass >= rec2->proxy.mass) {
-                        ioSettings.mInvMassScale1 = 0.0f;
-                        ioSettings.mInvInertiaScale1 = 0.0f;
-                    } else {
+                const bool m1 = !rec1->proxy.is_static && rec1->proxy.IsMovable();
+                const bool m2 = !rec2->proxy.is_static && rec2->proxy.IsMovable();
+                if (m1 && !m2) {
+                    ioSettings.mInvMassScale2 = 0.0f;
+                    ioSettings.mInvInertiaScale2 = 0.0f;
+                } else if (!m1 && m2) {
+                    ioSettings.mInvMassScale1 = 0.0f;
+                    ioSettings.mInvInertiaScale1 = 0.0f;
+                } else if (!m1 && !m2) {
+                    // Static vs scripted kinematic or scripted kinematic vs scripted kinematic:
+                    // zero both inverse mass/inertia scales and mark sensor so Jolt solver and
+                    // LinearCast CCD never deflect or stop scripted kinematic trajectories.
+                    ioSettings.mInvMassScale1 = 0.0f;
+                    ioSettings.mInvInertiaScale1 = 0.0f;
+                    ioSettings.mInvMassScale2 = 0.0f;
+                    ioSettings.mInvInertiaScale2 = 0.0f;
+                    ioSettings.mIsSensor = true;
+                    both_immovable = true;
+                } else {
+                    // Both movable dynamic under explicit OneWayResponse: heavier body resists,
+                    // lighter yields; on equal mass, break ties canonically by ProxyKey order
+                    // (smaller ProxyKey movable, larger ProxyKey resists, matching local_solver).
+                    if (std::abs(rec1->proxy.mass - rec2->proxy.mass) > 1e-3f) {
+                        if (rec1->proxy.mass > rec2->proxy.mass) {
+                            ioSettings.mInvMassScale1 = 0.0f;
+                            ioSettings.mInvInertiaScale1 = 0.0f;
+                        } else {
+                            ioSettings.mInvMassScale2 = 0.0f;
+                            ioSettings.mInvInertiaScale2 = 0.0f;
+                        }
+                    } else if (rec1->proxy.Key() < rec2->proxy.Key()) {
                         ioSettings.mInvMassScale2 = 0.0f;
                         ioSettings.mInvInertiaScale2 = 0.0f;
+                    } else {
+                        ioSettings.mInvMassScale1 = 0.0f;
+                        ioSettings.mInvInertiaScale1 = 0.0f;
                     }
                 }
             }
@@ -413,47 +610,89 @@ struct JoltPhysicsBackend::Impl {
                     obs.toi_s = it->second;
                     obs.ccd_exact = true;
                 } else {
-                    obs.toi_s = step_t_start_s_;
-                    obs.ccd_exact = true;
+                    obs.toi_s = current_substep_t_start_s_;
+                    obs.ccd_exact = false;
                 }
             } else {
-                obs.toi_s = step_t_start_s_;
+                obs.toi_s = current_substep_t_start_s_;
+                obs.ccd_exact = false;
             }
 
             if (!is_detect_only) {
-                JPH::CollisionEstimationResult est;
-                JPH::EstimateCollisionResponse(
-                    inBody1, inBody2, inManifold, est,
-                    ioSettings.mCombinedFriction,
-                    ioSettings.mCombinedRestitution,
-                    owner_->config_.restitution_velocity_threshold_mps,
-                    10);
-                float total_impulse = 0.0f;
-                for (const auto& imp : est.mImpulses) {
-                    total_impulse += std::abs(imp.mContactImpulse);
-                }
-                if (total_impulse <= 1e-6f) {
-                    // Fallback analytic normal impulse estimate when speculative/zero-penetration.
-                    float vn = (v1 - v2).Dot(obs.normal_a_to_b);
-                    float inv_m = rec1->proxy.EffectiveInvMass() + rec2->proxy.EffectiveInvMass();
-                    if (vn > 0.0f && inv_m > 0.0f) {
-                        total_impulse = (1.0f + ioSettings.mCombinedRestitution) * vn / inv_m;
+                if (both_immovable) {
+                    obs.impulse_ns = 0.0f;
+                } else {
+                    JPH::CollisionEstimationResult est;
+                    JPH::EstimateCollisionResponse(
+                        inBody1, inBody2, inManifold, est,
+                        ioSettings.mCombinedFriction,
+                        ioSettings.mCombinedRestitution,
+                        owner_->config_.restitution_velocity_threshold_mps,
+                        10);
+                    float total_impulse = 0.0f;
+                    for (const auto& imp : est.mImpulses) {
+                        total_impulse += std::abs(imp.mContactImpulse);
+                    }
+                    if (total_impulse <= 1e-6f) {
+                        // Fallback analytic normal impulse estimate when speculative/zero-penetration.
+                        float vn = (v1 - v2).Dot(obs.normal_a_to_b);
+                        float inv_m = (ioSettings.mInvMassScale1 > 0.0f ? rec1->proxy.EffectiveInvMass() : 0.0f) +
+                                      (ioSettings.mInvMassScale2 > 0.0f ? rec2->proxy.EffectiveInvMass() : 0.0f);
+                        if (vn > 0.0f && inv_m > 0.0f) {
+                            total_impulse = (1.0f + ioSettings.mCombinedRestitution) * vn / inv_m;
+                        }
+                    }
+                    obs.impulse_ns = total_impulse;
+                    if (!rec1->proxy.is_static && ioSettings.mInvMassScale1 > 0.0f) {
+                        colliding_entities_.insert(rec1->proxy.entity);
+                    }
+                    if (!rec2->proxy.is_static && ioSettings.mInvMassScale2 > 0.0f) {
+                        colliding_entities_.insert(rec2->proxy.entity);
                     }
                 }
-                obs.impulse_ns = total_impulse;
-                colliding_entities_.insert(rec1->proxy.entity);
-                colliding_entities_.insert(rec2->proxy.entity);
             }
 
-            observations_.push_back(obs);
+            // Canonicalize direction to match pk (pk.a -> pk.b) before deduplicating across substeps.
+            if (obs.proxy_b < obs.proxy_a) {
+                std::swap(obs.proxy_a, obs.proxy_b);
+                std::swap(obs.material_a, obs.material_b);
+                obs.normal_a_to_b = -obs.normal_a_to_b;
+            }
+
+            auto dit = dedup_observations_.find(pk);
+            if (dit == dedup_observations_.end()) {
+                dedup_observations_[pk] = obs;
+            } else {
+                RawContactObservation& existing = dit->second;
+                if (obs.ccd_exact && !existing.ccd_exact) {
+                    existing.toi_s = obs.toi_s;
+                    existing.ccd_exact = true;
+                } else if (obs.ccd_exact == existing.ccd_exact) {
+                    existing.toi_s = std::min(existing.toi_s, obs.toi_s);
+                }
+                if (obs.impulse_ns.has_value()) {
+                    float prev_imp = existing.impulse_ns.value_or(0.0f);
+                    if (*obs.impulse_ns > prev_imp) {
+                        if (prev_imp <= 1e-6f) {
+                            existing.contact_point = obs.contact_point;
+                            existing.normal_a_to_b = obs.normal_a_to_b;
+                            existing.relative_normal_vel = obs.relative_normal_vel;
+                        }
+                        existing.impulse_ns = *obs.impulse_ns;
+                    } else if (!existing.impulse_ns.has_value()) {
+                        existing.impulse_ns = *obs.impulse_ns;
+                    }
+                }
+            }
         }
 
         Impl* owner_ = nullptr;
-        double step_t_start_s_ = 0.0;
-        double step_dt_s_ = 0.0;
+        double current_substep_t_start_s_ = 0.0;
         DynamicSurfaceState surface_state_{};
         const std::map<ProxyPairKey, double>* precomputed_tois_ = nullptr;
-        std::vector<RawContactObservation> observations_;
+        const std::set<EntityId>* segmented_entities_ = nullptr;
+        const std::set<EntityId>* active_slice_entities_ = nullptr;
+        std::map<ProxyPairKey, RawContactObservation> dedup_observations_;
         std::set<EntityId> colliding_entities_;
     };
 
@@ -496,12 +735,13 @@ struct JoltPhysicsBackend::Impl {
         settings.mSpeculativeContactDistance = 0.01f;
         settings.mAllowSleeping = false;
         physics_system_->SetPhysicsSettings(settings);
+        initial_sync_pending_ = true;
     }
 
     void DestroyAllJoltBodies() {
         if (!physics_system_) return;
         JPH::BodyInterface& bi = physics_system_->GetBodyInterfaceNoLock();
-        for (auto& kv : proxies_) {
+        for (auto& kv : entity_bodies_) {
             if (!kv.second.body_id.IsInvalid()) {
                 if (bi.IsAdded(kv.second.body_id)) {
                     bi.RemoveBody(kv.second.body_id);
@@ -510,105 +750,251 @@ struct JoltPhysicsBackend::Impl {
                 kv.second.body_id = JPH::BodyID();
             }
         }
-        canonical_lookup_.clear();
-        body_id_to_key_.clear();
+        entity_bodies_.clear();
+        body_id_to_entity_.clear();
+        dirty_entities_.clear();
     }
 
-    // Rebuilds all Jolt bodies in strictly sorted ProxyKey order whenever the proxy set changes.
-    // This guarantees 100% bit-identical BodyIDs, broadphase layout, and contact solve order
-    // regardless of proxy registration order.
-    void EnsureBodiesSynced() const {
-        if (!bodies_dirty_) return;
+    // Incrementally synchronizes only dirty entities via BodyInterface::CreateBody / AddBody /
+    // RemoveBody / DestroyBody in strictly canonical EntityId order (preserving bit-identical
+    // determinism without O(N) full-world rebuilds on every spawn/despawn).
+    // Caller MUST hold mutex_.
+    void EnsureBodiesSyncedLocked() const {
+        if (dirty_entities_.empty()) return;
         auto* self = const_cast<Impl*>(this);
-        self->RebuildBodiesCanonically();
+        self->SyncDirtyEntitiesLocked();
     }
 
-    void RebuildBodiesCanonically() {
-        DestroyAllJoltBodies();
-        // Recreate PhysicsSystem cleanly so internal BodyManager free-list / broadphase state
-        // is 100% independent of prior insertion/deletion history.
-        InitPhysicsSystem();
-
+    void SyncDirtyEntitiesLocked() {
+        if (dirty_entities_.empty() || !physics_system_) return;
         JPH::BodyInterface& bi = physics_system_->GetBodyInterfaceNoLock();
-        canonical_lookup_.clear();
-        canonical_lookup_.reserve(proxies_.size());
-        body_id_to_key_.clear();
 
-        uint64_t idx = 0;
-        for (auto& kv : proxies_) {
-            ProxyRecord& rec = kv.second;
-            rec.canonical_index = idx;
-            canonical_lookup_.push_back(&rec);
-
-            if (!rec.shape) {
-                rec.shape = BuildJoltShape(rec.proxy);
+        for (const EntityId& eid : dirty_entities_) {
+            // 1. Remove & destroy any existing Jolt body for this entity.
+            auto old_it = entity_bodies_.find(eid);
+            if (old_it != entity_bodies_.end()) {
+                JPH::BodyID old_id = old_it->second.body_id;
+                if (!old_id.IsInvalid()) {
+                    body_id_to_entity_.erase(old_id.GetIndexAndSequenceNumber());
+                    if (bi.IsAdded(old_id)) {
+                        bi.RemoveBody(old_id);
+                    }
+                    bi.DestroyBody(old_id);
+                }
+                entity_bodies_.erase(old_it);
             }
 
-            const bool is_static_body =
-                rec.proxy.is_static || rec.proxy.shape_type == ShapeType::kStaticMesh;
+            // 2. Collect all remaining proxies for this entity in canonical part_id order.
+            std::vector<const ProxyRecord*> ent_proxies;
+            ProxyKey lower{eid, 0u};
+            for (auto pit = proxies_.lower_bound(lower);
+                 pit != proxies_.end() && pit->first.entity == eid;
+                 ++pit) {
+                ent_proxies.push_back(&pit->second);
+            }
+            if (ent_proxies.empty()) {
+                continue;
+            }
+
+            // 3. Determine aggregate rigid-body properties (static vs dynamic, compound vs single).
+            bool any_static_mesh = false;
+            bool all_static = true;
+            bool all_triggers = true;
+            float total_mass = 0.0f;
+            for (const ProxyRecord* pr : ent_proxies) {
+                if (pr->proxy.shape_type == ShapeType::kStaticMesh) {
+                    any_static_mesh = true;
+                }
+                if (!pr->proxy.is_static && pr->proxy.shape_type != ShapeType::kStaticMesh) {
+                    all_static = false;
+                    if (pr->proxy.shape_type != ShapeType::kTriggerZone) {
+                        total_mass += std::max(0.01f, pr->proxy.mass);
+                    }
+                }
+                if (pr->proxy.shape_type != ShapeType::kTriggerZone) {
+                    all_triggers = false;
+                }
+            }
+            const bool is_static_body = all_static || any_static_mesh;
+            if (total_mass <= 0.0f) {
+                total_mass = std::max(0.01f, ent_proxies.front()->proxy.mass);
+            }
+
+            EntityBodyRecord eb{};
+            eb.is_static_body = is_static_body;
+            eb.all_triggers = all_triggers;
+            eb.total_mass = total_mass;
+            eb.single_part_id = ent_proxies.front()->proxy.part_id;
+            eb.world_pose = ent_proxies.front()->world_pose;
+
+            Transform3f body_pose = eb.world_pose;
+            if (ent_proxies.size() == 1u) {
+                const ProxyRecord* pr = ent_proxies.front();
+                eb.shape = BuildJoltSingleShape(pr->proxy);
+                eb.is_compound = false;
+                if (pr->proxy.shape_type == ShapeType::kStaticMesh) {
+                    body_pose = pr->world_pose * pr->proxy.local_transform;
+                }
+            } else {
+                Transform3f inv_base = eb.world_pose.Inverse();
+                JPH::StaticCompoundShapeSettings compound_settings;
+                for (const ProxyRecord* pr : ent_proxies) {
+                    JPH::RefConst<JPH::Shape> sub_shape = BuildJoltBaseShape(pr->proxy);
+                    Transform3f rel_tf = inv_base * pr->world_pose * pr->proxy.local_transform;
+                    compound_settings.AddShape(
+                        ToJoltVec3(rel_tf.translation),
+                        ToJoltQuat(rel_tf.rotation),
+                        sub_shape.GetPtr(),
+                        pr->proxy.part_id);
+                }
+                auto cres = compound_settings.Create(temp_allocator_);
+                if (cres.IsValid()) {
+                    eb.shape = cres.Get();
+                    eb.is_compound = true;
+                } else {
+                    eb.shape = BuildJoltSingleShape(ent_proxies.front()->proxy);
+                    eb.is_compound = false;
+                }
+            }
+
             JPH::EMotionType motion_type =
                 is_static_body ? JPH::EMotionType::Static : JPH::EMotionType::Dynamic;
             JPH::ObjectLayer obj_layer =
                 is_static_body ? JoltLayers::kNonMoving : JoltLayers::kMoving;
 
-            Transform3f body_pose = rec.world_pose;
-            if (rec.proxy.shape_type == ShapeType::kStaticMesh) {
-                body_pose = rec.world_pose * rec.proxy.local_transform;
-            }
-
             JPH::BodyCreationSettings bcs(
-                rec.shape,
+                eb.shape,
                 ToJoltVec3(body_pose.translation),
                 ToJoltQuat(body_pose.rotation),
                 motion_type,
                 obj_layer);
-            bcs.mUserData = idx;
+            bcs.mUserData = PackEntityId(eid);
             bcs.mAllowSleeping = false;
             bcs.mGravityFactor = 0.0f;
             bcs.mLinearDamping = 0.0f;
             bcs.mAngularDamping = 0.0f;
             bcs.mFriction = config_.default_dynamic_friction;
             bcs.mRestitution = config_.default_restitution;
-            bcs.mIsSensor = (rec.proxy.shape_type == ShapeType::kTriggerZone);
+            bcs.mIsSensor = all_triggers;
 
             if (!is_static_body) {
-                // Enable continuous LinearCast CCD on every dynamic rigid body so thin walls
-                // cannot be tunneled even at high velocities.
                 bcs.mMotionQuality = JPH::EMotionQuality::LinearCast;
                 bcs.mMaxLinearVelocity = 1000.0f;
                 bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
-                bcs.mMassPropertiesOverride.mMass = std::max(0.01f, rec.proxy.mass);
+                bcs.mMassPropertiesOverride.mMass = std::max(0.01f, total_mass);
             }
 
             JPH::Body* body = bi.CreateBody(bcs);
             if (body) {
-                rec.body_id = body->GetID();
-                bi.AddBody(rec.body_id,
+                eb.body_id = body->GetID();
+                bi.AddBody(eb.body_id,
                            is_static_body ? JPH::EActivation::DontActivate
                                           : JPH::EActivation::Activate);
-                body_id_to_key_[rec.body_id.GetIndexAndSequenceNumber()] = kv.first;
+                body_id_to_entity_[eb.body_id.GetIndexAndSequenceNumber()] = eid;
+                entity_bodies_[eid] = std::move(eb);
             }
-            ++idx;
         }
 
-        if (!proxies_.empty()) {
+        if (initial_sync_pending_ && !entity_bodies_.empty()) {
             physics_system_->OptimizeBroadPhase();
+            initial_sync_pending_ = false;
         }
-        bodies_dirty_ = false;
+        dirty_entities_.clear();
     }
 
-    const ProxyRecord* FindRecordByUserData(uint64_t user_data) const {
-        if (user_data < canonical_lookup_.size()) {
-            return canonical_lookup_[static_cast<size_t>(user_data)];
-        }
-        return nullptr;
+    const EntityBodyRecord* FindEntityBody(EntityId eid) const {
+        auto it = entity_bodies_.find(eid);
+        return it != entity_bodies_.end() ? &it->second : nullptr;
     }
 
-    const ProxyRecord* FindRecordByBodyId(JPH::BodyID id) const {
-        auto it = body_id_to_key_.find(id.GetIndexAndSequenceNumber());
-        if (it == body_id_to_key_.end()) return nullptr;
-        auto pit = proxies_.find(it->second);
-        return pit != proxies_.end() ? &pit->second : nullptr;
+    std::optional<EntityId> FindEntityByBodyId(JPH::BodyID id) const {
+        auto it = body_id_to_entity_.find(id.GetIndexAndSequenceNumber());
+        if (it == body_id_to_entity_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    const ProxyRecord* ResolveProxy(EntityId eid,
+                                    const JPH::Shape* shape,
+                                    JPH::SubShapeID sub_id) const {
+        auto ebit = entity_bodies_.find(eid);
+        if (ebit == entity_bodies_.end()) return nullptr;
+        const EntityBodyRecord& eb = ebit->second;
+        uint32_t part_id = eb.single_part_id;
+        if (eb.is_compound && shape && shape->GetType() == JPH::EShapeType::Compound) {
+            const auto* compound = static_cast<const JPH::CompoundShape*>(shape);
+            if (compound->IsSubShapeIDValid(sub_id)) {
+                JPH::SubShapeID rem;
+                JPH::uint32 sub_idx = compound->GetSubShapeIndexFromID(sub_id, rem);
+                part_id = compound->GetCompoundUserData(sub_idx);
+            }
+        }
+        auto pit = proxies_.find(ProxyKey{eid, part_id});
+        if (pit != proxies_.end()) {
+            return &pit->second;
+        }
+        auto fallback = proxies_.find(ProxyKey{eid, eb.single_part_id});
+        return fallback != proxies_.end() ? &fallback->second : nullptr;
+    }
+
+    // Set Jolt body origin pose & linear/angular velocity (converting origin velocity to COM velocity).
+    static void SetBodyPoseAndVelocity(JPH::BodyInterface& bi,
+                                       const EntityBodyRecord& eb,
+                                       const Transform3f& pose,
+                                       const Vec3f& vel_origin,
+                                       const Vec3f& ang_vel) {
+        JPH::Quat jrot = ToJoltQuat(pose.rotation);
+        bi.SetPositionAndRotation(
+            eb.body_id,
+            ToJoltVec3(pose.translation),
+            jrot,
+            JPH::EActivation::Activate);
+        JPH::Vec3 jv = ToJoltVec3(vel_origin);
+        JPH::Vec3 jw = ToJoltVec3(ang_vel);
+        if (eb.shape) {
+            JPH::Vec3 com = eb.shape->GetCenterOfMass();
+            if (!com.IsNearZero()) {
+                jv += jw.Cross(jrot * com);
+            }
+        }
+        bi.SetLinearAndAngularVelocity(eb.body_id, jv, jw);
+        bi.SetMotionQuality(eb.body_id, JPH::EMotionQuality::LinearCast);
+    }
+
+    static void SetBodyLinearVelocityFromOrigin(JPH::BodyInterface& bi,
+                                                const EntityBodyRecord& eb,
+                                                const Vec3f& vel_origin) {
+        JPH::Quat jrot = bi.GetRotation(eb.body_id);
+        JPH::Vec3 jw = bi.GetAngularVelocity(eb.body_id);
+        JPH::Vec3 jv = ToJoltVec3(vel_origin);
+        if (eb.shape) {
+            JPH::Vec3 com = eb.shape->GetCenterOfMass();
+            if (!com.IsNearZero()) {
+                jv += jw.Cross(jrot * com);
+            }
+        }
+        bi.SetLinearVelocity(eb.body_id, jv);
+    }
+
+    static void ReadBodyPoseAndVelocity(const JPH::BodyInterface& bi,
+                                        const EntityBodyRecord& eb,
+                                        Transform3f& out_pose,
+                                        Vec3f& out_vel_origin,
+                                        Vec3f& out_ang_vel) {
+        JPH::RVec3 pos;
+        JPH::Quat rot;
+        bi.GetPositionAndRotation(eb.body_id, pos, rot);
+        JPH::Vec3 jv = bi.GetLinearVelocity(eb.body_id);
+        JPH::Vec3 jw = bi.GetAngularVelocity(eb.body_id);
+        if (eb.shape) {
+            JPH::Vec3 com = eb.shape->GetCenterOfMass();
+            if (!com.IsNearZero()) {
+                jv -= jw.Cross(rot * com);
+            }
+        }
+        out_pose.translation = FromJoltVec3(pos);
+        out_pose.rotation = FromJoltQuat(rot);
+        out_vel_origin = FromJoltVec3(jv);
+        out_ang_vel = FromJoltVec3(jw);
     }
 
     SimErrorCode ValidateExternalTimeControl(RunBatchId run_batch,
@@ -656,12 +1042,15 @@ struct JoltPhysicsBackend::Impl {
     DeterministicContactListener contact_listener_;
     std::unique_ptr<JPH::PhysicsSystem> physics_system_;
 
+    mutable std::mutex mutex_;
     std::map<ProxyKey, ProxyRecord> proxies_;
-    std::vector<ProxyRecord*> canonical_lookup_;
-    std::unordered_map<uint32_t, ProxyKey> body_id_to_key_;
+    std::map<EntityId, EntityBodyRecord> entity_bodies_;
+    std::unordered_map<uint32_t, EntityId> body_id_to_entity_;
+    mutable std::set<EntityId> dirty_entities_;
+    bool initial_sync_pending_ = true;
+
     CollisionPairMatrix pair_matrix_;
     CollisionEventManager event_manager_;
-    mutable bool bodies_dirty_ = true;
 
     bool has_last_commit_ = false;
     RunBatchId last_run_batch_ = 0;
@@ -687,33 +1076,37 @@ SimErrorCode JoltPhysicsBackend::RegisterProxy(const CollisionProxy& proxy,
     if (!proxy.entity.IsValid()) {
         return SimErrorCode::kInvalidArgument;
     }
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     ProxyRecord rec;
     rec.proxy = proxy;
     rec.world_pose = static_world_pose;
-    rec.shape = BuildJoltShape(proxy);
     impl_->proxies_[proxy.Key()] = std::move(rec);
-    impl_->bodies_dirty_ = true;
+    impl_->dirty_entities_.insert(proxy.entity);
     return SimErrorCode::kOk;
 }
 
 bool JoltPhysicsBackend::UnregisterProxy(const ProxyKey& key) {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     auto it = impl_->proxies_.find(key);
     if (it == impl_->proxies_.end()) return false;
     impl_->proxies_.erase(it);
-    impl_->bodies_dirty_ = true;
+    impl_->dirty_entities_.insert(key.entity);
     return true;
 }
 
 std::vector<CollisionEvent> JoltPhysicsBackend::DestroyEntity(RunBatchId run_batch,
                                                               EntityId entity,
                                                               RationalTime commit_time) {
-    for (auto it = impl_->proxies_.begin(); it != impl_->proxies_.end();) {
-        if (it->first.entity == entity) {
-            it = impl_->proxies_.erase(it);
-            impl_->bodies_dirty_ = true;
-        } else {
-            ++it;
-        }
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    bool erased_any = false;
+    ProxyKey lower{entity, 0u};
+    for (auto it = impl_->proxies_.lower_bound(lower);
+         it != impl_->proxies_.end() && it->first.entity == entity;) {
+        it = impl_->proxies_.erase(it);
+        erased_any = true;
+    }
+    if (erased_any || impl_->entity_bodies_.count(entity) > 0) {
+        impl_->dirty_entities_.insert(entity);
     }
     impl_->pair_matrix_.RemoveEntityOverrides(entity);
     return impl_->event_manager_.NotifyEntityDestroyed(run_batch, entity, commit_time);
@@ -722,21 +1115,25 @@ std::vector<CollisionEvent> JoltPhysicsBackend::DestroyEntity(RunBatchId run_bat
 void JoltPhysicsBackend::SetLayerPolicy(uint32_t layer_a,
                                         uint32_t layer_b,
                                         CollisionPolicy policy) {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     impl_->pair_matrix_.SetLayerPolicy(layer_a, layer_b, policy);
 }
 
 void JoltPhysicsBackend::SetEntityPairPolicy(EntityId a, EntityId b, CollisionPolicy policy) {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     impl_->pair_matrix_.SetEntityPairPolicy(a, b, policy);
 }
 
 void JoltPhysicsBackend::SetEntityMaxPolicy(EntityId entity, CollisionPolicy max_policy) {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     impl_->pair_matrix_.SetEntityMaxPolicy(entity, max_policy);
 }
 
 ReCheckSchedule JoltPhysicsBackend::QueryEarliestRecheck(
     const std::vector<MotionSegment>& segments) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     ReCheckSchedule out;
-    impl_->EnsureBodiesSynced();
+    impl_->EnsureBodiesSyncedLocked();
 
     std::vector<MotionSegment> sorted_segs = segments;
     std::sort(sorted_segs.begin(), sorted_segs.end(),
@@ -744,48 +1141,141 @@ ReCheckSchedule JoltPhysicsBackend::QueryEarliestRecheck(
                   return a.entity < b.entity;
               });
 
+    std::vector<SegmentRuntime> runtimes;
+    runtimes.reserve(sorted_segs.size());
+    std::unordered_set<uint32_t> segmented_body_ids;
+    for (const auto& seg : sorted_segs) {
+        const EntityBodyRecord* eb = impl_->FindEntityBody(seg.entity);
+        if (!eb || eb->is_static_body || !eb->shape || eb->body_id.IsInvalid()) continue;
+        SegmentRuntime rt;
+        rt.seg = &seg;
+        rt.eff_end_rt = seg.t_end;
+        rt.seg_t0 = seg.t_start.ToSecondsDouble();
+        rt.seg_t1 = seg.t_end.ToSecondsDouble();
+        rt.eff_start = rt.seg_t0;
+        rt.eff_end = rt.seg_t1;
+        rt.has_accel = seg.accel.LengthSq() > 1e-10f;
+        bool has_disp = (seg.pose_end.translation - seg.pose_start.translation).LengthSq() > 1e-12f;
+        rt.use_kinematic_only =
+            (!seg.has_analytic_eval && !has_disp &&
+             (seg.vel_start.LengthSq() > 1e-12f || rt.has_accel));
+        runtimes.push_back(rt);
+        segmented_body_ids.insert(eb->body_id.GetIndexAndSequenceNumber());
+    }
+
+    JPH::ShapeCastSettings cast_settings;
+    cast_settings.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces;
+    cast_settings.mBackFaceModeConvex = JPH::EBackFaceMode::CollideWithBackFaces;
+    cast_settings.mReturnDeepestPoint = true;
+
     double earliest_toi = std::numeric_limits<double>::infinity();
     std::set<CandidatePair> candidates;
 
-    for (const auto& seg : sorted_segs) {
-        double t0 = seg.t_start.ToSecondsDouble();
-        double dt = (seg.t_end - seg.t_start).ToSecondsDouble();
-        if (dt <= 0.0) continue;
+    // Pass 1: Sweep each segmented dynamic body against static world & non-segmented bodies.
+    IgnoreBodySetFilter non_seg_filter(segmented_body_ids);
+    for (const auto& rt : runtimes) {
+        const double dt = rt.eff_end - rt.eff_start;
+        if (dt <= 0.0 || rt.seg->is_breakpoint) continue;
+        const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
+        if (!eb || !eb->shape) continue;
 
-        Vec3f disp = seg.pose_end.translation - seg.pose_start.translation;
-        if (disp.LengthSq() < 1e-12f) {
-            disp = seg.vel_start * static_cast<float>(dt);
-        }
+        Transform3f p0 = rt.EvalPose(rt.eff_start);
+        Transform3f p1 = rt.EvalPose(rt.eff_end);
+        Vec3f disp = p1.translation - p0.translation;
         if (disp.LengthSq() < 1e-12f) continue;
 
-        for (const auto& kv : impl_->proxies_) {
-            const ProxyRecord& rec = kv.second;
-            if (rec.proxy.entity != seg.entity || rec.proxy.is_static || !rec.shape) continue;
+        JPH::RMat44 start_mat = JPH::RMat44::sRotationTranslation(
+            ToJoltQuat(p0.rotation), ToJoltVec3(p0.translation));
+        JPH::RShapeCast shape_cast = JPH::RShapeCast::sFromWorldTransform(
+            eb->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat, ToJoltVec3(disp));
 
-            JPH::RMat44 start_mat = JPH::RMat44::sRotationTranslation(
-                ToJoltQuat(seg.pose_start.rotation), ToJoltVec3(seg.pose_start.translation));
-            JPH::RShapeCast shape_cast = JPH::RShapeCast::sFromWorldTransform(
-                rec.shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat, ToJoltVec3(disp));
+        JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
+        impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
+            shape_cast, cast_settings, JPH::RVec3::sZero(), collector,
+            {}, {}, non_seg_filter);
 
-            JPH::ShapeCastSettings cast_settings;
-            cast_settings.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces;
-            cast_settings.mBackFaceModeConvex = JPH::EBackFaceMode::CollideWithBackFaces;
-            cast_settings.mReturnDeepestPoint = true;
+        for (const auto& hit : collector.mHits) {
+            auto other_eid = impl_->FindEntityByBodyId(hit.mBodyID2);
+            if (!other_eid.has_value()) continue;
+            const EntityBodyRecord* other_eb = impl_->FindEntityBody(*other_eid);
+            if (!other_eb) continue;
+            const ProxyRecord* rec_a =
+                impl_->ResolveProxy(rt.seg->entity, eb->shape.GetPtr(), hit.mSubShapeID1);
+            const ProxyRecord* rec_b =
+                impl_->ResolveProxy(*other_eid, other_eb->shape.GetPtr(), hit.mSubShapeID2);
+            if (!rec_a || !rec_b) continue;
+            CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec_a->proxy, rec_b->proxy);
+            if (pol == CollisionPolicy::kIgnore) continue;
+            double toi = rt.eff_start +
+                         static_cast<double>(std::clamp(hit.mFraction, 0.0f, 1.0f)) * dt;
+            earliest_toi = std::min(earliest_toi, toi);
+            candidates.insert(CandidatePair::MakeCanonical(rec_a->proxy.Key(), rec_b->proxy.Key(), pol));
+        }
+    }
 
-            JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
-            IgnoreSingleBodyFilter body_filter(rec.body_id);
-            impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
-                shape_cast, cast_settings, JPH::RVec3::sZero(), collector,
-                {}, {}, body_filter);
+    // Pass 2: Dynamic-vs-dynamic relative swept TOI (handles fast head-on vehicles accurately
+    // using live segment poses rather than stale cached body poses).
+    for (size_t i = 0; i < runtimes.size(); ++i) {
+        const auto& rta = runtimes[i];
+        if (rta.seg->is_breakpoint) continue;
+        const EntityBodyRecord* eba = impl_->FindEntityBody(rta.seg->entity);
+        if (!eba || !eba->shape) continue;
 
-            for (const auto& hit : collector.mHits) {
-                const ProxyRecord* other = impl_->FindRecordByBodyId(hit.mBodyID2);
-                if (!other) continue;
-                CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec.proxy, other->proxy);
+        for (size_t j = i + 1; j < runtimes.size(); ++j) {
+            const auto& rtb = runtimes[j];
+            if (rtb.seg->is_breakpoint) continue;
+            const EntityBodyRecord* ebb = impl_->FindEntityBody(rtb.seg->entity);
+            if (!ebb || !ebb->shape) continue;
+
+            double t_ov0 = std::max(rta.eff_start, rtb.eff_start);
+            double t_ov1 = std::min(rta.eff_end, rtb.eff_end);
+            double dt_ov = t_ov1 - t_ov0;
+            if (dt_ov < 0.0) continue;
+
+            Transform3f pa0 = rta.EvalPose(t_ov0);
+            Transform3f pa1 = rta.EvalPose(t_ov1);
+            Transform3f pb0 = rtb.EvalPose(t_ov0);
+            Transform3f pb1 = rtb.EvalPose(t_ov1);
+
+            float margin_a = rta.has_accel ? 0.125f * rta.seg->accel.Length() *
+                                                 static_cast<float>(dt_ov * dt_ov)
+                                           : 0.0f;
+            float margin_b = rtb.has_accel ? 0.125f * rtb.seg->accel.Length() *
+                                                 static_cast<float>(dt_ov * dt_ov)
+                                           : 0.0f;
+            Aabb3f swept_a = ComputeShapeSweptWorldAabb(eba->shape.GetPtr(), pa0, pa1, margin_a);
+            Aabb3f swept_b = ComputeShapeSweptWorldAabb(ebb->shape.GetPtr(), pb0, pb1, margin_b);
+            if (!swept_a.Intersects(swept_b)) continue;
+
+            Vec3f rel_disp = (pa1.translation - pa0.translation) -
+                             (pb1.translation - pb0.translation);
+            JPH::Mat44 world_a = JPH::Mat44::sRotationTranslation(
+                ToJoltQuat(pa0.rotation), ToJoltVec3(pa0.translation));
+            JPH::Mat44 world_b = JPH::Mat44::sRotationTranslation(
+                ToJoltQuat(pb0.rotation), ToJoltVec3(pb0.translation));
+            JPH::Mat44 com_b = world_b.PreTranslated(ebb->shape->GetCenterOfMass());
+
+            JPH::ShapeCast rel_cast = JPH::ShapeCast::sFromWorldTransform(
+                eba->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), world_a, ToJoltVec3(rel_disp));
+            JPH::AllHitCollisionCollector<JPH::CastShapeCollector> rel_coll;
+            JPH::CollisionDispatch::sCastShapeVsShapeWorldSpace(
+                rel_cast, cast_settings, ebb->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f),
+                JPH::ShapeFilter(), com_b, JPH::SubShapeIDCreator(), JPH::SubShapeIDCreator(),
+                rel_coll);
+
+            for (const auto& rh : rel_coll.mHits) {
+                const ProxyRecord* rec_a =
+                    impl_->ResolveProxy(rta.seg->entity, eba->shape.GetPtr(), rh.mSubShapeID1);
+                const ProxyRecord* rec_b =
+                    impl_->ResolveProxy(rtb.seg->entity, ebb->shape.GetPtr(), rh.mSubShapeID2);
+                if (!rec_a || !rec_b) continue;
+                CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec_a->proxy, rec_b->proxy);
                 if (pol == CollisionPolicy::kIgnore) continue;
-                double toi = t0 + static_cast<double>(std::clamp(hit.mFraction, 0.0f, 1.0f)) * dt;
+                double toi = t_ov0 +
+                             static_cast<double>(std::clamp(rh.mFraction, 0.0f, 1.0f)) * dt_ov;
                 earliest_toi = std::min(earliest_toi, toi);
-                candidates.insert(CandidatePair::MakeCanonical(rec.proxy.Key(), other->proxy.Key(), pol));
+                candidates.insert(
+                    CandidatePair::MakeCanonical(rec_a->proxy.Key(), rec_b->proxy.Key(), pol));
             }
         }
     }
@@ -811,6 +1301,7 @@ SolveResult JoltPhysicsBackend::SolveContacts(RunBatchId run_batch,
                                               const std::vector<MotionSegment>& segments,
                                               RationalTime commit_time,
                                               const DynamicSurfaceState& surface_state) {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     SolveResult result;
     std::string err_msg;
     SimErrorCode tc =
@@ -821,7 +1312,7 @@ SolveResult JoltPhysicsBackend::SolveContacts(RunBatchId run_batch,
         return result;
     }
 
-    impl_->EnsureBodiesSynced();
+    impl_->EnsureBodiesSyncedLocked();
 
     // Sort segments canonically by EntityId so Jolt sees identical state setup order across runs.
     std::vector<MotionSegment> sorted_segs = segments;
@@ -837,134 +1328,226 @@ SolveResult JoltPhysicsBackend::SolveContacts(RunBatchId run_batch,
         return result;
     }
 
-    double min_t_start = sorted_segs.front().t_start.ToSecondsDouble();
-    double max_t_end = sorted_segs.front().t_end.ToSecondsDouble();
-    for (const auto& s : sorted_segs) {
-        min_t_start = std::min(min_t_start, s.t_start.ToSecondsDouble());
-        max_t_end = std::max(max_t_end, s.t_end.ToSecondsDouble());
+    // Build per-entity runtime windows clamped to commit_time so slower multi-rate segments
+    // do not over-advance faster entities past their individual [t_start, t_end] intervals.
+    std::vector<SegmentRuntime> runtimes;
+    runtimes.reserve(sorted_segs.size());
+    std::set<EntityId> segmented_entities;
+    std::unordered_set<uint32_t> segmented_body_ids;
+    std::vector<double> breakpoints;
+    breakpoints.reserve(sorted_segs.size() * 2u);
+
+    for (const auto& seg : sorted_segs) {
+        SegmentRuntime rt;
+        rt.seg = &seg;
+        rt.eff_end_rt = (seg.t_start <= commit_time && commit_time < seg.t_end)
+                            ? commit_time
+                            : seg.t_end;
+        rt.seg_t0 = seg.t_start.ToSecondsDouble();
+        rt.seg_t1 = seg.t_end.ToSecondsDouble();
+        rt.eff_start = rt.seg_t0;
+        rt.eff_end = rt.eff_end_rt.ToSecondsDouble();
+        rt.has_accel = seg.accel.LengthSq() > 1e-10f;
+        bool has_disp = (seg.pose_end.translation - seg.pose_start.translation).LengthSq() > 1e-12f;
+        rt.use_kinematic_only =
+            (!seg.has_analytic_eval && !has_disp &&
+             (seg.vel_start.LengthSq() > 1e-12f || rt.has_accel));
+
+        breakpoints.push_back(rt.eff_start);
+        breakpoints.push_back(rt.eff_end);
+
+        segmented_entities.insert(seg.entity);
+        if (const EntityBodyRecord* eb = impl_->FindEntityBody(seg.entity)) {
+            if (!eb->is_static_body && !eb->body_id.IsInvalid()) {
+                segmented_body_ids.insert(eb->body_id.GetIndexAndSequenceNumber());
+            }
+        }
+        runtimes.push_back(rt);
     }
-    const double dt = std::max(0.0, max_t_end - min_t_start);
+
+    // Deduplicate and sort slice breakpoints.
+    std::sort(breakpoints.begin(), breakpoints.end());
+    std::vector<double> unique_bp;
+    unique_bp.reserve(breakpoints.size());
+    for (double t : breakpoints) {
+        if (unique_bp.empty() || t - unique_bp.back() > 1e-9) {
+            unique_bp.push_back(t);
+        }
+    }
+    const double global_t_start = unique_bp.front();
 
     JPH::BodyInterface& bi = impl_->physics_system_->GetBodyInterfaceNoLock();
 
-    // Map EntityId -> segment and place each dynamic body at segment start pose & velocity.
-    std::map<EntityId, const MotionSegment*> seg_by_entity;
-    std::map<EntityId, Vec3f> initial_vel_by_entity;
-    for (const auto& seg : sorted_segs) {
-        seg_by_entity[seg.entity] = &seg;
-        double seg_dt = std::max(0.0, (seg.t_end - seg.t_start).ToSecondsDouble());
-        Vec3f v0 = seg.vel_start;
-        if (v0.LengthSq() < 1e-12f && seg_dt > 1e-9) {
-            Vec3f disp = seg.pose_end.translation - seg.pose_start.translation;
-            v0 = disp / static_cast<float>(seg_dt);
-        }
-        initial_vel_by_entity[seg.entity] = v0;
+    // Place every segmented dynamic body at its starting pose initially (zero velocity until its
+    // active slice begins).
+    for (auto& rt : runtimes) {
+        auto ebit = impl_->entity_bodies_.find(rt.seg->entity);
+        if (ebit == impl_->entity_bodies_.end()) continue;
+        EntityBodyRecord& eb = ebit->second;
+        if (eb.is_static_body || eb.body_id.IsInvalid()) continue;
 
-        for (auto& kv : impl_->proxies_) {
-            ProxyRecord& rec = kv.second;
-            if (rec.proxy.entity != seg.entity || rec.body_id.IsInvalid()) continue;
-            if (rec.proxy.is_static || rec.proxy.shape_type == ShapeType::kStaticMesh) continue;
-
-            rec.world_pose = seg.pose_start;
-            bi.SetPositionAndRotation(
-                rec.body_id,
-                ToJoltVec3(seg.pose_start.translation),
-                ToJoltQuat(seg.pose_start.rotation),
-                JPH::EActivation::Activate);
-            bi.SetLinearAndAngularVelocity(
-                rec.body_id,
-                ToJoltVec3(v0),
-                ToJoltVec3(seg.angular_vel));
-            bi.SetMotionQuality(rec.body_id, JPH::EMotionQuality::LinearCast);
-        }
+        Transform3f init_pose = rt.EvalPose(rt.eff_start);
+        eb.world_pose = init_pose;
+        Impl::SetBodyPoseAndVelocity(bi, eb, init_pose, Vec3f{}, Vec3f{});
     }
 
-    // Precompute exact continuous swept TOIs using Jolt NarrowPhaseQuery::CastShape for all
-    // moving dynamic convex proxies (including dynamic-vs-dynamic relative casts!).
+    // Precompute exact continuous swept TOIs (Pass 1: vs static/unsegmented, Pass 2: dynamic-vs-dynamic
+    // with exact relative displacement so fast head-on vehicles never miss).
     std::map<ProxyPairKey, double> exact_toi_map;
     std::vector<RawContactObservation> detect_only_swept_obs;
     uint32_t ccd_queries = 0;
 
-    if (dt > 0.0) {
-        for (const auto& kv : impl_->proxies_) {
-            const ProxyRecord& rec = kv.second;
-            if (rec.proxy.is_static || !rec.shape || rec.body_id.IsInvalid()) continue;
-            auto sit = seg_by_entity.find(rec.proxy.entity);
-            if (sit == seg_by_entity.end()) continue;
-            const MotionSegment& seg = *sit->second;
-            Vec3f v0 = initial_vel_by_entity[rec.proxy.entity];
-            Vec3f disp = v0 * static_cast<float>(dt);
-            if (disp.LengthSq() < 1e-12f) continue;
+    JPH::ShapeCastSettings cast_settings;
+    cast_settings.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces;
+    cast_settings.mBackFaceModeConvex = JPH::EBackFaceMode::CollideWithBackFaces;
+    cast_settings.mReturnDeepestPoint = true;
 
-            JPH::RMat44 start_mat = JPH::RMat44::sRotationTranslation(
-                ToJoltQuat(seg.pose_start.rotation), ToJoltVec3(seg.pose_start.translation));
-            JPH::RShapeCast shape_cast = JPH::RShapeCast::sFromWorldTransform(
-                rec.shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat, ToJoltVec3(disp));
+    IgnoreBodySetFilter non_seg_filter(segmented_body_ids);
+    for (const auto& rt : runtimes) {
+        const double eff_dt = rt.eff_end - rt.eff_start;
+        if (eff_dt <= 0.0 || rt.seg->is_breakpoint) continue;
+        const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
+        if (!eb || eb->is_static_body || !eb->shape || eb->body_id.IsInvalid()) continue;
 
-            JPH::ShapeCastSettings cast_settings;
-            cast_settings.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces;
-            cast_settings.mBackFaceModeConvex = JPH::EBackFaceMode::CollideWithBackFaces;
-            cast_settings.mReturnDeepestPoint = true;
+        Transform3f p0 = rt.EvalPose(rt.eff_start);
+        Transform3f p1 = rt.EvalPose(rt.eff_end);
+        Vec3f disp = p1.translation - p0.translation;
+        if (disp.LengthSq() < 1e-12f) continue;
 
-            JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
-            IgnoreSingleBodyFilter filter(rec.body_id);
-            impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
-                shape_cast, cast_settings, JPH::RVec3::sZero(), collector,
-                {}, {}, filter);
+        JPH::RMat44 start_mat = JPH::RMat44::sRotationTranslation(
+            ToJoltQuat(p0.rotation), ToJoltVec3(p0.translation));
+        JPH::RShapeCast shape_cast = JPH::RShapeCast::sFromWorldTransform(
+            eb->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat, ToJoltVec3(disp));
+
+        JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
+        impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
+            shape_cast, cast_settings, JPH::RVec3::sZero(), collector,
+            {}, {}, non_seg_filter);
+        ++ccd_queries;
+
+        Vec3f v_avg = disp / static_cast<float>(eff_dt);
+        for (const auto& hit : collector.mHits) {
+            auto other_eid = impl_->FindEntityByBodyId(hit.mBodyID2);
+            if (!other_eid.has_value()) continue;
+            const EntityBodyRecord* other_eb = impl_->FindEntityBody(*other_eid);
+            if (!other_eb) continue;
+            const ProxyRecord* rec_a =
+                impl_->ResolveProxy(rt.seg->entity, eb->shape.GetPtr(), hit.mSubShapeID1);
+            const ProxyRecord* rec_b =
+                impl_->ResolveProxy(*other_eid, other_eb->shape.GetPtr(), hit.mSubShapeID2);
+            if (!rec_a || !rec_b) continue;
+            CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec_a->proxy, rec_b->proxy);
+            if (pol == CollisionPolicy::kIgnore) continue;
+
+            double toi_s = rt.eff_start +
+                           static_cast<double>(std::clamp(hit.mFraction, 0.0f, 1.0f)) * eff_dt;
+            ProxyPairKey pk = ProxyPairKey::Make(rec_a->proxy.Key(), rec_b->proxy.Key());
+            auto eit = exact_toi_map.find(pk);
+            if (eit == exact_toi_map.end() || toi_s < eit->second) {
+                exact_toi_map[pk] = toi_s;
+            }
+
+            if (pol == CollisionPolicy::kDetectOnly ||
+                CollisionPairMatrix::IsTriggerPair(rec_a->proxy, rec_b->proxy)) {
+                RawContactObservation obs;
+                obs.proxy_a = rec_a->proxy.Key();
+                obs.proxy_b = rec_b->proxy.Key();
+                obs.contact_point = FromJoltVec3(hit.mContactPointOn1);
+                obs.normal_a_to_b = FromJoltVec3(hit.mPenetrationAxis).Normalized();
+                obs.relative_normal_vel = (-v_avg).Dot(obs.normal_a_to_b);
+                obs.material_a = rec_a->proxy.material;
+                obs.material_b = rec_b->proxy.material;
+                obs.toi_s = toi_s;
+                obs.ccd_exact = true;
+                obs.is_pass_through = true;
+                detect_only_swept_obs.push_back(obs);
+            }
+        }
+    }
+
+    // Pass 2: Dynamic-vs-dynamic relative cast for every overlapping pair of active segments.
+    for (size_t i = 0; i < runtimes.size(); ++i) {
+        const auto& rta = runtimes[i];
+        if (rta.seg->is_breakpoint) continue;
+        const EntityBodyRecord* eba = impl_->FindEntityBody(rta.seg->entity);
+        if (!eba || eba->is_static_body || !eba->shape || eba->body_id.IsInvalid()) continue;
+
+        for (size_t j = i + 1; j < runtimes.size(); ++j) {
+            const auto& rtb = runtimes[j];
+            if (rtb.seg->is_breakpoint) continue;
+            const EntityBodyRecord* ebb = impl_->FindEntityBody(rtb.seg->entity);
+            if (!ebb || ebb->is_static_body || !ebb->shape || ebb->body_id.IsInvalid()) continue;
+
+            double t_ov0 = std::max(rta.eff_start, rtb.eff_start);
+            double t_ov1 = std::min(rta.eff_end, rtb.eff_end);
+            double dt_ov = t_ov1 - t_ov0;
+            if (dt_ov <= 0.0) continue;
+
+            Transform3f pa0 = rta.EvalPose(t_ov0);
+            Transform3f pa1 = rta.EvalPose(t_ov1);
+            Transform3f pb0 = rtb.EvalPose(t_ov0);
+            Transform3f pb1 = rtb.EvalPose(t_ov1);
+
+            float margin_a = rta.has_accel ? 0.125f * rta.seg->accel.Length() *
+                                                 static_cast<float>(dt_ov * dt_ov)
+                                           : 0.0f;
+            float margin_b = rtb.has_accel ? 0.125f * rtb.seg->accel.Length() *
+                                                 static_cast<float>(dt_ov * dt_ov)
+                                           : 0.0f;
+            Aabb3f swept_a = ComputeShapeSweptWorldAabb(eba->shape.GetPtr(), pa0, pa1, margin_a);
+            Aabb3f swept_b = ComputeShapeSweptWorldAabb(ebb->shape.GetPtr(), pb0, pb1, margin_b);
+            if (!swept_a.Intersects(swept_b)) continue;
+
+            Vec3f disp_a = pa1.translation - pa0.translation;
+            Vec3f disp_b = pb1.translation - pb0.translation;
+            Vec3f rel_disp = disp_a - disp_b;
+
+            JPH::Mat44 world_a = JPH::Mat44::sRotationTranslation(
+                ToJoltQuat(pa0.rotation), ToJoltVec3(pa0.translation));
+            JPH::Mat44 world_b = JPH::Mat44::sRotationTranslation(
+                ToJoltQuat(pb0.rotation), ToJoltVec3(pb0.translation));
+            JPH::Mat44 com_b = world_b.PreTranslated(ebb->shape->GetCenterOfMass());
+
+            JPH::ShapeCast rel_cast = JPH::ShapeCast::sFromWorldTransform(
+                eba->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), world_a, ToJoltVec3(rel_disp));
+            JPH::AllHitCollisionCollector<JPH::CastShapeCollector> rel_coll;
+            JPH::CollisionDispatch::sCastShapeVsShapeWorldSpace(
+                rel_cast, cast_settings, ebb->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f),
+                JPH::ShapeFilter(), com_b, JPH::SubShapeIDCreator(), JPH::SubShapeIDCreator(),
+                rel_coll);
             ++ccd_queries;
 
-            for (const auto& hit : collector.mHits) {
-                const ProxyRecord* other = impl_->FindRecordByBodyId(hit.mBodyID2);
-                if (!other) continue;
-                CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec.proxy, other->proxy);
+            Vec3f va_avg = disp_a / static_cast<float>(dt_ov);
+            Vec3f vb_avg = disp_b / static_cast<float>(dt_ov);
+            for (const auto& rh : rel_coll.mHits) {
+                const ProxyRecord* rec_a =
+                    impl_->ResolveProxy(rta.seg->entity, eba->shape.GetPtr(), rh.mSubShapeID1);
+                const ProxyRecord* rec_b =
+                    impl_->ResolveProxy(rtb.seg->entity, ebb->shape.GetPtr(), rh.mSubShapeID2);
+                if (!rec_a || !rec_b) continue;
+                CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec_a->proxy, rec_b->proxy);
                 if (pol == CollisionPolicy::kIgnore) continue;
 
-                // For dynamic-vs-dynamic relative motion, refine fraction with relative velocity
-                // when other body is also moving in this step.
-                double toi_s = min_t_start +
-                               static_cast<double>(std::clamp(hit.mFraction, 0.0f, 1.0f)) * dt;
-                auto oit = initial_vel_by_entity.find(other->proxy.entity);
-                if (!other->proxy.is_static && oit != initial_vel_by_entity.end()) {
-                    Vec3f v_rel = v0 - oit->second;
-                    Vec3f rel_disp = v_rel * static_cast<float>(dt);
-                    if (rel_disp.LengthSq() > 1e-12f) {
-                        JPH::RShapeCast rel_cast = JPH::RShapeCast::sFromWorldTransform(
-                            rec.shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat,
-                            ToJoltVec3(rel_disp));
-                        JPH::AllHitCollisionCollector<JPH::CastShapeCollector> rel_coll;
-                        impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
-                            rel_cast, cast_settings, JPH::RVec3::sZero(), rel_coll,
-                            {}, {}, filter);
-                        for (const auto& rh : rel_coll.mHits) {
-                            if (rh.mBodyID2 == other->body_id) {
-                                toi_s = min_t_start +
-                                        static_cast<double>(std::clamp(rh.mFraction, 0.0f, 1.0f)) *
-                                            dt;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                ProxyPairKey pk = ProxyPairKey::Make(rec.proxy.Key(), other->proxy.Key());
+                const float f = std::clamp(rh.mFraction, 0.0f, 1.0f);
+                double toi_s = t_ov0 + static_cast<double>(f) * dt_ov;
+                ProxyPairKey pk = ProxyPairKey::Make(rec_a->proxy.Key(), rec_b->proxy.Key());
                 auto eit = exact_toi_map.find(pk);
                 if (eit == exact_toi_map.end() || toi_s < eit->second) {
                     exact_toi_map[pk] = toi_s;
                 }
 
-                // For DetectOnly / TriggerZone pass-throughs, ensure fast sweeps still emit
-                // exact contact observations even if substeps step past a thin sensor volume.
                 if (pol == CollisionPolicy::kDetectOnly ||
-                    CollisionPairMatrix::IsTriggerPair(rec.proxy, other->proxy)) {
+                    CollisionPairMatrix::IsTriggerPair(rec_a->proxy, rec_b->proxy)) {
                     RawContactObservation obs;
-                    obs.proxy_a = rec.proxy.Key();
-                    obs.proxy_b = other->proxy.Key();
-                    obs.contact_point = FromJoltVec3(hit.mContactPointOn1);
-                    obs.normal_a_to_b = FromJoltVec3(hit.mPenetrationAxis).Normalized();
-                    Vec3f v_other = (oit != initial_vel_by_entity.end()) ? oit->second : Vec3f{};
-                    obs.relative_normal_vel = (v_other - v0).Dot(obs.normal_a_to_b);
-                    obs.material_a = rec.proxy.material;
-                    obs.material_b = other->proxy.material;
+                    obs.proxy_a = rec_a->proxy.Key();
+                    obs.proxy_b = rec_b->proxy.Key();
+                    // Relative shape cast holds B at pb0 while sweeping A by (disp_a - disp_b);
+                    // shift contact point by +disp_b * f to transform into world space at toi_s.
+                    obs.contact_point = FromJoltVec3(rh.mContactPointOn1) + disp_b * f;
+                    obs.normal_a_to_b = FromJoltVec3(rh.mPenetrationAxis).Normalized();
+                    obs.relative_normal_vel = (vb_avg - va_avg).Dot(obs.normal_a_to_b);
+                    obs.material_a = rec_a->proxy.material;
+                    obs.material_b = rec_b->proxy.material;
                     obs.toi_s = toi_s;
                     obs.ccd_exact = true;
                     obs.is_pass_through = true;
@@ -974,41 +1557,125 @@ SolveResult JoltPhysicsBackend::SolveContacts(RunBatchId run_batch,
         }
     }
 
-    // Step Jolt PhysicsSystem deterministically (0 worker threads, CROSS_PLATFORM_DETERMINISTIC).
-    impl_->contact_listener_.BeginStep(min_t_start, dt, surface_state, exact_toi_map);
-    uint32_t substeps = 1;
-    if (dt > 0.0) {
-        // Choose collision steps so substep <= 1/120 s (capped to [1, 64]), ensuring LinearCast
-        // CCD resolves thin walls and multi-body impacts cleanly.
-        int desired_steps = static_cast<int>(std::ceil(dt * 120.0));
-        int collision_steps = std::clamp(desired_steps, 1, 64);
-        substeps = static_cast<uint32_t>(collision_steps);
-        // Step one collision substep per Update call to keep substep size <= 1/120 s and
-        // allow Jolt's LinearCast + constraint solver to handle large segment intervals smoothly.
-        const float sub_dt = static_cast<float>(dt / static_cast<double>(collision_steps));
-        for (int s = 0; s < collision_steps; ++s) {
-            impl_->physics_system_->Update(sub_dt, 1, &impl_->temp_allocator_, &impl_->job_system_);
-        }
-    }
+    // Step Jolt PhysicsSystem deterministically slice-by-slice across unique multi-rate breakpoints
+    // (0 worker threads, CROSS_PLATFORM_DETERMINISTIC).
+    impl_->contact_listener_.BeginStep(global_t_start, surface_state, exact_toi_map, segmented_entities);
+    uint32_t total_substeps = 0;
 
-    // Combine listener observations with any swept DetectOnly observations, and sort canonically.
-    std::vector<RawContactObservation> all_obs = impl_->contact_listener_.Observations();
-    for (const auto& d_obs : detect_only_swept_obs) {
-        ProxyPairKey pk = ProxyPairKey::Make(d_obs.proxy_a, d_obs.proxy_b);
-        bool already_recorded = false;
-        for (const auto& existing : all_obs) {
-            if (ProxyPairKey::Make(existing.proxy_a, existing.proxy_b) == pk) {
-                already_recorded = true;
-                break;
+    if (unique_bp.size() >= 2u) {
+        const double total_span = unique_bp.back() - unique_bp.front();
+        const int max_total_steps = 64;
+        for (size_t si = 0; si + 1u < unique_bp.size(); ++si) {
+            const double slice_t0 = unique_bp[si];
+            const double slice_t1 = unique_bp[si + 1u];
+            const double slice_dt = slice_t1 - slice_t0;
+            if (slice_dt <= 1e-12) continue;
+
+            std::set<EntityId> active_slice_entities;
+            for (auto& rt : runtimes) {
+                auto ebit = impl_->entity_bodies_.find(rt.seg->entity);
+                if (ebit == impl_->entity_bodies_.end()) continue;
+                EntityBodyRecord& eb = ebit->second;
+                if (eb.is_static_body || eb.body_id.IsInvalid()) continue;
+
+                bool active_now = !rt.seg->is_breakpoint &&
+                                  (rt.eff_start <= slice_t0 + 1e-9) &&
+                                  (rt.eff_end >= slice_t1 - 1e-9);
+                if (active_now) {
+                    active_slice_entities.insert(rt.seg->entity);
+                    if (!rt.activated) {
+                        Transform3f p_start = rt.EvalPose(slice_t0);
+                        Vec3f v_start = rt.EvalVel(slice_t0);
+                        Vec3f w_start = rt.EvalAngularVel();
+                        Impl::SetBodyPoseAndVelocity(bi, eb, p_start, v_start, w_start);
+                        rt.activated = true;
+                    }
+                } else {
+                    bi.SetLinearAndAngularVelocity(eb.body_id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+                }
+            }
+
+            if (active_slice_entities.empty()) continue;
+
+            int proportional_cap = std::max(
+                1, static_cast<int>(std::ceil(max_total_steps * (slice_dt / std::max(1e-9, total_span)))));
+            int desired_steps = static_cast<int>(std::ceil(slice_dt * 120.0));
+            int slice_steps = std::clamp(desired_steps, 1, proportional_cap);
+            const double sub_dt_d = slice_dt / static_cast<double>(slice_steps);
+            const float sub_dt_f = static_cast<float>(sub_dt_d);
+
+            for (int s = 0; s < slice_steps; ++s) {
+                const double sub_t0 = slice_t0 + static_cast<double>(s) * sub_dt_d;
+                const double sub_t1 = sub_t0 + sub_dt_d;
+                impl_->contact_listener_.SetSubstepSlice(sub_t0, &active_slice_entities);
+
+                // For active accelerating / analytic segments that have not collided yet,
+                // apply exact substep average velocity so Jolt integrates curved/accelerating
+                // motion accurately and has accurate impact velocity at TOI.
+                const auto& collided_so_far = impl_->contact_listener_.CollidingEntities();
+                for (const auto& rt : runtimes) {
+                    if (active_slice_entities.count(rt.seg->entity) == 0) continue;
+                    if (!rt.has_accel && !rt.seg->has_analytic_eval) continue;
+                    if (collided_so_far.count(rt.seg->entity) > 0) continue;
+
+                    const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
+                    if (!eb || eb->is_static_body || eb->body_id.IsInvalid()) continue;
+
+                    Transform3f ps0 = rt.EvalPose(sub_t0);
+                    Transform3f ps1 = rt.EvalPose(sub_t1);
+                    Vec3f v_sub = (ps1.translation - ps0.translation) / sub_dt_f;
+                    Impl::SetBodyLinearVelocityFromOrigin(bi, *eb, v_sub);
+                }
+
+                impl_->physics_system_->Update(
+                    sub_dt_f, 1, &impl_->temp_allocator_, &impl_->job_system_);
+                ++total_substeps;
+            }
+
+            // Capture final Jolt states for entities whose effective interval ended at slice_t1,
+            // and freeze them so subsequent slices never advance them further.
+            for (auto& rt : runtimes) {
+                if (rt.captured || active_slice_entities.count(rt.seg->entity) == 0) continue;
+                if (rt.eff_end <= slice_t1 + 1e-9) {
+                    const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
+                    if (eb && !eb->is_static_body && !eb->body_id.IsInvalid()) {
+                        Impl::ReadBodyPoseAndVelocity(
+                            bi, *eb, rt.captured_pose, rt.captured_vel, rt.captured_ang_vel);
+                        bi.SetLinearAndAngularVelocity(
+                            eb->body_id, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+                    }
+                    rt.captured = true;
+                }
             }
         }
-        if (!already_recorded) {
+    }
+    if (total_substeps == 0) {
+        total_substeps = 1;
+    }
+
+    // Combine deduplicated listener observations with any swept DetectOnly observations.
+    std::vector<RawContactObservation> all_obs = impl_->contact_listener_.DeduplicatedObservations();
+    std::map<ProxyPairKey, size_t> recorded_pair_index;
+    for (size_t i = 0; i < all_obs.size(); ++i) {
+        recorded_pair_index[ProxyPairKey::Make(all_obs[i].proxy_a, all_obs[i].proxy_b)] = i;
+    }
+    for (const auto& d_obs : detect_only_swept_obs) {
+        ProxyPairKey pk = ProxyPairKey::Make(d_obs.proxy_a, d_obs.proxy_b);
+        auto rit = recorded_pair_index.find(pk);
+        if (rit == recorded_pair_index.end()) {
+            recorded_pair_index[pk] = all_obs.size();
             all_obs.push_back(d_obs);
+        } else {
+            RawContactObservation& existing = all_obs[rit->second];
+            if (!existing.impulse_ns.has_value() && d_obs.ccd_exact) {
+                existing.contact_point = d_obs.contact_point;
+                existing.toi_s = std::min(existing.toi_s, d_obs.toi_s);
+                existing.ccd_exact = true;
+            }
         }
     }
 
-    // Deterministically sort raw observations by canonical (EntityA, EntityB, part_a, part_b, toi_s)
-    // before passing into CollisionEventManager.
+    // Deterministically sort raw observations by canonical (ProxyPairKey, toi_s).
     std::sort(all_obs.begin(), all_obs.end(),
               [](const RawContactObservation& lhs, const RawContactObservation& rhs) {
                   ProxyPairKey lk = ProxyPairKey::Make(lhs.proxy_a, lhs.proxy_b);
@@ -1018,63 +1685,75 @@ SolveResult JoltPhysicsBackend::SolveContacts(RunBatchId run_batch,
               });
 
     result.events = impl_->event_manager_.ProcessStepContacts(run_batch, commit_time, all_obs);
-    result.total_substeps = substeps;
+    result.total_substeps = total_substeps;
     result.total_ccd_queries = ccd_queries;
     result.total_narrowphase_checks = static_cast<uint32_t>(all_obs.size());
 
     // Build candidate ProposedEntityState list (strictly sorted by EntityId for single-owner commit).
     const auto& colliding_entities = impl_->contact_listener_.CollidingEntities();
-    result.proposed_states.reserve(sorted_segs.size());
-    for (const auto& seg : sorted_segs) {
+    result.proposed_states.reserve(runtimes.size());
+    for (const auto& rt : runtimes) {
+        const MotionSegment& seg = *rt.seg;
         ProposedEntityState ps;
         ps.entity = seg.entity;
-        ps.time = commit_time;
+        ps.time = rt.eff_end_rt;
 
-        // Read post-step state from the first dynamic proxy of this entity in canonical order.
-        const ProxyRecord* primary_rec = nullptr;
-        for (const auto& kv : impl_->proxies_) {
-            if (kv.first.entity == seg.entity && !kv.second.proxy.is_static &&
-                !kv.second.body_id.IsInvalid()) {
-                primary_rec = &kv.second;
-                break;
+        auto ebit = impl_->entity_bodies_.find(seg.entity);
+        EntityBodyRecord* eb = (ebit != impl_->entity_bodies_.end() &&
+                                !ebit->second.is_static_body &&
+                                !ebit->second.body_id.IsInvalid())
+                                   ? &ebit->second
+                                   : nullptr;
+
+        const bool had_collision = (colliding_entities.count(seg.entity) > 0);
+        const Vec3f expected_vel_end = rt.EvalVel(rt.eff_end);
+
+        if (eb) {
+            if (!had_collision &&
+                (seg.is_breakpoint || rt.has_accel || seg.has_analytic_eval || rt.use_kinematic_only ||
+                 (rt.eff_end <= rt.eff_start + 1e-12))) {
+                // Collision-free accelerating / analytic / breakpoint / zero-dt body:
+                // commit exact segment endpoint pose & velocity and sync Jolt body pose.
+                ps.pose = rt.EvalPose(rt.eff_end);
+                ps.velocity = expected_vel_end;
+                ps.angular_velocity = rt.EvalAngularVel();
+                ps.has_velocity_discontinuity = false;
+                Impl::SetBodyPoseAndVelocity(bi, *eb, ps.pose, ps.velocity, ps.angular_velocity);
+            } else if (rt.captured) {
+                ps.pose = rt.captured_pose;
+                ps.velocity = rt.captured_vel;
+                ps.angular_velocity = rt.captured_ang_vel;
+                ps.has_velocity_discontinuity =
+                    had_collision || ((ps.velocity - expected_vel_end).Length() > 1e-3f);
+                // Keep Jolt body at its captured final pose/velocity for subsequent queries.
+                Impl::SetBodyPoseAndVelocity(bi, *eb, ps.pose, ps.velocity, ps.angular_velocity);
+            } else {
+                Impl::ReadBodyPoseAndVelocity(bi, *eb, ps.pose, ps.velocity, ps.angular_velocity);
+                ps.has_velocity_discontinuity =
+                    had_collision || ((ps.velocity - expected_vel_end).Length() > 1e-3f);
             }
-        }
 
-        if (primary_rec) {
-            JPH::RVec3 pos;
-            JPH::Quat rot;
-            bi.GetPositionAndRotation(primary_rec->body_id, pos, rot);
-            JPH::Vec3 lin_v = bi.GetLinearVelocity(primary_rec->body_id);
-            JPH::Vec3 ang_v = bi.GetAngularVelocity(primary_rec->body_id);
-
-            ps.pose.translation = FromJoltVec3(pos);
-            ps.pose.rotation = FromJoltQuat(rot);
-            ps.velocity = FromJoltVec3(lin_v);
-            ps.angular_velocity = FromJoltVec3(ang_v);
-
-            Vec3f v0 = initial_vel_by_entity[seg.entity];
-            ps.has_velocity_discontinuity =
-                (colliding_entities.count(seg.entity) > 0) ||
-                ((ps.velocity - v0).Length() > 1e-3f);
-
-            // Update cached world_pose on proxy record.
-            for (auto& kv : impl_->proxies_) {
-                if (kv.first.entity == seg.entity) {
-                    kv.second.world_pose = ps.pose;
-                }
+            eb->world_pose = ps.pose;
+            ProxyKey lower{seg.entity, 0u};
+            for (auto pit = impl_->proxies_.lower_bound(lower);
+                 pit != impl_->proxies_.end() && pit->first.entity == seg.entity;
+                 ++pit) {
+                pit->second.world_pose = ps.pose;
             }
         } else {
-            ps.pose = seg.pose_end;
-            ps.velocity = seg.vel_end;
-            ps.angular_velocity = seg.angular_vel;
+            ps.pose = rt.EvalPose(rt.eff_end);
+            ps.velocity = expected_vel_end;
+            ps.angular_velocity = rt.EvalAngularVel();
             ps.has_velocity_discontinuity = false;
         }
 
         ps.post_impact_segment = seg;
+        ps.post_impact_segment.t_end = rt.eff_end_rt;
         ps.post_impact_segment.pose_end = ps.pose;
         ps.post_impact_segment.vel_end = ps.velocity;
         ps.post_impact_segment.angular_vel = ps.angular_velocity;
-        ps.post_impact_segment.is_breakpoint = ps.has_velocity_discontinuity;
+        ps.post_impact_segment.is_breakpoint = seg.is_breakpoint;
+        ps.post_impact_segment.has_velocity_discontinuity = ps.has_velocity_discontinuity;
         result.proposed_states.push_back(std::move(ps));
     }
 
@@ -1086,12 +1765,12 @@ SolveResult JoltPhysicsBackend::SolveContacts(RunBatchId run_batch,
 }
 
 void JoltPhysicsBackend::Reset() {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     impl_->DestroyAllJoltBodies();
     impl_->proxies_.clear();
     impl_->pair_matrix_.ResetDefaults();
     impl_->event_manager_.Clear();
     impl_->InitPhysicsSystem();
-    impl_->bodies_dirty_ = true;
     impl_->has_last_commit_ = false;
     impl_->last_run_batch_ = 0;
     impl_->last_commit_time_ = RationalTime{};
@@ -1113,11 +1792,19 @@ DeterminismCheckReport JoltPhysicsBackend::VerifyDeterminism(
         return report;
     }
 
+    SolverConfig cfg_copy{};
+    IMaterialDatabase* mat_db = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex_);
+        cfg_copy = impl_->config_;
+        mat_db = impl_->material_db_;
+    }
+
     std::vector<SolveResult> results;
     results.reserve(runs);
 
     for (uint32_t r = 0; r < runs; ++r) {
-        JoltPhysicsBackend trial(impl_->config_, impl_->material_db_);
+        JoltPhysicsBackend trial(cfg_copy, mat_db);
 
         std::vector<size_t> proxy_order(proxies.size());
         for (size_t i = 0; i < proxies.size(); ++i) proxy_order[i] = i;
@@ -1222,7 +1909,8 @@ std::vector<RayHit> JoltPhysicsBackend::TraceRayMultiHit(const RayQuery& query,
         return out;
     }
 
-    impl_->EnsureBodiesSynced();
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    impl_->EnsureBodiesSyncedLocked();
 
     float ray_len = query.t_max - query.t_min;
     Vec3f start_pt = query.origin + dir * query.t_min;
@@ -1246,29 +1934,41 @@ std::vector<RayHit> JoltPhysicsBackend::TraceRayMultiHit(const RayQuery& query,
     raw_hits.reserve(collector.mHits.size());
 
     for (const auto& h : collector.mHits) {
-        const ProxyRecord* rec = impl_->FindRecordByBodyId(h.mBodyID);
+        if (!std::isfinite(h.mFraction)) continue;
+        auto eid_opt = impl_->FindEntityByBodyId(h.mBodyID);
+        if (!eid_opt.has_value()) continue;
+        const EntityBodyRecord* eb = impl_->FindEntityBody(*eid_opt);
+        if (!eb) continue;
+        const ProxyRecord* rec = impl_->ResolveProxy(*eid_opt, eb->shape.GetPtr(), h.mSubShapeID2);
         if (!rec) continue;
         if ((rec->proxy.collision_layer & query.instance_mask) == 0u) continue;
         raw_hits.push_back({h.mFraction, rec->proxy.Key(), h});
     }
 
-    // Deterministic sort by distance fraction, tie-breaking by canonical ProxyKey.
+    // Strict weak ordering: exact fraction comparison, tie-breaking by canonical ProxyKey and SubShapeID.
     std::sort(raw_hits.begin(), raw_hits.end(), [](const RawHit& a, const RawHit& b) {
-        if (std::abs(a.fraction - b.fraction) > 1e-6f) {
+        if (a.fraction != b.fraction) {
             return a.fraction < b.fraction;
         }
-        return a.key < b.key;
+        if (a.key != b.key) {
+            return a.key < b.key;
+        }
+        return a.raw.mSubShapeID2.GetValue() < b.raw.mSubShapeID2.GetValue();
     });
 
     const auto& lock_iface = impl_->physics_system_->GetBodyLockInterface();
     for (const auto& rh : raw_hits) {
         if (out.size() >= max_hits) break;
-        const ProxyRecord* rec = impl_->FindRecordByBodyId(rh.raw.mBodyID);
+        const ProxyRecord* rec = nullptr;
+        auto pit = impl_->proxies_.find(rh.key);
+        if (pit != impl_->proxies_.end()) {
+            rec = &pit->second;
+        }
         if (!rec) continue;
 
-        JPH::BodyLockRead lock(lock_iface, rh.raw.mBodyID);
-        if (!lock.Succeeded()) continue;
-        const JPH::Body& body = lock.GetBody();
+        JPH::BodyLockRead body_lock(lock_iface, rh.raw.mBodyID);
+        if (!body_lock.Succeeded()) continue;
+        const JPH::Body& body = body_lock.GetBody();
 
         JPH::RVec3 hit_pos = ray.GetPointOnRay(rh.raw.mFraction);
         JPH::Vec3 normal = body.GetWorldSpaceSurfaceNormal(rh.raw.mSubShapeID2, hit_pos);
@@ -1281,9 +1981,17 @@ std::vector<RayHit> JoltPhysicsBackend::TraceRayMultiHit(const RayQuery& query,
         hit.distance = query.t_min + rh.raw.mFraction * ray_len;
         hit.position = FromJoltVec3(hit_pos);
         hit.normal = FromJoltVec3(normal).Normalized();
-        if (rec->proxy.shape_type == ShapeType::kStaticMesh && rec->shape) {
-            const auto* mesh_shape = static_cast<const JPH::MeshShape*>(rec->shape.GetPtr());
-            hit.primitive_id = mesh_shape->GetTriangleUserData(rh.raw.mSubShapeID2);
+
+        // Guard JPH::MeshShape downcast via GetLeafShape + GetSubType() == Mesh so empty
+        // kStaticMesh proxies backed by a fallback BoxShape never trigger type-confusion UB.
+        const JPH::Shape* body_shape = body.GetShape();
+        if (body_shape) {
+            JPH::SubShapeID leaf_rem;
+            const JPH::Shape* leaf = body_shape->GetLeafShape(rh.raw.mSubShapeID2, leaf_rem);
+            if (leaf && leaf->GetSubType() == JPH::EShapeSubType::Mesh) {
+                const auto* mesh_shape = static_cast<const JPH::MeshShape*>(leaf);
+                hit.primitive_id = mesh_shape->GetTriangleUserData(leaf_rem);
+            }
         }
         out.push_back(hit);
     }
@@ -1292,6 +2000,7 @@ std::vector<RayHit> JoltPhysicsBackend::TraceRayMultiHit(const RayQuery& query,
 }
 
 size_t JoltPhysicsBackend::RegisteredProxyCount() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
     return impl_->proxies_.size();
 }
 

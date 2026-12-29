@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -141,7 +142,8 @@ struct MotionSegment {
     Vec3f accel{};
     Vec3f angular_vel{};
     bool has_analytic_eval = false;
-    bool is_breakpoint = false;  // Collision, teleport, spawn, or destroy discontinuity.
+    bool is_breakpoint = false;             // Teleport, spawn, or destroy position discontinuity.
+    bool has_velocity_discontinuity = false; // Post-impact velocity jump (continuous position, still swept in CCD).
 };
 
 enum class CollisionPhase : uint8_t {
@@ -218,6 +220,8 @@ struct VehicleCommand {
     EntityId vehicle_id{};
     std::string source;
     uint32_t authority_generation = 1;
+    // Optional per-domain generations (indexed by ControlDomain). A 0 entry falls back to scalar authority_generation.
+    std::array<uint32_t, 5> domain_authority_generations = {0, 0, 0, 0, 0};
     uint64_t seq = 0;
     uint64_t associated_observation = 0;
     RationalTime requested_effective_time{};

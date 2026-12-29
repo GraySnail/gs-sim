@@ -132,6 +132,8 @@ struct CollisionProxy {
     std::vector<Triangle3f> static_triangles;  // For kStaticMesh (in proxy local frame)
 
     bool is_static = false;
+    bool is_scripted_kinematic = false;        // True for scripted/kinematic bodies that resist OneWayResponse impulses
+    bool movable = true;                       // Role flag: true for dynamic movable bodies, false for static/scripted
     float mass = 1500.0f;
     float inv_mass = 1.0f / 1500.0f;
     Vec3f inertia{600.0f, 2500.0f, 2800.0f};   // Principal inertia (Ix, Iy, Iz)
@@ -149,11 +151,23 @@ struct CollisionProxy {
 
     void SetStatic(bool s) {
         is_static = s;
+        movable = !s && !is_scripted_kinematic;
         if (s) {
             inv_mass = 0.0f;
         } else if (mass > 0.0f) {
             inv_mass = 1.0f / mass;
         }
+    }
+
+    void SetScriptedKinematic(bool scripted) {
+        is_scripted_kinematic = scripted;
+        movable = !is_static && !scripted;
+    }
+
+    // True if this proxy represents a physically movable dynamic body (not static, scripted kinematic, or trigger).
+    bool IsMovable() const {
+        return movable && !is_static && !is_scripted_kinematic &&
+               shape_type != ShapeType::kTriggerZone;
     }
 
     // Effective inverse mass accounting for static flag and mass/inv_mass consistency.

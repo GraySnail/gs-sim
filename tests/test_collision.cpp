@@ -8,7 +8,9 @@
 #include "simulation/collision/broadphase.hpp"
 #include "simulation/collision/collision_proxy.hpp"
 #include "simulation/collision/narrowphase_ccd.hpp"
+#include "simulation/physics/jolt_physics_backend.hpp"
 #include "simulation/physics/local_solver.hpp"
+#include "simulation/physics/physics_backend_adapter.hpp"
 
 using namespace gs;
 
@@ -907,4 +909,581 @@ TEST(CollisionVerificationTest, BroadphaseParityAcceleratingAabbStaticMeshAndZer
         EXPECT_TRUE(sr.hit_zero_time_cap);
     }
 }
+
+// -----------------------------------------------------------------------------
+// 8. Hermite CCD regression: vel_start == vel_end == 0 with non-zero displacement
+//    moving through a thin obstacle MUST detect TOI (no false-negative tunneling).
+// -----------------------------------------------------------------------------
+TEST(CollisionRegressionTest, HermiteZeroEndpointVelocityDetectsThinWallToi) {
+    const EntityId box_id{101, 1};
+    const EntityId wall_id{102, 1};
+    const RationalTime t0 = RationalTime::FromMilliseconds(0);
+    const RationalTime t1 = RationalTime::FromMilliseconds(100);
+
+    CollisionProxy box = MakeVehicleObb(box_id, 0, {0.1f, 0.5f, 0.5f}, 1000.0f);
+    CollisionProxy wall = MakeStaticWallObb(wall_id, 0, {0.05f, 2.0f, 2.0f});
+
+    MotionSegment hermite_seg{};
+    hermite_seg.entity = box_id;
+    hermite_seg.t_start = t0;
+    hermite_seg.t_end = t1;
+    hermite_seg.pose_start = {{-0.5f, 0.0f, 0.0f}, Quatf::Identity()};
+    hermite_seg.pose_end = {{0.5f, 0.0f, 0.0f}, Quatf::Identity()};
+    hermite_seg.vel_start = {0.0f, 0.0f, 0.0f};
+    hermite_seg.vel_end = {0.0f, 0.0f, 0.0f};
+    hermite_seg.has_analytic_eval = true;
+
+    MotionSegment wall_seg = MakeStaticSegment(wall_id, Transform3f::Identity(), t0, t1);
+
+    // Endpoints are strictly separated from thin wall [-0.05, +0.05].
+    EXPECT_FALSE(TestDiscreteContact(box, hermite_seg.pose_start, wall, wall_seg.pose_start).colliding);
+    EXPECT_FALSE(TestDiscreteContact(box, hermite_seg.pose_end, wall, wall_seg.pose_end).colliding);
+
+    // Exact Hermite hit: -0.5 + (3u^2 - 2u^3) = -0.15 => u ~= 0.3987 => toi_s ~= 0.03987 s.
+    CcdResult ccd = SolveCcdToi(box, hermite_seg, wall, wall_seg);
+    ASSERT_EQ(ccd.status, CcdStatus::kHit);
+    EXPECT_TRUE(ccd.ccd_exact);
+    EXPECT_NEAR(ccd.toi_s, 0.03987, 1.5e-3);
+
+    auto lb = ComputeConservativeToiLowerBound(box, hermite_seg, wall, wall_seg);
+    ASSERT_TRUE(lb.has_value());
+    EXPECT_LE(*lb, ccd.toi_s + 1e-6);
+
+    // Verify CollisionSystem resolves impact and sets has_velocity_discontinuity without setting is_breakpoint.
+    CollisionSystem sys;
+    sys.RegisterProxy(box);
+    sys.RegisterProxy(wall, Transform3f::Identity());
+    SolveResult sr = sys.StepSolve(1, {hermite_seg}, t1);
+    ASSERT_EQ(sr.status, SimErrorCode::kOk);
+    ASSERT_FALSE(sr.events.empty());
+    const auto* prop = FindProposed(sr, box_id);
+    ASSERT_NE(prop, nullptr);
+    EXPECT_TRUE(prop->has_velocity_discontinuity);
+    EXPECT_TRUE(prop->post_impact_segment.has_velocity_discontinuity);
+    EXPECT_FALSE(prop->post_impact_segment.is_breakpoint);
+    EXPECT_LT(prop->pose.translation.x, 0.0f);
+}
+
+// -----------------------------------------------------------------------------
+// 9. OneWayResponse role-based movable selection (independent of EntityId order),
+//    resting contact lifecycle (stays kStay, no spurious kEnd), and commit_time truncation.
+// -----------------------------------------------------------------------------
+TEST(CollisionRegressionTest, OneWayRoleOrderInvarianceRestingStayAndCommitTruncation) {
+    // A. Role-based OneWayResponse independent of EntityId ordering (a < b vs a > b).
+    auto run_one_way = [](EntityId ego_id, EntityId npc_id) {
+        MockMaterialDatabase mat_db;
+        mat_db.SetMaterial(1, 0.5f, 0.0f);
+        CollisionSystem sys({}, &mat_db);
+
+        CollisionProxy ego = MakeVehicleObb(ego_id, 0, {1.0f, 0.9f, 0.7f}, 1500.0f, {1, 1});
+        ego.SetScriptedKinematic(false);
+
+        CollisionProxy npc = MakeVehicleObb(npc_id, 0, {1.0f, 0.9f, 0.7f}, 1500.0f, {1, 1});
+        npc.SetScriptedKinematic(true);  // Scripted kinematic NPC resists impulse
+
+        sys.RegisterProxy(ego);
+        sys.RegisterProxy(npc);
+        sys.Registry().PairMatrix().SetEntityPairPolicy(ego_id, npc_id, CollisionPolicy::kOneWayResponse);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(100);
+        // Scripted NPC moves +10 m/s toward stationary Ego (gap 0.2 m => TOI = 0.02 s).
+        MotionSegment npc_seg = MakeLinearSegment(npc_id, t0, t1, {0.0f, 0.0f, 0.7f}, {1.0f, 0.0f, 0.7f});
+        MotionSegment ego_seg = MakeLinearSegment(ego_id, t0, t1, {2.2f, 0.0f, 0.7f}, {2.2f, 0.0f, 0.7f});
+
+        SolveResult sr = sys.StepSolve(1, {ego_seg, npc_seg}, t1);
+        EXPECT_EQ(sr.status, SimErrorCode::kOk);
+        const auto* p_ego = FindProposed(sr, ego_id);
+        const auto* p_npc = FindProposed(sr, npc_id);
+        EXPECT_NE(p_ego, nullptr);
+        EXPECT_NE(p_npc, nullptr);
+        return std::make_pair(*p_ego, *p_npc);
+    };
+
+    auto [ego_lo, npc_hi] = run_one_way(EntityId{1, 1}, EntityId{10, 1});
+    auto [ego_hi, npc_lo] = run_one_way(EntityId{10, 1}, EntityId{1, 1});
+
+    // In BOTH ID orderings, dynamic Ego is deflected while scripted NPC stays untouched.
+    EXPECT_TRUE(ego_lo.has_velocity_discontinuity);
+    EXPECT_TRUE(ego_hi.has_velocity_discontinuity);
+    EXPECT_NEAR(ego_lo.velocity.x, 15.0f, 1e-2f);  // (1 + e) * 10 = 15 m/s
+    EXPECT_NEAR(ego_hi.velocity.x, 15.0f, 1e-2f);
+    EXPECT_NEAR(ego_lo.pose.translation.x, ego_hi.pose.translation.x, 1e-4f);
+
+    EXPECT_FALSE(npc_hi.has_velocity_discontinuity);
+    EXPECT_FALSE(npc_lo.has_velocity_discontinuity);
+    EXPECT_NEAR(npc_hi.velocity.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(npc_lo.velocity.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(npc_hi.pose.translation.x, 1.0f, 1e-4f);
+    EXPECT_NEAR(npc_lo.pose.translation.x, 1.0f, 1e-4f);
+
+    // B. Resting contact emits kStay on subsequent step (never spurious kEnd).
+    {
+        MockMaterialDatabase mat_db;
+        mat_db.SetMaterial(1, 0.0f, 0.0f);  // Perfectly inelastic so box stops resting against wall
+        CollisionSystem sys({}, &mat_db);
+
+        const EntityId box_id{20, 1};
+        const EntityId wall_id{21, 1};
+        sys.RegisterProxy(MakeVehicleObb(box_id, 0, {1.0f, 0.9f, 0.7f}, 1000.0f, {1, 1}));
+        sys.RegisterProxy(MakeStaticWallObb(wall_id, 0, {0.5f, 3.0f, 2.0f}, {1, 1}),
+                          Transform3f{{0.5f, 0.0f, 0.7f}, Quatf::Identity()});
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(50);
+        const RationalTime t2 = RationalTime::FromMilliseconds(100);
+
+        // Step 1: Impact wall at x = -1.0 (wall front face at x = 0.0) and stop with v = 0.
+        MotionSegment s1 = MakeLinearSegment(box_id, t0, t1, {-1.1f, 0.0f, 0.7f}, {-0.9f, 0.0f, 0.7f});
+        SolveResult r1 = sys.StepSolve(1, {s1}, t1);
+        ASSERT_EQ(r1.status, SimErrorCode::kOk);
+        ASSERT_EQ(r1.events.size(), 1u);
+        EXPECT_EQ(r1.events[0].phase, CollisionPhase::kBegin);
+        const uint64_t seq = r1.events[0].contact_seq;
+        const auto* p1 = FindProposed(r1, box_id);
+        ASSERT_NE(p1, nullptr);
+        EXPECT_NEAR(p1->velocity.x, 0.0f, 1e-3f);
+
+        // Step 2: Rest stationary against the wall -> must emit kStay, NOT kEnd.
+        MotionSegment s2 = MakeLinearSegment(box_id, t1, t2, p1->pose.translation, p1->pose.translation);
+        SolveResult r2 = sys.StepSolve(1, {s2}, t2);
+        ASSERT_EQ(r2.status, SimErrorCode::kOk);
+        ASSERT_EQ(r2.events.size(), 1u);
+        EXPECT_EQ(r2.events[0].phase, CollisionPhase::kStay);
+        EXPECT_EQ(r2.events[0].contact_seq, seq);
+        EXPECT_TRUE(sys.EventManager().IsPairActive(box_id, wall_id));
+    }
+
+    // C. ProposedEntityState is truncated to commit_time for slower multi-rate entities.
+    {
+        CollisionSystem sys;
+        const EntityId ego{30, 1};
+        const EntityId npc{31, 1};
+        sys.RegisterProxy(MakeVehicleObb(ego, 0, {1.0f, 0.9f, 0.7f}));
+        sys.RegisterProxy(MakeVehicleObb(npc, 0, {1.0f, 0.9f, 0.7f}));
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t_ego = RationalTime::FromMilliseconds(10);
+        const RationalTime t_npc = RationalTime::FromMilliseconds(50);
+
+        MotionSegment ego_seg = MakeLinearSegment(ego, t0, t_ego, {0.0f, 0.0f, 0.7f}, {0.2f, 0.0f, 0.7f});
+        MotionSegment npc_seg = MakeLinearSegment(npc, t0, t_npc, {10.0f, 5.0f, 0.7f}, {10.5f, 5.0f, 0.7f});
+
+        SolveResult sr = sys.StepSolve(1, {ego_seg, npc_seg}, t_ego);
+        ASSERT_EQ(sr.status, SimErrorCode::kOk);
+        const auto* p_npc = FindProposed(sr, npc);
+        ASSERT_NE(p_npc, nullptr);
+        EXPECT_EQ(p_npc->time, t_ego);
+        EXPECT_NEAR(p_npc->pose.translation.x, 10.1f, 1e-4f);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 10. OBB-vs-Large-Triangle normal orientation & StaticMesh per-mesh BVH parity
+// -----------------------------------------------------------------------------
+TEST(CollisionRegressionTest, ObbLargeTriangleNormalAndStaticMeshBvh) {
+    // Asymmetric triangle with centroid at (-0.1, 0, 0) on -X while unambiguous SAT MTV is +X
+    // (overlap_pos = 1.0 - (-0.6) = 1.6 < overlap_neg = 0.9 + 1.0 = 1.9).
+    Triangle3f asym_tri{{-0.6f, -1.0f, 0.0f}, {0.9f, 0.0f, 0.0f}, {-0.6f, 1.0f, 0.0f}};
+    ContactResult hit = TestObbVsTriangle(Transform3f::Identity(), {1.0f, 5.0f, 5.0f}, asym_tri);
+    EXPECT_TRUE(hit.colliding);
+    EXPECT_NEAR(hit.normal_a_to_b.x, 1.0f, 1e-3f);
+    EXPECT_NEAR(hit.penetration_depth, 1.6f, 1e-3f);
+
+    // Multi-triangle StaticMesh (>8 triangles) exercises StaticMeshTriBvh for separated & colliding queries.
+    CollisionProxy mesh_proxy{};
+    mesh_proxy.entity = {400, 1};
+    mesh_proxy.part_id = 0;
+    mesh_proxy.shape_type = ShapeType::kStaticMesh;
+    mesh_proxy.collision_layer = CollisionLayer::kStaticWorld;
+    mesh_proxy.collision_mask = CollisionLayer::kAll;
+    mesh_proxy.SetStatic(true);
+    for (int i = 0; i < 20; ++i) {
+        float y0 = -20.0f + static_cast<float>(i) * 2.0f;
+        float y1 = y0 + 2.0f;
+        mesh_proxy.static_triangles.push_back(
+            {{5.0f, y0, 0.0f}, {5.0f, y1, 0.0f}, {5.0f, y1, 3.0f}});
+        mesh_proxy.static_triangles.push_back(
+            {{5.0f, y0, 0.0f}, {5.0f, y1, 3.0f}, {5.0f, y0, 3.0f}});
+    }
+
+    CollisionProxy box = MakeVehicleObb({401, 1}, 0, {0.5f, 0.5f, 0.5f});
+    ContactResult sep = TestDiscreteContact(
+        box, Transform3f{{3.0f, 1.0f, 1.0f}, Quatf::Identity()},
+        mesh_proxy, Transform3f::Identity());
+    EXPECT_FALSE(sep.colliding);
+    EXPECT_NEAR(sep.separation_distance, 1.5f, 1e-3f);
+
+    ContactResult col = TestDiscreteContact(
+        box, Transform3f{{4.7f, 1.0f, 1.0f}, Quatf::Identity()},
+        mesh_proxy, Transform3f::Identity());
+    EXPECT_TRUE(col.colliding);
+    EXPECT_NEAR(col.penetration_depth, 0.2f, 1e-3f);
+    EXPECT_NEAR(col.normal_a_to_b.x, 1.0f, 1e-3f);
+}
+
+// -----------------------------------------------------------------------------
+// 11. JoltPhysicsBackend regressions: empty kStaticMesh raycast (no crash/UB),
+//     multi-rate 100 Hz Ego + 20 Hz NPC segment solve, accelerating segment accuracy,
+//     head-on dynamic-vs-dynamic swept TOI, compound multi-part impulse, and
+//     incremental add/remove determinism.
+// -----------------------------------------------------------------------------
+TEST(JoltPhysicsRegressionTest, EmptyStaticMeshRaycastMultiRateAndAcceleratingSegments) {
+    // A. Empty kStaticMesh proxy raycast must not trigger type-confusion UB or crash.
+    {
+        JoltPhysicsBackend jolt;
+        CollisionProxy empty_mesh{};
+        empty_mesh.entity = {500, 1};
+        empty_mesh.part_id = 0;
+        empty_mesh.shape_type = ShapeType::kStaticMesh;
+        empty_mesh.collision_layer = CollisionLayer::kStaticWorld;
+        empty_mesh.collision_mask = CollisionLayer::kAll;
+        empty_mesh.SetStatic(true);
+        ASSERT_EQ(jolt.RegisterProxy(empty_mesh, Transform3f::Identity()), SimErrorCode::kOk);
+
+        RayQuery rq{};
+        rq.origin = {-2.0f, 0.0f, 0.0f};
+        rq.direction = {1.0f, 0.0f, 0.0f};
+        rq.t_min = 0.01f;
+        rq.t_max = 10.0f;
+        rq.instance_mask = CollisionLayer::kStaticWorld;
+
+        RayHit single = jolt.TraceRay(rq);
+        auto multi = jolt.TraceRayMultiHit(rq, 4u);
+        if (single.hit) {
+            EXPECT_EQ(single.entity, empty_mesh.entity);
+            EXPECT_EQ(single.primitive_id, 0u);
+        }
+        EXPECT_LE(multi.size(), 4u);
+    }
+
+    // B. Multi-rate 100 Hz Ego (10 ms) + 20 Hz NPC (50 ms): Ego must NOT be over-advanced 5x.
+    {
+        JoltPhysicsBackend jolt;
+        const EntityId ego{510, 1};
+        const EntityId npc{511, 1};
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(ego, 0, {1.0f, 0.9f, 0.7f}, 1500.0f)), SimErrorCode::kOk);
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(npc, 0, {1.0f, 0.9f, 0.7f}, 1500.0f)), SimErrorCode::kOk);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t10 = RationalTime::FromMilliseconds(10);
+        const RationalTime t50 = RationalTime::FromMilliseconds(50);
+
+        // Ego runs at 100 Hz (0..10 ms) @ +20 m/s => +0.2 m; NPC runs at 20 Hz (0..50 ms) @ +10 m/s => +0.5 m.
+        MotionSegment seg_ego = MakeLinearSegment(ego, t0, t10, {0.0f, 0.0f, 1.0f}, {0.2f, 0.0f, 1.0f});
+        MotionSegment seg_npc = MakeLinearSegment(npc, t0, t50, {0.0f, 10.0f, 1.0f}, {0.5f, 10.0f, 1.0f});
+
+        SolveResult res = jolt.StepInterval(1, {seg_ego, seg_npc}, t50);
+        ASSERT_EQ(res.status, SimErrorCode::kOk) << res.error;
+        const auto* p_ego = FindProposed(res, ego);
+        const auto* p_npc = FindProposed(res, npc);
+        ASSERT_NE(p_ego, nullptr);
+        ASSERT_NE(p_npc, nullptr);
+        EXPECT_EQ(p_ego->time, t10);
+        EXPECT_NEAR(p_ego->pose.translation.x, 0.2f, 1e-3f) << "100 Hz Ego must NOT advance 5x (1.0 m)";
+        EXPECT_EQ(p_npc->time, t50);
+        EXPECT_NEAR(p_npc->pose.translation.x, 0.5f, 1e-3f);
+    }
+
+    // C. Accelerating segment collision-free pose & velocity accuracy.
+    {
+        JoltPhysicsBackend jolt;
+        const EntityId car{520, 1};
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(car, 0, {1.0f, 0.9f, 0.7f}, 1500.0f)), SimErrorCode::kOk);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(100);  // dt = 0.1 s
+        MotionSegment accel_seg{};
+        accel_seg.entity = car;
+        accel_seg.t_start = t0;
+        accel_seg.t_end = t1;
+        accel_seg.pose_start = {{0.0f, 0.0f, 1.0f}, Quatf::Identity()};
+        // p(0.1) = 0 + 10*0.1 + 0.5*6*(0.1)^2 = 1.03 m, v(0.1) = 10.6 m/s
+        accel_seg.pose_end = {{1.03f, 0.0f, 1.0f}, Quatf::Identity()};
+        accel_seg.vel_start = {10.0f, 0.0f, 0.0f};
+        accel_seg.vel_end = {10.6f, 0.0f, 0.0f};
+        accel_seg.accel = {6.0f, 0.0f, 0.0f};
+
+        SolveResult res = jolt.StepInterval(1, {accel_seg}, t1);
+        ASSERT_EQ(res.status, SimErrorCode::kOk) << res.error;
+        const auto* p = FindProposed(res, car);
+        ASSERT_NE(p, nullptr);
+        EXPECT_NEAR(p->pose.translation.x, 1.03f, 1e-4f);
+        EXPECT_NEAR(p->velocity.x, 10.6f, 1e-4f);
+        EXPECT_FALSE(p->has_velocity_discontinuity);
+    }
+}
+
+TEST(JoltPhysicsRegressionTest, HeadOnDynamicToiCompoundPartsAndIncrementalDeterminism) {
+    // A. Fast head-on dynamic-vs-dynamic swept TOI where individual single-body displacements
+    //    do NOT reach the other car's starting position (only relative sweep catches it).
+    {
+        JoltPhysicsBackend jolt;
+        const EntityId car_a{600, 1};
+        const EntityId car_b{601, 1};
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(car_a, 0, {1.0f, 0.9f, 0.7f}, 1500.0f)), SimErrorCode::kOk);
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(car_b, 0, {1.0f, 0.9f, 0.7f}, 1500.0f)), SimErrorCode::kOk);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(80);  // dt = 0.08 s
+        // Initial gap = (5.0 - 1.0) - (0.0 + 1.0) = 3.0 m; closing speed = 60 m/s => TOI = 0.05 s.
+        // Individual displacement is 2.4 m < 3.0 m!
+        MotionSegment seg_a = MakeLinearSegment(car_a, t0, t1, {0.0f, 0.0f, 1.0f}, {2.4f, 0.0f, 1.0f});
+        MotionSegment seg_b = MakeLinearSegment(car_b, t0, t1, {5.0f, 0.0f, 1.0f}, {2.6f, 0.0f, 1.0f});
+
+        ReCheckSchedule sched = jolt.QueryEarliestRecheck({seg_a, seg_b});
+        EXPECT_TRUE(sched.has_recheck);
+        EXPECT_NEAR(sched.earliest_conservative_toi_s, 0.05, 2.5e-3);
+
+        SolveResult res = jolt.StepInterval(1, {seg_a, seg_b}, t1);
+        ASSERT_EQ(res.status, SimErrorCode::kOk) << res.error;
+        ASSERT_FALSE(res.events.empty());
+        EXPECT_TRUE(res.events[0].ccd_exact);
+        EXPECT_NEAR(res.events[0].toi_s, 0.05, 2.5e-3);
+
+        const auto* pa = FindProposed(res, car_a);
+        const auto* pb = FindProposed(res, car_b);
+        ASSERT_NE(pa, nullptr);
+        ASSERT_NE(pb, nullptr);
+        EXPECT_LT(pa->pose.translation.x, pb->pose.translation.x);
+        EXPECT_LE(pa->velocity.x, 0.0f);
+        EXPECT_GE(pb->velocity.x, 0.0f);
+    }
+
+    // B. Multi-proxy compound rigid body: impact on part_id > 0 transfers impulse to the entity.
+    {
+        JoltPhysicsBackend jolt;
+        const EntityId truck{610, 1};
+        const EntityId wall{611, 1};
+
+        CollisionProxy cab = MakeVehicleObb(truck, 0, {1.0f, 0.9f, 0.7f}, 1000.0f);
+        CollisionProxy trailer = MakeVehicleObb(truck, 1, {1.0f, 0.9f, 0.7f}, 1000.0f);
+        trailer.local_transform.translation = {-4.0f, 0.0f, 0.0f};
+
+        ASSERT_EQ(jolt.RegisterProxy(cab), SimErrorCode::kOk);
+        ASSERT_EQ(jolt.RegisterProxy(trailer), SimErrorCode::kOk);
+        ASSERT_EQ(jolt.RegisterProxy(MakeStaticWallObb(wall, 0, {0.5f, 4.0f, 2.0f}),
+                                     Transform3f{{-6.5f, 0.0f, 1.0f}, Quatf::Identity()}),
+                  SimErrorCode::kOk);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(100);
+        // Reversing at -15 m/s: trailer back face starts at -5.0, wall front face at -6.0 => hits at ~67 ms.
+        MotionSegment seg = MakeLinearSegment(truck, t0, t1, {0.0f, 0.0f, 1.0f}, {-1.5f, 0.0f, 1.0f});
+        SolveResult res = jolt.StepInterval(1, {seg}, t1);
+        ASSERT_EQ(res.status, SimErrorCode::kOk) << res.error;
+        ASSERT_FALSE(res.events.empty());
+        const auto* pt = FindProposed(res, truck);
+        ASSERT_NE(pt, nullptr);
+        EXPECT_TRUE(pt->has_velocity_discontinuity);
+        EXPECT_GT(pt->velocity.x, -5.0f) << "Impulse on part_id=1 must decelerate/bounce compound body";
+    }
+
+    // C. Incremental body add/remove determinism independent of registration/unregistration order.
+    {
+        const EntityId wall{700, 1};
+        const EntityId c1{701, 1}, c2{702, 1}, c3{703, 1}, c4{704, 1};
+        const Transform3f wall_pose{{4.0f, 0.0f, 1.0f}, Quatf::Identity()};
+
+        auto make_wall = [&]() { return MakeStaticWallObb(wall, 0, {0.2f, 5.0f, 2.0f}); };
+        auto make_car = [](EntityId id) { return MakeVehicleObb(id, 0, {1.0f, 0.9f, 0.7f}, 1500.0f); };
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(100);
+        const RationalTime t2 = RationalTime::FromMilliseconds(200);
+
+        MotionSegment s1_a = MakeLinearSegment(c1, t0, t1, {0.0f, 0.0f, 1.0f}, {2.0f, 0.0f, 1.0f});
+        MotionSegment s2_a = MakeLinearSegment(c2, t0, t1, {0.0f, 6.0f, 1.0f}, {1.0f, 6.0f, 1.0f});
+        MotionSegment s3_a = MakeLinearSegment(c3, t0, t1, {0.0f, -6.0f, 1.0f}, {1.0f, -6.0f, 1.0f});
+
+        MotionSegment s1_b = MakeLinearSegment(c1, t1, t2, {2.0f, 0.0f, 1.0f}, {5.0f, 0.0f, 1.0f});
+        MotionSegment s3_b = MakeLinearSegment(c3, t1, t2, {1.0f, -6.0f, 1.0f}, {2.0f, -6.0f, 1.0f});
+        MotionSegment s4_b = MakeLinearSegment(c4, t1, t2, {1.0f, 2.0f, 1.0f}, {5.0f, 2.0f, 1.0f});
+
+        JoltPhysicsBackend jolt_a;
+        ASSERT_EQ(jolt_a.RegisterProxy(make_wall(), wall_pose), SimErrorCode::kOk);
+        ASSERT_EQ(jolt_a.RegisterProxy(make_car(c1)), SimErrorCode::kOk);
+        ASSERT_EQ(jolt_a.RegisterProxy(make_car(c2)), SimErrorCode::kOk);
+        ASSERT_EQ(jolt_a.RegisterProxy(make_car(c3)), SimErrorCode::kOk);
+        SolveResult ra1 = jolt_a.StepInterval(1, {s1_a, s2_a, s3_a}, t1);
+        ASSERT_EQ(ra1.status, SimErrorCode::kOk);
+        EXPECT_TRUE(jolt_a.UnregisterProxy({c2, 0}));
+        ASSERT_EQ(jolt_a.RegisterProxy(make_car(c4)), SimErrorCode::kOk);
+        SolveResult ra2 = jolt_a.StepInterval(1, {s1_b, s3_b, s4_b}, t2);
+        ASSERT_EQ(ra2.status, SimErrorCode::kOk);
+
+        JoltPhysicsBackend jolt_b;
+        ASSERT_EQ(jolt_b.RegisterProxy(make_car(c3)), SimErrorCode::kOk);
+        ASSERT_EQ(jolt_b.RegisterProxy(make_car(c1)), SimErrorCode::kOk);
+        ASSERT_EQ(jolt_b.RegisterProxy(make_wall(), wall_pose), SimErrorCode::kOk);
+        ASSERT_EQ(jolt_b.RegisterProxy(make_car(c2)), SimErrorCode::kOk);
+        SolveResult rb1 = jolt_b.StepInterval(1, {s3_a, s1_a, s2_a}, t1);
+        ASSERT_EQ(rb1.status, SimErrorCode::kOk);
+        ASSERT_EQ(jolt_b.RegisterProxy(make_car(c4)), SimErrorCode::kOk);
+        EXPECT_TRUE(jolt_b.UnregisterProxy({c2, 0}));
+        SolveResult rb2 = jolt_b.StepInterval(1, {s4_b, s3_b, s1_b}, t2);
+        ASSERT_EQ(rb2.status, SimErrorCode::kOk);
+
+        EXPECT_EQ(ComputeSolveResultDigest(ra1), ComputeSolveResultDigest(rb1));
+        EXPECT_EQ(ComputeSolveResultDigest(ra2), ComputeSolveResultDigest(rb2));
+        EXPECT_FALSE(ra2.events.empty());
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 12. Warm-start energy stability, Jolt scripted-kinematic OneWayResponse,
+//     and Jolt head-on DetectOnly world-space contact point accuracy
+// -----------------------------------------------------------------------------
+TEST(CollisionRegressionTest, NoWarmStartEnergyExplosionAfterHighSpeedImpact) {
+    MockMaterialDatabase mat_db;
+    mat_db.SetMaterial(1, 0.0f, 0.0f);  // Perfectly inelastic
+    CollisionSystem sys({}, &mat_db);
+
+    const EntityId car_a{800, 1};
+    const EntityId car_b{801, 1};
+    const EntityId wall{802, 1};
+
+    sys.RegisterProxy(MakeVehicleObb(car_a, 0, {1.0f, 0.9f, 0.7f}, 1500.0f, {1, 1}));
+    sys.RegisterProxy(MakeVehicleObb(car_b, 0, {1.0f, 0.9f, 0.7f}, 1500.0f, {1, 1}));
+    sys.RegisterProxy(MakeStaticWallObb(wall, 0, {0.5f, 4.0f, 2.0f}, {1, 1}),
+                      Transform3f{{0.5f, 0.0f, 0.7f}, Quatf::Identity()});
+
+    const RationalTime t0 = RationalTime::FromMilliseconds(0);
+    const RationalTime t1 = RationalTime::FromMilliseconds(50);
+    const RationalTime t2 = RationalTime::FromMilliseconds(100);
+
+    // Step 1: Car A impacts the wall at high speed (+40 m/s -> 60,000 N*s one-shot impulse) and stops at x = -1.0.
+    MotionSegment a1 = MakeLinearSegment(car_a, t0, t1, {-1.5f, 0.0f, 0.7f}, {0.5f, 0.0f, 0.7f});
+    SolveResult r1 = sys.StepSolve(1, {a1}, t1);
+    ASSERT_EQ(r1.status, SimErrorCode::kOk);
+    const auto* pa1 = FindProposed(r1, car_a);
+    ASSERT_NE(pa1, nullptr);
+    EXPECT_NEAR(pa1->velocity.x, 0.0f, 1e-2f);
+
+    // Step 2: Car A rests against wall while Car B gently taps Car A at +1.0 m/s.
+    // Prior 60,000 N*s one-shot impact impulse MUST NOT be injected into PGS iter 0!
+    MotionSegment a2 = MakeLinearSegment(car_a, t1, t2, pa1->pose.translation, pa1->pose.translation);
+    MotionSegment b2 = MakeLinearSegment(car_b, t1, t2, {-3.01f, 0.0f, 0.7f}, {-2.96f, 0.0f, 0.7f});
+    SolveResult r2 = sys.StepSolve(1, {a2, b2}, t2);
+    ASSERT_EQ(r2.status, SimErrorCode::kOk);
+    const auto* pa2 = FindProposed(r2, car_a);
+    const auto* pb2 = FindProposed(r2, car_b);
+    ASSERT_NE(pa2, nullptr);
+    ASSERT_NE(pb2, nullptr);
+    EXPECT_NEAR(pa2->velocity.x, 0.0f, 0.1f) << "No warm-start energy explosion on resting Car A";
+    EXPECT_NEAR(pb2->velocity.x, 0.0f, 0.1f) << "Car B must stop gently against resting Car A + wall";
+}
+
+TEST(JoltPhysicsRegressionTest, ScriptedKinematicImmovableAndHeadOnDetectOnlyContactPoint) {
+    // A. Scripted kinematic body vs static wall in Jolt: contact reported, trajectory never deflected.
+    {
+        JoltPhysicsBackend jolt;
+        const EntityId npc{810, 1};
+        const EntityId wall{811, 1};
+
+        CollisionProxy npc_proxy = MakeVehicleObb(npc, 0, {1.0f, 0.9f, 0.7f}, 1500.0f);
+        npc_proxy.SetScriptedKinematic(true);
+        ASSERT_EQ(jolt.RegisterProxy(npc_proxy), SimErrorCode::kOk);
+        ASSERT_EQ(jolt.RegisterProxy(MakeStaticWallObb(wall, 0, {0.2f, 5.0f, 2.0f}),
+                                     Transform3f{{2.0f, 0.0f, 1.0f}, Quatf::Identity()}),
+                  SimErrorCode::kOk);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(200);
+        MotionSegment seg = MakeLinearSegment(npc, t0, t1, {0.0f, 0.0f, 1.0f}, {4.0f, 0.0f, 1.0f});
+
+        SolveResult res = jolt.StepInterval(1, {seg}, t1);
+        ASSERT_EQ(res.status, SimErrorCode::kOk) << res.error;
+        EXPECT_FALSE(res.events.empty());
+        const auto* p = FindProposed(res, npc);
+        ASSERT_NE(p, nullptr);
+        EXPECT_FALSE(p->has_velocity_discontinuity);
+        EXPECT_NEAR(p->velocity.x, 20.0f, 1e-3f);
+        EXPECT_NEAR(p->pose.translation.x, 4.0f, 1e-2f);
+    }
+
+    // B. Scripted kinematic vs scripted kinematic in Jolt: neither body deflected.
+    {
+        JoltPhysicsBackend jolt;
+        const EntityId npc_a{820, 1};
+        const EntityId npc_b{821, 1};
+
+        CollisionProxy pa = MakeVehicleObb(npc_a, 0, {1.0f, 0.9f, 0.7f}, 1500.0f);
+        pa.SetScriptedKinematic(true);
+        CollisionProxy pb = MakeVehicleObb(npc_b, 0, {1.0f, 0.9f, 0.7f}, 1500.0f);
+        pb.SetScriptedKinematic(true);
+        ASSERT_EQ(jolt.RegisterProxy(pa), SimErrorCode::kOk);
+        ASSERT_EQ(jolt.RegisterProxy(pb), SimErrorCode::kOk);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(200);
+        MotionSegment seg_a = MakeLinearSegment(npc_a, t0, t1, {0.0f, 0.0f, 1.0f}, {4.0f, 0.0f, 1.0f});
+        MotionSegment seg_b = MakeLinearSegment(npc_b, t0, t1, {4.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f});
+
+        SolveResult res = jolt.StepInterval(1, {seg_a, seg_b}, t1);
+        ASSERT_EQ(res.status, SimErrorCode::kOk) << res.error;
+        EXPECT_FALSE(res.events.empty());
+        const auto* out_a = FindProposed(res, npc_a);
+        const auto* out_b = FindProposed(res, npc_b);
+        ASSERT_NE(out_a, nullptr);
+        ASSERT_NE(out_b, nullptr);
+        EXPECT_FALSE(out_a->has_velocity_discontinuity);
+        EXPECT_FALSE(out_b->has_velocity_discontinuity);
+        EXPECT_NEAR(out_a->velocity.x, 20.0f, 1e-3f);
+        EXPECT_NEAR(out_b->velocity.x, -20.0f, 1e-3f);
+        EXPECT_NEAR(out_a->pose.translation.x, 4.0f, 1e-2f);
+        EXPECT_NEAR(out_b->pose.translation.x, 0.0f, 1e-2f);
+    }
+
+    // C. Head-on dynamic-vs-dynamic DetectOnly reports world-space contact_point at toi_s
+    //    (shifted by +disp_b * f rather than left in body B's start frame).
+    {
+        JoltPhysicsBackend jolt;
+        const EntityId car_a{830, 1};
+        const EntityId car_b{831, 1};
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(car_a, 0, {1.0f, 0.9f, 0.7f}, 1500.0f)), SimErrorCode::kOk);
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(car_b, 0, {1.0f, 0.9f, 0.7f}, 1500.0f)), SimErrorCode::kOk);
+        jolt.SetEntityPairPolicy(car_a, car_b, CollisionPolicy::kDetectOnly);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(80);
+        // Gap = 3.0 m, closing = 60 m/s => TOI = 0.05 s; world contact point at TOI is x = 2.5 m
+        // (body B's start face was at x = 4.0 m).
+        MotionSegment seg_a = MakeLinearSegment(car_a, t0, t1, {0.0f, 0.0f, 1.0f}, {2.4f, 0.0f, 1.0f});
+        MotionSegment seg_b = MakeLinearSegment(car_b, t0, t1, {5.0f, 0.0f, 1.0f}, {2.6f, 0.0f, 1.0f});
+
+        SolveResult res = jolt.StepInterval(1, {seg_a, seg_b}, t1);
+        ASSERT_EQ(res.status, SimErrorCode::kOk) << res.error;
+        ASSERT_FALSE(res.events.empty());
+        EXPECT_NEAR(res.events[0].toi_s, 0.05, 2.5e-3);
+        EXPECT_FALSE(res.events[0].impulse_ns.has_value());
+        EXPECT_NEAR(res.events[0].contact_point.x, 2.5f, 0.05f)
+            << "DetectOnly contact_point must be in world space at toi_s (2.5 m), not body B start frame (4.0 m)";
+    }
+
+    // D. Fast thin-body pass-through DetectOnly (caught solely by relative swept CastShape).
+    {
+        JoltPhysicsBackend jolt;
+        const EntityId fast_a{840, 1};
+        const EntityId fast_b{841, 1};
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(fast_a, 0, {0.1f, 0.5f, 0.5f}, 100.0f)), SimErrorCode::kOk);
+        ASSERT_EQ(jolt.RegisterProxy(MakeVehicleObb(fast_b, 0, {0.1f, 0.5f, 0.5f}, 100.0f)), SimErrorCode::kOk);
+        jolt.SetEntityPairPolicy(fast_a, fast_b, CollisionPolicy::kDetectOnly);
+
+        const RationalTime t0 = RationalTime::FromMilliseconds(0);
+        const RationalTime t1 = RationalTime::FromMilliseconds(100);
+        // Gap = 3.8 m, closing = 80 m/s => TOI = 0.0475 s; symmetric meeting plane is x = 2.0 m.
+        MotionSegment seg_a = MakeLinearSegment(fast_a, t0, t1, {0.0f, 0.0f, 1.0f}, {4.0f, 0.0f, 1.0f});
+        MotionSegment seg_b = MakeLinearSegment(fast_b, t0, t1, {4.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f});
+
+        SolveResult res = jolt.StepInterval(1, {seg_a, seg_b}, t1);
+        ASSERT_EQ(res.status, SimErrorCode::kOk) << res.error;
+        ASSERT_FALSE(res.events.empty());
+        EXPECT_NEAR(res.events[0].toi_s, 0.0475, 2.5e-3);
+        EXPECT_FALSE(res.events[0].impulse_ns.has_value());
+        EXPECT_NEAR(res.events[0].contact_point.x, 2.0f, 0.05f);
+    }
+}
+
+
 

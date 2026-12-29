@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 
 namespace gs {
 
@@ -752,6 +756,58 @@ CcdResult SolveAnalyticTranslatingObbCcd(const CollisionProxy& proxy_a,
     return res;
 }
 
+// Exact upper bound on the projected velocity v(t) . dir over t in [t_cur, t_end]
+// for a MotionSegment (analytic quadratic extremum for cubic Hermite, linear + accel bound otherwise).
+double MaxProjectedSegmentSpeed(const MotionSegment& seg,
+                                double t_cur,
+                                double t_end,
+                                const Vec3f& dir) {
+    const double dt_rem = std::max(0.0, t_end - t_cur);
+    if (seg.has_analytic_eval) {
+        const double t0 = seg.t_start.ToSecondsDouble();
+        const double t1 = seg.t_end.ToSecondsDouble();
+        const double h = t1 - t0;
+        if (h <= kEpsD) {
+            return static_cast<double>(EvaluateMotionSegmentVelocity(seg, t_cur).Dot(dir));
+        }
+        double u0 = std::clamp((t_cur - t0) / h, 0.0, 1.0);
+        double u1 = std::clamp((t_end - t0) / h, 0.0, 1.0);
+        if (u1 < u0) std::swap(u0, u1);
+
+        const Vec3d p0{seg.pose_start.translation.x, seg.pose_start.translation.y, seg.pose_start.translation.z};
+        const Vec3d p1{seg.pose_end.translation.x, seg.pose_end.translation.y, seg.pose_end.translation.z};
+        const Vec3d v0{seg.vel_start.x, seg.vel_start.y, seg.vel_start.z};
+        const Vec3d v1{seg.vel_end.x, seg.vel_end.y, seg.vel_end.z};
+        const Vec3d d{dir.x, dir.y, dir.z};
+
+        // Cubic Hermite derivative:
+        //   v(u) = (-6u^2 + 6u) * (p1 - p0)/h + (3u^2 - 4u + 1)*v0 + (3u^2 - 2u)*v1
+        //        = A*u^2 + B*u + C
+        const Vec3d v_chord = (p1 - p0) * (1.0 / h);
+        const Vec3d A = v_chord * (-6.0) + v0 * 3.0 + v1 * 3.0;
+        const Vec3d B = v_chord * 6.0 - v0 * 4.0 - v1 * 2.0;
+        const Vec3d C = v0;
+
+        const double a = A.Dot(d);
+        const double b = B.Dot(d);
+        const double c = C.Dot(d);
+        auto eval_quad = [&](double u) -> double { return (a * u + b) * u + c; };
+
+        double max_proj = std::max(eval_quad(u0), eval_quad(u1));
+        if (std::abs(a) > 1e-12) {
+            const double u_star = -b / (2.0 * a);
+            if (u_star > u0 && u_star < u1) {
+                max_proj = std::max(max_proj, eval_quad(u_star));
+            }
+        }
+        return max_proj;
+    }
+
+    const Vec3f v_cur = EvaluateMotionSegmentVelocity(seg, t_cur);
+    return static_cast<double>(v_cur.Dot(dir)) +
+           static_cast<double>(seg.accel.Length()) * dt_rem;
+}
+
 // Compute conservative closing velocity upper bound along unit separating axis n (A -> B).
 double ComputeConservativeClosingSpeed(const CollisionProxy& proxy_a,
                                        const MotionSegment& seg_a,
@@ -760,23 +816,8 @@ double ComputeConservativeClosingSpeed(const CollisionProxy& proxy_a,
                                        double t_cur,
                                        double t_end,
                                        const Vec3f& sep_normal_a_to_b) {
-    const double dt_rem = std::max(0.0, t_end - t_cur);
-    const Vec3f va = EvaluateMotionSegmentVelocity(seg_a, t_cur);
-    const Vec3f vb = EvaluateMotionSegmentVelocity(seg_b, t_cur);
-
-    // Linear relative closing speed along n at t_cur: (va - vb) . n
-    double v_lin_cur = static_cast<double>((va - vb).Dot(sep_normal_a_to_b));
-
-    // Conservative bound on linear velocity change over remaining interval [t_cur, t_end].
-    double v_lin_delta =
-        (static_cast<double>(seg_a.accel.Length()) + static_cast<double>(seg_b.accel.Length())) * dt_rem;
-
-    if (seg_a.has_analytic_eval) {
-        v_lin_delta += static_cast<double>((seg_a.vel_end - seg_a.vel_start).Length());
-    }
-    if (seg_b.has_analytic_eval) {
-        v_lin_delta += static_cast<double>((seg_b.vel_end - seg_b.vel_start).Length());
-    }
+    const double v_max_a = MaxProjectedSegmentSpeed(seg_a, t_cur, t_end, sep_normal_a_to_b);
+    const double v_max_b = MaxProjectedSegmentSpeed(seg_b, t_cur, t_end, -sep_normal_a_to_b);
 
     // Angular velocity upper bound * max entity bounding radius.
     const double wa = static_cast<double>(EvaluateMotionSegmentAngularVelocity(seg_a).Length());
@@ -784,7 +825,7 @@ double ComputeConservativeClosingSpeed(const CollisionProxy& proxy_a,
     const double ra = static_cast<double>(proxy_a.MaxEntityBoundingRadius());
     const double rb = static_cast<double>(proxy_b.MaxEntityBoundingRadius());
 
-    return v_lin_cur + v_lin_delta + wa * ra + wb * rb;
+    return v_max_a + v_max_b + wa * ra + wb * rb;
 }
 
 CcdResult RunConservativeAdvancement(const CollisionProxy& proxy_a,
@@ -1344,7 +1385,6 @@ ContactResult TestObbVsTriangle(const Transform3f& obb_world, const Vec3f& obb_h
     Vec3f e0 = v1 - v0;
     Vec3f e1 = v2 - v1;
     Vec3f e2 = v0 - v2;
-    Vec3f tri_center = (v0 + v1 + v2) * (1.0f / 3.0f);
 
     std::array<Vec3f, 13> axes{};
     axes[0] = {1.0f, 0.0f, 0.0f};
@@ -1364,6 +1404,7 @@ ContactResult TestObbVsTriangle(const Transform3f& obb_world, const Vec3f& obb_h
     float max_gap = -std::numeric_limits<float>::max();
     Vec3f best_local_normal{0.0f, 0.0f, 1.0f};
     Vec3f best_sep_normal{0.0f, 0.0f, 1.0f};
+    bool best_normal_tied = false;
 
     for (int k = 0; k < 13; ++k) {
         float l2 = axes[k].LengthSq();
@@ -1393,6 +1434,7 @@ ContactResult TestObbVsTriangle(const Transform3f& obb_world, const Vec3f& obb_h
                 best_sep_normal = -L;  // OBB -> Triangle (-L)
             }
         } else {
+            // overlap_pos < overlap_neg <=> tri_mid > c_obb (0), so +L pushes triangle out of OBB (OBB -> Triangle).
             float overlap_pos = r_box - tri_min;   // push along +L
             float overlap_neg = tri_max + r_box;   // push along -L
             float pen = std::min(overlap_pos, overlap_neg);
@@ -1401,6 +1443,7 @@ ContactResult TestObbVsTriangle(const Transform3f& obb_world, const Vec3f& obb_h
             if (pen + bias < min_pen) {
                 min_pen = pen;
                 best_local_normal = n_dir;
+                best_normal_tied = (std::abs(overlap_pos - overlap_neg) <= 1e-5f);
             }
         }
     }
@@ -1428,9 +1471,15 @@ ContactResult TestObbVsTriangle(const Transform3f& obb_world, const Vec3f& obb_h
         return res;
     }
 
-    // Ensure normal points OBB -> Triangle when center is clearly offset.
-    if (best_local_normal.Dot(tri_center) < -1e-4f) {
-        best_local_normal = -best_local_normal;
+    // Approximate contact point as clamped triangle point closest to box origin.
+    Vec3f pt_tri_local = ClosestPointOnTriangle({0.0f, 0.0f, 0.0f}, v0, v1, v2);
+    // Break exact SAT overlap ties using (closest_point_on_tri - obb_center) in local frame (OBB -> Triangle),
+    // never flipping an unambiguous SAT MTV against a far-away triangle centroid.
+    if (best_normal_tied) {
+        Vec3f obb_to_tri = pt_tri_local;  // obb_center is {0, 0, 0} in OBB local frame
+        if (best_local_normal.Dot(obb_to_tri) < -1e-6f) {
+            best_local_normal = -best_local_normal;
+        }
     }
 
     res.colliding = true;
@@ -1438,8 +1487,6 @@ ContactResult TestObbVsTriangle(const Transform3f& obb_world, const Vec3f& obb_h
     res.separation_distance = 0.0f;
     res.normal_a_to_b = obb_world.TransformDirection(best_local_normal).Normalized();
 
-    // Approximate contact point as clamped triangle point closest to box origin.
-    Vec3f pt_tri_local = ClosestPointOnTriangle({0.0f, 0.0f, 0.0f}, v0, v1, v2);
     Vec3f pt_box_local = ClampToAabb(pt_tri_local, obb_half);
     res.closest_point_a = obb_world.TransformPoint(pt_box_local);
     res.closest_point_b = obb_world.TransformPoint(pt_tri_local);
@@ -1535,6 +1582,209 @@ ContactResult TestCapsuleVsTriangle(const Transform3f& cap_world, float radius, 
     return res;
 }
 
+struct StaticMeshTriBvh {
+    struct Node {
+        Aabb3f bounds{};
+        int32_t left = -1;
+        int32_t right = -1;
+        uint32_t first_idx = 0;
+        uint32_t tri_count = 0;
+        bool IsLeaf() const { return tri_count > 0; }
+    };
+
+    struct TriEntry {
+        uint32_t tri_idx = 0;
+        Aabb3f bounds{};
+        Vec3f centroid{};
+    };
+
+    std::vector<uint32_t> tri_indices;
+    std::vector<Node> nodes;
+
+    static int32_t BuildRecursive(std::vector<TriEntry>& entries,
+                                  std::vector<Node>& out_nodes,
+                                  uint32_t start,
+                                  uint32_t count) {
+        const int32_t node_idx = static_cast<int32_t>(out_nodes.size());
+        out_nodes.push_back({});
+
+        Aabb3f bounds;
+        Aabb3f cent_bounds;
+        for (uint32_t i = start; i < start + count; ++i) {
+            bounds.Expand(entries[i].bounds);
+            cent_bounds.Expand(entries[i].centroid);
+        }
+
+        if (count <= 4u) {
+            out_nodes[node_idx].bounds = bounds;
+            out_nodes[node_idx].first_idx = start;
+            out_nodes[node_idx].tri_count = count;
+            return node_idx;
+        }
+
+        Vec3f ext = cent_bounds.max - cent_bounds.min;
+        int axis = 0;
+        if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
+        else if (ext.z > ext.x && ext.z > ext.y) axis = 2;
+
+        const uint32_t mid = start + count / 2u;
+        std::nth_element(
+            entries.begin() + static_cast<std::ptrdiff_t>(start),
+            entries.begin() + static_cast<std::ptrdiff_t>(mid),
+            entries.begin() + static_cast<std::ptrdiff_t>(start + count),
+            [axis](const TriEntry& a, const TriEntry& b) {
+                float ca = axis == 0 ? a.centroid.x : (axis == 1 ? a.centroid.y : a.centroid.z);
+                float cb = axis == 0 ? b.centroid.x : (axis == 1 ? b.centroid.y : b.centroid.z);
+                if (ca != cb) return ca < cb;
+                return a.tri_idx < b.tri_idx;
+            });
+
+        int32_t left = BuildRecursive(entries, out_nodes, start, mid - start);
+        int32_t right = BuildRecursive(entries, out_nodes, mid, start + count - mid);
+        out_nodes[node_idx].bounds = bounds;
+        out_nodes[node_idx].left = left;
+        out_nodes[node_idx].right = right;
+        return node_idx;
+    }
+
+    static std::shared_ptr<const StaticMeshTriBvh> Build(const std::vector<Triangle3f>& tris) {
+        auto bvh = std::make_shared<StaticMeshTriBvh>();
+        if (tris.empty()) return bvh;
+
+        std::vector<TriEntry> entries;
+        entries.reserve(tris.size());
+        for (uint32_t i = 0; i < tris.size(); ++i) {
+            TriEntry e;
+            e.tri_idx = i;
+            e.bounds = tris[i].ComputeAabb();
+            e.centroid = (tris[i].v0 + tris[i].v1 + tris[i].v2) * (1.0f / 3.0f);
+            entries.push_back(e);
+        }
+
+        bvh->nodes.reserve(tris.size() * 2u);
+        BuildRecursive(entries, bvh->nodes, 0u, static_cast<uint32_t>(entries.size()));
+        bvh->tri_indices.reserve(entries.size());
+        for (const auto& e : entries) {
+            bvh->tri_indices.push_back(e.tri_idx);
+        }
+        return bvh;
+    }
+};
+
+struct MeshBvhCacheKey {
+    ProxyKey proxy_key{};
+    uint32_t shape_version = 0;
+    size_t triangle_count = 0;
+    uint64_t content_hash = 0;
+
+    bool operator<(const MeshBvhCacheKey& o) const {
+        if (proxy_key != o.proxy_key) return proxy_key < o.proxy_key;
+        if (shape_version != o.shape_version) return shape_version < o.shape_version;
+        if (triangle_count != o.triangle_count) return triangle_count < o.triangle_count;
+        return content_hash < o.content_hash;
+    }
+};
+
+uint64_t HashStaticTrianglesSample(const std::vector<Triangle3f>& tris) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_f = [&](float v) {
+        if (v == 0.0f) v = 0.0f;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        h ^= bits;
+        h *= 1099511628211ULL;
+    };
+    const size_t n = tris.size();
+    const size_t stride = std::max<size_t>(1u, n / 16u);
+    for (size_t i = 0; i < n; i += stride) {
+        mix_f(tris[i].v0.x); mix_f(tris[i].v0.y); mix_f(tris[i].v0.z);
+        mix_f(tris[i].v1.x); mix_f(tris[i].v1.y); mix_f(tris[i].v1.z);
+        mix_f(tris[i].v2.x); mix_f(tris[i].v2.y); mix_f(tris[i].v2.z);
+    }
+    if (n > 0) {
+        const auto& last = tris.back();
+        mix_f(last.v0.x); mix_f(last.v0.y); mix_f(last.v0.z);
+        mix_f(last.v2.x); mix_f(last.v2.y); mix_f(last.v2.z);
+    }
+    return h;
+}
+
+std::shared_ptr<const StaticMeshTriBvh> GetOrBuildStaticMeshBvh(const CollisionProxy& mesh_proxy) {
+    MeshBvhCacheKey key{
+        mesh_proxy.Key(),
+        mesh_proxy.shape_version,
+        mesh_proxy.static_triangles.size(),
+        HashStaticTrianglesSample(mesh_proxy.static_triangles),
+    };
+
+    static std::mutex cache_mutex;
+    static std::map<MeshBvhCacheKey, std::shared_ptr<const StaticMeshTriBvh>> cache;
+
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+
+    auto built = StaticMeshTriBvh::Build(mesh_proxy.static_triangles);
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (cache.size() >= 128u) {
+            cache.clear();
+        }
+        cache[key] = built;
+    }
+    return built;
+}
+
+float AabbToAabbMinDistance(const Aabb3f& a, const Aabb3f& b) {
+    float dx = std::max({0.0f, a.min.x - b.max.x, b.min.x - a.max.x});
+    float dy = std::max({0.0f, a.min.y - b.max.y, b.min.y - a.max.y});
+    float dz = std::max({0.0f, a.min.z - b.max.z, b.min.z - a.max.z});
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+Aabb3f ComputeDynamicAabbInMeshLocal(const CollisionProxy& dyn_proxy,
+                                     const Transform3f& dyn_world,
+                                     const Transform3f& mesh_world) {
+    Transform3f local_tf = mesh_world.Inverse() * dyn_world;
+    Aabb3f box;
+    if (IsObbLike(dyn_proxy.shape_type)) {
+        Vec3f ax = local_tf.TransformDirection({1.0f, 0.0f, 0.0f});
+        Vec3f ay = local_tf.TransformDirection({0.0f, 1.0f, 0.0f});
+        Vec3f az = local_tf.TransformDirection({0.0f, 0.0f, 1.0f});
+        Vec3f ext{
+            std::abs(ax.x) * dyn_proxy.half_extents.x +
+                std::abs(ay.x) * dyn_proxy.half_extents.y +
+                std::abs(az.x) * dyn_proxy.half_extents.z,
+            std::abs(ax.y) * dyn_proxy.half_extents.x +
+                std::abs(ay.y) * dyn_proxy.half_extents.y +
+                std::abs(az.y) * dyn_proxy.half_extents.z,
+            std::abs(ax.z) * dyn_proxy.half_extents.x +
+                std::abs(ay.z) * dyn_proxy.half_extents.y +
+                std::abs(az.z) * dyn_proxy.half_extents.z,
+        };
+        box.min = local_tf.translation - ext;
+        box.max = local_tf.translation + ext;
+    } else if (dyn_proxy.shape_type == ShapeType::kSphere) {
+        float r = std::max(0.0f, dyn_proxy.radius);
+        box.min = local_tf.translation - Vec3f{r, r, r};
+        box.max = local_tf.translation + Vec3f{r, r, r};
+    } else if (dyn_proxy.shape_type == ShapeType::kCapsule) {
+        float hh = std::max(0.0f, dyn_proxy.half_height);
+        float r = std::max(0.0f, dyn_proxy.radius);
+        Vec3f axis = local_tf.TransformDirection({0.0f, 0.0f, 1.0f}) * hh;
+        box.Expand(local_tf.translation - axis);
+        box.Expand(local_tf.translation + axis);
+        box.ExpandMargin(r);
+    } else {
+        box.Expand(local_tf.translation);
+    }
+    return box;
+}
+
 ContactResult TestShapeVsStaticMesh(const CollisionProxy& dyn_proxy,
                                     const Transform3f& dyn_entity_pose,
                                     const CollisionProxy& mesh_proxy,
@@ -1542,6 +1792,7 @@ ContactResult TestShapeVsStaticMesh(const CollisionProxy& dyn_proxy,
     ContactResult best{};
     best.colliding = false;
     best.separation_distance = std::numeric_limits<float>::max();
+    uint32_t best_tri_idx = std::numeric_limits<uint32_t>::max();
 
     const Transform3f dyn_world = dyn_entity_pose * dyn_proxy.local_transform;
     const Transform3f mesh_world = mesh_entity_pose * mesh_proxy.local_transform;
@@ -1551,7 +1802,8 @@ ContactResult TestShapeVsStaticMesh(const CollisionProxy& dyn_proxy,
         return best;
     }
 
-    for (const auto& local_tri : mesh_proxy.static_triangles) {
+    auto test_single_tri = [&](uint32_t tri_idx) {
+        const auto& local_tri = mesh_proxy.static_triangles[tri_idx];
         Triangle3f wt{
             mesh_world.TransformPoint(local_tri.v0),
             mesh_world.TransformPoint(local_tri.v1),
@@ -1567,11 +1819,71 @@ ContactResult TestShapeVsStaticMesh(const CollisionProxy& dyn_proxy,
         }
 
         if (c.colliding) {
-            if (!best.colliding || c.penetration_depth > best.penetration_depth) {
+            if (!best.colliding || c.penetration_depth > best.penetration_depth ||
+                (c.penetration_depth == best.penetration_depth && tri_idx < best_tri_idx)) {
                 best = c;
+                best_tri_idx = tri_idx;
             }
-        } else if (!best.colliding && c.separation_distance < best.separation_distance) {
-            best = c;
+        } else if (!best.colliding) {
+            if (c.separation_distance < best.separation_distance ||
+                (c.separation_distance == best.separation_distance && tri_idx < best_tri_idx)) {
+                best = c;
+                best_tri_idx = tri_idx;
+            }
+        }
+    };
+
+    if (mesh_proxy.static_triangles.size() <= 8u) {
+        for (uint32_t i = 0; i < mesh_proxy.static_triangles.size(); ++i) {
+            test_single_tri(i);
+        }
+    } else {
+        auto bvh = GetOrBuildStaticMeshBvh(mesh_proxy);
+        if (!bvh->nodes.empty()) {
+            const Aabb3f dyn_local_aabb =
+                ComputeDynamicAabbInMeshLocal(dyn_proxy, dyn_world, mesh_world);
+
+            struct StackItem {
+                int32_t node_idx = 0;
+                float min_dist = 0.0f;
+            };
+            std::vector<StackItem> stack;
+            stack.reserve(64u);
+            stack.push_back({0, AabbToAabbMinDistance(bvh->nodes[0].bounds, dyn_local_aabb)});
+
+            while (!stack.empty()) {
+                StackItem cur = stack.back();
+                stack.pop_back();
+
+                if (best.colliding && cur.min_dist > 1e-5f) continue;
+                if (!best.colliding && cur.min_dist > best.separation_distance + 1e-5f) continue;
+
+                const auto& node = bvh->nodes[static_cast<size_t>(cur.node_idx)];
+                if (node.IsLeaf()) {
+                    for (uint32_t i = 0; i < node.tri_count; ++i) {
+                        test_single_tri(bvh->tri_indices[node.first_idx + i]);
+                    }
+                    continue;
+                }
+
+                float dl = node.left >= 0
+                               ? AabbToAabbMinDistance(bvh->nodes[static_cast<size_t>(node.left)].bounds,
+                                                       dyn_local_aabb)
+                               : std::numeric_limits<float>::max();
+                float dr = node.right >= 0
+                               ? AabbToAabbMinDistance(bvh->nodes[static_cast<size_t>(node.right)].bounds,
+                                                       dyn_local_aabb)
+                               : std::numeric_limits<float>::max();
+
+                // Push farther child first so the nearer child is popped and tightens bounds first.
+                if (dl <= dr) {
+                    if (node.right >= 0) stack.push_back({node.right, dr});
+                    if (node.left >= 0) stack.push_back({node.left, dl});
+                } else {
+                    if (node.left >= 0) stack.push_back({node.left, dl});
+                    if (node.right >= 0) stack.push_back({node.right, dr});
+                }
+            }
         }
     }
 
