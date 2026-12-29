@@ -1,0 +1,127 @@
+# AGENTS.md — AI Coding Agent Guide for GS-Sim
+
+This file defines the repository layout, build/test commands, and hard architectural invariants for AI coding agents working in `GraySnail/gs-sim`.
+
+Before making structural changes, consult [`docs/sim-engine-design.md`](docs/sim-engine-design.md), [`docs/project-structure.md`](docs/project-structure.md), and [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md).
+
+---
+
+## 1. Repository Architecture & Module Map
+
+GS-Sim is a **Linux + C++17 + Vulkan 1.3** autonomous driving simulation engine organized into strictly layered CMake targets:
+
+| Layer / Target | Source Paths | Responsibility | Allowed GPU/Window Deps |
+| --- | --- | --- | --- |
+| `sim_core` | `engine/core/` | `RationalTime`, math/coords, config, events, metrics, deterministic RNG | **NONE** |
+| `sim_assets` | `engine/assets/`, `engine/materials/`, `engine/streaming/` | Asset manifest/index, 5-domain physical materials, LOD/meshlet streaming | **NONE** |
+| `sim_collision` | `simulation/collision/`, `simulation/physics/` | Raycast, BVH/collision queries, pluggable `IPhysicsBackend` | **NONE** |
+| `sim_world` | `simulation/world/`, `road/`, `vehicle/`, `control/`, `scenario/`, `snapshot/`, `sampling/`, `weather/` | World state, OpenDRIVE road queries, vehicle dynamics, OpenSCENARIO `.xosc`, Esmini adapter, weather | **NONE** |
+| `sim_runtime` | `simulation/clock/`, `scheduler/`, `runtime/`, `replay/` | 11-phase deterministic scheduler, multi-rate step loop, replay | **NONE** |
+| `sim_sensors` | `sensors/` | Camera math/distortion, LiDAR, Radar, IMU, GNSS, Ultrasonic, GT, `StreamDescriptor` | **NONE** |
+| `sim_io` | `interfaces/` | POSIX SHM `BufferLeasePool`, UDS/TCP wire protocol, Server/Client SDK, HIL, ROS 2 CDR, dynamic CUDA `OPAQUE_FD` interop | **NONE** (CUDA via `dlopen` only) |
+| `gs_sim_c_api` | `interfaces/c_api/` | **Always `SHARED`** (`libgs_sim_c_api.so.1.0.0`), stable C11/C++14 ABI | **NONE** |
+| `sim_gpu` | `engine/rhi/vulkan/`, `engine/scene/`, `engine/shaders/`, `engine/renderer/` | Headless Vulkan 1.3 RHI, VMA 3.0.1, BLAS/TLAS + `GL_EXT_ray_query` photoreal PT, fast raster, DDGI, denoiser + ACES ISP | **Vulkan 1.3 headless only** (NO X11/Wayland) |
+| `sim_app_nogpu_lib` / `gs_sim_nogpu` | `app/` | Strictly CPU/no-GPU engine binary | **NONE** |
+| `sim_app_lib` / `gs_sim_server` | `app/` | Full engine binary (`GS_ENABLE_VULKAN=1` when `sim_gpu` built) | `sim_gpu` only |
+| `gs_sim_client`, `gs_sim_hil_receiver` | `app/` | Standalone cross-process UDS/TCP client & HIL receiver CLIs | **NONE** |
+| `map_converter`, `asset_compiler` | `tools/map_converter/`, `tools/asset_compiler/` | Offline OpenDRIVE converter & meshoptimizer/LOD asset compiler | **NONE** |
+| Python toolchain | `tools/asset_manager/`, `map_generator/`, `map_validator/`, `blender/`, `codex_refiner/`, `benchmark/` | Asset lock/sync, L2 map orchestration, validation, Blender 4.0 M3 rendering, CARLA A/B harness | Blender headless (optional) |
+
+---
+
+## 2. Hard Architectural Invariants (DO NOT VIOLATE)
+
+### 2.1 Zero-GPU & Headless Boundary
+- **NEVER** link Vulkan, CUDA, X11, Wayland, GLFW, or SDL into `sim_core`, `sim_assets`, `sim_collision`, `sim_world`, `sim_runtime`, `sim_sensors`, `sim_io`, `gs_sim_c_api`, `sim_app_nogpu_lib`, `gs_sim_nogpu`, `gs_sim_client`, `gs_sim_hil_receiver`, `map_converter`, or `asset_compiler`.
+- CUDA external memory interop in `interfaces/cuda/cuda_external_interop.cpp` MUST stay runtime-loaded via `dlopen("libcuda.so.1")` — never add link-time `-lcuda` or `-lcudart`.
+- `sim_gpu` MUST remain **strictly headless** (no `VK_KHR_surface` / X11 / Wayland swapchain requirements) and pass on Mesa Lavapipe (`llvmpipe`).
+
+### 2.2 Public C ABI & C++14 Client Compatibility
+- `interfaces/c_api/gs_sim_c_api.h` MUST remain valid **C11** and **strict C++14** (`-std=c++14`). Never expose STL types, C++17 syntax, or `gs::` internals in this header.
+- `gs_sim_c_api` builds as a versioned shared library (`libgs_sim_c_api.so.1.0.0`) with `-fvisibility=hidden` and linker version script `interfaces/c_api/gs_sim_c_api.map`.
+- Every new C API function MUST be annotated with `GS_SIM_API` and added to `interfaces/c_api/gs_sim_c_api.map`.
+- Verify zero C++ symbol leakage after any C ABI edit (`nm -D --defined-only build/interfaces/libgs_sim_c_api.so` must show **only** `gs_sim_*` symbols, zero `_Z*` symbols).
+- `test_cpp14_client` links dynamically against `gs_sim_c_api` and compiles with strict C++14; it must always pass.
+
+### 2.3 Determinism & ODR Safety
+- Use exact `RationalTime` for all simulation timestamps and scheduling; never accumulate floating-point `dt` in scheduler clocks.
+- Preserve the 11-phase same-timestamp `ExecutionPhase` order in `simulation/scheduler/`.
+- Maintain **single pose writer** semantics: sensors read frozen world snapshots only and never mutate simulation state.
+- On `Reset`, retire/invalidate active `BufferLease` handles cleanly so stale SHM leases cannot corrupt new episodes.
+- Keep `sim_sensors`'s `StreamDescriptor` separate from `sim_io`'s `IoStreamDescriptor` to avoid C++ ODR collisions.
+
+### 2.4 Vulkan Shaders & Third-Party Header Isolation
+- All GLSL shaders under `engine/shaders/` are compiled offline to SPIR-V during CMake build using `glslangValidator -V` (see `engine/rhi/vulkan/CMakeLists.txt`). After editing any `.comp`/`.vert`/`.frag` shader, rebuild so `.spv` binaries regenerate.
+- Keep `#define STB_IMAGE_STATIC` isolated in `engine/renderer/photoreal_vulkan_renderer.cpp` so `stb_image` symbols do not collide across translation units or shared library boundaries.
+- Root `CMakeLists.txt` sets `CMAKE_CXX_STANDARD 17`, `CMAKE_CXX_EXTENSIONS OFF`, `CMAKE_POSITION_INDEPENDENT_CODE ON`, and `BUILD_SHARED_LIBS OFF` (default static internal libraries). Both `-DBUILD_SHARED_LIBS=OFF` and `-DBUILD_SHARED_LIBS=ON` must build cleanly.
+
+### 2.5 External Asset Repository Separation
+- Large PBR textures, 2K HDRIs, and GLB assets are stored in the separate private repository `GraySnail/gs-sim-assets` and pinned in [`assets.lock.json`](assets.lock.json).
+- `asset_library/` is gitignored. **NEVER** commit binary assets under `asset_library/` into `gs-sim`.
+- To fetch or verify assets:
+  ```bash
+  python3 tools/asset_manager/sync_assets.py
+  python3 tools/asset_manager/sync_assets.py --verify-only
+  ```
+
+### 2.6 Blender 4.0.2 + pyenv Isolation
+- Ubuntu's `/usr/bin/blender` links system Python 3.12 and requires apt package `python3-numpy` for `io_scene_gltf2`.
+- When invoking Blender from a `pyenv` Python environment, keep the `PATH` / `PYTHON*` sanitization in `tools/blender/generate_map.py` (`_ensure_blender_system_python_paths`) and `tests/test_blender_m3.py` (`_clean_blender_env`) so pyenv's `_ctypes` ABI does not conflict with Blender's embedded Python.
+
+---
+
+## 3. Standard Build, Test & Audit Commands
+
+### Configure & Build
+```bash
+# Default build (static internal libs + shared libgs_sim_c_api.so)
+cmake -B build -G Ninja
+cmake --build build -j"$(nproc)"
+
+# Shared internal libraries build check
+cmake -B build_shared -G Ninja -DBUILD_SHARED_LIBS=ON
+cmake --build build_shared -j"$(nproc)"
+
+# Strictly No-GPU build check
+cmake -B build_nogpu -G Ninja -DGS_BUILD_GPU=OFF
+cmake --build build_nogpu -j"$(nproc)"
+```
+
+### Run Tests
+```bash
+# All 16 C++ CTest suites (must run with repo root as WORKING_DIRECTORY, configured in tests/CMakeLists.txt)
+ctest --test-dir build --output-on-failure
+
+# All 28 Python toolchain / L2 pipeline / Blender M3 tests
+GS_TOOLS_BIN_DIR=build/tools python3 -m unittest -v \
+  tests/test_toolchain.py \
+  tests/test_l2_pipeline.py \
+  tests/test_blender_m3.py
+```
+
+### Architecture & ABI Audits
+```bash
+# 1. Verify ZERO Vulkan/CUDA/X11/Wayland linkage on non-GPU binaries
+for bin in build/app/gs_sim_nogpu build/app/gs_sim_client build/app/gs_sim_hil_receiver \
+           build/tools/map_converter build/tools/asset_compiler build/interfaces/libgs_sim_c_api.so; do
+  echo "=== $bin ==="
+  ldd "$bin" | grep -iE "vulkan|cuda|x11|wayland" && exit 1 || echo "OK (zero GPU/window deps)"
+done
+
+# 2. Verify C ABI exports only gs_sim_* symbols (zero C++ _Z* symbols)
+nm -D --defined-only build/interfaces/libgs_sim_c_api.so | grep -E " _Z" && exit 1 || echo "OK (clean C ABI)"
+
+# 3. Verify asset library matches assets.lock.json
+python3 tools/asset_manager/sync_assets.py --verify-only
+```
+
+---
+
+## 4. Coding & Delivery Checklist
+
+Before finishing a change:
+1. Run `cmake --build build -j"$(nproc)"` with zero new warnings (`-Wall -Wextra`).
+2. Run `ctest --test-dir build --output-on-failure` (all 16 suites passing) and relevant Python tests.
+3. If modifying CMake targets, `interfaces/`, or `app/`, run the `ldd` zero-GPU audit and `nm` C ABI audit above.
+4. If modifying visual rendering shaders or assets, visually inspect rendered frames (`--dump-frames`) across `day` / `wet` / `sunset` presets.
+5. Keep [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) and [`README.md`](README.md) in sync when adding new subsystems, CLI flags, or design items.
