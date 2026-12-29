@@ -1,0 +1,122 @@
+# Calibrated 14-DOF C-Segment EV / Passenger Sedan Profile for GS-Sim
+# Compatible with gs::VehicleCalibrationProfile::LoadFromYaml() and calibrate_vehicle.py
+
+vehicle:
+  name: gs_c_segment_ev_sedan
+  class: passenger_sedan
+  tir_file: passenger_sedan_235_45R18.tir
+
+mass_inertia:
+  sprung_mass_kg: 1520.0
+  unsprung_mass_front_kg: 45.0
+  unsprung_mass_rear_kg: 45.0
+  cg_height_m: 0.54
+  cg_to_front_axle_m: 1.32
+  cg_to_rear_axle_m: 1.48
+  track_front_m: 1.60
+  track_rear_m: 1.60
+  ixx_kgm2: 580.0
+  iyy_kgm2: 2650.0
+  izz_kgm2: 2950.0
+  wheel_inertia_kgm2: 1.25
+  wheel_radius_m: 0.334
+
+aerodynamics:
+  air_density_kgm3: 1.225
+  frontal_area_m2: 2.32
+  drag_coeff_cd: 0.26
+  downforce_coeff_cl: 0.05
+
+suspension:
+  front_spring_stiffness_npm: 32000.0
+  rear_spring_stiffness_npm: 36000.0
+  front_damper_nspm: 3400.0
+  rear_damper_nspm: 3800.0
+  front_arb_stiffness_npm: 18000.0
+  rear_arb_stiffness_npm: 14000.0
+  max_compression_m: 0.11
+  max_droop_m: 0.11
+  roll_center_height_front_m: 0.12
+  roll_center_height_rear_m: 0.16
+  pitch_center_height_m: 0.15
+
+drivetrain:
+  type: AWD
+  awd_front_torque_split: 0.35
+  final_drive_ratio: 9.0
+  efficiency: 0.94
+  max_motor_rpm: 16000.0
+  max_speed_mps: 58.0
+  steering_ratio: 15.2
+  max_steering_wheel_rad: 9.0
+  max_front_wheel_angle_rad: 0.62
+  brake_front_bias: 0.65
+  max_brake_pressure_pa: 12000000.0
+
+luts:
+  # 1D Steering Wheel Angle (rad) -> Front-Left Road Wheel Angle (rad) with Ackermann geometry
+  steering_wheel_to_left_wheel_rad:
+    x: [-9.0, -6.0, -3.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0, 6.0, 9.0]
+    y: [-0.525, -0.362, -0.188, -0.096, -0.0326, 0.0, 0.0332, 0.1015, 0.209, 0.438, 0.665]
+
+  # 1D Steering Wheel Angle (rad) -> Front-Right Road Wheel Angle (rad) with Ackermann geometry
+  steering_wheel_to_right_wheel_rad:
+    x: [-9.0, -6.0, -3.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0, 6.0, 9.0]
+    y: [-0.665, -0.438, -0.209, -0.1015, -0.0332, 0.0, 0.0326, 0.096, 0.188, 0.362, 0.525]
+
+  # 2D Throttle [0..1] x Motor RPM [0..16000] -> Motor Shaft Torque (Nm)
+  throttle_rpm_to_motor_torque_nm:
+    x_axis: [0.0, 0.25, 0.50, 0.75, 1.0]
+    y_axis: [0.0, 2000.0, 4000.0, 6000.0, 8000.0, 10000.0, 12000.0, 16000.0]
+    values:
+      - [0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0]
+      - [92.4,  92.4,  92.4,  79.2,  60.5,  48.4,  39.6,  27.5]
+      - [201.6, 201.6, 201.6, 172.8, 132.0, 105.6, 86.4,  60.0]
+      - [319.2, 319.2, 319.2, 273.6, 209.0, 167.2, 136.8, 95.0]
+      - [420.0, 420.0, 420.0, 360.0, 275.0, 220.0, 180.0, 125.0]
+
+  # 1D Brake Pedal [0..1] -> Per-Wheel Front Brake Torque (Nm)
+  brake_pedal_to_front_torque_nm:
+    x: [0.0, 0.1, 0.3, 0.6, 0.85, 1.0]
+    y: [0.0, 220.0, 750.0, 1650.0, 2400.0, 2900.0]
+
+  # 1D Brake Pedal [0..1] -> Per-Wheel Rear Brake Torque (Nm)
+  brake_pedal_to_rear_torque_nm:
+    x: [0.0, 0.1, 0.3, 0.6, 0.85, 1.0]
+    y: [0.0, 120.0, 400.0, 900.0, 1300.0, 1550.0]
+
+actuators:
+  steering:
+    pure_delay_s: 0.015
+    deadband: 0.002
+    min_value: -9.0
+    max_value: 9.0
+    max_rate_per_s: 12.0
+    time_constant_s: 0.035
+  throttle:
+    pure_delay_s: 0.010
+    deadband: 0.01
+    min_value: 0.0
+    max_value: 1.0
+    max_rate_per_s: 8.0
+    time_constant_s: 0.030
+  brake:
+    pure_delay_s: 0.015
+    deadband: 0.01
+    min_value: 0.0
+    max_value: 1.0
+    max_rate_per_s: 10.0
+    time_constant_s: 0.025
+
+active_safety:
+  abs_enabled: true
+  abs_slip_threshold: -0.14
+  abs_slip_release: -0.06
+  abs_min_speed_mps: 2.0
+  esc_enabled: true
+  esc_yaw_rate_deadband_radps: 0.06
+  esc_yaw_gain_nm_per_radps: 4200.0
+  esc_max_brake_torque_nm: 2800.0
+  esc_min_speed_mps: 3.5
+  tcs_enabled: true
+  tcs_slip_threshold: 0.14

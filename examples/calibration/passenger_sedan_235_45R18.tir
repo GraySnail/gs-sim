@@ -1,0 +1,116 @@
+$---------------------------------------------------------------------MDI_HEADER
+[MDI_HEADER]
+FILE_TYPE                ='tir'
+FILE_VERSION             =3.0
+FILE_FORMAT              ='ASCII'
+$--------------------------------------------------------------------------UNITS
+[UNITS]
+LENGTH                   ='meter'
+FORCE                    ='newton'
+ANGLE                    ='radians'
+MASS                     ='kg'
+TIME                     ='second'
+$--------------------------------------------------------------------------MODEL
+[MODEL]
+PROPERTY_FILE_FORMAT     ='PAC2002'
+USE_MODE                 =4                 $ Combined slip MF-Tyre model
+VXLOW                    =1.0
+LONGVL                   =16.7              $ Nominal reference speed (60 km/h)
+$---------------------------------------------------------------------DIMENSION
+[DIMENSION]
+UNLOADED_RADIUS          =0.334             $ 235/45R18 unloaded outer radius (m)
+WIDTH                    =0.235             $ Nominal section width (m)
+ASPECT_RATIO             =0.45              $ Section aspect ratio
+RIM_RADIUS               =0.2286            $ 18-inch rim radius (m)
+$----------------------------------------------------------------------VERTICAL
+[VERTICAL]
+FNOMIN                   =4500.0            $ Nominal vertical wheel load (N)
+VERTICAL_STIFFNESS       =225000.0          $ Tire vertical spring rate (N/m)
+VERTICAL_DAMPING         =520.0             $ Tire vertical damping (N*s/m)
+BREFF                    =8.4               $ Low-load stiffness effective radius
+DREFF                    =0.27              $ Peak value of effective radius
+FREFF                    =0.07              $ High-load stiffness effective radius
+$----------------------------------------------------------SCALING_COEFFICIENTS
+[SCALING_COEFFICIENTS]
+LFZO                     =1.0               $ Nominal load scale factor
+LCX                      =1.0               $ Longitudinal shape factor scale
+LMUX                     =1.0               $ Longitudinal peak friction scale
+LEX                      =1.0               $ Longitudinal curvature scale
+LKX                      =1.0               $ Longitudinal slip stiffness scale
+LHX                      =1.0               $ Longitudinal horizontal shift scale
+LVX                      =1.0               $ Longitudinal vertical shift scale
+LCY                      =1.0               $ Lateral shape factor scale
+LMUY                     =1.0               $ Lateral peak friction scale
+LEY                      =1.0               $ Lateral curvature scale
+LKY                      =1.0               $ Cornering stiffness scale
+LHY                      =1.0               $ Lateral horizontal shift scale
+LVY                      =1.0               $ Lateral vertical shift scale
+LTR                      =1.0               $ Pneumatic trail scale
+LXAL                     =1.0               $ Alpha influence on Fx scale
+LYKA                     =1.0               $ Kappa influence on Fy scale
+LMY                      =1.0               $ Rolling resistance torque scale
+$-----------------------------------------------------LONGITUDINAL_COEFFICIENTS
+[LONGITUDINAL_COEFFICIENTS]
+PCX1                     =1.65              $ Shape factor Cfx
+PDX1                     =1.12              $ Longitudinal friction Mux at Fznom
+PDX2                     =-0.11             $ Load sensitivity of Mux
+PDX3                     =0.0               $ Camber sensitivity of Mux
+PEX1                     =0.34              $ Longitudinal curvature Efx at Fznom
+PEX2                     =-0.10             $ Load sensitivity of Efx
+PEX3                     =-0.02             $ Quadratic load sensitivity of Efx
+PEX4                     =0.0               $ Driving vs braking asymmetry
+PKX1                     =21.5              $ Longitudinal slip stiffness Kfx/Fz
+PKX2                     =-0.15             $ Load sensitivity of Kfx/Fz
+PKX3                     =0.20              $ Exponent in load sensitivity of Kfx/Fz
+PHX1                     =0.0               $ Horizontal shift Shx at Fznom
+PHX2                     =0.0               $ Load sensitivity of Shx
+PVX1                     =0.0               $ Vertical shift Svx/Fz at Fznom
+PVX2                     =0.0               $ Load sensitivity of Svx/Fz
+RBX1                     =12.5              $ Slope factor for combined slip Fx reduction
+RBX2                     =-10.5             $ Variation of slope Fx reduction with kappa
+RCX1                     =1.05              $ Shape factor for combined slip Fx reduction
+REX1                     =-0.25             $ Curvature factor of combined Fx
+REX2                     =-0.15             $ Curvature factor of combined Fx with load
+RHX1                     =0.0               $ Shift factor for combined slip Fx reduction
+$----------------------------------------------------------LATERAL_COEFFICIENTS
+[LATERAL_COEFFICIENTS]
+PCY1                     =1.35              $ Shape factor Cfy
+PDY1                     =1.05              $ Lateral friction Muy at Fznom
+PDY2                     =-0.14             $ Load sensitivity of Muy
+PDY3                     =0.0               $ Camber sensitivity of Muy
+PEY1                     =-0.45             $ Lateral curvature Efy at Fznom
+PEY2                     =-0.12             $ Load sensitivity of Efy
+PEY3                     =0.0               $ Zero-order camber dependency of Efy
+PEY4                     =0.0               $ Camber variation of Efy
+PKY1                     =-18.5             $ Maximum cornering stiffness Kfy/Fznom
+PKY2                     =1.75              $ Load at which Kfy reaches maximum
+PKY3                     =0.0               $ Camber sensitivity of Kfy
+PHY1                     =0.0               $ Horizontal shift Shy at Fznom
+PHY2                     =0.0               $ Load sensitivity of Shy
+PHY3                     =0.0               $ Camber sensitivity of Shy
+PVY1                     =0.0               $ Vertical shift Svy/Fz at Fznom
+PVY2                     =0.0               $ Load sensitivity of Svy/Fz
+PVY3                     =0.0               $ Camber sensitivity of Svy/Fz
+PVY4                     =0.0               $ Load*camber sensitivity of Svy/Fz
+RBY1                     =9.5               $ Slope factor for combined Fy reduction
+RBY2                     =7.2               $ Variation of slope Fy reduction with alpha
+RBY3                     =0.0               $ Shift term for alpha in slope Fy reduction
+RCY1                     =1.02              $ Shape factor for combined Fy reduction
+REY1                     =-0.20             $ Curvature factor of combined Fy
+REY2                     =-0.10             $ Curvature factor of combined Fy with load
+RHY1                     =0.0               $ Shift factor for combined Fy reduction
+RHY2                     =0.0               $ Load sensitivity of combined Fy shift
+$---------------------------------------------------------ALIGNING_COEFFICIENTS
+[ALIGNING_COEFFICIENTS]
+QBZ1                     =9.2               $ Trail slope factor for trail Bpt at Fznom
+QBZ2                     =-1.5              $ Load variation of slope Bpt
+QCZ1                     =1.18              $ Shape factor Cpt for pneumatic trail
+QDZ1                     =0.12              $ Peak trail Dpt = Dpt*(Fz/Fznom*R0)
+QDZ2                     =-0.008            $ Load sensitivity of peak trail
+QEZ1                     =-1.2              $ Trail curvature Ept at Fznom
+$----------------------------------------------------------ROLLING_COEFFICIENTS
+[ROLLING_COEFFICIENTS]
+QSY1                     =0.0095            $ Rolling resistance torque coefficient
+QSY2                     =0.0004            $ Speed-dependent rolling resistance
+QSY3                     =0.0002            $ Quadratic speed rolling resistance
+QSY4                     =0.0               $ Fourth-power speed rolling resistance

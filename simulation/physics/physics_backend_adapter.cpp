@@ -1,4 +1,5 @@
 #include "simulation/physics/physics_backend_adapter.hpp"
+#include "simulation/physics/jolt_physics_backend.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -335,33 +336,50 @@ PhysicsBackendCapabilities DescribePhysicsBackend(BackendKind kind) {
             caps.backend_version = "1.0.0";
             caps.available_on_host = true;
             caps.supports_ccd_toi = true;
+            caps.supports_ccd = true;
             caps.supports_deterministic_replay = true;
+            caps.deterministic_replay = true;
+            caps.supports_bidirectional_response = true;
             caps.supports_multi_rate_segments = true;
             break;
         case BackendKind::kJoltAdapter:
-            caps.backend_name = "Jolt Physics C++17 Adapter";
-            caps.backend_version = "adapter-contract-5.x";
-            caps.available_on_host = false;  // External Jolt SDK not linked in default build
+            caps.backend_name = "Jolt Physics v5.2.0 Deterministic Backend";
+            caps.backend_version = "5.2.0";
+            caps.available_on_host = true;
             caps.supports_ccd_toi = true;
+            caps.supports_ccd = true;
             caps.supports_deterministic_replay = true;
-            caps.supports_multi_rate_segments = false;
+            caps.deterministic_replay = true;
+            caps.supports_bidirectional_response = true;
+            caps.supports_multi_rate_segments = true;
             break;
         case BackendKind::kPhysxAdapter:
             caps.backend_name = "NVIDIA PhysX C++17 Adapter";
             caps.backend_version = "adapter-contract-5.x";
             caps.available_on_host = false;  // External PhysX SDK not linked in default build
             caps.supports_ccd_toi = true;
+            caps.supports_ccd = true;
             caps.supports_deterministic_replay = false;
+            caps.deterministic_replay = false;
+            caps.supports_bidirectional_response = true;
             caps.supports_multi_rate_segments = false;
             break;
     }
     return caps;
 }
 
+PhysicsBackendCapabilities QueryPhysicsBackendCapabilities(BackendKind kind) {
+    return DescribePhysicsBackend(kind);
+}
+
 std::unique_ptr<IPhysicsBackend> CreatePhysicsBackend(BackendKind kind,
                                                       const SolverConfig& config,
                                                       IMaterialDatabase* material_db,
                                                       SimErrorCode* err_out) {
+    if (kind == BackendKind::kJoltAdapter) {
+        if (err_out) *err_out = SimErrorCode::kOk;
+        return std::make_unique<JoltPhysicsBackend>(config, material_db);
+    }
     if (kind == BackendKind::kGsNative) {
         if (err_out) *err_out = SimErrorCode::kOk;
         return std::make_unique<GsNativePhysicsBackend>(config, material_db);

@@ -1,0 +1,1154 @@
+#include "simulation/vehicle/four_wheel_dynamics.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+
+#include <yaml-cpp/yaml.h>
+
+namespace gs {
+
+namespace {
+
+constexpr double kGravity = 9.81;
+
+float ClampFinite(float v, float lo, float hi) {
+    if (!std::isfinite(v)) return 0.0f;
+    return std::clamp(v, lo, hi);
+}
+
+double ClampFiniteD(double v, double lo, double hi) {
+    if (!std::isfinite(v)) return 0.0;
+    return std::clamp(v, lo, hi);
+}
+
+bool ParseLut1D(const YAML::Node& node, LookupTable1D* out) {
+    if (!node || !node.IsMap()) return false;
+    auto x_node = node["x"];
+    auto y_node = node["y"];
+    if (!x_node || !y_node || !x_node.IsSequence() || !y_node.IsSequence()) return false;
+    if (x_node.size() == 0 || x_node.size() != y_node.size()) return false;
+
+    LookupTable1D lut;
+    lut.x.reserve(x_node.size());
+    lut.y.reserve(y_node.size());
+    for (size_t i = 0; i < x_node.size(); ++i) {
+        lut.x.push_back(x_node[i].as<float>());
+        lut.y.push_back(y_node[i].as<float>());
+    }
+    *out = std::move(lut);
+    return true;
+}
+
+bool ParseLut2D(const YAML::Node& node, LookupTable2D* out) {
+    if (!node || !node.IsMap()) return false;
+    auto x_node = node["x_axis"];
+    auto y_node = node["y_axis"];
+    auto v_node = node["values"];
+    if (!x_node || !y_node || !v_node) return false;
+    if (!x_node.IsSequence() || !y_node.IsSequence() || !v_node.IsSequence()) return false;
+    if (v_node.size() != x_node.size()) return false;
+
+    LookupTable2D lut;
+    for (size_t i = 0; i < x_node.size(); ++i) lut.x_axis.push_back(x_node[i].as<float>());
+    for (size_t j = 0; j < y_node.size(); ++j) lut.y_axis.push_back(y_node[j].as<float>());
+    lut.values.resize(lut.x_axis.size());
+    for (size_t i = 0; i < lut.x_axis.size(); ++i) {
+        if (!v_node[i].IsSequence() || v_node[i].size() != lut.y_axis.size()) return false;
+        lut.values[i].reserve(lut.y_axis.size());
+        for (size_t j = 0; j < lut.y_axis.size(); ++j) {
+            lut.values[i].push_back(v_node[i][j].as<float>());
+        }
+    }
+    if (!lut.IsValid()) return false;
+    *out = std::move(lut);
+    return true;
+}
+
+void ParseActuatorYaml(const YAML::Node& node, ActuatorConfig* cfg) {
+    if (!node || !node.IsMap() || !cfg) return;
+    if (node["pure_delay_s"]) cfg->pure_delay_s = node["pure_delay_s"].as<double>();
+    if (node["deadband"]) cfg->deadband = node["deadband"].as<float>();
+    if (node["min_value"]) cfg->min_value = node["min_value"].as<float>();
+    if (node["max_value"]) cfg->max_value = node["max_value"].as<float>();
+    if (node["max_rate_per_s"]) cfg->max_rate_per_s = node["max_rate_per_s"].as<float>();
+    if (node["time_constant_s"]) cfg->time_constant_s = node["time_constant_s"].as<double>();
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// LookupTable1D & LookupTable2D
+// ---------------------------------------------------------------------------
+
+float LookupTable1D::Evaluate(float query_x) const {
+    if (!IsValid()) return 0.0f;
+    if (x.size() == 1 || query_x <= x.front()) return y.front();
+    if (query_x >= x.back()) return y.back();
+
+    auto it = std::upper_bound(x.begin(), x.end(), query_x);
+    size_t hi = static_cast<size_t>(std::distance(x.begin(), it));
+    size_t lo = hi - 1;
+    float denom = x[hi] - x[lo];
+    if (std::abs(denom) < 1e-12f) return y[lo];
+    float t = (query_x - x[lo]) / denom;
+    return y[lo] + t * (y[hi] - y[lo]);
+}
+
+bool LookupTable2D::IsValid() const {
+    if (x_axis.empty() || y_axis.empty() || values.size() != x_axis.size()) return false;
+    for (const auto& row : values) {
+        if (row.size() != y_axis.size()) return false;
+    }
+    return true;
+}
+
+float LookupTable2D::Evaluate(float query_x, float query_y) const {
+    if (!IsValid()) return 0.0f;
+
+    auto find_bracket = [](const std::vector<float>& axis, float q,
+                           size_t* i0, size_t* i1, float* frac) {
+        if (axis.size() == 1 || q <= axis.front()) {
+            *i0 = 0; *i1 = 0; *frac = 0.0f;
+            return;
+        }
+        if (q >= axis.back()) {
+            *i0 = axis.size() - 1; *i1 = axis.size() - 1; *frac = 0.0f;
+            return;
+        }
+        auto it = std::upper_bound(axis.begin(), axis.end(), q);
+        *i1 = static_cast<size_t>(std::distance(axis.begin(), it));
+        *i0 = *i1 - 1;
+        float d = axis[*i1] - axis[*i0];
+        *frac = (std::abs(d) > 1e-12f) ? ((q - axis[*i0]) / d) : 0.0f;
+    };
+
+    size_t ix0 = 0, ix1 = 0, iy0 = 0, iy1 = 0;
+    float fx = 0.0f, fy = 0.0f;
+    find_bracket(x_axis, query_x, &ix0, &ix1, &fx);
+    find_bracket(y_axis, query_y, &iy0, &iy1, &fy);
+
+    float v00 = values[ix0][iy0];
+    float v01 = values[ix0][iy1];
+    float v10 = values[ix1][iy0];
+    float v11 = values[ix1][iy1];
+    float v0 = v00 + fy * (v01 - v00);
+    float v1 = v10 + fy * (v11 - v10);
+    return v0 + fx * (v1 - v0);
+}
+
+// ---------------------------------------------------------------------------
+// VehicleCalibrationProfile
+// ---------------------------------------------------------------------------
+
+VehicleCalibrationProfile VehicleCalibrationProfile::DefaultPassengerSedan() {
+    VehicleCalibrationProfile p;
+
+    // Ackermann 1D steering LUTs: inner wheel turns slightly sharper than outer wheel.
+    // Steering wheel angle in rad (positive = left turn) -> FL (left) and FR (right) wheel angles.
+    const std::vector<float> sw_angles = {
+        -9.0f, -6.0f, -3.0f, -1.5f, -0.5f, 0.0f, 0.5f, 1.5f, 3.0f, 6.0f, 9.0f
+    };
+    p.steering_wheel_to_left_wheel_rad.x = sw_angles;
+    p.steering_wheel_to_right_wheel_rad.x = sw_angles;
+    p.steering_wheel_to_left_wheel_rad.y.reserve(sw_angles.size());
+    p.steering_wheel_to_right_wheel_rad.y.reserve(sw_angles.size());
+
+    const float L = p.WheelbaseM();
+    const float W = p.track_front_m;
+    for (float sw : sw_angles) {
+        float avg = std::clamp(sw / p.steering_ratio, -p.max_front_wheel_angle_rad,
+                               p.max_front_wheel_angle_rad);
+        if (std::abs(avg) < 1e-5f) {
+            p.steering_wheel_to_left_wheel_rad.y.push_back(0.0f);
+            p.steering_wheel_to_right_wheel_rad.y.push_back(0.0f);
+        } else {
+            float cot_avg = 1.0f / std::tan(avg);
+            float delta_l = std::atan(1.0f / (cot_avg - 0.5f * W / L));
+            float delta_r = std::atan(1.0f / (cot_avg + 0.5f * W / L));
+            p.steering_wheel_to_left_wheel_rad.y.push_back(
+                std::clamp(delta_l, -0.68f, 0.68f));
+            p.steering_wheel_to_right_wheel_rad.y.push_back(
+                std::clamp(delta_r, -0.68f, 0.68f));
+        }
+    }
+
+    // 2D throttle [0..1] x motor RPM [0..16000] -> motor shaft torque (Nm)
+    // Realistic ~220 kW EV drivetrain: 420 Nm peak up to 5000 RPM, then constant-power taper.
+    p.throttle_rpm_to_motor_torque_nm.x_axis = {0.0f, 0.25f, 0.50f, 0.75f, 1.0f};
+    p.throttle_rpm_to_motor_torque_nm.y_axis = {
+        0.0f, 2000.0f, 4000.0f, 6000.0f, 8000.0f, 10000.0f, 12000.0f, 16000.0f
+    };
+    const std::vector<float> full_torque = {
+        420.0f, 420.0f, 420.0f, 360.0f, 275.0f, 220.0f, 180.0f, 125.0f
+    };
+    p.throttle_rpm_to_motor_torque_nm.values.resize(5);
+    const std::vector<float> throttle_scale = {0.0f, 0.22f, 0.48f, 0.76f, 1.0f};
+    for (size_t i = 0; i < 5; ++i) {
+        p.throttle_rpm_to_motor_torque_nm.values[i].resize(full_torque.size());
+        for (size_t j = 0; j < full_torque.size(); ++j) {
+            p.throttle_rpm_to_motor_torque_nm.values[i][j] = throttle_scale[i] * full_torque[j];
+        }
+    }
+
+    // 1D Brake pedal [0..1] -> per-wheel brake torque (Nm) (65/35 F/R hydraulic split).
+    p.brake_pedal_to_front_torque_nm.x = {0.0f, 0.1f, 0.3f, 0.6f, 0.85f, 1.0f};
+    p.brake_pedal_to_front_torque_nm.y = {0.0f, 220.0f, 750.0f, 1650.0f, 2400.0f, 2900.0f};
+    p.brake_pedal_to_rear_torque_nm.x = {0.0f, 0.1f, 0.3f, 0.6f, 0.85f, 1.0f};
+    p.brake_pedal_to_rear_torque_nm.y = {0.0f, 120.0f, 400.0f, 900.0f, 1300.0f, 1550.0f};
+
+    // Realistic passenger EV actuator dynamics
+    p.steering_actuator.pure_delay_s = 0.015;
+    p.steering_actuator.deadband = 0.002f;
+    p.steering_actuator.min_value = -p.max_steering_wheel_rad;
+    p.steering_actuator.max_value = p.max_steering_wheel_rad;
+    p.steering_actuator.max_rate_per_s = 12.0f;
+    p.steering_actuator.time_constant_s = 0.035;
+
+    p.throttle_actuator.pure_delay_s = 0.010;
+    p.throttle_actuator.deadband = 0.01f;
+    p.throttle_actuator.min_value = 0.0f;
+    p.throttle_actuator.max_value = 1.0f;
+    p.throttle_actuator.max_rate_per_s = 8.0f;
+    p.throttle_actuator.time_constant_s = 0.030;
+
+    p.brake_actuator.pure_delay_s = 0.015;
+    p.brake_actuator.deadband = 0.01f;
+    p.brake_actuator.min_value = 0.0f;
+    p.brake_actuator.max_value = 1.0f;
+    p.brake_actuator.max_rate_per_s = 10.0f;
+    p.brake_actuator.time_constant_s = 0.025;
+
+    return p;
+}
+
+bool VehicleCalibrationProfile::LoadFromYaml(const std::string& yaml_path,
+                                             VehicleCalibrationProfile* out,
+                                             std::string* err_out) {
+    if (!out) {
+        if (err_out) *err_out = "Null VehicleCalibrationProfile output pointer";
+        return false;
+    }
+
+    YAML::Node root;
+    try {
+        root = YAML::LoadFile(yaml_path);
+    } catch (const std::exception& e) {
+        if (err_out) *err_out = std::string("Failed to load calibration YAML: ") + e.what();
+        return false;
+    }
+
+    VehicleCalibrationProfile p = DefaultPassengerSedan();
+
+    try {
+        if (root["vehicle"]) {
+            const auto& v = root["vehicle"];
+            if (v["name"]) p.name = v["name"].as<std::string>();
+            if (v["class"]) p.vehicle_class = v["class"].as<std::string>();
+            if (v["tir_file"]) p.tir_file_path = v["tir_file"].as<std::string>();
+        }
+        if (root["tir_file"]) {
+            p.tir_file_path = root["tir_file"].as<std::string>();
+        }
+
+        if (root["mass_inertia"]) {
+            const auto& m = root["mass_inertia"];
+            if (m["sprung_mass_kg"]) p.sprung_mass_kg = m["sprung_mass_kg"].as<float>();
+            if (m["unsprung_mass_front_kg"]) p.unsprung_mass_front_kg = m["unsprung_mass_front_kg"].as<float>();
+            if (m["unsprung_mass_rear_kg"]) p.unsprung_mass_rear_kg = m["unsprung_mass_rear_kg"].as<float>();
+            if (m["cg_height_m"]) p.cg_height_m = m["cg_height_m"].as<float>();
+            if (m["cg_to_front_axle_m"]) p.cg_to_front_axle_m = m["cg_to_front_axle_m"].as<float>();
+            if (m["cg_to_rear_axle_m"]) p.cg_to_rear_axle_m = m["cg_to_rear_axle_m"].as<float>();
+            if (m["track_front_m"]) p.track_front_m = m["track_front_m"].as<float>();
+            if (m["track_rear_m"]) p.track_rear_m = m["track_rear_m"].as<float>();
+            if (m["ixx_kgm2"]) p.ixx_kgm2 = m["ixx_kgm2"].as<float>();
+            if (m["iyy_kgm2"]) p.iyy_kgm2 = m["iyy_kgm2"].as<float>();
+            if (m["izz_kgm2"]) p.izz_kgm2 = m["izz_kgm2"].as<float>();
+            if (m["wheel_inertia_kgm2"]) p.wheel_inertia_kgm2 = m["wheel_inertia_kgm2"].as<float>();
+            if (m["wheel_radius_m"]) p.wheel_radius_m = m["wheel_radius_m"].as<float>();
+        }
+
+        if (root["aerodynamics"]) {
+            const auto& a = root["aerodynamics"];
+            if (a["air_density_kgm3"]) p.air_density_kgm3 = a["air_density_kgm3"].as<float>();
+            if (a["frontal_area_m2"]) p.frontal_area_m2 = a["frontal_area_m2"].as<float>();
+            if (a["drag_coeff_cd"]) p.drag_coeff_cd = a["drag_coeff_cd"].as<float>();
+            if (a["downforce_coeff_cl"]) p.downforce_coeff_cl = a["downforce_coeff_cl"].as<float>();
+        }
+
+        if (root["suspension"]) {
+            const auto& s = root["suspension"];
+            if (s["front_spring_stiffness_npm"]) p.front_spring_stiffness_npm = s["front_spring_stiffness_npm"].as<float>();
+            if (s["rear_spring_stiffness_npm"]) p.rear_spring_stiffness_npm = s["rear_spring_stiffness_npm"].as<float>();
+            if (s["front_damper_nspm"]) p.front_damper_nspm = s["front_damper_nspm"].as<float>();
+            if (s["rear_damper_nspm"]) p.rear_damper_nspm = s["rear_damper_nspm"].as<float>();
+            if (s["front_arb_stiffness_npm"]) p.front_arb_stiffness_npm = s["front_arb_stiffness_npm"].as<float>();
+            if (s["rear_arb_stiffness_npm"]) p.rear_arb_stiffness_npm = s["rear_arb_stiffness_npm"].as<float>();
+            if (s["max_compression_m"]) p.max_suspension_compression_m = s["max_compression_m"].as<float>();
+            if (s["max_droop_m"]) p.max_suspension_droop_m = s["max_droop_m"].as<float>();
+            if (s["roll_center_height_front_m"]) p.roll_center_height_front_m = s["roll_center_height_front_m"].as<float>();
+            if (s["roll_center_height_rear_m"]) p.roll_center_height_rear_m = s["roll_center_height_rear_m"].as<float>();
+            if (s["pitch_center_height_m"]) p.pitch_center_height_m = s["pitch_center_height_m"].as<float>();
+        }
+
+        if (root["drivetrain"]) {
+            const auto& d = root["drivetrain"];
+            if (d["type"]) {
+                std::string dt = d["type"].as<std::string>();
+                if (dt == "FWD" || dt == "fwd") p.drivetrain = DrivetrainType::kFwd;
+                else if (dt == "RWD" || dt == "rwd") p.drivetrain = DrivetrainType::kRwd;
+                else p.drivetrain = DrivetrainType::kAwd;
+            }
+            if (d["awd_front_torque_split"]) p.awd_front_torque_split = d["awd_front_torque_split"].as<float>();
+            if (d["final_drive_ratio"]) p.final_drive_ratio = d["final_drive_ratio"].as<float>();
+            if (d["efficiency"]) p.drivetrain_efficiency = d["efficiency"].as<float>();
+            if (d["max_motor_rpm"]) p.max_motor_rpm = d["max_motor_rpm"].as<float>();
+            if (d["max_speed_mps"]) p.max_speed_mps = d["max_speed_mps"].as<float>();
+            if (d["steering_ratio"]) p.steering_ratio = d["steering_ratio"].as<float>();
+            if (d["max_front_wheel_angle_rad"]) p.max_front_wheel_angle_rad = d["max_front_wheel_angle_rad"].as<float>();
+            if (d["max_steering_wheel_rad"]) p.max_steering_wheel_rad = d["max_steering_wheel_rad"].as<float>();
+            if (d["brake_front_bias"]) p.brake_front_bias = d["brake_front_bias"].as<float>();
+            if (d["max_brake_pressure_pa"]) p.max_brake_pressure_pa = d["max_brake_pressure_pa"].as<float>();
+        }
+
+        if (root["luts"]) {
+            const auto& l = root["luts"];
+            if (l["steering_wheel_to_left_wheel_rad"]) {
+                ParseLut1D(l["steering_wheel_to_left_wheel_rad"],
+                           &p.steering_wheel_to_left_wheel_rad);
+            }
+            if (l["steering_wheel_to_right_wheel_rad"]) {
+                ParseLut1D(l["steering_wheel_to_right_wheel_rad"],
+                           &p.steering_wheel_to_right_wheel_rad);
+            }
+            if (l["throttle_rpm_to_motor_torque_nm"]) {
+                ParseLut2D(l["throttle_rpm_to_motor_torque_nm"],
+                           &p.throttle_rpm_to_motor_torque_nm);
+            }
+            if (l["brake_pedal_to_front_torque_nm"]) {
+                ParseLut1D(l["brake_pedal_to_front_torque_nm"],
+                           &p.brake_pedal_to_front_torque_nm);
+            }
+            if (l["brake_pedal_to_rear_torque_nm"]) {
+                ParseLut1D(l["brake_pedal_to_rear_torque_nm"],
+                           &p.brake_pedal_to_rear_torque_nm);
+            }
+        }
+
+        if (root["actuators"]) {
+            const auto& act = root["actuators"];
+            if (act["steering"]) ParseActuatorYaml(act["steering"], &p.steering_actuator);
+            if (act["throttle"]) ParseActuatorYaml(act["throttle"], &p.throttle_actuator);
+            if (act["brake"]) ParseActuatorYaml(act["brake"], &p.brake_actuator);
+        }
+
+        if (root["active_safety"]) {
+            const auto& as = root["active_safety"];
+            if (as["abs_enabled"]) p.abs_enabled = as["abs_enabled"].as<bool>();
+            if (as["abs_slip_threshold"]) p.abs_slip_threshold = as["abs_slip_threshold"].as<float>();
+            if (as["abs_slip_release"]) p.abs_slip_release = as["abs_slip_release"].as<float>();
+            if (as["abs_min_speed_mps"]) p.abs_min_speed_mps = as["abs_min_speed_mps"].as<float>();
+            if (as["esc_enabled"]) p.esc_enabled = as["esc_enabled"].as<bool>();
+            if (as["esc_yaw_rate_deadband_radps"]) p.esc_yaw_rate_deadband_radps = as["esc_yaw_rate_deadband_radps"].as<float>();
+            if (as["esc_yaw_gain_nm_per_radps"]) p.esc_yaw_gain_nm_per_radps = as["esc_yaw_gain_nm_per_radps"].as<float>();
+            if (as["esc_max_brake_torque_nm"]) p.esc_max_brake_torque_nm = as["esc_max_brake_torque_nm"].as<float>();
+            if (as["esc_min_speed_mps"]) p.esc_min_speed_mps = as["esc_min_speed_mps"].as<float>();
+            if (as["tcs_enabled"]) p.tcs_enabled = as["tcs_enabled"].as<bool>();
+            if (as["tcs_slip_threshold"]) p.tcs_slip_threshold = as["tcs_slip_threshold"].as<float>();
+        }
+    } catch (const std::exception& e) {
+        if (err_out) *err_out = std::string("Error parsing calibration YAML fields: ") + e.what();
+        return false;
+    }
+
+    // Resolve .tir path relative to YAML directory if not absolute.
+    std::filesystem::path tir_p(p.tir_file_path);
+    if (tir_p.is_relative()) {
+        std::filesystem::path base_dir = std::filesystem::path(yaml_path).parent_path();
+        std::filesystem::path candidate = base_dir / tir_p;
+        if (std::filesystem::exists(candidate)) {
+            p.resolved_tir_path = candidate.string();
+        } else {
+            p.resolved_tir_path = tir_p.string();
+        }
+    } else {
+        p.resolved_tir_path = tir_p.string();
+    }
+
+    *out = std::move(p);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// CalibratedFourWheelModel
+// ---------------------------------------------------------------------------
+
+CalibratedFourWheelModel::CalibratedFourWheelModel(EntityId vehicle_id,
+                                                   const VehicleCalibrationProfile& profile,
+                                                   const PacejkaTirParams& tir_params,
+                                                   const Transform3f& initial_pose,
+                                                   float initial_speed_mps)
+    : profile_(profile),
+      tir_(tir_params),
+      steer_actuator_(profile.steering_actuator),
+      throttle_actuator_(profile.throttle_actuator),
+      brake_actuator_(profile.brake_actuator) {
+    state_.vehicle_id = vehicle_id;
+    if (tir_.unloaded_radius_m > 0.1f) {
+        profile_.wheel_radius_m = tir_.unloaded_radius_m;
+    }
+
+    ActuatorConfig sc = steer_actuator_.Config();
+    sc.min_value = std::max(sc.min_value, -profile_.max_steering_wheel_rad);
+    sc.max_value = std::min(sc.max_value, profile_.max_steering_wheel_rad);
+    steer_actuator_.Configure(sc);
+
+    InitializeEquilibrium(initial_pose, initial_speed_mps);
+}
+
+std::unique_ptr<CalibratedFourWheelModel> CalibratedFourWheelModel::CreateFromYaml(
+    EntityId vehicle_id,
+    const std::string& yaml_path,
+    const Transform3f& initial_pose,
+    float initial_speed_mps,
+    std::string* err_out) {
+    VehicleCalibrationProfile prof;
+    if (!VehicleCalibrationProfile::LoadFromYaml(yaml_path, &prof, err_out)) {
+        return nullptr;
+    }
+    PacejkaTirParams tir;
+    if (!prof.resolved_tir_path.empty() && std::filesystem::exists(prof.resolved_tir_path)) {
+        if (!TirTireParser::ParseFile(prof.resolved_tir_path, &tir, err_out)) {
+            return nullptr;
+        }
+    } else {
+        tir = PacejkaTirParams::DefaultPassengerSedan();
+    }
+    return std::make_unique<CalibratedFourWheelModel>(
+        vehicle_id, prof, tir, initial_pose, initial_speed_mps);
+}
+
+void CalibratedFourWheelModel::InitializeEquilibrium(const Transform3f& initial_pose,
+                                                     float initial_speed_mps) {
+    x_m_ = initial_pose.translation.x;
+    y_m_ = initial_pose.translation.y;
+    base_z_m_ = initial_pose.translation.z;
+    z_heave_m_ = 0.0;
+    roll_rad_ = 0.0;
+    pitch_rad_ = 0.0;
+
+    Vec3f fwd = initial_pose.TransformDirection({1.0f, 0.0f, 0.0f});
+    yaw_rad_ = std::atan2(static_cast<double>(fwd.y), static_cast<double>(fwd.x));
+
+    vx_mps_ = static_cast<double>(initial_speed_mps);
+    vy_mps_ = 0.0;
+    vz_mps_ = 0.0;
+    p_radps_ = 0.0;
+    q_radps_ = 0.0;
+    r_radps_ = 0.0;
+
+    const double L = std::max(0.5, static_cast<double>(profile_.WheelbaseM()));
+    const double a = static_cast<double>(profile_.cg_to_front_axle_m);
+    const double b = static_cast<double>(profile_.cg_to_rear_axle_m);
+    const double m_s = static_cast<double>(profile_.sprung_mass_kg);
+
+    // Static per-corner vertical loads (sprung share + unsprung corner weight).
+    const float fz_front =
+        static_cast<float>((0.5 * m_s * (b / L) + profile_.unsprung_mass_front_kg) * kGravity);
+    const float fz_rear =
+        static_cast<float>((0.5 * m_s * (a / L) + profile_.unsprung_mass_rear_kg) * kGravity);
+    static_corner_load_n_ = {fz_front, fz_front, fz_rear, fz_rear};
+    wheel_fz_n_ = static_corner_load_n_;
+
+    const double w0 = vx_mps_ / std::max(0.1, static_cast<double>(profile_.wheel_radius_m));
+    omega_radps_ = {w0, w0, w0, w0};
+    z_unsprung_m_ = {0.0, 0.0, 0.0, 0.0};
+    vz_unsprung_mps_ = {0.0, 0.0, 0.0, 0.0};
+    susp_travel_m_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    abs_pressure_scale_ = {1.0f, 1.0f, 1.0f, 1.0f};
+    wheel_grounded_ = {true, true, true, true};
+
+    state_.pose_enu = initial_pose;
+    state_.velocity_enu = {
+        static_cast<float>(vx_mps_ * std::cos(yaw_rad_)),
+        static_cast<float>(vx_mps_ * std::sin(yaw_rad_)),
+        0.0f,
+    };
+    state_.body_velocity_mps = {static_cast<float>(vx_mps_), 0.0f, 0.0f};
+    state_.speed_mps = static_cast<float>(std::abs(vx_mps_));
+    state_.is_stationary = state_.speed_mps < 1e-3f;
+    state_.actual_gear = GearRequest::kDrive;
+
+    state_.wheels.resize(4);
+    for (int i = 0; i < 4; ++i) {
+        state_.wheels[i].axle_index = (i < 2) ? 0 : 1;
+        state_.wheels[i].side = (i % 2 == 0) ? WheelSide::kLeft : WheelSide::kRight;
+        state_.wheels[i].linear_speed_mps = static_cast<float>(vx_mps_);
+        state_.wheels[i].angular_vel_radps = static_cast<float>(w0);
+        state_.wheels[i].tire_load_n = static_corner_load_n_[i];
+        state_.wheels[i].slip_ratio = 0.0f;
+        state_.wheels[i].suspension_travel_m = 0.0f;
+        state_.wheels[i].grounded = true;
+    }
+}
+
+void CalibratedFourWheelModel::SetRoadFrictionScale(float mu_scale) {
+    road_mu_scale_ = std::clamp(mu_scale, 0.05f, 1.5f);
+}
+
+void CalibratedFourWheelModel::SetSurfaceState(const DynamicSurfaceState& surface) {
+    if (surface.icing) {
+        road_mu_scale_ = 0.25f;
+    } else if (surface.snow_accumulation_mm > 2.0f) {
+        road_mu_scale_ = 0.35f;
+    } else {
+        float w = std::clamp(surface.wetness, 0.0f, 1.0f);
+        float water_pen = std::clamp(surface.water_film_thickness_mm * 0.05f, 0.0f, 0.25f);
+        road_mu_scale_ = std::clamp(0.95f - 0.40f * w - water_pen, 0.25f, 1.0f);
+    }
+}
+
+void CalibratedFourWheelModel::SetSubstepHz(double hz) {
+    substep_hz_ = std::clamp(hz, 100.0, 2000.0);
+}
+
+void CalibratedFourWheelModel::SetWheelFault(size_t wheel_index, bool fault) {
+    if (wheel_index < state_.wheels.size()) {
+        state_.wheels[wheel_index].fault = fault;
+    }
+}
+
+void CalibratedFourWheelModel::IntegrateSubstep(double dt,
+                                                float steer_wheel_rad,
+                                                float throttle_eff,
+                                                float brake_eff,
+                                                bool braking_requested) {
+    const double m_s = static_cast<double>(profile_.sprung_mass_kg);
+    const double m_total = static_cast<double>(profile_.TotalMassKg());
+    const double a = static_cast<double>(profile_.cg_to_front_axle_m);
+    const double b = static_cast<double>(profile_.cg_to_rear_axle_m);
+    const double L = std::max(0.5, a + b);
+    const double tf_half = 0.5 * static_cast<double>(profile_.track_front_m);
+    const double tr_half = 0.5 * static_cast<double>(profile_.track_rear_m);
+    const double h_cg = static_cast<double>(profile_.cg_height_m);
+    const double R = std::max(0.1, static_cast<double>(profile_.wheel_radius_m));
+    const double I_w = std::max(0.1, static_cast<double>(profile_.wheel_inertia_kgm2));
+    const double Ixx = std::max(50.0, static_cast<double>(profile_.ixx_kgm2));
+    const double Iyy = std::max(100.0, static_cast<double>(profile_.iyy_kgm2));
+    const double Izz = std::max(100.0, static_cast<double>(profile_.izz_kgm2));
+
+    // Wheel mount coordinates in body frame (+x fwd, +y left): 0=FL, 1=FR, 2=RL, 3=RR.
+    const std::array<double, 4> wx = {a, a, -b, -b};
+    const std::array<double, 4> wy = {tf_half, -tf_half, tr_half, -tr_half};
+    const std::array<double, 4> k_spring = {
+        profile_.front_spring_stiffness_npm, profile_.front_spring_stiffness_npm,
+        profile_.rear_spring_stiffness_npm, profile_.rear_spring_stiffness_npm
+    };
+    const std::array<double, 4> c_damper = {
+        profile_.front_damper_nspm, profile_.front_damper_nspm,
+        profile_.rear_damper_nspm, profile_.rear_damper_nspm
+    };
+    const std::array<double, 4> m_unsprung = {
+        profile_.unsprung_mass_front_kg, profile_.unsprung_mass_front_kg,
+        profile_.unsprung_mass_rear_kg, profile_.unsprung_mass_rear_kg
+    };
+
+    // 1. Ackermann steering LUT (FL / FR road wheel angles).
+    float delta_fl = profile_.steering_wheel_to_left_wheel_rad.IsValid()
+                         ? profile_.steering_wheel_to_left_wheel_rad.Evaluate(steer_wheel_rad)
+                         : (steer_wheel_rad / profile_.steering_ratio);
+    float delta_fr = profile_.steering_wheel_to_right_wheel_rad.IsValid()
+                         ? profile_.steering_wheel_to_right_wheel_rad.Evaluate(steer_wheel_rad)
+                         : (steer_wheel_rad / profile_.steering_ratio);
+    wheel_steer_rad_ = {delta_fl, delta_fr, 0.0f, 0.0f};
+    const float delta_avg = 0.5f * (delta_fl + delta_fr);
+
+    // 2. Suspension & 4-wheel unsprung vertical DOFs -> exact dynamic Fz[i].
+    // Positive compression s_i means wheel moves UP relative to sprung body corner.
+    std::array<double, 4> s_comp{};
+    std::array<double, 4> s_dot{};
+    for (int i = 0; i < 4; ++i) {
+        // Right-handed ENU body corner vertical displacement:
+        //   z_corner = z_heave + y_i * roll - x_i * pitch
+        double z_corner = z_heave_m_ + wy[i] * roll_rad_ - wx[i] * pitch_rad_;
+        double vz_corner = vz_mps_ + wy[i] * p_radps_ - wx[i] * q_radps_;
+        s_comp[i] = std::clamp(z_unsprung_m_[i] - z_corner,
+                               -static_cast<double>(profile_.max_suspension_droop_m),
+                               static_cast<double>(profile_.max_suspension_compression_m));
+        s_dot[i] = vz_unsprung_mps_[i] - vz_corner;
+        susp_travel_m_[i] = static_cast<float>(s_comp[i]);
+    }
+
+    // Anti-roll bar (ARB) forces between left/right corners on front and rear axles.
+    const double f_arb_front =
+        static_cast<double>(profile_.front_arb_stiffness_npm) * (s_comp[0] - s_comp[1]);
+    const double f_arb_rear =
+        static_cast<double>(profile_.rear_arb_stiffness_npm) * (s_comp[2] - s_comp[3]);
+    const std::array<double, 4> f_arb = {f_arb_front, -f_arb_front, f_arb_rear, -f_arb_rear};
+
+    // Suspension force acting UPWARD on sprung body (delta around static equilibrium).
+    std::array<double, 4> f_susp_delta{};
+    // Aerodynamic downforce shared across axles
+    const double speed_sq = vx_mps_ * vx_mps_ + vy_mps_ * vy_mps_;
+    const double f_aero_down =
+        0.5 * profile_.air_density_kgm3 * profile_.frontal_area_m2 *
+        profile_.downforce_coeff_cl * speed_sq;
+
+    const double k_tire = std::max(50000.0, static_cast<double>(tir_.vertical_stiffness_npm));
+    const double c_tire = std::max(100.0, static_cast<double>(tir_.vertical_damping_nspm));
+
+    for (int i = 0; i < 4; ++i) {
+        // Bump-stop progressive stiffness near travel limits.
+        double f_bump = 0.0;
+        if (s_comp[i] > 0.85 * profile_.max_suspension_compression_m) {
+            f_bump = 5.0 * k_spring[i] * (s_comp[i] - 0.85 * profile_.max_suspension_compression_m);
+        } else if (s_comp[i] < -0.85 * profile_.max_suspension_droop_m) {
+            f_bump = 5.0 * k_spring[i] * (s_comp[i] + 0.85 * profile_.max_suspension_droop_m);
+        }
+        f_susp_delta[i] = k_spring[i] * s_comp[i] + c_damper[i] * s_dot[i] + f_arb[i] + f_bump;
+
+        // Tire vertical contact load Fz_i (static equilibrium + unsprung deflection against flat ground z=0).
+        double fz_raw = static_cast<double>(static_corner_load_n_[i]) + 0.25 * f_aero_down -
+                        k_tire * z_unsprung_m_[i] - c_tire * vz_unsprung_mps_[i];
+        if (fz_raw > 1.0) {
+            wheel_grounded_[i] = true;
+            wheel_fz_n_[i] = static_cast<float>(std::min(fz_raw, 30000.0));
+        } else {
+            wheel_grounded_[i] = false;
+            wheel_fz_n_[i] = 0.0f;
+        }
+
+        // Integrate unsprung mass vertical DOF:
+        // m_u * z_u'' = (Fz_i - Fz_static_i) - f_susp_delta_i
+        double f_net_u = (static_cast<double>(wheel_fz_n_[i]) -
+                          static_cast<double>(static_corner_load_n_[i])) -
+                         f_susp_delta[i];
+        double az_u = f_net_u / std::max(5.0, m_unsprung[i]);
+        vz_unsprung_mps_[i] = ClampFiniteD(vz_unsprung_mps_[i] + az_u * dt, -5.0, 5.0);
+        z_unsprung_m_[i] = ClampFiniteD(z_unsprung_m_[i] + vz_unsprung_mps_[i] * dt, -0.08, 0.08);
+    }
+
+    // 3. Compute drivetrain motor torque from 2D LUT (throttle x motor RPM) + TCS.
+    double avg_driven_omega = 0.0;
+    if (profile_.drivetrain == DrivetrainType::kFwd) {
+        avg_driven_omega = 0.5 * (omega_radps_[0] + omega_radps_[1]);
+    } else if (profile_.drivetrain == DrivetrainType::kRwd) {
+        avg_driven_omega = 0.5 * (omega_radps_[2] + omega_radps_[3]);
+    } else {
+        avg_driven_omega = 0.25 * (omega_radps_[0] + omega_radps_[1] + omega_radps_[2] + omega_radps_[3]);
+    }
+    float motor_rpm = static_cast<float>(
+        std::clamp(std::abs(avg_driven_omega) * profile_.final_drive_ratio * 60.0 / (2.0 * kPiD),
+                   0.0, static_cast<double>(profile_.max_motor_rpm)));
+
+    float motor_torque_nm = 0.0f;
+    if (state_.actual_gear == GearRequest::kDrive || state_.actual_gear == GearRequest::kReverse) {
+        if (!state_.parking_brake_engaged && throttle_eff > 0.0f) {
+            motor_torque_nm = profile_.throttle_rpm_to_motor_torque_nm.IsValid()
+                                  ? profile_.throttle_rpm_to_motor_torque_nm.Evaluate(throttle_eff, motor_rpm)
+                                  : (throttle_eff * 400.0f);
+        }
+    }
+    // Speed limiter taper near max speed
+    if (state_.actual_gear == GearRequest::kDrive && vx_mps_ > profile_.max_speed_mps) {
+        motor_torque_nm = 0.0f;
+    } else if (state_.actual_gear == GearRequest::kReverse &&
+               vx_mps_ < -profile_.max_reverse_speed_mps) {
+        motor_torque_nm = 0.0f;
+    }
+
+    const float total_wheel_drive_nm =
+        motor_torque_nm * profile_.final_drive_ratio * profile_.drivetrain_efficiency *
+        (state_.actual_gear == GearRequest::kReverse ? -1.0f : 1.0f);
+
+    std::array<float, 4> t_drive = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (profile_.drivetrain == DrivetrainType::kFwd) {
+        t_drive[0] = t_drive[1] = 0.5f * total_wheel_drive_nm;
+    } else if (profile_.drivetrain == DrivetrainType::kRwd) {
+        t_drive[2] = t_drive[3] = 0.5f * total_wheel_drive_nm;
+    } else {
+        float f_split = std::clamp(profile_.awd_front_torque_split, 0.0f, 1.0f);
+        t_drive[0] = t_drive[1] = 0.5f * f_split * total_wheel_drive_nm;
+        t_drive[2] = t_drive[3] = 0.5f * (1.0f - f_split) * total_wheel_drive_nm;
+    }
+
+    // 4. Base hydraulic brake torque from 1D F/R LUTs + parking brake.
+    float base_front_brake =
+        profile_.brake_pedal_to_front_torque_nm.IsValid()
+            ? profile_.brake_pedal_to_front_torque_nm.Evaluate(brake_eff)
+            : (brake_eff * 2800.0f);
+    float base_rear_brake =
+        profile_.brake_pedal_to_rear_torque_nm.IsValid()
+            ? profile_.brake_pedal_to_rear_torque_nm.Evaluate(brake_eff)
+            : (brake_eff * 1500.0f);
+    if (state_.parking_brake_engaged || state_.actual_gear == GearRequest::kPark) {
+        base_rear_brake = std::max(base_rear_brake, profile_.parking_brake_torque_nm);
+        if (state_.actual_gear == GearRequest::kPark) {
+            base_front_brake = std::max(base_front_brake, 0.5f * profile_.parking_brake_torque_nm);
+        }
+    }
+    std::array<float, 4> t_brake = {
+        base_front_brake, base_front_brake, base_rear_brake, base_rear_brake
+    };
+
+    // 5. ESC (Electronic Stability Control): yaw-rate error deadband + differential braking.
+    const double v_speed = std::hypot(vx_mps_, vy_mps_);
+    if (profile_.esc_enabled && v_speed > profile_.esc_min_speed_mps) {
+        // Understeer-compensated target yaw rate clamped to available road friction.
+        constexpr double kNominalUndersteerGrad = 0.0018;  // rad / (m/s^2)
+        double r_ref = (vx_mps_ / (L * (1.0 + kNominalUndersteerGrad * vx_mps_ * vx_mps_))) *
+                       static_cast<double>(delta_avg);
+        double r_limit = 0.85 * static_cast<double>(road_mu_scale_) * kGravity /
+                         std::max(1.0, std::abs(vx_mps_));
+        r_ref = std::clamp(r_ref, -r_limit, r_limit);
+        double e_r = r_radps_ - r_ref;
+        if (std::abs(e_r) > profile_.esc_yaw_rate_deadband_radps) {
+            step_esc_active_ = true;
+            float t_esc = static_cast<float>(std::clamp(
+                static_cast<double>(profile_.esc_yaw_gain_nm_per_radps) *
+                    (std::abs(e_r) - profile_.esc_yaw_rate_deadband_radps),
+                0.0, static_cast<double>(profile_.esc_max_brake_torque_nm)));
+            if (e_r > 0.0) {
+                // Vehicle yawing too fast left (+z): brake front-right wheel (index 1) for -z torque.
+                t_brake[1] += t_esc;
+            } else {
+                // Vehicle yawing too fast right (-z): brake front-left wheel (index 0) for +z torque.
+                t_brake[0] += t_esc;
+            }
+        }
+    }
+
+    // 6. Per-wheel kinematics, slip ratio/angle, ABS/TCS modulation, and Pacejka tire forces.
+    double fx_body_sum = 0.0;
+    double fy_body_sum = 0.0;
+    double mz_yaw_sum = 0.0;
+    double total_drive_applied = 0.0;
+    double total_brake_applied = 0.0;
+
+    for (int i = 0; i < 4; ++i) {
+        // Wheel hub velocity in body frame
+        const double v_bx = vx_mps_ - r_radps_ * wy[i];
+        const double v_by = vy_mps_ + r_radps_ * wx[i];
+
+        // Rotate into wheel frame by steer angle delta_i
+        const double cd = std::cos(static_cast<double>(wheel_steer_rad_[i]));
+        const double sd = std::sin(static_cast<double>(wheel_steer_rad_[i]));
+        const double v_wx = v_bx * cd + v_by * sd;
+        const double v_wy = -v_bx * sd + v_by * cd;
+
+        // Regularized slip ratio and slip angle
+        const double v_slip_ref = std::max(std::abs(v_wx), 0.75);
+        const double kappa_raw = (omega_radps_[i] * R - v_wx) / v_slip_ref;
+        const float kappa = ClampFinite(static_cast<float>(kappa_raw), -1.0f, 1.0f);
+
+        // Smooth low-speed taper on slip angle to prevent static numerical jitter
+        const double low_speed_blend = std::clamp(v_speed / 0.8, 0.0, 1.0);
+        const float alpha = ClampFinite(
+            static_cast<float>(low_speed_blend * std::atan2(v_wy, std::max(std::abs(v_wx), 0.5))),
+            -1.45f, 1.45f);
+
+        slip_ratio_[i] = kappa;
+        slip_angle_rad_[i] = alpha;
+
+        // TCS: cut excessive positive drive slip on driven wheels
+        if (profile_.tcs_enabled && t_drive[i] > 1.0f && kappa > profile_.tcs_slip_threshold) {
+            float tcs_scale = std::clamp(
+                1.0f - 4.0f * (kappa - profile_.tcs_slip_threshold), 0.15f, 1.0f);
+            t_drive[i] *= tcs_scale;
+            step_tcs_active_ = true;
+        }
+
+        // ABS: modulate wheel brake torque when braking slip exceeds threshold
+        if (profile_.abs_enabled && braking_requested && t_brake[i] > 10.0f &&
+            v_speed > profile_.abs_min_speed_mps) {
+            if (kappa < profile_.abs_slip_threshold) {
+                // Dump hydraulic pressure rapidly to let wheel recover angular speed
+                abs_pressure_scale_[i] = std::max(
+                    profile_.abs_min_pressure_scale,
+                    abs_pressure_scale_[i] - static_cast<float>(18.0 * dt));
+                step_abs_active_ = true;
+            } else if (kappa > profile_.abs_slip_release) {
+                // Reapply pressure smoothly
+                abs_pressure_scale_[i] = std::min(
+                    1.0f, abs_pressure_scale_[i] + static_cast<float>(8.0 * dt));
+                if (abs_pressure_scale_[i] < 0.95f) {
+                    step_abs_active_ = true;
+                }
+            } else if (abs_pressure_scale_[i] < 0.95f) {
+                step_abs_active_ = true;
+            }
+            t_brake[i] *= abs_pressure_scale_[i];
+        } else {
+            abs_pressure_scale_[i] = 1.0f;
+        }
+
+        wheel_brake_torque_nm_[i] = t_brake[i];
+        total_drive_applied += std::abs(t_drive[i]);
+        total_brake_applied += t_brake[i];
+
+        // Evaluate Pacejka MF-Tyre combined-slip force
+        PacejkaForceResult tire = EvaluatePacejkaCombined(
+            tir_, wheel_fz_n_[i], kappa, alpha, road_mu_scale_,
+            static_cast<float>(v_wx));
+        wheel_aligning_mz_nm_[i] = tire.mz_nm;
+
+        // Rolling resistance opposes wheel hub motion
+        double f_rr = 0.0;
+        if (std::abs(v_wx) > 0.05) {
+            f_rr = (v_wx > 0.0 ? -1.0 : 1.0) * static_cast<double>(tire.rolling_resistance_n);
+        }
+
+        // Transform wheel forces back into vehicle body frame
+        const double fx_w = static_cast<double>(tire.fx_n) + f_rr;
+        const double fy_w = static_cast<double>(tire.fy_n);
+        const double fx_b = fx_w * cd - fy_w * sd;
+        const double fy_b = fx_w * sd + fy_w * cd;
+
+        fx_body_sum += fx_b;
+        fy_body_sum += fy_b;
+        mz_yaw_sum += wx[i] * fy_b - wy[i] * fx_b + static_cast<double>(tire.mz_nm);
+
+        // Integrate wheel spin DOF (omega_i) with exact zero-crossing clamping for friction brake
+        const double t_tire_reaction = static_cast<double>(tire.fx_n) * R;
+        const double t_net_no_brake =
+            static_cast<double>(t_drive[i]) - t_tire_reaction - 0.15 * omega_radps_[i];
+        double omega_next = omega_radps_[i] + (t_net_no_brake / I_w) * dt;
+
+        // Friction brake strictly opposes spin direction (never accelerates wheel backward)
+        const double max_brake_domega = (static_cast<double>(t_brake[i]) / I_w) * dt;
+        if (std::abs(omega_next) <= max_brake_domega) {
+            omega_next = 0.0;
+        } else {
+            omega_next -= (omega_next > 0.0 ? max_brake_domega : -max_brake_domega);
+        }
+        omega_radps_[i] = ClampFiniteD(omega_next, -250.0, 250.0);
+        wheel_cum_angle_rad_[i] += omega_radps_[i] * dt;
+    }
+
+    last_drive_torque_nm_ = static_cast<float>(total_drive_applied);
+    last_brake_torque_nm_ = static_cast<float>(total_brake_applied);
+
+    // 7. Aerodynamic drag opposing body velocity
+    const double f_aero_drag =
+        0.5 * profile_.air_density_kgm3 * profile_.frontal_area_m2 *
+        profile_.drag_coeff_cd * speed_sq;
+    if (v_speed > 0.05) {
+        fx_body_sum -= f_aero_drag * (vx_mps_ / v_speed);
+        fy_body_sum -= f_aero_drag * (vy_mps_ / v_speed);
+    }
+
+    // 8. Integrate 6-DOF Sprung Body Equations
+    // Planar (vx, vy, yaw rate r) with body-frame Coriolis terms
+    const double ax_lin = fx_body_sum / m_total;
+    const double ay_lin = fy_body_sum / m_total;
+    ax_body_mps2_ = ax_lin;
+    ay_body_mps2_ = ay_lin;
+
+    const double vx_dot = ax_lin + r_radps_ * vy_mps_;
+    const double vy_dot = ay_lin - r_radps_ * vx_mps_;
+    const double r_dot = mz_yaw_sum / Izz;
+
+    vx_mps_ += vx_dot * dt;
+    vy_mps_ += vy_dot * dt;
+    r_radps_ += r_dot * dt;
+
+    // Clean full-stop hold when braking or in Park at near-zero velocity
+    if ((braking_requested || state_.parking_brake_engaged ||
+         state_.actual_gear == GearRequest::kPark) &&
+        std::abs(vx_mps_) < 0.08 && std::abs(vy_mps_) < 0.08 && throttle_eff < 0.01f) {
+        vx_mps_ = 0.0;
+        vy_mps_ = 0.0;
+        r_radps_ = 0.0;
+        omega_radps_ = {0.0, 0.0, 0.0, 0.0};
+    }
+
+    // Heave, Roll (phi), Pitch (theta) coupled to dynamic longitudinal & lateral tire forces!
+    // Suspension forces acting upward on sprung body:
+    double fz_susp_sum = 0.0;
+    double mx_susp_sum = 0.0;
+    double my_susp_sum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        fz_susp_sum += f_susp_delta[i];
+        // r x F = (x_i, y_i, 0) x (0, 0, Fz_i) = (y_i * Fz_i, -x_i * Fz_i, 0)
+        mx_susp_sum += wy[i] * f_susp_delta[i];
+        my_susp_sum += -wx[i] * f_susp_delta[i];
+    }
+
+    // Moments from ground tire forces acting below CG:
+    //   Roll lever arm = h_cg - h_roll_center:
+    //     r x F = (0, 0, -h_roll_arm) x (0, Fy, 0) = (+h_roll_arm * Fy, 0, 0) -> positive roll (lean right) when turning left (+Fy)!
+    //   Pitch lever arm = h_cg - h_pitch_center:
+    //     r x F = (0, 0, -h_pitch_arm) x (Fx, 0, 0) = (0, -h_pitch_arm * Fx, 0) -> negative pitch (nose up / squat) when accelerating (+Fx), positive pitch (nose down / dive) when braking (-Fx)!
+    const double h_rc = 0.5 * (profile_.roll_center_height_front_m + profile_.roll_center_height_rear_m);
+    const double h_roll_arm = std::max(0.1, h_cg - h_rc);
+    const double h_pitch_arm = std::max(0.1, h_cg - static_cast<double>(profile_.pitch_center_height_m));
+
+    const double mx_total = mx_susp_sum + h_roll_arm * fy_body_sum +
+                            m_s * kGravity * h_roll_arm * std::sin(roll_rad_);
+    const double my_total = my_susp_sum - h_pitch_arm * fx_body_sum +
+                            m_s * kGravity * h_pitch_arm * std::sin(pitch_rad_);
+
+    const double az_heave = (fz_susp_sum - f_aero_down) / m_s;
+    az_body_mps2_ = az_heave;
+    const double p_dot = mx_total / Ixx;
+    const double q_dot = my_total / Iyy;
+
+    vz_mps_ = ClampFiniteD(vz_mps_ + az_heave * dt, -4.0, 4.0);
+    z_heave_m_ = ClampFiniteD(z_heave_m_ + vz_mps_ * dt, -0.15, 0.15);
+
+    p_radps_ = ClampFiniteD(p_radps_ + p_dot * dt, -4.0, 4.0);
+    roll_rad_ = ClampFiniteD(roll_rad_ + p_radps_ * dt, -0.35, 0.35);
+
+    q_radps_ = ClampFiniteD(q_radps_ + q_dot * dt, -4.0, 4.0);
+    pitch_rad_ = ClampFiniteD(pitch_rad_ + q_radps_ * dt, -0.25, 0.25);
+
+    // World ENU pose integration (midpoint yaw)
+    const double yaw_mid = yaw_rad_ + 0.5 * r_radps_ * dt;
+    const double cy = std::cos(yaw_mid);
+    const double sy = std::sin(yaw_mid);
+    const double vx_enu = vx_mps_ * cy - vy_mps_ * sy;
+    const double vy_enu = vx_mps_ * sy + vy_mps_ * cy;
+
+    x_m_ += vx_enu * dt;
+    y_m_ += vy_enu * dt;
+    yaw_rad_ += r_radps_ * dt;
+    state_.odometer_m += std::hypot(vx_enu, vy_enu) * dt;
+}
+
+MotionSegment CalibratedFourWheelModel::Step(RationalTime t_start,
+                                             RationalTime t_end,
+                                             const LatchedDomainValues& latched,
+                                             VehicleControlManager* control_mgr) {
+    const double dt = std::max(0.0, (t_end - t_start).ToSecondsDouble());
+    const Transform3f pose_start = state_.pose_enu;
+    const Vec3f vel_start = state_.velocity_enu;
+
+    // 1. Gear shift interlock processing (independent of parking brake).
+    if (latched.has_gear && latched.gear_audit_id != last_gear_audit_id_) {
+        last_gear_audit_id_ = latched.gear_audit_id;
+        GearRequest req = latched.gear;
+        bool reject = false;
+        std::string reject_msg;
+        if (req == GearRequest::kPark && std::abs(vx_mps_) > profile_.gear_interlock_speed_mps) {
+            reject = true;
+            reject_msg = "Cannot shift into Park while moving";
+        } else if (req == GearRequest::kReverse && vx_mps_ > profile_.gear_interlock_speed_mps) {
+            reject = true;
+            reject_msg = "Cannot shift into Reverse while moving forward";
+        } else if (req == GearRequest::kDrive && vx_mps_ < -profile_.gear_interlock_speed_mps) {
+            reject = true;
+            reject_msg = "Cannot shift into Drive while moving backward";
+        }
+        if (reject) {
+            state_.shift_state = GearShiftState::kRejected;
+            if (control_mgr && latched.gear_audit_id != 0) {
+                control_mgr->MarkGearInterlockRejected(latched.gear_audit_id, reject_msg);
+            }
+        } else {
+            state_.actual_gear = req;
+            state_.shift_state = GearShiftState::kCompleted;
+        }
+    }
+
+    // 2. Parking brake
+    if (latched.has_parking_brake) {
+        state_.parking_brake_engaged = latched.parking_brake_engage;
+    }
+
+    // 3. Steering command latching -> steering wheel angle (rad)
+    if (latched.has_lateral && latched.lateral_audit_id != last_lat_audit_id_) {
+        last_lat_audit_id_ = latched.lateral_audit_id;
+        float target_sw_rad = 0.0f;
+        switch (latched.lateral_mode) {
+            case LateralMode::kSteeringWheelAngleRad:
+                target_sw_rad = latched.lateral_value;
+                break;
+            case LateralMode::kFrontWheelAngleRad:
+                target_sw_rad = latched.lateral_value * profile_.steering_ratio;
+                break;
+            case LateralMode::kCurvatureInvM:
+                target_sw_rad =
+                    std::atan(profile_.WheelbaseM() * latched.lateral_value) * profile_.steering_ratio;
+                break;
+            case LateralMode::kNone:
+                break;
+        }
+        steer_actuator_.SetCommand(target_sw_rad, latched.lateral_latch_time,
+                                   latched.lateral_audit_id);
+    }
+
+    // 4. Longitudinal command latching -> throttle [0,1] & brake [0,1]
+    if (latched.link_loss_stop_active) {
+        throttle_actuator_.SetCommand(0.0f, t_start, 0);
+        brake_actuator_.SetCommand(0.75f, t_start, 0);
+    } else if (latched.has_longitudinal && latched.longitudinal_audit_id != last_long_audit_id_) {
+        last_long_audit_id_ = latched.longitudinal_audit_id;
+        float cmd_throttle = 0.0f;
+        float cmd_brake = 0.0f;
+        if (latched.longitudinal_mode == LongitudinalMode::kThrottleBrakePedal) {
+            cmd_throttle = std::clamp(latched.throttle, 0.0f, 1.0f);
+            cmd_brake = std::clamp(latched.brake, 0.0f, 1.0f);
+        } else if (latched.longitudinal_mode == LongitudinalMode::kTargetAccelMps2) {
+            if (latched.target_accel_mps2 >= 0.0f) {
+                cmd_throttle = std::clamp(latched.target_accel_mps2 / 6.0f, 0.0f, 1.0f);
+            } else {
+                cmd_brake = std::clamp(-latched.target_accel_mps2 / 9.5f, 0.0f, 1.0f);
+            }
+        }
+        throttle_actuator_.SetCommand(cmd_throttle, latched.longitudinal_latch_time,
+                                      latched.longitudinal_audit_id);
+        brake_actuator_.SetCommand(cmd_brake, latched.longitudinal_latch_time,
+                                   latched.longitudinal_audit_id);
+    }
+
+    // Advance actuator channels to t_end
+    const float sw_angle = steer_actuator_.Advance(t_end, dt, control_mgr);
+    const float throttle_eff = std::clamp(throttle_actuator_.Advance(t_end, dt, control_mgr), 0.0f, 1.0f);
+    const float brake_eff = std::clamp(brake_actuator_.Advance(t_end, dt, control_mgr), 0.0f, 1.0f);
+    const bool braking_requested =
+        (brake_eff > 0.02f) || latched.link_loss_stop_active || state_.parking_brake_engaged;
+
+    // 5. Substep 14-DOF integration at substep_hz_ (default 400 Hz)
+    step_abs_active_ = false;
+    step_esc_active_ = false;
+    step_tcs_active_ = false;
+
+    if (dt > 0.0) {
+        int n_sub = std::max(1, static_cast<int>(std::ceil(dt * substep_hz_)));
+        double sub_dt = dt / static_cast<double>(n_sub);
+        for (int s = 0; s < n_sub; ++s) {
+            IntegrateSubstep(sub_dt, sw_angle, throttle_eff, brake_eff, braking_requested);
+        }
+    }
+
+    // 6. Populate ALL 7 VehicleChassisState groups for ChassisSensor & downstream consumers
+    Transform3f pose_end;
+    pose_end.translation = {
+        static_cast<float>(x_m_),
+        static_cast<float>(y_m_),
+        static_cast<float>(base_z_m_ + z_heave_m_),
+    };
+    pose_end.rotation = Quatf::FromEulerZYX(
+        static_cast<float>(roll_rad_),
+        static_cast<float>(pitch_rad_),
+        static_cast<float>(yaw_rad_));
+
+    const double cy = std::cos(yaw_rad_);
+    const double sy = std::sin(yaw_rad_);
+    Vec3f vel_end{
+        static_cast<float>(vx_mps_ * cy - vy_mps_ * sy),
+        static_cast<float>(vx_mps_ * sy + vy_mps_ * cy),
+        static_cast<float>(vz_mps_),
+    };
+    Vec3f accel_enu{
+        static_cast<float>(ax_body_mps2_ * cy - ay_body_mps2_ * sy),
+        static_cast<float>(ax_body_mps2_ * sy + ay_body_mps2_ * cy),
+        static_cast<float>(az_body_mps2_),
+    };
+
+    // Group 1: BodyMotion
+    state_.sim_time = t_end;
+    state_.pose_enu = pose_end;
+    state_.velocity_enu = vel_end;
+    state_.acceleration_enu = accel_enu;
+    state_.body_velocity_mps = {
+        static_cast<float>(vx_mps_), static_cast<float>(vy_mps_), static_cast<float>(vz_mps_)
+    };
+    state_.body_accel_mps2 = {
+        static_cast<float>(ax_body_mps2_),
+        static_cast<float>(ay_body_mps2_),
+        static_cast<float>(az_body_mps2_),
+    };
+    state_.angular_velocity_radps = {
+        static_cast<float>(p_radps_),
+        static_cast<float>(q_radps_),
+        static_cast<float>(r_radps_),
+    };
+    state_.speed_mps = static_cast<float>(std::hypot(vx_mps_, vy_mps_));
+    state_.is_stationary = state_.speed_mps < 1e-2f;
+
+    // Group 2: Steering
+    state_.steering_wheel_angle_rad = sw_angle;
+    state_.steering_wheel_rate_radps = steer_actuator_.OutputRate();
+    state_.front_axle_angle_rad = 0.5f * (wheel_steer_rad_[0] + wheel_steer_rad_[1]);
+    state_.rear_axle_angle_rad = 0.0f;
+    // Hand torque derived from front self-aligning torques / steering ratio
+    state_.hand_torque_nm =
+        -(wheel_aligning_mz_nm_[0] + wheel_aligning_mz_nm_[1]) /
+        std::max(1.0f, profile_.steering_ratio);
+
+    // Group 3: Wheels, Suspension & Contact
+    const float R = profile_.wheel_radius_m;
+    float max_front_torque =
+        std::max(1.0f, profile_.brake_pedal_to_front_torque_nm.IsValid()
+                           ? profile_.brake_pedal_to_front_torque_nm.Evaluate(1.0f)
+                           : 2900.0f);
+    double cum_avg = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        auto& w = state_.wheels[i];
+        w.angular_vel_radps = static_cast<float>(omega_radps_[i]);
+        w.linear_speed_mps = static_cast<float>(omega_radps_[i] * R);
+        w.cumulative_angle_rad = static_cast<float>(wheel_cum_angle_rad_[i]);
+        w.steer_angle_rad = wheel_steer_rad_[i];
+        w.tire_load_n = wheel_fz_n_[i];
+        w.slip_ratio = slip_ratio_[i];
+        w.suspension_travel_m = susp_travel_m_[i];
+        w.brake_pressure_pa =
+            std::clamp(wheel_brake_torque_nm_[i] / max_front_torque, 0.0f, 1.0f) *
+            profile_.max_brake_pressure_pa;
+        w.grounded = wheel_grounded_[i];
+        cum_avg += wheel_cum_angle_rad_[i];
+    }
+    state_.cumulative_wheel_angle_rad = static_cast<float>(0.25 * cum_avg);
+
+    // Group 4: Powertrain
+    state_.throttle_pedal = throttle_eff;
+    state_.drive_torque_nm = last_drive_torque_nm_;
+    state_.regen_torque_nm = 0.0f;
+    double avg_omega = 0.25 * (std::abs(omega_radps_[0]) + std::abs(omega_radps_[1]) +
+                               std::abs(omega_radps_[2]) + std::abs(omega_radps_[3]));
+    state_.motor_rpm = static_cast<float>(
+        avg_omega * profile_.final_drive_ratio * 60.0 / (2.0 * kPiD));
+
+    // Group 5: Braking & Parking
+    state_.brake_pedal = brake_eff;
+    state_.master_cylinder_pressure_pa = brake_eff * profile_.max_brake_pressure_pa;
+    state_.brake_torque_nm = last_brake_torque_nm_;
+    state_.abs_active = step_abs_active_;
+    state_.esc_active = step_esc_active_;
+    state_.tcs_active = step_tcs_active_;
+
+    // Group 6: Body Lighting
+    if (latched.has_lighting) {
+        state_.commanded_lighting_mask = latched.lighting_mask;
+    }
+    uint32_t actual_lights = state_.commanded_lighting_mask & LightingMask::kAllDriverControllable;
+    if (braking_requested || (-ax_body_mps2_ >= profile_.brake_light_decel_threshold_mps2)) {
+        actual_lights |= LightingMask::kBrakeLight;
+    }
+    if (state_.actual_gear == GearRequest::kReverse) {
+        actual_lights |= LightingMask::kReverseLight;
+    }
+    state_.actual_lighting_mask = actual_lights;
+
+    // Group 7: Diagnostics
+    state_.lateral_saturated = steer_actuator_.IsSaturated();
+    state_.longitudinal_saturated =
+        throttle_actuator_.IsSaturated() || brake_actuator_.IsSaturated();
+
+    MotionSegment seg;
+    seg.entity = state_.vehicle_id;
+    seg.t_start = t_start;
+    seg.t_end = t_end;
+    seg.pose_start = pose_start;
+    seg.pose_end = pose_end;
+    seg.vel_start = vel_start;
+    seg.vel_end = vel_end;
+    seg.accel = accel_enu;
+    seg.angular_vel = state_.angular_velocity_radps;
+    seg.has_analytic_eval = false;
+    seg.is_breakpoint = false;
+    return seg;
+}
+
+}  // namespace gs

@@ -732,13 +732,19 @@ TEST(EcosystemIntegrationsTest, PhysicsBackendAdapterTunnelingToiAndCrossRunDete
 
     auto jolt_caps = gs::DescribePhysicsBackend(gs::BackendKind::kJoltAdapter);
     EXPECT_EQ(jolt_caps.kind, gs::BackendKind::kJoltAdapter);
+    EXPECT_TRUE(jolt_caps.available_on_host);
     EXPECT_TRUE(jolt_caps.enforces_single_owner_commit);
     auto physx_caps = gs::DescribePhysicsBackend(gs::BackendKind::kPhysxAdapter);
     EXPECT_EQ(physx_caps.kind, gs::BackendKind::kPhysxAdapter);
+    EXPECT_FALSE(physx_caps.available_on_host);
 
     gs::SimErrorCode err = gs::SimErrorCode::kOk;
-    EXPECT_EQ(gs::CreatePhysicsBackend(gs::BackendKind::kJoltAdapter, {}, nullptr, &err), nullptr);
+    EXPECT_EQ(gs::CreatePhysicsBackend(gs::BackendKind::kPhysxAdapter, {}, nullptr, &err), nullptr);
     EXPECT_EQ(err, gs::SimErrorCode::kHardwareCapabilityMissing);
+
+    auto jolt_backend = gs::CreatePhysicsBackend(gs::BackendKind::kJoltAdapter, {}, nullptr, &err);
+    ASSERT_NE(jolt_backend, nullptr);
+    ASSERT_EQ(err, gs::SimErrorCode::kOk);
 
     auto backend = gs::CreatePhysicsBackend(gs::BackendKind::kGsNative, {}, nullptr, &err);
     ASSERT_NE(backend, nullptr);

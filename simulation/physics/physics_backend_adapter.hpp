@@ -23,12 +23,15 @@ enum class BackendKind : uint8_t {
 const char* BackendKindToString(BackendKind kind);
 
 struct PhysicsBackendCapabilities {
-    BackendKind kind = BackendKind::kGsNative;
+    BackendKind kind = BackendKind::kJoltAdapter;
     std::string backend_name;
     std::string backend_version;
     bool available_on_host = true;
     bool supports_ccd_toi = true;
+    bool supports_ccd = true;
     bool supports_deterministic_replay = true;
+    bool deterministic_replay = true;
+    bool supports_bidirectional_response = true;
     bool enforces_single_owner_commit = true;
     bool supports_external_time_control = true;
     bool supports_multi_rate_segments = true;
@@ -177,11 +180,14 @@ private:
     RationalTime last_commit_time_{};
 };
 
-// Query capabilities for any BackendKind (including external Jolt/PhysX adapter descriptors).
+// Query capabilities for any BackendKind (including Jolt Physics v5.2.0 & PhysX descriptors).
 PhysicsBackendCapabilities DescribePhysicsBackend(BackendKind kind);
+PhysicsBackendCapabilities QueryPhysicsBackendCapabilities(BackendKind kind);
 
-// Factory for constructing a physics backend. Returns nullptr and sets err_out =
-// kHardwareCapabilityMissing if an external SDK (Jolt / PhysX) is not linked into this build.
+// Factory for constructing a physics backend.
+// - BackendKind::kJoltAdapter returns the unified deterministic JoltPhysicsBackend (v5.2.0).
+// - BackendKind::kGsNative remains available for legacy compatibility.
+// - BackendKind::kPhysxAdapter returns nullptr with err_out = kHardwareCapabilityMissing.
 std::unique_ptr<IPhysicsBackend> CreatePhysicsBackend(BackendKind kind,
                                                       const SolverConfig& config = {},
                                                       IMaterialDatabase* material_db = nullptr,
