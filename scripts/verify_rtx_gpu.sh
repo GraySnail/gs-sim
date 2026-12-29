@@ -23,22 +23,35 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 ALLOW_SOFTWARE=0
 SKIP_BUILD=0
+INSTALL_DEPS=0
 BUILD_DIR="${REPO_ROOT}/build_rtx_release"
 REPORT_DIR="/tmp/gs_sim_rtx3060_report"
 RT_SPP=16
+REALTIME_SPP=2
 RENDER_STEPS=3
+REALTIME_STEPS=5
 CONFIG_PATH="${REPO_ROOT}/docs/examples/run.yaml"
+
+RTX_APT_PACKAGES=(
+  cmake ninja-build g++ pkg-config
+  vulkan-tools libvulkan-dev glslang-tools spirv-tools
+  libglm-dev libyaml-cpp-dev nlohmann-json3-dev libgtest-dev
+  libstb-dev libmeshoptimizer-dev libvulkan-memory-allocator-dev
+  python3-pil python3-numpy
+)
 
 usage() {
   cat <<EOF
 Usage: $0 [options]
 
 Options:
+  --install-deps        Install required Ubuntu 24.04 build/Vulkan/C++ dependencies via apt
   --allow-software      Allow running on Mesa Lavapipe (llvmpipe) software Vulkan
                         (by default, exits with error if real NVIDIA GPU is missing)
   --build-dir <dir>     CMake Release build directory (default: build_rtx_release)
   --report-dir <dir>    Output directory for report & artifacts (default: /tmp/gs_sim_rtx3060_report)
-  --rt-spp <N>          Path-tracing samples per pixel for 1080p renders (default: 16)
+  --rt-spp <N>          Path-tracing samples per pixel for 1080p quality renders (default: 16)
+  --realtime-spp <N>    Path-tracing SPP for 1080p real-time SVGF/SHaRC benchmark (default: 2)
   --steps <N>           Simulation steps per preset render (default: 3)
   --skip-build          Skip CMake configure/build and reuse existing build directory
   -h, --help            Show this help message
@@ -47,6 +60,10 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --install-deps)
+      INSTALL_DEPS=1
+      shift
+      ;;
     --allow-software)
       ALLOW_SOFTWARE=1
       shift
@@ -65,6 +82,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --rt-spp)
       RT_SPP="$2"
+      shift 2
+      ;;
+    --realtime-spp)
+      REALTIME_SPP="$2"
       shift 2
       ;;
     --steps)
@@ -91,6 +112,25 @@ log_step() {
   echo "[GS-Sim RTX Verify] $1"
   echo "================================================================================"
 }
+
+if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
+  log_step "0/6 Installing Ubuntu 24.04 Build & Vulkan 1.3 Dependencies"
+  sudo apt-get update
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${RTX_APT_PACKAGES[@]}"
+else
+  MISSING_TOOLS=()
+  for tool in cmake ninja g++ glslangValidator vulkaninfo; do
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+      MISSING_TOOLS+=("${tool}")
+    fi
+  done
+  if [[ ${#MISSING_TOOLS[@]} -gt 0 ]]; then
+    echo "[ERROR] Missing required toolchain commands: ${MISSING_TOOLS[*]}" >&2
+    echo "        Run with --install-deps or install manually:" >&2
+    echo "        sudo apt-get update && sudo apt-get install -y ${RTX_APT_PACKAGES[*]}" >&2
+    exit 1
+  fi
+fi
 
 # ------------------------------------------------------------------------------
 # Step 1: Verify Real NVIDIA GPU & Vulkan 1.3 Hardware ICD
@@ -294,29 +334,37 @@ for ppm in sorted(out_dir.glob("*.ppm")):
 PYEOF
 done
 
+RT2_DIR="${REPORT_DIR}/renders/realtime_2spp"
+RT2_METRICS_JSON="${RT2_DIR}/metrics.json"
+mkdir -p "${RT2_DIR}"
+echo "  -> Benchmarking 1080p real-time mode (spp=${REALTIME_SPP}, SVGF+SHaRC, steps=${REALTIME_STEPS}, zero disk dump)..."
+"${SERVER_BIN}" \
+  --config "${CONFIG_PATH}" \
+  --backend vulkan \
+  --quality photoreal \
+  --preset day \
+  --rt-spp "${REALTIME_SPP}" \
+  --render-scale 1.0 \
+  --steps "${REALTIME_STEPS}" \
+  --metrics-out "${RT2_METRICS_JSON}" >"${REPORT_DIR}/logs/render_realtime_2spp.log" 2>&1
+
 STRESS_LOG="${REPORT_DIR}/logs/benchmark_stress.log"
 echo "  -> Running 1 km x 1 km stress benchmark (--benchmark-stress)..."
 "${SERVER_BIN}" --benchmark-stress >"${STRESS_LOG}" 2>&1
 cat "${STRESS_LOG}"
 
-# Optional: record a short sample MCAP if gs_sim_viz_bridge supports offline/demo recording
+# Record a sample MCAP v1.0 artifact via gs_sim_viz_bridge (--mcap-out)
 MCAP_SAMPLE_PATH=""
 if [[ -x "${VIZ_BRIDGE_BIN}" ]]; then
   VIZ_HELP="$("${VIZ_BRIDGE_BIN}" --help 2>&1 || true)"
-  if echo "${VIZ_HELP}" | grep -q -- "--record-mcap"; then
+  if echo "${VIZ_HELP}" | grep -q -- "--mcap-out"; then
     MCAP_CAND="${REPORT_DIR}/gs_sim_sample.mcap"
-    UDS_SOCK="/tmp/gs_sim_rtx_verify_$$.sock"
-    rm -f "${UDS_SOCK}"
-    "${SERVER_BIN}" --serve-uds "${UDS_SOCK}" --max-sessions 1 >"${REPORT_DIR}/logs/viz_server.log" 2>&1 &
-    SRV_PID=$!
-    sleep 0.5
-    if "${VIZ_BRIDGE_BIN}" --uds "${UDS_SOCK}" --config "${CONFIG_PATH}" --steps 5 --record-mcap "${MCAP_CAND}" >"${REPORT_DIR}/logs/viz_bridge.log" 2>&1; then
+    echo "  -> Recording sample MCAP v1.0 via gs_sim_viz_bridge (${MCAP_CAND})..."
+    if "${VIZ_BRIDGE_BIN}" --demo-mode --steps 5 --ws-port 0 --http-port 0 --mcap-out "${MCAP_CAND}" >"${REPORT_DIR}/logs/viz_bridge.log" 2>&1; then
       if [[ -f "${MCAP_CAND}" ]]; then
         MCAP_SAMPLE_PATH="${MCAP_CAND}"
       fi
     fi
-    wait "${SRV_PID}" 2>/dev/null || true
-    rm -f "${UDS_SOCK}"
   fi
 fi
 
@@ -332,7 +380,7 @@ fi
 log_step "6/6 Writing Summary Report (${REPORT_DIR}/summary.json)"
 
 SUMMARY_JSON="${REPORT_DIR}/summary.json"
-python3 - "${REPORT_DIR}" "${SUMMARY_JSON}" "${GPU_NAME}" "${DRIVER_VERSION}" "${VRAM_TOTAL_MB}" "${VRAM_PEAK_MB}" "${VULKAN_DEVICE_NAME}" "${VULKAN_IS_NVIDIA}" "${CTEST_LOG}" "${STRESS_LOG}" "${MCAP_SAMPLE_PATH}" <<'PYEOF'
+python3 - "${REPORT_DIR}" "${SUMMARY_JSON}" "${GPU_NAME}" "${DRIVER_VERSION}" "${VRAM_TOTAL_MB}" "${VRAM_PEAK_MB}" "${VULKAN_DEVICE_NAME}" "${VULKAN_IS_NVIDIA}" "${CTEST_LOG}" "${STRESS_LOG}" "${MCAP_SAMPLE_PATH}" "${RT2_METRICS_JSON}" <<'PYEOF'
 import datetime
 import json
 import re
@@ -351,13 +399,14 @@ from pathlib import Path
     ctest_log_s,
     stress_log_s,
     mcap_sample,
-) = sys.argv[1:12]
+    rt2_metrics_s,
+) = sys.argv[1:13]
 
 report_dir = Path(report_dir_s)
 ctest_text = Path(ctest_log_s).read_text(encoding="utf-8", errors="replace") if Path(ctest_log_s).is_file() else ""
 stress_text = Path(stress_log_s).read_text(encoding="utf-8", errors="replace") if Path(stress_log_s).is_file() else ""
 
-# Parse CTest summary line (e.g. "100% tests passed, 0 tests failed out of 18")
+# Parse CTest summary line (e.g. "100% tests passed, 0 tests failed out of 21")
 ctest_summary = {"passed": 0, "failed": 0, "total": 0, "pass_rate_pct": 0.0}
 m = re.search(r"(\d+)%\s+tests passed,\s+(\d+)\s+tests failed out of\s+(\d+)", ctest_text)
 if m:
@@ -387,6 +436,14 @@ for preset in ("day", "wet", "sunset"):
         "pcd_files": sorted(str(p) for p in pdir.rglob("*.pcd")),
     }
 
+rt2_data = None
+rt2_file = Path(rt2_metrics_s)
+if rt2_file.is_file():
+    try:
+        rt2_data = json.loads(rt2_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        rt2_data = {"raw_error": "invalid_json"}
+
 mcap_files = sorted(str(p) for p in report_dir.rglob("*.mcap"))
 if mcap_sample and mcap_sample not in mcap_files and Path(mcap_sample).is_file():
     mcap_files.append(mcap_sample)
@@ -404,6 +461,10 @@ summary = {
     },
     "ctest": ctest_summary,
     "renders_1080p": renders,
+    "realtime_1080p_2spp": {
+        "metrics_path": str(rt2_file) if rt2_file.is_file() else None,
+        "metrics": rt2_data,
+    },
     "benchmark_stress": {
         "log_path": stress_log_s,
         "tail": stress_text.strip().splitlines()[-15:],

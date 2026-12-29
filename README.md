@@ -73,21 +73,23 @@ gs-sim/
 
 建议使用 **Ubuntu 24.04 (x86_64)**、**GCC 13+**、**CMake >= 3.20**、**Ninja** 与 **Python 3.12**：
 
+### 硬件 NVIDIA RTX 显卡（Ubuntu 24.04 推荐最小依赖）
+
 ```bash
 sudo apt-get update
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+sudo apt-get install -y \
   cmake ninja-build g++ pkg-config \
-  libvulkan-dev vulkan-tools mesa-vulkan-drivers \
-  glslang-tools spirv-tools \
+  vulkan-tools libvulkan-dev glslang-tools spirv-tools \
   libglm-dev libyaml-cpp-dev nlohmann-json3-dev libgtest-dev \
   libstb-dev libmeshoptimizer-dev libvulkan-memory-allocator-dev \
-  blender ffmpeg python3-pil python3-numpy
+  python3-pil python3-numpy
 ```
 
 > **说明**：
-> - 无物理 GPU 的 Linux 服务器/容器环境会自动使用 `mesa-vulkan-drivers` 提供的 **Lavapipe (`llvmpipe`)** Vulkan 1.3 软件驱动，完整支持 `VK_KHR_acceleration_structure` 与 `VK_KHR_ray_query`。
-> - 配备 NVIDIA RTX 显卡（如 RTX 3060 12 GB / RTX 5070 / RTX 5080）的本地机器请安装官方 NVIDIA 驱动与 Vulkan ICD，并直接运行 `./scripts/verify_rtx_gpu.sh` 一键完成实机全量验证。
-> - 若仅构建无 GPU 的纯规控/CI 节点（`-DGS_BUILD_GPU=OFF`），无需安装 Vulkan/Mesa/Blender 相关包。
+> - 配备 NVIDIA RTX 显卡（如 **RTX 3060 12 GB** / RTX 40xx / RTX 50xx）的本地机器只需上述核心包与官方 NVIDIA 驱动，并可直接运行 `./scripts/verify_rtx_gpu.sh --install-deps` 一键安装依赖并完成全量实机验证。
+> - **无物理 GPU 的云端/CPU 环境**：额外安装 `mesa-vulkan-drivers`，系统会自动通过 **Lavapipe (`llvmpipe`)** 提供完整的软件 Vulkan 1.3 光追支持。
+> - **离线 Blender M3 制图工具链（可选）**：如需运行 `tools/blender/generate_map.py` 与 `tests/test_blender_m3.py`，额外安装 `blender ffmpeg`。
+> - 若仅构建纯 CPU 规控/CI 节点（`-DGS_BUILD_GPU=OFF`），无需安装 Vulkan/Mesa/Blender 相关包。
 
 ---
 
@@ -95,17 +97,17 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
 
 ### 1. 同步外部资产库
 
-`asset_library/` 已被 `.gitignore` 忽略。请使用锁文件从独立资产仓库 `GraySnail/gs-sim-assets` 拉取并校验全部锁定资产：
+`asset_library/` 已被 `.gitignore` 忽略。请使用锁文件从独立资产仓库 `GraySnail/gs-sim-assets` 拉取并校验全部锁定资产（脚本会自动检测当前仓库 `origin` 协议并在 SSH / HTTPS 之间无交互回退）：
 
 ```bash
-# 拉取 assets.lock.json 锁定版本并做全量 SHA-256 校验
+# 拉取 assets.lock.json 锁定版本并做全量 SHA-256 校验（支持 SSH 自动回退）
 python3 tools/asset_manager/sync_assets.py
 
 # 仅离线校验本地 asset_library/ 完整性
 python3 tools/asset_manager/sync_assets.py --verify-only
 
-# 如本地已有资产仓库克隆，可跳过远端拉取
-python3 tools/asset_manager/sync_assets.py --repo-override /path/to/gs-sim-assets
+# 如需显式指定 SSH 地址或本地资产仓库克隆路径
+python3 tools/asset_manager/sync_assets.py --repo-override git@github.com:GraySnail/gs-sim-assets.git
 ```
 
 ### 2. 编译项目
