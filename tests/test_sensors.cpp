@@ -1092,3 +1092,290 @@ TEST(GnssSensorTest, MissingGeorefAndDelayFault) {
     EXPECT_EQ(faults.Counters().injected_delay, 1u);
 }
 
+TEST(LidarSensorTest, ObliqueIncidenceNoDoubleAngularFalloffAndRotationHzScanPeriod) {
+    // Material database that simulates angular_falloff_vs_rad(theta) + directional retro lobe.
+    class AngularMockMatDb final : public IMaterialDatabase {
+    public:
+        mutable std::vector<float> queried_angles_rad;
+        float retro_gain = 0.0f;
+
+        MaterialEvalResult Evaluate(MaterialHandle /*handle*/,
+                                    const DynamicSurfaceState& /*surface_state*/,
+                                    const MaterialQuery& query) const override {
+            MaterialEvalResult r;
+            r.valid = true;
+            if (query.domain == MaterialDomain::kLidar) {
+                queried_angles_rad.push_back(query.incidence_angle_rad);
+                // Non-trivial angular curve (like MaterialDatabase::angular_falloff_vs_rad):
+                float ang_mult = std::cos(query.incidence_angle_rad);
+                r.reflectance = 0.5f * ang_mult;
+                r.transmittance = 0.0f;
+                r.absorptance = 1.0f - r.reflectance;
+                if (retro_gain > 0.0f) {
+                    float th = query.incidence_angle_rad;
+                    r.retro_reflection = retro_gain * std::exp(-(th * th) / (2.0f * 0.30f * 0.30f));
+                }
+            }
+            return r;
+        }
+    };
+
+    class TiltedSurfaceRaycast final : public IRaycastBackend {
+    public:
+        Vec3f normal{-1.0f, 0.0f, 0.0f};
+        float dist = 10.0f;
+
+        RayHit TraceRay(const RayQuery& q) const override {
+            RayHit h;
+            h.hit = true;
+            h.entity = {10, 1};
+            h.material = {2, 1};
+            h.distance = dist;
+            h.position = q.origin + q.direction * dist;
+            h.normal = normal.Normalized();
+            return h;
+        }
+    };
+
+    AngularMockMatDb mats;
+    LidarConfig cfg;
+    cfg.sensor_id = "lidar_oblique";
+    cfg.tx_energy_j = 1.0f;
+    cfg.system_constant_k = 1.0f;
+    cfg.detection_threshold = 1e-6f;
+    cfg.firing_table = {{0, 0.0f, 0.0f, 0.0f}};
+    LidarSensor lidar(cfg);
+
+    SensorSampleHeader hdr;
+    hdr.sensor_id = "lidar_oblique";
+    hdr.mode = MeasurementMode::kIdeal;
+    hdr.sequence = 1;
+
+    TiltedSurfaceRaycast normal_hit;
+    normal_hit.normal = {-1.0f, 0.0f, 0.0f};  // theta = 0 deg, cos(theta) = 1.0
+    auto scan_0 = lidar.CaptureFullScan(Transform3f::Identity(), DynamicSurfaceState{},
+                                        normal_hit, &mats, hdr);
+    ASSERT_EQ(scan_0.points.size(), 1u);
+
+    TiltedSurfaceRaycast oblique_hit;
+    // 60 deg incidence: normal = (-0.5, sqrt(3)/2, 0) => cos(theta) = 0.5
+    oblique_hit.normal = {-0.5f, std::sqrt(3.0f) * 0.5f, 0.0f};
+    auto scan_60 = lidar.CaptureFullScan(Transform3f::Identity(), DynamicSurfaceState{},
+                                         oblique_hit, &mats, hdr);
+    ASSERT_EQ(scan_60.points.size(), 1u);
+
+    // Exact Lambertian cos(60 deg) = 0.5 without double-counting angular_falloff_vs_rad!
+    EXPECT_NEAR(scan_60.points[0].rx_energy / scan_0.points[0].rx_energy, 0.5f, 1e-4f);
+
+    // With retro-reflective material (retro_gain = 6.0): diffuse reflectance still must NOT
+    // double-count angular_falloff_vs_rad while directional retro-reflection rolls off by
+    // exp(-theta^2 / (2 * 0.30^2)).
+    mats.retro_gain = 6.0f;
+    auto scan_retro_0 = lidar.CaptureFullScan(Transform3f::Identity(), DynamicSurfaceState{},
+                                              normal_hit, &mats, hdr);
+    auto scan_retro_60 = lidar.CaptureFullScan(Transform3f::Identity(), DynamicSurfaceState{},
+                                               oblique_hit, &mats, hdr);
+    ASSERT_EQ(scan_retro_0.points.size(), 1u);
+    ASSERT_EQ(scan_retro_60.points.size(), 1u);
+    const float theta_60 = kPiF / 3.0f;
+    const float expected_retro_60 = 6.0f * std::exp(-(theta_60 * theta_60) / (2.0f * 0.30f * 0.30f));
+    const float expected_e0 =
+        ComputeLidarDiffuseEchoEnergy(1.0f, 1.0f, 0.5f + 6.0f, 1.0f, 1.0f, 10.0f);
+    const float expected_e60 =
+        ComputeLidarDiffuseEchoEnergy(1.0f, 1.0f, 0.5f + expected_retro_60, 0.5f, 1.0f, 10.0f);
+    EXPECT_NEAR(scan_retro_0.points[0].rx_energy, expected_e0, 1e-6f);
+    EXPECT_NEAR(scan_retro_60.points[0].rx_energy, expected_e60, 1e-6f);
+
+    // Also verify scan period resolution respects rotation_hz when scan_period_s is default (0.1 s),
+    // and rejects non-finite (+Inf / NaN) values cleanly.
+    LidarConfig cfg20;
+    cfg20.rotation_hz = 20.0f;
+    EXPECT_NEAR(ResolveLidarScanPeriodSeconds(cfg20), 0.05f, 1e-6f);
+    cfg20.scan_period_s = 0.04f;  // Explicitly customized overrides 1/rotation_hz
+    EXPECT_NEAR(ResolveLidarScanPeriodSeconds(cfg20), 0.04f, 1e-6f);
+
+    LidarConfig cfg_inf;
+    cfg_inf.rotation_hz = std::numeric_limits<float>::infinity();
+    cfg_inf.scan_period_s = std::numeric_limits<float>::infinity();
+    EXPECT_NEAR(ResolveLidarScanPeriodSeconds(cfg_inf), 0.1f, 1e-6f);
+}
+
+TEST(RadarSensorTest, OrientedSurfaceIncidenceAngleNotAzimuth) {
+    class RecordingRadarMatDb final : public IMaterialDatabase {
+    public:
+        mutable float last_incidence_rad = -1.0f;
+        MaterialEvalResult Evaluate(MaterialHandle /*handle*/,
+                                    const DynamicSurfaceState& /*surface_state*/,
+                                    const MaterialQuery& query) const override {
+            MaterialEvalResult r;
+            r.valid = true;
+            if (query.domain == MaterialDomain::kRadar) {
+                last_incidence_rad = query.incidence_angle_rad;
+                r.radar_rcs_dbm2 = 10.0f;
+            }
+            return r;
+        }
+    };
+
+    class TargetHitNormalRaycast final : public IRaycastBackend {
+    public:
+        EntityId entity{2, 1};
+        Vec3f hit_normal{-1.0f, 0.0f, 0.0f};
+        float hit_dist = 48.0f;
+
+        RayHit TraceRay(const RayQuery& q) const override {
+            RayHit h;
+            h.hit = true;
+            h.entity = entity;
+            h.distance = hit_dist;
+            h.position = q.origin + q.direction * hit_dist;
+            h.normal = hit_normal.Normalized();
+            return h;
+        }
+    };
+
+    MockWorldSnapshot snap;
+    ActorSnapshot ego;
+    ego.entity = {1, 1};
+    ego.is_ego = true;
+    ego.pose = Transform3f::Identity();
+
+    RadarSensor radar(RadarConfig{});
+    RecordingRadarMatDb mats;
+    SensorSampleHeader hdr;
+    hdr.sensor_id = "radar_front";
+    hdr.mode = MeasurementMode::kIdeal;
+    hdr.sequence = 1;
+
+    // Case A: Target directly ahead (azimuth == 0) rotated by 45 deg yaw => incidence == pi/4, NOT 0!
+    ActorSnapshot rotated_ahead;
+    rotated_ahead.entity = {2, 1};
+    rotated_ahead.material = {3, 1};
+    rotated_ahead.half_extents = {1.0f, 1.0f, 1.0f};
+    rotated_ahead.pose = {{50.0f, 0.0f, 0.0f}, Quatf::FromEulerZYX(0.0f, 0.0f, kPiF * 0.25f)};
+    snap.actors = {ego, rotated_ahead};
+
+    auto frame_a = radar.Detect(snap, ego, nullptr, &mats, hdr);
+    ASSERT_EQ(frame_a.detections.size(), 1u);
+    EXPECT_NEAR(frame_a.detections[0].azimuth_rad, 0.0f, 1e-4f);
+    EXPECT_NEAR(mats.last_incidence_rad, kPiF * 0.25f, 1e-3f);
+
+    // Case B: Target off-axis at (40, 10, 0) (azimuth ~ 0.245 rad) yawed to align with radar ray
+    // => rear face perpendicular to incoming ray => incidence == 0 rad, NOT |azimuth|!
+    const float az_off = std::atan2(10.0f, 40.0f);
+    ActorSnapshot aligned_off_axis;
+    aligned_off_axis.entity = {3, 1};
+    aligned_off_axis.material = {3, 1};
+    aligned_off_axis.half_extents = {2.0f, 1.0f, 0.75f};
+    aligned_off_axis.pose = {{40.0f, 10.0f, 0.0f}, Quatf::FromEulerZYX(0.0f, 0.0f, az_off)};
+    snap.actors = {ego, aligned_off_axis};
+
+    auto frame_b = radar.Detect(snap, ego, nullptr, &mats, hdr);
+    ASSERT_EQ(frame_b.detections.size(), 1u);
+    EXPECT_NEAR(frame_b.detections[0].azimuth_rad, az_off, 1e-4f);
+    EXPECT_NEAR(mats.last_incidence_rad, 0.0f, 1e-3f);
+
+    // Case C: Raycast hit normal takes precedence (30 deg tilted face at azimuth == 0).
+    TargetHitNormalRaycast ray_hit;
+    ray_hit.entity = {2, 1};
+    ray_hit.hit_normal = {-std::cos(kPiF / 6.0f), std::sin(kPiF / 6.0f), 0.0f};
+    snap.actors = {ego, rotated_ahead};
+
+    auto frame_c = radar.Detect(snap, ego, &ray_hit, &mats, hdr);
+    ASSERT_EQ(frame_c.detections.size(), 1u);
+    EXPECT_NEAR(mats.last_incidence_rad, kPiF / 6.0f, 1e-3f);
+}
+
+TEST(UssSensorTest, MultipathRejectsOccludedReturnPathThroughWall) {
+    struct AxisQuad {
+        int axis = 0;  // 0 = X-plane, 1 = Y-plane
+        float coord = 0.0f;
+        float u_min = 0.0f, u_max = 0.0f;  // Other horizontal axis bounds
+        float z_min = 0.0f, z_max = 0.0f;
+        Vec3f normal{};
+        EntityId entity{};
+    };
+
+    class BoundedQuadRaycast final : public IRaycastBackend {
+    public:
+        std::vector<AxisQuad> quads;
+
+        RayHit TraceRay(const RayQuery& q) const override {
+            RayHit best;
+            float best_t = q.t_max + 1.0f;
+            for (const auto& quad : quads) {
+                float denom = (quad.axis == 0) ? q.direction.x : q.direction.y;
+                if (std::abs(denom) < 1e-6f) continue;
+                float orig_c = (quad.axis == 0) ? q.origin.x : q.origin.y;
+                float t = (quad.coord - orig_c) / denom;
+                if (t < q.t_min || t > q.t_max || t >= best_t) continue;
+                Vec3f p = q.origin + q.direction * t;
+                float u = (quad.axis == 0) ? p.y : p.x;
+                if (u < quad.u_min || u > quad.u_max || p.z < quad.z_min || p.z > quad.z_max) {
+                    continue;
+                }
+                best_t = t;
+                best.hit = true;
+                best.entity = quad.entity;
+                best.distance = t;
+                best.position = p;
+                // Flip normal to face incoming ray for double-sided baffle/wall tests.
+                best.normal = (quad.normal.Dot(q.direction) <= 0.0f) ? quad.normal : (quad.normal * -1.0f);
+            }
+            return best;
+        }
+    };
+
+    UssConfig cfg;
+    cfg.sensor_id = "uss_mp_los";
+    cfg.min_range_m = 0.25f;
+    cfg.max_range_m = 5.0f;
+    cfg.horizontal_fov_rad = 60.0f * kPiF / 180.0f;
+    cfg.vertical_fov_rad = 10.0f * kPiF / 180.0f;
+    cfg.rays_horizontal = 3;  // -30 deg, 0 deg, +30 deg
+    cfg.rays_vertical = 1;
+    cfg.enable_multipath = true;
+    UssSensor uss(cfg);
+
+    Transform3f pose = Transform3f::Identity();
+    pose.translation = {0.0f, 0.0f, 0.5f};
+
+    DynamicSurfaceState env;
+    env.temperature_c = 19.3069f;
+    SensorSampleHeader hdr;
+    hdr.sensor_id = "uss_mp_los";
+    hdr.mode = MeasurementMode::kIdeal;
+    hdr.sequence = 1;
+
+    // Corner reflector: Wall 1 along y = -1.0 (x in [0.5, 2.5]), Wall 2 along x = 2.0 (y in [-1.5, -0.4]).
+    // Ray at az = -30 deg hits Wall 1 at (1.732, -1.0), bounces to Wall 2 at (2.0, -0.845),
+    // and has clear LOS return path back to (0, 0, 0.5).
+    BoundedQuadRaycast clear_scene;
+    clear_scene.quads = {
+        {1, -1.0f, 0.5f, 2.5f, 0.0f, 1.5f, {0.0f, 1.0f, 0.0f}, {10, 1}},
+        {0, 2.0f, -1.5f, -0.4f, 0.0f, 1.5f, {-1.0f, 0.0f, 0.0f}, {11, 1}},
+    };
+
+    auto m_clear = uss.Measure(pose, env, clear_scene, nullptr, hdr);
+    bool saw_mp_clear = false;
+    for (const auto& cand : m_clear.candidates) {
+        if (cand.is_multipath) saw_mp_clear = true;
+    }
+    EXPECT_TRUE(saw_mp_clear) << "Expected valid 2-bounce corner-reflector multipath echo with clear return LOS";
+
+    // Now insert an opaque partition baffle at x = 1.5, y in [-0.75, -0.45]:
+    // Outgoing ray passes x=1.5 at y=-0.866 (unblocked), bounce-2 is x>=1.732 (unblocked),
+    // but return-path LOS from (2.0, -0.845) to (0, 0) passes x=1.5 at y=-0.634 (BLOCKED!).
+    BoundedQuadRaycast blocked_scene = clear_scene;
+    blocked_scene.quads.push_back(
+        {0, 1.5f, -0.75f, -0.45f, 0.0f, 1.5f, {-1.0f, 0.0f, 0.0f}, {12, 1}});
+
+    auto m_blocked = uss.Measure(pose, env, blocked_scene, nullptr, hdr);
+    bool saw_mp_blocked = false;
+    for (const auto& cand : m_blocked.candidates) {
+        if (cand.is_multipath) saw_mp_blocked = true;
+    }
+    EXPECT_FALSE(saw_mp_blocked)
+        << "2-bounce USS multipath echo MUST be rejected when return-path LOS is blocked by a wall";
+}
+

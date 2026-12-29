@@ -108,6 +108,10 @@ std::vector<LidarBeamSpec> MakeUniformLidarFiringTable(uint16_t num_rings,
                                                        float max_elev_deg,
                                                        float rotation_hz);
 
+// Resolves effective scan period in seconds: honors an explicitly customized scan_period_s
+// (different from the 0.1 s default), otherwise derives 1 / rotation_hz when rotation_hz > 0.
+float ResolveLidarScanPeriodSeconds(const LidarConfig& cfg);
+
 class LidarSensor {
 public:
     explicit LidarSensor(LidarConfig config);

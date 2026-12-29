@@ -15,6 +15,7 @@ layout(set = 0, binding = 1, std140) uniform RadarUbo {
     vec4 fov_range;         // x = half_hfov_rad, y = half_vfov_rad, z = min_range_m, w = max_range_m
     vec4 gain_params;       // x = reference_tx_gain_db, y = default_rcs_dbm2, z = min_intensity_db, w = specular_threshold
     vec4 noise_params;      // x = range_std_m, y = az_std_rad, z = vel_std_mps, w = intensity_std_db
+    vec4 env_params;        // x = rain_rate_mmph, y = fog_extinction_inv_m, z = wetness, w = reserved
     uvec4 grid_flags;       // x = az_bins, y = el_bins, z = realistic_mode, w = rng_seed
     uvec4 scene_flags;      // x = ranging_cull_mask, y = material_count, z = instance_count, w = ego_instance_id
 } ubo;
@@ -167,6 +168,28 @@ void ClearHit(uint slot) {
     hit_buf.hits[slot].meta = uvec4(0u);
 }
 
+// Specific atmospheric attenuation (dB/km) for automotive mmWave radar (24-81 GHz):
+// ITU-R P.838-3 power-law rain attenuation + ITU-R P.840 fog liquid-water attenuation.
+float ComputeAtmosphericAttenDbPerKm(float freq_hz, float rain_mmph, float fog_ext_inv_m) {
+    float f_ghz = clamp(freq_hz * 1e-9, 10.0, 120.0);
+    float atten_db_per_km = 0.0;
+    if (rain_mmph > 0.0) {
+        // 24 GHz: k ~ 0.14, alpha ~ 1.03; 77 GHz: k ~ 1.15, alpha ~ 0.72.
+        float t_f = clamp((f_ghz - 24.0) / (77.0 - 24.0), 0.0, 1.5);
+        float k_rain = mix(0.14, 1.15, t_f);
+        float alpha_rain = mix(1.03, 0.72, clamp(t_f, 0.0, 1.0));
+        atten_db_per_km += k_rain * pow(rain_mmph, alpha_rain);
+    }
+    if (fog_ext_inv_m > 0.0) {
+        // Approximate liquid water content (g/m^3) from optical fog extinction sigma_opt (1/m),
+        // scaled by Rayleigh f^2 dependence normalized to 77 GHz (K_l ~ 3.2 (dB/km)/(g/m^3)).
+        float lwc_g_m3 = 2.5 * fog_ext_inv_m;
+        float f_ratio = f_ghz / 77.0;
+        atten_db_per_km += 3.2 * (f_ratio * f_ratio) * lwc_g_m3;
+    }
+    return atten_db_per_km;
+}
+
 // ============================================================================
 // Main GPU SBR 2-Bounce Multipath Radar Kernel
 // ============================================================================
@@ -197,6 +220,13 @@ void main() {
     uint cull_mask = ubo.scene_flags.x & 0xFFu;
     uint ego_id = ubo.scene_flags.w;
     bool realistic = (ubo.grid_flags.z != 0u);
+
+    float freq_hz = (ubo.sensor_vel_world.w > 1.0e8) ? ubo.sensor_vel_world.w : 77.0e9;
+    float rain_mmph = max(0.0, ubo.env_params.x);
+    float fog_ext_inv_m = max(0.0, ubo.env_params.y);
+    float atm_atten_db_per_km = ComputeAtmosphericAttenDbPerKm(freq_hz, rain_mmph, fog_ext_inv_m);
+    // Relative radar-equation wavelength scaling normalized to 77 GHz reference_tx_gain_db (0 dB at 77 GHz).
+    float freq_gain_db = 20.0 * Log10(77.0e9 / freq_hz);
 
     vec3 dir_sensor = normalize(vec3(
         cos(el) * cos(az),
@@ -243,8 +273,9 @@ void main() {
     float cos_inc1 = max(0.0, dot(normal1, -rd));
     float inc_gain_db1 = 10.0 * Log10(max(cos_inc1, 1e-3));
     float range_loss_db1 = 40.0 * Log10(max(1.0, d1));
-    float intensity_db1 = ubo.gain_params.x + m1.rcs_spec_atten_refl.x +
-                          ant_gain_db + inc_gain_db1 - range_loss_db1;
+    float atm_loss_db1 = (2.0 * d1 * 1e-3) * atm_atten_db_per_km;
+    float intensity_db1 = ubo.gain_params.x + freq_gain_db + m1.rcs_spec_atten_refl.x +
+                          ant_gain_db + inc_gain_db1 - range_loss_db1 - atm_loss_db1;
 
     uint seed = PcgHash(ray_idx * 1664525u ^ ubo.grid_flags.w ^ 0xA511E9B3u);
 
@@ -274,9 +305,13 @@ void main() {
         return;
     }
 
+    float t_max2 = max_range - d1;
+    if (t_max2 <= 0.15) {
+        return;
+    }
+
     vec3 rd2 = normalize(reflect(rd, normal1));
     vec3 ro2 = hit_pos1 + normal1 * 0.015;
-    float t_max2 = max(0.2, 2.0 * max_range - d1);
 
     rayQueryEXT rq2;
     rayQueryInitializeEXT(rq2, topLevelAS, gl_RayFlagsOpaqueEXT, cull_mask,
@@ -308,8 +343,9 @@ void main() {
     vec3 r_arm2 = hit_pos2 - inst_origin2;
     vec3 v_surf2 = v2.vel_world_xyz.xyz + cross(v2.ang_vel_xyz.xyz, r_arm2);
 
-    // Effective multipath apparent range: 0.5 * (d1 + d2) along Bounce-1 azimuth/elevation.
-    float mp_range = 0.5 * (d1 + d2);
+    // Symmetric monostatic 2-way path is 2*(d1 + d2) => apparent monostatic range is d1 + d2
+    // along Bounce-1 azimuth/elevation (matching total_one_way_path = d1 + d2 and Doppler d/dt(d1 + d2)).
+    float mp_range = d1 + d2;
     // Two-segment Doppler radial projection (reduces to dot(v_target, rd2) for static reflector & sensor).
     float radial_vel2 = dot(v_surf2 - v_surf1, rd2) + dot(v_surf1 - ubo.sensor_vel_world.xyz, rd);
 
@@ -319,8 +355,9 @@ void main() {
                         max(0.0, -10.0 * Log10(max(specularity1, 1e-3)));
     float total_one_way_path = max(1.0, d1 + d2);
     float range_loss_db2 = 40.0 * Log10(total_one_way_path);
-    float intensity_db2 = ubo.gain_params.x + m2.rcs_spec_atten_refl.x +
-                          ant_gain_db + inc_gain_db2 - range_loss_db2 - mp_atten_db;
+    float atm_loss_db2 = (2.0 * (d1 + d2) * 1e-3) * atm_atten_db_per_km;
+    float intensity_db2 = ubo.gain_params.x + freq_gain_db + m2.rcs_spec_atten_refl.x +
+                          ant_gain_db + inc_gain_db2 - range_loss_db2 - mp_atten_db - atm_loss_db2;
 
     if (mp_range >= min_range && mp_range <= max_range) {
         float meas_r = mp_range;

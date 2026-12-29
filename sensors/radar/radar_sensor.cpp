@@ -68,6 +68,8 @@ RadarFrameOutput RadarSensor::Detect(const IWorldSnapshotView& snapshot,
         if (std::abs(azimuth) > half_hfov || std::abs(elevation) > half_vfov) continue;
 
         // Geometric visibility occlusion test via raycast backend if provided.
+        bool has_target_hit_normal = false;
+        Vec3f target_hit_normal{};
         if (raycast != nullptr) {
             RayQuery rq;
             rq.origin = t_w_s.translation;
@@ -81,6 +83,33 @@ RadarFrameOutput RadarSensor::Detect(const IWorldSnapshotView& snapshot,
             if (hit.hit && hit.entity != actor.entity && hit.distance < range - actor_radius) {
                 continue;  // Occluded by another object closer to sensor.
             }
+            if (hit.hit && hit.entity == actor.entity && hit.normal.LengthSq() > 1e-8f) {
+                has_target_hit_normal = true;
+                target_hit_normal = hit.normal.Normalized();
+            }
+        }
+
+        // Compute true incidence angle between the incident radar ray (-dir_world) and target's
+        // oriented surface normal (from ray hit when available, else struck OBB face normal).
+        float incidence_angle_rad = 0.0f;
+        if (has_target_hit_normal) {
+            float cos_inc = std::clamp(std::abs((-dir_world).Dot(target_hit_normal)), 0.0f, 1.0f);
+            incidence_angle_rad = std::acos(cos_inc);
+        } else {
+            Vec3f inc_local = actor.pose.rotation.Normalized().Conjugate().Rotate(-dir_world);
+            float hx = (actor.half_extents.x > 1e-4f) ? actor.half_extents.x : 1.0f;
+            float hy = (actor.half_extents.y > 1e-4f) ? actor.half_extents.y : 1.0f;
+            float hz = (actor.half_extents.z > 1e-4f) ? actor.half_extents.z : 1.0f;
+            float sx = std::abs(inc_local.x) / hx;
+            float sy = std::abs(inc_local.y) / hy;
+            float sz = std::abs(inc_local.z) / hz;
+            float cos_inc = std::abs(inc_local.x);
+            if (sy >= sx && sy >= sz) {
+                cos_inc = std::abs(inc_local.y);
+            } else if (sz >= sx && sz >= sy) {
+                cos_inc = std::abs(inc_local.z);
+            }
+            incidence_angle_rad = std::acos(std::clamp(cos_inc, 0.0f, 1.0f));
         }
 
         // Radial relative velocity: dot(v_target - v_sensor, u_sensor_to_target).
@@ -94,7 +123,7 @@ RadarFrameOutput RadarSensor::Detect(const IWorldSnapshotView& snapshot,
             MaterialQuery mq;
             mq.domain = MaterialDomain::kRadar;
             mq.frequency_hz = config_.frequency_hz;
-            mq.incidence_angle_rad = std::abs(azimuth);
+            mq.incidence_angle_rad = incidence_angle_rad;
             MaterialEvalResult eval =
                 materials->Evaluate(actor.material, snapshot.EnvironmentState(), mq);
             if (eval.valid) {

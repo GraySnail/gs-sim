@@ -87,6 +87,12 @@ struct GpuRadarClusterMeta {
     float peak_intensity_db = -120.0f;
 };
 
+// Selects how triangle/instance material_id values in the Vulkan scene map to MaterialDatabase IDs.
+enum class MaterialIdNamespace : uint8_t {
+    kBuiltin = 0,       // material_id directly indexes BuiltinMaterialId (1..8) / custom DB IDs
+    kPhotorealSlot = 1, // material_id indexes PhotorealMaterialSlot (1..23) -> PhotorealSlotToBuiltinMaterialId()
+};
+
 // Unified Vulkan 1.3 GL_EXT_ray_query compute pipeline for GPU LiDAR & SBR 2-Bounce Radar.
 // Works seamlessly on NVIDIA RTX hardware RT and Mesa Lavapipe software Vulkan 1.3.
 class GpuRangingSensorPipeline {
@@ -110,6 +116,11 @@ public:
     // environmental surface state and uploads GPU material lookup SSBOs.
     bool UploadMaterialTables(const IMaterialDatabase* materials,
                               const DynamicSurfaceState& env_state,
+                              std::string* err = nullptr,
+                              MaterialIdNamespace id_namespace = MaterialIdNamespace::kBuiltin);
+    bool UploadMaterialTables(const IMaterialDatabase* materials,
+                              const DynamicSurfaceState& env_state,
+                              MaterialIdNamespace id_namespace,
                               std::string* err = nullptr);
 
     // Configures SBR radar beam grid resolution (default: 96 azimuth x 16 elevation = 1536 rays).
@@ -143,9 +154,23 @@ public:
                          double* out_gpu_ms = nullptr,
                          std::string* err = nullptr);
 
+    // Overload accepting per-instance angular velocities (world ENU rad/s) for rotational micro-Doppler.
+    bool TraceRadarFrame(const GpuRangingSceneBindings& scene,
+                         const RadarConfig& cfg,
+                         const ActorSnapshot& ego_actor,
+                         const std::vector<Vec3f>& instance_velocities,
+                         const std::vector<Vec3f>& instance_angular_velocities,
+                         const DynamicSurfaceState& env_state,
+                         const SensorSampleHeader& header,
+                         uint64_t seed,
+                         RadarFrameOutput& out_frame,
+                         double* out_gpu_ms = nullptr,
+                         std::string* err = nullptr);
+
     // Diagnostics from the most recent TraceRadarFrame() call (aligned 1:1 with out_frame.detections).
     const std::vector<GpuRadarClusterMeta>& LastRadarClusterMeta() const { return last_radar_clusters_; }
     const std::vector<GpuRadarHit>& LastRawRadarHits() const { return last_raw_radar_hits_; }
+    uint64_t LidarBeamTableUploadCount() const { return lidar_beam_upload_count_; }
 
     // Helper to build a standalone BLAS/TLAS scene with the exact packed vertex/tri/instance
     // binary layout expected by photoreal_pt.comp, lidar_rt.comp, and radar_rt.comp.
@@ -184,6 +209,11 @@ private:
     VulkanBuffer radar_mat_buf_{};
     VulkanBuffer radar_vel_buf_{};
     VulkanBuffer radar_hit_buf_{};
+
+    bool lidar_beam_cache_valid_ = false;
+    uint64_t lidar_beam_cache_hash_ = 0;
+    uint32_t lidar_beam_cache_count_ = 0;
+    uint64_t lidar_beam_upload_count_ = 0;
 
     uint32_t radar_az_bins_ = 96;
     uint32_t radar_el_bins_ = 16;

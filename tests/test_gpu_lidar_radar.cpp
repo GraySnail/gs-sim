@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
@@ -485,6 +486,7 @@ TEST_F(GpuRangingTestFixture, GpuRadarSbrTwoBounceMultipathAndDoppler) {
     ASSERT_GE(frame.detections.size(), 2u);
 
     const RadarDetection* direct_veh = nullptr;
+    const GpuRadarClusterMeta* direct_meta = nullptr;
     const RadarDetection* mp_veh = nullptr;
     const GpuRadarClusterMeta* mp_meta = nullptr;
 
@@ -493,6 +495,7 @@ TEST_F(GpuRangingTestFixture, GpuRadarSbrTwoBounceMultipathAndDoppler) {
         const auto& meta = pipeline_.LastRadarClusterMeta()[i];
         if (!meta.is_multipath && meta.target_instance_id == 200u) {
             direct_veh = &det;
+            direct_meta = &meta;
         }
         if (meta.is_multipath && meta.target_instance_id == 200u && meta.reflector_instance_id == 100u) {
             mp_veh = &det;
@@ -501,9 +504,14 @@ TEST_F(GpuRangingTestFixture, GpuRadarSbrTwoBounceMultipathAndDoppler) {
     }
 
     ASSERT_NE(direct_veh, nullptr) << "Expected direct radar detection of target vehicle (id=200)";
+    ASSERT_NE(direct_meta, nullptr);
     EXPECT_NEAR(direct_veh->range_m, 14.0f, 0.5f);
     EXPECT_NEAR(direct_veh->azimuth_rad, 0.0f, 0.12f);
     EXPECT_NEAR(direct_veh->radial_velocity_mps, -10.0f, 0.25f);
+    if (direct_meta->hit_count > 1u) {
+        // Incoherent power sum exceeds single-ray peak intensity.
+        EXPECT_GT(direct_veh->intensity_db, direct_meta->peak_intensity_db);
+    }
 
     ASSERT_NE(mp_veh, nullptr) << "Expected 2-bounce SBR multipath ghost detection via guardrail (100 -> 200)";
     ASSERT_NE(mp_meta, nullptr);
@@ -511,7 +519,11 @@ TEST_F(GpuRangingTestFixture, GpuRadarSbrTwoBounceMultipathAndDoppler) {
     EXPECT_GT(mp_veh->azimuth_rad, 0.35f);  // Appears along guardrail direction (+Y left)
     EXPECT_GT(mp_meta->bounce1_range_m, 6.0f);
     EXPECT_GT(mp_meta->bounce2_range_m, 6.0f);
-    EXPECT_NEAR(mp_veh->range_m, 0.5f * (mp_meta->bounce1_range_m + mp_meta->bounce2_range_m), 0.25f);
+    // Symmetric monostatic 2-way path 2*(d1 + d2) => apparent range is d1 + d2
+    // (ghost appears behind the reflector and farther than the direct target).
+    EXPECT_NEAR(mp_veh->range_m, mp_meta->bounce1_range_m + mp_meta->bounce2_range_m, 0.25f);
+    EXPECT_GT(mp_veh->range_m, mp_meta->bounce1_range_m);
+    EXPECT_GT(mp_veh->range_m, direct_veh->range_m);
     // Multipath return has bounce attenuation relative to direct line-of-sight return.
     EXPECT_LT(mp_veh->intensity_db, direct_veh->intensity_db);
 
@@ -639,6 +651,470 @@ TEST(LidarCpuAndPcdExportTest, InterpolatePoseMotionCaptureAndPcdAsciiBinary) {
         EXPECT_EQ(ring, 1u);
         EXPECT_EQ(echo, 0u);
         EXPECT_NEAR(rel_t, 0.05f, 1e-6f);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(ascii_path, ec);
+    std::filesystem::remove(bin_path, ec);
+}
+
+// ============================================================================
+// 8. GPU Radar Angular Velocity Micro-Doppler, Honest Clustering & Rain Weather
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuRadarAngularVelocityMicroDopplerMeasurementClusteringAndWeather) {
+    // Part A: Rotating metallic panel centered at (20, 0, 0.5) with omega_z = +2.0 rad/s.
+    // Zero linear velocity, so all Doppler comes strictly from omega x r_arm micro-Doppler!
+    std::vector<PhotorealMeshInput> rot_meshes{
+        {1u, MakeBoxMesh({-0.5f, -3.0f, -1.0f}, {0.5f, 3.0f, 1.0f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+    };
+    Transform3f panel_pose = Transform3f::Identity();
+    panel_pose.translation = {20.0f, 0.0f, 0.5f};
+    std::vector<PhotorealInstanceInput> rot_insts{
+        {1u, 250u, panel_pose, {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+
+    StandaloneRangingScene rot_scene;
+    std::string err;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, rot_meshes, rot_insts, rot_scene, &err))
+        << err;
+
+    pipeline_.SetRadarGridResolution(96, 8);
+    RadarConfig rcfg;
+    rcfg.sensor_id = "radar_micro_doppler";
+    rcfg.horizontal_fov_rad = 60.0f * kPiF / 180.0f;
+    rcfg.vertical_fov_rad = 15.0f * kPiF / 180.0f;
+    rcfg.min_range_m = 0.5f;
+    rcfg.max_range_m = 150.0f;
+    rcfg.reference_tx_gain_db = 50.0f;
+    rcfg.min_intensity_db = -60.0f;
+
+    ActorSnapshot ego{};
+    ego.entity = EntityId{1, 1};
+    ego.pose.translation = {0.0f, 0.0f, 0.5f};
+
+    std::vector<Vec3f> zero_vels{{0.0f, 0.0f, 0.0f}};
+    std::vector<Vec3f> spin_ang_vels{{0.0f, 0.0f, 2.0f}};
+
+    RadarFrameOutput spin_frame;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(rot_scene.Bindings(), rcfg, ego, zero_vels, spin_ang_vels,
+                                          DynamicSurfaceState{}, MakeIdealHeader("radar_micro_doppler"),
+                                          11, spin_frame, nullptr, &err))
+        << err;
+    ASSERT_FALSE(pipeline_.LastRawRadarHits().empty());
+    float min_vr = 1e9f;
+    float max_vr = -1e9f;
+    for (const auto& h : pipeline_.LastRawRadarHits()) {
+        min_vr = std::min(min_vr, h.range_az_el_vel[3]);
+        max_vr = std::max(max_vr, h.range_az_el_vel[3]);
+    }
+    EXPECT_LT(min_vr, -2.5f) << "Expected approaching micro-Doppler on +Y side of rotating panel";
+    EXPECT_GT(max_vr, 2.5f) << "Expected receding micro-Doppler on -Y side of rotating panel";
+    rot_scene.Destroy(&vk_);
+
+    // Part B: Honest measurement-space clustering merges two distinct closely-spaced instances
+    // within one resolution cell and reports incoherent power sum (10*log10(sum(10^(i_db/10)))).
+    std::vector<PhotorealMeshInput> cluster_meshes{
+        {1u, MakeBoxMesh({-0.2f, -0.2f, -0.5f}, {0.2f, 0.2f, 0.5f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+    };
+    Transform3f p_left = Transform3f::Identity();
+    p_left.translation = {15.0f, -0.25f, 0.5f};
+    Transform3f p_right = Transform3f::Identity();
+    p_right.translation = {15.0f, 0.25f, 0.5f};
+    std::vector<PhotorealInstanceInput> cluster_insts{
+        {1u, 301u, p_left, {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {1u, 302u, p_right, {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+
+    StandaloneRangingScene cluster_scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, cluster_meshes, cluster_insts,
+                                                               cluster_scene, &err))
+        << err;
+
+    RadarFrameOutput cluster_frame;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(cluster_scene.Bindings(), rcfg, ego,
+                                          {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}},
+                                          DynamicSurfaceState{}, MakeIdealHeader("radar_cluster"),
+                                          12, cluster_frame, nullptr, &err))
+        << err;
+    ASSERT_EQ(cluster_frame.detections.size(), 1u)
+        << "Two closely spaced instances inside one measurement cell must merge without GT ID leakage";
+    ASSERT_EQ(pipeline_.LastRadarClusterMeta().size(), 1u);
+    const auto& cmeta = pipeline_.LastRadarClusterMeta()[0];
+    EXPECT_GT(cmeta.hit_count, 1u);
+    // Verify exact incoherent power sum across raw hits.
+    double expected_lin_power = 0.0;
+    for (const auto& h : pipeline_.LastRawRadarHits()) {
+        expected_lin_power += std::pow(10.0, static_cast<double>(h.intensity_d1_d2_rcs[0]) / 10.0);
+    }
+    float expected_db = static_cast<float>(10.0 * std::log10(expected_lin_power));
+    EXPECT_NEAR(cluster_frame.detections[0].intensity_db, expected_db, 1e-3f);
+    EXPECT_GT(cluster_frame.detections[0].intensity_db, cmeta.peak_intensity_db);
+    cluster_scene.Destroy(&vk_);
+
+    // Part C: 77 GHz rain attenuation via ITU-R P.838 reduces received intensity in heavy rain.
+    std::vector<PhotorealMeshInput> weather_meshes{
+        {1u, MakeBoxMesh({59.5f, -2.0f, -1.0f}, {60.5f, 2.0f, 2.0f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+    };
+    std::vector<PhotorealInstanceInput> weather_insts{
+        {1u, 401u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+    StandaloneRangingScene weather_scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, weather_meshes, weather_insts,
+                                                               weather_scene, &err))
+        << err;
+
+    DynamicSurfaceState dry_env{};
+    DynamicSurfaceState heavy_rain_env{};
+    heavy_rain_env.rain_rate_mmph = 50.0f;
+
+    RadarFrameOutput dry_frame, rain_frame;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(weather_scene.Bindings(), rcfg, ego, {{0, 0, 0}},
+                                          dry_env, MakeIdealHeader("radar_weather"), 13,
+                                          dry_frame, nullptr, &err))
+        << err;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(weather_scene.Bindings(), rcfg, ego, {{0, 0, 0}},
+                                          heavy_rain_env, MakeIdealHeader("radar_weather"), 13,
+                                          rain_frame, nullptr, &err))
+        << err;
+    ASSERT_EQ(dry_frame.detections.size(), 1u);
+    ASSERT_EQ(rain_frame.detections.size(), 1u);
+    // At 77 GHz, 50 mm/h rain over ~120 m two-way path produces ~2.3 dB atmospheric attenuation.
+    EXPECT_LT(rain_frame.detections[0].intensity_db, dry_frame.detections[0].intensity_db - 1.5f);
+    weather_scene.Destroy(&vk_);
+
+    // Part D: Azimuth wraparound at ±pi (target directly behind at -X with 360 deg FOV).
+    // Hits straddling -pi and +pi must merge into ONE cluster near ±pi (never splitting or averaging to 0).
+    std::vector<PhotorealMeshInput> wrap_meshes{
+        {1u, MakeBoxMesh({-15.5f, -1.5f, -0.5f}, {-14.5f, 1.5f, 1.5f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+    };
+    std::vector<PhotorealInstanceInput> wrap_insts{
+        {1u, 501u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+    StandaloneRangingScene wrap_scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, wrap_meshes, wrap_insts,
+                                                               wrap_scene, &err))
+        << err;
+
+    pipeline_.SetRadarGridResolution(128, 8);
+    RadarConfig wrap_cfg = rcfg;
+    wrap_cfg.horizontal_fov_rad = 2.0f * kPiF;
+    wrap_cfg.reference_tx_gain_db = 80.0f;  // Compensate rear-lobe antenna attenuation at ±pi
+    wrap_cfg.min_intensity_db = -60.0f;
+
+    RadarFrameOutput wrap_frame;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(wrap_scene.Bindings(), wrap_cfg, ego, {{0, 0, 0}},
+                                          dry_env, MakeIdealHeader("radar_wrap_pi"), 14,
+                                          wrap_frame, nullptr, &err))
+        << err;
+
+    bool saw_pos_pi = false;
+    bool saw_neg_pi = false;
+    for (const auto& h : pipeline_.LastRawRadarHits()) {
+        if (h.range_az_el_vel[1] > 3.0f) saw_pos_pi = true;
+        if (h.range_az_el_vel[1] < -3.0f) saw_neg_pi = true;
+    }
+    ASSERT_TRUE(saw_pos_pi && saw_neg_pi) << "Expected raw radar hits straddling both +pi and -pi";
+    ASSERT_EQ(wrap_frame.detections.size(), 1u)
+        << "Hits straddling ±pi must merge into a single cluster via circular azimuth wraparound";
+    EXPECT_GT(std::abs(wrap_frame.detections[0].azimuth_rad), 3.0f)
+        << "Circular centroid of ±pi hits must remain near ±pi, not collapse toward 0";
+    wrap_scene.Destroy(&vk_);
+}
+
+// ============================================================================
+// 9. PhotorealMaterialSlot Namespace Mapping & Multi-Leaf Foliage vs Thin Glass
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuPhotorealMaterialSlotNamespaceMapping) {
+    std::string err;
+    DynamicSurfaceState dry_env{};
+    ASSERT_TRUE(pipeline_.UploadMaterialTables(&mat_db_, dry_env,
+                                               MaterialIdNamespace::kPhotorealSlot, &err))
+        << err;
+
+    // Helper for a double-leaf porous foliage mesh (two single-sided quads 0.08 m apart < 0.15 m
+    // in the same instance, verifying thin-glass exit skip does NOT suppress foliage leaves).
+    auto make_two_leaf_mesh = [](float y1, float y2, uint32_t mat_id) {
+        MeshGeometry g;
+        auto add_y_quad = [&](float y) {
+            uint32_t base = static_cast<uint32_t>(g.vertices.size());
+            Vec3f n{0.0f, 1.0f, 0.0f};
+            g.vertices.push_back({{-2.0f, y, -2.0f}, n, {0.0f, 0.0f}});
+            g.vertices.push_back({{2.0f, y, -2.0f}, n, {1.0f, 0.0f}});
+            g.vertices.push_back({{2.0f, y, 2.0f}, n, {1.0f, 1.0f}});
+            g.vertices.push_back({{-2.0f, y, 2.0f}, n, {0.0f, 1.0f}});
+            g.indices.insert(g.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+            PrimitiveMapping pm{};
+            pm.material_id = mat_id;
+            pm.semantic_class_id = SemanticClassId::kVegetation;
+            g.primitive_mappings.push_back(pm);
+            g.primitive_mappings.push_back(pm);
+        };
+        add_y_quad(y1);
+        add_y_quad(y2);
+        g.RecomputeBounds();
+        return g;
+    };
+
+    std::vector<PhotorealMeshInput> meshes{
+        // +X: Silver car paint (slot 4 -> CarPaint, opaque!) + wall behind
+        {1u, MakeBoxMesh({10.0f, -2.0f, -2.0f}, {10.05f, 2.0f, 2.0f},
+                         ToMaterialId(PhotorealMaterialSlot::kPaintSilver), SemanticClassId::kVehicle)},
+        {2u, MakeBoxMesh({18.0f, -2.0f, -2.0f}, {18.2f, 2.0f, 2.0f},
+                         ToMaterialId(PhotorealMaterialSlot::kConcrete), SemanticClassId::kBuilding)},
+        // +Y: Car glass (slot 5 -> AutomotiveGlass, transparent thin glass!) + wall behind
+        {3u, MakeBoxMesh({-2.0f, 10.0f, -2.0f}, {2.0f, 10.03f, 2.0f},
+                         ToMaterialId(PhotorealMaterialSlot::kCarGlass), SemanticClassId::kVehicle)},
+        {4u, MakeBoxMesh({-2.0f, 18.0f, -2.0f}, {2.0f, 18.2f, 2.0f},
+                         ToMaterialId(PhotorealMaterialSlot::kConcrete), SemanticClassId::kBuilding)},
+        // -X: Tire rubber (slot 7 -> PedestrianRubber, opaque dark!) + wall behind
+        {5u, MakeBoxMesh({-10.05f, -2.0f, -2.0f}, {-10.0f, 2.0f, 2.0f},
+                         ToMaterialId(PhotorealMaterialSlot::kTireRubber), SemanticClassId::kVehicle)},
+        {6u, MakeBoxMesh({-18.2f, -2.0f, -2.0f}, {-18.0f, 2.0f, 2.0f},
+                         ToMaterialId(PhotorealMaterialSlot::kConcrete), SemanticClassId::kBuilding)},
+        // -Y: Two closely-spaced foliage leaves (slot 17 -> Vegetation, porous!) + wall behind
+        {7u, make_two_leaf_mesh(-10.0f, -10.08f, ToMaterialId(PhotorealMaterialSlot::kTreeFoliage))},
+        {8u, MakeBoxMesh({-2.0f, -18.2f, -2.0f}, {2.0f, -18.0f, 2.0f},
+                         ToMaterialId(PhotorealMaterialSlot::kConcrete), SemanticClassId::kBuilding)},
+    };
+    std::vector<PhotorealInstanceInput> instances{
+        {1u, 71u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {2u, 72u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {3u, 73u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {4u, 74u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {5u, 75u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {6u, 76u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {7u, 77u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {8u, 78u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+
+    StandaloneRangingScene scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, meshes, instances, scene, &err))
+        << err;
+
+    LidarConfig cfg;
+    cfg.sensor_id = "lidar_photoreal_ns";
+    cfg.wavelength_nm = 905.0f;
+    cfg.tx_energy_j = 10.0f;
+    cfg.system_constant_k = 1.0f;
+    cfg.detection_threshold = 1e-6f;
+    cfg.saturation_energy = 100.0f;
+    cfg.max_echoes_per_beam = 3;
+    cfg.firing_table = {
+        {0, 0.0f, 0.0f, 0.0f},          // +X: Silver paint
+        {1, kPiF * 0.5f, 0.0f, 0.0f},   // +Y: Car glass
+        {2, kPiF, 0.0f, 0.0f},          // -X: Tire rubber
+        {3, kPiF * 1.5f, 0.0f, 0.0f},   // -Y: Two-leaf tree foliage
+    };
+
+    LidarScanOutput scan;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), dry_env,
+                                         MakeIdealHeader("lidar_photoreal_ns"), 77, scan,
+                                         nullptr, &err))
+        << err;
+
+    std::vector<LidarPoint> ring_pts[4];
+    for (const auto& pt : scan.points) {
+        ASSERT_LT(pt.ring_id, 4u);
+        ring_pts[pt.ring_id].push_back(pt);
+    }
+
+    // Ring 0 (Silver car paint): MUST be opaque (1 echo at 10 m, NOT transparent glass!).
+    ASSERT_EQ(ring_pts[0].size(), 1u);
+    EXPECT_NEAR(ring_pts[0][0].range_m, 10.0f, 0.02f);
+
+    // Ring 1 (Car glass): MUST be transparent with 2 echoes (10 m glass + 18 m wall, NOT opaque sign!).
+    ASSERT_EQ(ring_pts[1].size(), 2u);
+    EXPECT_NEAR(ring_pts[1][0].range_m, 10.0f, 0.02f);
+    EXPECT_NEAR(ring_pts[1][1].range_m, 18.0f, 0.02f);
+    EXPECT_LT(ring_pts[1][0].rx_energy, ring_pts[0][0].rx_energy * 0.3f);
+
+    // Ring 2 (Tire rubber): MUST be opaque dark rubber (1 echo at 10 m, NOT translucent vegetation!).
+    ASSERT_EQ(ring_pts[2].size(), 1u);
+    EXPECT_NEAR(ring_pts[2][0].range_m, 10.0f, 0.02f);
+    EXPECT_LT(ring_pts[2][0].rx_energy, ring_pts[0][0].rx_energy * 0.25f);
+
+    // Ring 3 (Multi-leaf tree foliage in one instance): Both leaves at 10.0 m & 10.08 m plus wall at 18 m!
+    ASSERT_EQ(ring_pts[3].size(), 3u);
+    EXPECT_NEAR(ring_pts[3][0].range_m, 10.0f, 0.02f);
+    EXPECT_NEAR(ring_pts[3][1].range_m, 10.08f, 0.02f);
+    EXPECT_NEAR(ring_pts[3][2].range_m, 18.0f, 0.02f);
+
+    // Restore default kBuiltin tables for subsequent tests on fixture.
+    ASSERT_TRUE(pipeline_.UploadMaterialTables(&mat_db_, dry_env, MaterialIdNamespace::kBuiltin, &err))
+        << err;
+    scene.Destroy(&vk_);
+}
+
+// ============================================================================
+// 10. GPU LiDAR rotation_hz=20 Scan Period, SNR-Scaled Far Noise & Beam Cache
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuLidarRotationHzScanPeriodSnrNoiseAndBeamCache) {
+    std::vector<PhotorealMeshInput> meshes{
+        {1u, MakeBoxMesh({25.0f, -15.0f, -10.0f}, {25.2f, 15.0f, 10.0f},
+                         BuiltinMaterialId::kConcrete, SemanticClassId::kBuilding)},
+        {2u, MakeBoxMesh({-50.2f, -20.0f, -15.0f}, {-50.0f, 20.0f, 15.0f},
+                         BuiltinMaterialId::kConcrete, SemanticClassId::kBuilding)},
+    };
+    std::vector<PhotorealInstanceInput> instances{
+        {1u, 81u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {2u, 82u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+
+    StandaloneRangingScene scene;
+    std::string err;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, meshes, instances, scene, &err))
+        << err;
+
+    // 1) rotation_hz = 20 Hz with default scan_period_s (0.1f) MUST resolve scan_period = 0.05 s!
+    LidarConfig cfg;
+    cfg.sensor_id = "lidar_20hz";
+    cfg.rotation_hz = 20.0f;  // Leaving scan_period_s at default 0.1f intentionally
+    cfg.enable_motion_distortion = true;
+    cfg.output_deskewed_points = false;
+    cfg.max_echoes_per_beam = 1;
+    cfg.firing_table = {
+        {0, 0.0f, 0.0f, 0.000f},
+        {1, 0.0f, 0.0f, 0.025f},
+        {2, 0.0f, 0.0f, 0.050f},
+    };
+    EXPECT_NEAR(ResolveLidarScanPeriodSeconds(cfg), 0.05f, 1e-6f);
+
+    Transform3f ego_start = Transform3f::Identity();
+    Transform3f ego_end = Transform3f::Identity();
+    ego_end.translation = {2.0f, 0.0f, 0.0f};
+
+    LidarScanOutput scan20;
+    const uint64_t uploads_before = pipeline_.LidarBeamTableUploadCount();
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), cfg, ego_start, ego_end,
+                                         DynamicSurfaceState{}, MakeIdealHeader("lidar_20hz", 1),
+                                         101, scan20, nullptr, &err))
+        << err;
+    ASSERT_EQ(scan20.points.size(), 3u);
+    EXPECT_NEAR(scan20.points[0].range_m, 25.0f, 1e-3f);
+    EXPECT_NEAR(scan20.points[1].range_m, 24.0f, 1e-3f);
+    EXPECT_NEAR(scan20.points[2].range_m, 23.0f, 1e-3f);
+    const uint64_t uploads_after_first = pipeline_.LidarBeamTableUploadCount();
+    EXPECT_EQ(uploads_after_first, uploads_before + 1u);
+
+    // 2) Beam table upload cache: identical firing table does NOT re-upload lidar_beam_buf_.
+    LidarScanOutput scan20_repeat;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), cfg, ego_start, ego_end,
+                                         DynamicSurfaceState{}, MakeIdealHeader("lidar_20hz", 2),
+                                         102, scan20_repeat, nullptr, &err))
+        << err;
+    EXPECT_EQ(pipeline_.LidarBeamTableUploadCount(), uploads_after_first);
+
+    // 3) SNR-scaled realistic intensity noise: 50 m returns (rx_energy ~ 1.68e-4) must survive
+    // with default intensity_noise_stddev = 0.005 instead of dropping ~50% of points.
+    LidarConfig far_cfg;
+    far_cfg.sensor_id = "lidar_far_snr";
+    far_cfg.tx_energy_j = 1.0f;
+    far_cfg.system_constant_k = 1.0f;
+    far_cfg.detection_threshold = 1e-5f;
+    far_cfg.intensity_noise_stddev = 0.005f;
+    far_cfg.range_noise_stddev_m = 0.02f;
+    far_cfg.max_echoes_per_beam = 1;
+    for (uint16_t i = 0; i < 64; ++i) {
+        float az = kPiF + (static_cast<float>(i) - 31.5f) * 0.002f;
+        far_cfg.firing_table.push_back({i, az, 0.0f, 0.0f});
+    }
+
+    SensorSampleHeader real_hdr = MakeIdealHeader("lidar_far_snr", 3);
+    real_hdr.mode = MeasurementMode::kRealistic;
+    LidarScanOutput far_scan;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), far_cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), DynamicSurfaceState{},
+                                         real_hdr, 2026, far_scan, nullptr, &err))
+        << err;
+    // Different firing table triggers upload cache update.
+    EXPECT_EQ(pipeline_.LidarBeamTableUploadCount(), uploads_after_first + 1u);
+    EXPECT_GE(far_scan.points.size(), 62u)
+        << "Far 50 m realistic returns should survive SNR-scaled intensity noise without ~50% dropout";
+
+    scene.Destroy(&vk_);
+}
+
+TEST(LidarCpuAndPcdExportTest, PcdFiltersNonFinitePointsAndUsesClassicLocale) {
+    LidarScanOutput scan;
+    scan.complete = true;
+
+    LidarPoint p_ok1{};
+    p_ok1.position_sensor = {12.5f, -1.25f, 0.75f};
+    p_ok1.intensity = 0.42f;
+    p_ok1.ring_id = 3;
+    p_ok1.echo_index = 0;
+    p_ok1.relative_time_s = 0.01f;
+
+    LidarPoint p_nan = p_ok1;
+    p_nan.position_sensor.x = std::numeric_limits<float>::quiet_NaN();
+
+    LidarPoint p_inf = p_ok1;
+    p_inf.intensity = std::numeric_limits<float>::infinity();
+
+    LidarPoint p_ok2{};
+    p_ok2.position_sensor = {20.0f, 2.5f, 1.0f};
+    p_ok2.intensity = 0.85f;
+    p_ok2.ring_id = 7;
+    p_ok2.echo_index = 1;
+    p_ok2.relative_time_s = 0.02f;
+
+    scan.points = {p_ok1, p_nan, p_inf, p_ok2};
+
+    const std::string ascii_path = "/tmp/gs_sim_test_pcd_filter_ascii.pcd";
+    const std::string bin_path = "/tmp/gs_sim_test_pcd_filter_bin.pcd";
+    std::string err;
+    ASSERT_TRUE(LidarSensor::SaveScanAsPcd(ascii_path, scan, /*binary=*/false, &err)) << err;
+    ASSERT_TRUE(LidarSensor::SaveScanAsPcd(bin_path, scan, /*binary=*/true, &err)) << err;
+
+    {
+        std::ifstream ifs(ascii_path);
+        ASSERT_TRUE(ifs.is_open());
+        std::string line;
+        bool saw_width_2 = false, saw_points_2 = false, saw_data = false;
+        std::vector<std::string> data_lines;
+        while (std::getline(ifs, line)) {
+            if (!saw_data) {
+                if (line == "WIDTH 2") saw_width_2 = true;
+                if (line == "POINTS 2") saw_points_2 = true;
+                if (line == "DATA ascii") saw_data = true;
+            } else if (!line.empty()) {
+                data_lines.push_back(line);
+                EXPECT_EQ(line.find("nan"), std::string::npos);
+                EXPECT_EQ(line.find("inf"), std::string::npos);
+                EXPECT_NE(line.find('.'), std::string::npos);  // Classic locale decimal dot
+            }
+        }
+        EXPECT_TRUE(saw_width_2);
+        EXPECT_TRUE(saw_points_2);
+        ASSERT_EQ(data_lines.size(), 2u);
+    }
+
+    {
+        std::ifstream ifs(bin_path, std::ios::binary);
+        ASSERT_TRUE(ifs.is_open());
+        std::string line;
+        bool saw_points_2 = false, saw_binary = false;
+        while (std::getline(ifs, line)) {
+            if (line == "POINTS 2") saw_points_2 = true;
+            if (line == "DATA binary") {
+                saw_binary = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(saw_points_2);
+        ASSERT_TRUE(saw_binary);
+        std::vector<char> payload((std::istreambuf_iterator<char>(ifs)),
+                                  std::istreambuf_iterator<char>());
+        constexpr size_t kPointBytes = 4 + 4 + 4 + 4 + 2 + 1 + 4;
+        EXPECT_EQ(payload.size(), 2u * kPointBytes);
     }
 
     std::error_code ec;

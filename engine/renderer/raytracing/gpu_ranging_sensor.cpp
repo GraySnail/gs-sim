@@ -5,13 +5,18 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 
+#include "engine/assets/mesh_asset.hpp"
 #include "engine/materials/material_database.hpp"
 
 namespace gs {
 
 namespace {
+
+constexpr uint32_t kLidarMatFlagTransparent = 1u;
+constexpr uint32_t kLidarMatFlagThinGlass = 2u;
 
 // Exact std140/std430 GPU layouts matching engine/shaders/lidar_rt.comp & radar_rt.comp.
 
@@ -50,10 +55,11 @@ struct alignas(16) GpuRadarUbo {
     std::array<float, 4> fov_range{};         // half_hfov, half_vfov, min_range, max_range
     std::array<float, 4> gain_params{};       // ref_tx_gain_db, default_rcs_dbm2, min_intensity_db, spec_thresh
     std::array<float, 4> noise_params{};      // range_std, az_std, vel_std, intensity_std_db
+    std::array<float, 4> env_params{};        // rain_rate_mmph, fog_extinction_inv_m, wetness, reserved
     std::array<uint32_t, 4> grid_flags{};     // az_bins, el_bins, realistic_mode, rng_seed
     std::array<uint32_t, 4> scene_flags{};    // cull_mask, material_count, instance_count, ego_instance_id
 };
-static_assert(sizeof(GpuRadarUbo) == 224, "GpuRadarUbo std140 size mismatch");
+static_assert(sizeof(GpuRadarUbo) == 240, "GpuRadarUbo std140 size mismatch");
 
 struct alignas(16) GpuRadarMaterial {
     std::array<float, 4> rcs_spec_atten_refl{};  // rcs_dbm2, specularity, attenuation_db, reflectance
@@ -101,6 +107,22 @@ inline uint32_t FloatBitsToUint(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(uint32_t));
     return u;
+}
+
+uint64_t HashLidarFiringTable(const std::vector<LidarBeamSpec>& table) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(table.size()));
+    for (const LidarBeamSpec& b : table) {
+        mix(static_cast<uint64_t>(b.ring_id));
+        mix(static_cast<uint64_t>(FloatBitsToUint(b.azimuth_rad)));
+        mix(static_cast<uint64_t>(FloatBitsToUint(b.elevation_rad)));
+        mix(static_cast<uint64_t>(FloatBitsToUint(b.time_offset_s)));
+    }
+    return h;
 }
 
 std::string DefaultSpvDir() {
@@ -171,17 +193,20 @@ GpuLidarMaterial MakeFallbackLidarMaterial(uint32_t mat_id) {
         case BuiltinMaterialId::kCarPaint:
             r905 = 0.55f; r1550 = 0.48f; rough = 0.30f; break;
         case BuiltinMaterialId::kAutomotiveGlass:
-            r905 = 0.08f; r1550 = 0.07f; t905 = 0.82f; t1550 = 0.75f; rough = 0.02f; flags = 1u; break;
+            r905 = 0.08f; r1550 = 0.07f; t905 = 0.82f; t1550 = 0.75f; rough = 0.02f;
+            flags = kLidarMatFlagTransparent | kLidarMatFlagThinGlass; break;
         case BuiltinMaterialId::kRetroreflectiveSign:
             r905 = 0.85f; r1550 = 0.80f; retro = 6.0f; half_ang = 0.30f; rough = 0.25f; break;
         case BuiltinMaterialId::kPedestrianRubber:
             r905 = 0.07f; r1550 = 0.06f; rough = 0.88f; break;
         case BuiltinMaterialId::kVegetation:
-            r905 = 0.52f; r1550 = 0.25f; t905 = 0.28f; t1550 = 0.18f; rough = 0.72f; flags = 1u; break;
+            r905 = 0.52f; r1550 = 0.25f; t905 = 0.28f; t1550 = 0.18f; rough = 0.72f;
+            flags = kLidarMatFlagTransparent; break;
         case BuiltinMaterialId::kRoadMarkingPaint:
             r905 = 0.72f; r1550 = 0.65f; retro = 1.2f; half_ang = 0.35f; rough = 0.55f; break;
         case 12u:  // Photoreal building glass
-            r905 = 0.10f; r1550 = 0.08f; t905 = 0.78f; t1550 = 0.70f; rough = 0.03f; flags = 1u; break;
+            r905 = 0.10f; r1550 = 0.08f; t905 = 0.78f; t1550 = 0.70f; rough = 0.03f;
+            flags = kLidarMatFlagTransparent | kLidarMatFlagThinGlass; break;
         case 18u:  // Metallic pole / guardrail
             r905 = 0.75f; r1550 = 0.72f; rough = 0.25f; break;
         default:
@@ -370,6 +395,10 @@ void GpuRangingSensorPipeline::Shutdown() {
     desc_pool_ = VK_NULL_HANDLE;
     vk_ = nullptr;
     initialized_ = false;
+    lidar_beam_cache_valid_ = false;
+    lidar_beam_cache_hash_ = 0;
+    lidar_beam_cache_count_ = 0;
+    lidar_beam_upload_count_ = 0;
     last_radar_clusters_.clear();
     last_raw_radar_hits_.clear();
 }
@@ -479,7 +508,15 @@ bool GpuRangingSensorPipeline::CreatePipelines(const std::string& spv_dir, std::
 
 bool GpuRangingSensorPipeline::UploadMaterialTables(const IMaterialDatabase* materials,
                                                     const DynamicSurfaceState& env_state,
+                                                    MaterialIdNamespace id_namespace,
                                                     std::string* err) {
+    return UploadMaterialTables(materials, env_state, err, id_namespace);
+}
+
+bool GpuRangingSensorPipeline::UploadMaterialTables(const IMaterialDatabase* materials,
+                                                    const DynamicSurfaceState& env_state,
+                                                    std::string* err,
+                                                    MaterialIdNamespace id_namespace) {
     if (!initialized_) {
         if (err) *err = "GpuRangingSensorPipeline is not initialized";
         return false;
@@ -491,17 +528,29 @@ bool GpuRangingSensorPipeline::UploadMaterialTables(const IMaterialDatabase* mat
     std::vector<GpuLidarMaterial> lidar_mats(kMaxMaterialSlots);
     std::vector<GpuRadarMaterial> radar_mats(kMaxMaterialSlots);
 
+    constexpr uint32_t kMaxPhotorealSlot =
+        static_cast<uint32_t>(PhotorealMaterialSlot::kUrbanGround);
+
     for (uint32_t id = 0; id < kMaxMaterialSlots; ++id) {
-        lidar_mats[id] = MakeFallbackLidarMaterial(id);
-        radar_mats[id] = MakeFallbackRadarMaterial(id, wetness);
+        uint32_t phys_id = id;
+        if (id_namespace == MaterialIdNamespace::kPhotorealSlot && id != 0u) {
+            if (id <= kMaxPhotorealSlot) {
+                phys_id = PhotorealSlotToBuiltinMaterialId(id);
+            } else if (full_db == nullptr || !full_db->LatestHandle(id).has_value()) {
+                phys_id = PhotorealSlotToBuiltinMaterialId(id);
+            }
+        }
+
+        lidar_mats[id] = MakeFallbackLidarMaterial(phys_id);
+        radar_mats[id] = MakeFallbackRadarMaterial(phys_id, wetness);
 
         if (materials == nullptr || id == 0u) {
             continue;
         }
 
-        MaterialHandle handle{id, 1u};
+        MaterialHandle handle{phys_id, 1u};
         if (full_db != nullptr) {
-            if (auto latest = full_db->LatestHandle(id)) {
+            if (auto latest = full_db->LatestHandle(phys_id)) {
                 handle = *latest;
             }
         }
@@ -528,6 +577,9 @@ bool GpuRangingSensorPipeline::UploadMaterialTables(const IMaterialDatabase* mat
             float rough = 0.5f;
             float half_ang = 0.25f;
 
+            bool is_trans = (t905 > 1e-4f || t1550 > 1e-4f);
+            bool is_thin_glass = false;
+
             if (full_db != nullptr) {
                 auto resolved = full_db->Resolve(handle, MaterialDomain::kLidar);
                 if (resolved.valid && resolved.record != nullptr) {
@@ -535,10 +587,20 @@ bool GpuRangingSensorPipeline::UploadMaterialTables(const IMaterialDatabase* mat
                     if (resolved.record->has_optical) {
                         rough = resolved.record->optical.roughness;
                     }
+                    if (is_trans &&
+                        resolved.record->header.category != MaterialCategory::kVegetation) {
+                        is_thin_glass = resolved.record->has_optical
+                                            ? (resolved.record->optical.transmission > 0.1f ||
+                                               resolved.record->optical.roughness < 0.25f)
+                                            : (phys_id == BuiltinMaterialId::kAutomotiveGlass);
+                    }
                 }
+            } else if (is_trans) {
+                is_thin_glass = (phys_id == BuiltinMaterialId::kAutomotiveGlass || phys_id == 12u);
             }
 
-            uint32_t flags = (t905 > 1e-4f || t1550 > 1e-4f) ? 1u : 0u;
+            uint32_t flags = (is_trans ? kLidarMatFlagTransparent : 0u) |
+                             (is_thin_glass ? kLidarMatFlagThinGlass : 0u);
             lidar_mats[id].refl_retro_trans = {r905, r1550, retro, t905};
             lidar_mats[id].trans1550_rough_half_flags = {t1550, rough, half_ang, UintBitsToFloat(flags)};
         }
@@ -614,6 +676,7 @@ bool GpuRangingSensorPipeline::EnsureLidarBuffers(uint32_t beam_count,
                                VramCategory::kOther, lidar_beam_buf_, err)) {
             return false;
         }
+        lidar_beam_cache_valid_ = false;
     }
     if (lidar_echo_buf_.size < echo_bytes) {
         if (!vk_->CreateBuffer(echo_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -699,10 +762,7 @@ bool GpuRangingSensorPipeline::TraceLidarScan(const GpuRangingSceneBindings& sce
     const Quatf q_start = t_s_start.rotation.Normalized();
     const Quatf q_end = t_s_end.rotation.Normalized();
 
-    const float scan_period_s =
-        (cfg.scan_period_s > 1e-6f)
-            ? cfg.scan_period_s
-            : ((cfg.rotation_hz > 1e-6f) ? (1.0f / cfg.rotation_hz) : 0.1f);
+    const float scan_period_s = ResolveLidarScanPeriodSeconds(cfg);
 
     GpuLidarUbo ubo{};
     ubo.t_sensor_start = t_s_start.ToMatrix().m;
@@ -748,16 +808,24 @@ bool GpuRangingSensorPipeline::TraceLidarScan(const GpuRangingSceneBindings& sce
     ubo.quat_end = {q_end.x, q_end.y, q_end.z, q_end.w};
     std::memcpy(lidar_ubo_buf_.mapped, &ubo, sizeof(ubo));
 
-    // Upload per-beam firing table.
-    auto* beam_dst = static_cast<std::array<float, 4>*>(lidar_beam_buf_.mapped);
-    for (uint32_t i = 0; i < beam_count; ++i) {
-        const LidarBeamSpec& b = cfg.firing_table[i];
-        beam_dst[i] = {
-            b.azimuth_rad,
-            b.elevation_rad,
-            b.time_offset_s,
-            UintBitsToFloat(static_cast<uint32_t>(b.ring_id)),
-        };
+    // Upload per-beam firing table only when the firing table contents or buffer allocation changed.
+    const uint64_t beam_hash = HashLidarFiringTable(cfg.firing_table);
+    if (!lidar_beam_cache_valid_ || lidar_beam_cache_hash_ != beam_hash ||
+        lidar_beam_cache_count_ != beam_count) {
+        auto* beam_dst = static_cast<std::array<float, 4>*>(lidar_beam_buf_.mapped);
+        for (uint32_t i = 0; i < beam_count; ++i) {
+            const LidarBeamSpec& b = cfg.firing_table[i];
+            beam_dst[i] = {
+                b.azimuth_rad,
+                b.elevation_rad,
+                b.time_offset_s,
+                UintBitsToFloat(static_cast<uint32_t>(b.ring_id)),
+            };
+        }
+        lidar_beam_cache_valid_ = true;
+        lidar_beam_cache_hash_ = beam_hash;
+        lidar_beam_cache_count_ = beam_count;
+        ++lidar_beam_upload_count_;
     }
 
     // Update descriptor set.
@@ -890,7 +958,23 @@ bool GpuRangingSensorPipeline::TraceRadarFrame(const GpuRangingSceneBindings& sc
                                                const RadarConfig& cfg,
                                                const ActorSnapshot& ego_actor,
                                                const std::vector<Vec3f>& instance_velocities,
-                                               const DynamicSurfaceState& /*env_state*/,
+                                               const DynamicSurfaceState& env_state,
+                                               const SensorSampleHeader& header,
+                                               uint64_t seed,
+                                               RadarFrameOutput& out_frame,
+                                               double* out_gpu_ms,
+                                               std::string* err) {
+    static const std::vector<Vec3f> kEmptyAngularVelocities;
+    return TraceRadarFrame(scene, cfg, ego_actor, instance_velocities, kEmptyAngularVelocities,
+                           env_state, header, seed, out_frame, out_gpu_ms, err);
+}
+
+bool GpuRangingSensorPipeline::TraceRadarFrame(const GpuRangingSceneBindings& scene,
+                                               const RadarConfig& cfg,
+                                               const ActorSnapshot& ego_actor,
+                                               const std::vector<Vec3f>& instance_velocities,
+                                               const std::vector<Vec3f>& instance_angular_velocities,
+                                               const DynamicSurfaceState& env_state,
                                                const SensorSampleHeader& header,
                                                uint64_t seed,
                                                RadarFrameOutput& out_frame,
@@ -944,6 +1028,12 @@ bool GpuRangingSensorPipeline::TraceRadarFrame(const GpuRangingSceneBindings& sc
         cfg.radial_vel_noise_stddev_mps,
         cfg.intensity_noise_stddev_db,
     };
+    ubo.env_params = {
+        std::max(0.0f, env_state.rain_rate_mmph),
+        std::max(0.0f, env_state.fog_extinction_inv_m),
+        std::clamp(env_state.wetness, 0.0f, 1.0f),
+        0.0f,
+    };
     ubo.grid_flags = {
         az_bins,
         el_bins,
@@ -958,12 +1048,13 @@ bool GpuRangingSensorPipeline::TraceRadarFrame(const GpuRangingSceneBindings& sc
     };
     std::memcpy(radar_ubo_buf_.mapped, &ubo, sizeof(ubo));
 
-    // Upload per-instance world velocities.
+    // Upload per-instance world linear & angular velocities.
     auto* vel_dst = static_cast<GpuInstanceVelocity*>(radar_vel_buf_.mapped);
     for (uint32_t i = 0; i < inst_count; ++i) {
         Vec3f v = (i < instance_velocities.size()) ? instance_velocities[i] : Vec3f{};
+        Vec3f w = (i < instance_angular_velocities.size()) ? instance_angular_velocities[i] : Vec3f{};
         vel_dst[i].vel_world_xyz = {v.x, v.y, v.z, 0.0f};
-        vel_dst[i].ang_vel_xyz = {0.0f, 0.0f, 0.0f, 0.0f};
+        vel_dst[i].ang_vel_xyz = {w.x, w.y, w.z, 0.0f};
     }
 
     VkWriteDescriptorSetAccelerationStructureKHR as_write{};
@@ -1047,32 +1138,55 @@ bool GpuRangingSensorPipeline::TraceRadarFrame(const GpuRangingSceneBindings& sc
         }
     }
 
-    // Read back GPU hits and cluster into direct + 2-bounce multipath detections.
+    // Read back GPU hits and cluster strictly in sensor measurement space
+    // (range, azimuth, elevation, radial_velocity) using physical resolution gates.
+    // Ground-truth IDs and multipath flags are aggregated only as diagnostic metadata.
     const size_t total_slots = static_cast<size_t>(az_bins) * el_bins * 2u;
     vk_->InvalidateBuffer(radar_hit_buf_);
     const auto* hits = static_cast<const GpuRadarHit*>(radar_hit_buf_.mapped);
-
-    struct ClusterAccum {
-        bool is_multipath = false;
-        uint32_t target_id = 0;
-        uint32_t reflector_id = 0;
-        uint32_t hit_count = 0;
-        double weight_sum = 0.0;
-        double range_sum = 0.0;
-        double az_sum = 0.0;
-        double el_sum = 0.0;
-        double vel_sum = 0.0;
-        double d1_sum = 0.0;
-        double d2_sum = 0.0;
-        float peak_intensity_db = -120.0f;
-    };
-    std::vector<ClusterAccum> clusters;
 
     for (size_t i = 0; i < total_slots; ++i) {
         const GpuRadarHit& h = hits[i];
         if (h.meta[0] == 0u) continue;
         last_raw_radar_hits_.push_back(h);
+    }
 
+    // Peak-seeded deterministic clustering order (highest received power first).
+    std::vector<size_t> hit_order(last_raw_radar_hits_.size());
+    for (size_t i = 0; i < hit_order.size(); ++i) {
+        hit_order[i] = i;
+    }
+    std::sort(hit_order.begin(), hit_order.end(), [&](size_t a, size_t b) {
+        const float ia = last_raw_radar_hits_[a].intensity_d1_d2_rcs[0];
+        const float ib = last_raw_radar_hits_[b].intensity_d1_d2_rcs[0];
+        if (ia != ib) return ia > ib;
+        return a < b;
+    });
+
+    constexpr float kRangeGateM = 2.5f;
+    constexpr float kAzimuthGateRad = 0.20f;
+    constexpr float kElevationGateRad = 0.20f;
+    constexpr float kDopplerGateMps = 1.5f;
+
+    struct ClusterAccum {
+        bool dominant_is_multipath = false;
+        uint32_t dominant_target_id = 0;
+        uint32_t dominant_reflector_id = 0;
+        uint32_t hit_count = 0;
+        double weight_sum = 0.0;
+        double range_sum = 0.0;
+        double az_cos_sum = 0.0;
+        double az_sin_sum = 0.0;
+        double el_sum = 0.0;
+        double vel_sum = 0.0;
+        double d1_sum = 0.0;
+        double d2_sum = 0.0;
+        float peak_intensity_db = -200.0f;
+    };
+    std::vector<ClusterAccum> clusters;
+
+    for (size_t idx : hit_order) {
+        const GpuRadarHit& h = last_raw_radar_hits_[idx];
         const bool is_mp = (h.meta[1] != 0u);
         const uint32_t target_id = h.meta[2];
         const uint32_t refl_id = h.meta[3];
@@ -1084,37 +1198,64 @@ bool GpuRangingSensorPipeline::TraceRadarFrame(const GpuRangingSceneBindings& sc
         const float d1 = h.intensity_d1_d2_rcs[1];
         const float d2 = h.intensity_d1_d2_rcs[2];
 
-        const double w = std::pow(10.0, static_cast<double>(std::clamp(idb, -120.0f, 60.0f)) / 10.0);
+        const double w = std::pow(10.0, static_cast<double>(std::clamp(idb, -200.0f, 200.0f)) / 10.0);
+        const double cos_az = std::cos(static_cast<double>(az));
+        const double sin_az = std::sin(static_cast<double>(az));
 
-        bool merged = false;
-        for (ClusterAccum& c : clusters) {
-            if (c.is_multipath == is_mp && c.target_id == target_id && c.reflector_id == refl_id) {
-                float c_r = static_cast<float>(c.range_sum / c.weight_sum);
-                float c_az = static_cast<float>(c.az_sum / c.weight_sum);
-                if (std::abs(c_r - r) <= 2.5f && std::abs(c_az - az) <= 0.25f) {
-                    c.weight_sum += w;
-                    c.range_sum += w * r;
-                    c.az_sum += w * az;
-                    c.el_sum += w * el;
-                    c.vel_sum += w * vel;
-                    c.d1_sum += w * d1;
-                    c.d2_sum += w * d2;
-                    c.peak_intensity_db = std::max(c.peak_intensity_db, idb);
-                    c.hit_count++;
-                    merged = true;
-                    break;
+        size_t best_cluster = clusters.size();
+        float best_norm_dist_sq = std::numeric_limits<float>::infinity();
+        for (size_t ci = 0; ci < clusters.size(); ++ci) {
+            const ClusterAccum& c = clusters[ci];
+            const float c_r = static_cast<float>(c.range_sum / c.weight_sum);
+            const float c_az = static_cast<float>(std::atan2(c.az_sin_sum, c.az_cos_sum));
+            const float c_el = static_cast<float>(c.el_sum / c.weight_sum);
+            const float c_vel = static_cast<float>(c.vel_sum / c.weight_sum);
+
+            const float dr = std::abs(c_r - r);
+            const float daz = std::abs(std::remainder(az - c_az, 2.0f * kPiF));
+            const float del = std::abs(c_el - el);
+            const float dvel = std::abs(c_vel - vel);
+            if (dr <= kRangeGateM && daz <= kAzimuthGateRad &&
+                del <= kElevationGateRad && dvel <= kDopplerGateMps) {
+                const float nr = dr / kRangeGateM;
+                const float naz = daz / kAzimuthGateRad;
+                const float nel = del / kElevationGateRad;
+                const float nvel = dvel / kDopplerGateMps;
+                const float d2_norm = nr * nr + naz * naz + nel * nel + nvel * nvel;
+                if (d2_norm < best_norm_dist_sq) {
+                    best_norm_dist_sq = d2_norm;
+                    best_cluster = ci;
                 }
             }
         }
-        if (!merged) {
+
+        if (best_cluster < clusters.size()) {
+            ClusterAccum& c = clusters[best_cluster];
+            c.weight_sum += w;
+            c.range_sum += w * r;
+            c.az_cos_sum += w * cos_az;
+            c.az_sin_sum += w * sin_az;
+            c.el_sum += w * el;
+            c.vel_sum += w * vel;
+            c.d1_sum += w * d1;
+            c.d2_sum += w * d2;
+            if (idb > c.peak_intensity_db) {
+                c.peak_intensity_db = idb;
+                c.dominant_is_multipath = is_mp;
+                c.dominant_target_id = target_id;
+                c.dominant_reflector_id = refl_id;
+            }
+            c.hit_count++;
+        } else {
             ClusterAccum c;
-            c.is_multipath = is_mp;
-            c.target_id = target_id;
-            c.reflector_id = refl_id;
+            c.dominant_is_multipath = is_mp;
+            c.dominant_target_id = target_id;
+            c.dominant_reflector_id = refl_id;
             c.hit_count = 1;
             c.weight_sum = w;
             c.range_sum = w * r;
-            c.az_sum = w * az;
+            c.az_cos_sum = w * cos_az;
+            c.az_sin_sum = w * sin_az;
             c.el_sum = w * el;
             c.vel_sum = w * vel;
             c.d1_sum = w * d1;
@@ -1124,32 +1265,39 @@ bool GpuRangingSensorPipeline::TraceRadarFrame(const GpuRangingSceneBindings& sc
         }
     }
 
+    // Sort detections strictly in measurement space (ascending range, then azimuth, then elevation).
     std::sort(clusters.begin(), clusters.end(), [](const ClusterAccum& a, const ClusterAccum& b) {
-        if (a.is_multipath != b.is_multipath) return !a.is_multipath;
         double ra = a.range_sum / a.weight_sum;
         double rb = b.range_sum / b.weight_sum;
         if (std::abs(ra - rb) > 1e-4) return ra < rb;
-        return (a.az_sum / a.weight_sum) < (b.az_sum / b.weight_sum);
+        double aza = std::atan2(a.az_sin_sum, a.az_cos_sum);
+        double azb = std::atan2(b.az_sin_sum, b.az_cos_sum);
+        if (std::abs(aza - azb) > 1e-4) return aza < azb;
+        return (a.el_sum / a.weight_sum) < (b.el_sum / b.weight_sum);
     });
 
     out_frame.detections.reserve(clusters.size());
     last_radar_clusters_.reserve(clusters.size());
 
     for (const ClusterAccum& c : clusters) {
+        // Incoherent power sum over all scatterer returns in this resolution cell.
+        const float incoherent_power_db =
+            static_cast<float>(10.0 * std::log10(std::max(c.weight_sum, 1e-20)));
+
         RadarDetection det;
         det.range_m = static_cast<float>(c.range_sum / c.weight_sum);
-        det.azimuth_rad = static_cast<float>(c.az_sum / c.weight_sum);
+        det.azimuth_rad = static_cast<float>(std::atan2(c.az_sin_sum, c.az_cos_sum));
         det.elevation_rad = static_cast<float>(c.el_sum / c.weight_sum);
         det.radial_velocity_mps = static_cast<float>(c.vel_sum / c.weight_sum);
-        det.intensity_db = c.peak_intensity_db;
-        det.entity = (c.target_id != 0u) ? EntityId{c.target_id, 1u} : EntityId{};
+        det.intensity_db = incoherent_power_db;
+        det.entity = (c.dominant_target_id != 0u) ? EntityId{c.dominant_target_id, 1u} : EntityId{};
         out_frame.detections.push_back(det);
 
         GpuRadarClusterMeta meta;
-        meta.is_multipath = c.is_multipath;
+        meta.is_multipath = c.dominant_is_multipath;
         meta.hit_count = c.hit_count;
-        meta.target_instance_id = c.target_id;
-        meta.reflector_instance_id = c.reflector_id;
+        meta.target_instance_id = c.dominant_target_id;
+        meta.reflector_instance_id = c.dominant_reflector_id;
         meta.bounce1_range_m = static_cast<float>(c.d1_sum / c.weight_sum);
         meta.bounce2_range_m = static_cast<float>(c.d2_sum / c.weight_sum);
         meta.peak_intensity_db = c.peak_intensity_db;

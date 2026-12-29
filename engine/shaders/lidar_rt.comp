@@ -20,6 +20,9 @@ const uint ECHO_MODE_DUAL_STRONGEST_LAST = 3u;
 const int MAX_CLUSTERS = 10;
 const int MAX_MARCH_STEPS = 8;
 
+const uint MAT_FLAG_TRANSPARENT = 1u;
+const uint MAT_FLAG_THIN_GLASS = 2u;
+
 layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
 
 layout(set = 0, binding = 1, std140) uniform LidarUbo {
@@ -302,10 +305,12 @@ void main() {
             float rho = (wavelength_code == 1u) ? mat.refl_retro_trans.y : mat.refl_retro_trans.x;
             float trans = (wavelength_code == 1u) ? mat.trans1550_rough_half_flags.x : mat.refl_retro_trans.w;
             uint mat_flags = floatBitsToUint(mat.trans1550_rough_half_flags.w);
-            bool is_trans = (trans > 1e-4) || ((mat_flags & 1u) != 0u);
+            bool is_trans = (trans > 1e-4) || ((mat_flags & MAT_FLAG_TRANSPARENT) != 0u);
+            bool is_thin_glass = is_trans && ((mat_flags & MAT_FLAG_THIN_GLASS) != 0u);
 
             // Avoid double-counting exit face of thin solid glass panes modeled as closed boxes.
-            bool is_same_thin_glass_exit = is_trans && (inst_id == last_trans_inst) &&
+            // Porous foliage materials lack MAT_FLAG_THIN_GLASS so multiple leaves in one instance still return/attenuate.
+            bool is_same_thin_glass_exit = is_thin_glass && (inst_id == last_trans_inst) &&
                                            ((t_hit - last_trans_t) < 0.15);
 
             if (!is_same_thin_glass_exit) {
@@ -366,8 +371,10 @@ void main() {
 
                 if (is_trans) {
                     cumulative_t *= clamp(trans, 0.0, 1.0);
-                    last_trans_inst = inst_id;
-                    last_trans_t = t_hit;
+                    if (is_thin_glass) {
+                        last_trans_inst = inst_id;
+                        last_trans_t = t_hit;
+                    }
                 }
             }
 
@@ -404,7 +411,9 @@ void main() {
                 measured_range += RandGaussian(seed) * ubo.noise_params.x;
             }
             if (ubo.noise_params.y > 0.0) {
-                measured_energy += RandGaussian(seed) * ubo.noise_params.y;
+                float noise_floor = ubo.system_params.z * 0.1;
+                float sigma_energy = max(noise_floor, ubo.noise_params.y * measured_energy);
+                measured_energy += RandGaussian(seed) * sigma_energy;
             }
             measured_range = max(min_range, measured_range);
             measured_energy = max(0.0, measured_energy);

@@ -124,28 +124,59 @@ UssMeasurement UssSensor::Measure(const Transform3f& vehicle_pose_world,
 
                 RayHit hit2 = raycast.TraceRay(rq2);
                 if (hit2.hit && hit2.distance > 1e-3f) {
-                    float d_back = (hit2.position - sensor_origin).Length();
+                    Vec3f delta_to_sensor = sensor_origin - hit2.position;
+                    float d_back = delta_to_sensor.Length();
                     float total_path = hit1.distance + hit2.distance + d_back;
-                    if (total_path <= max_path_m) {
+                    constexpr float kLosEps = 1e-3f;
+                    if (d_back > 2.0f * kLosEps && total_path <= max_path_m) {
                         Vec3f n2 = hit2.normal.Normalized();
                         float cos_inc2 = std::max(0.0f, (-refl_dir).Dot(n2));
-                        float refl2 = 0.85f;
-                        if (materials != nullptr && hit2.material.IsValid()) {
-                            MaterialQuery mq2;
-                            mq2.domain = MaterialDomain::kAcoustic;
-                            mq2.frequency_hz = config_.frequency_hz;
-                            mq2.incidence_angle_rad = std::acos(std::clamp(cos_inc2, 0.0f, 1.0f));
-                            MaterialEvalResult eval2 =
-                                materials->Evaluate(hit2.material, env_state, mq2);
-                            if (eval2.valid) refl2 = std::clamp(eval2.reflectance, 0.0f, 1.0f);
-                        }
-                        Vec3f rx_vec = (hit2.position - sensor_origin).Normalized();
-                        float rx_align = std::max(0.0f, sensor_forward.Dot(rx_vec));
-                        float mp_strength = g * rx_align * refl1 * refl2 * cos_inc1 * cos_inc2 /
-                                            std::max(1e-4f, (total_path * 0.5f) * (total_path * 0.5f));
-                        if (mp_strength >= config_.detection_threshold) {
-                            out.candidates.push_back(
-                                {total_path / c, total_path, mp_strength, true, false});
+                        Vec3f to_sensor = delta_to_sensor / d_back;
+                        float cos_ret = n2.Dot(to_sensor);
+                        Vec3f refl_dir2 = (refl_dir - n2 * (2.0f * refl_dir.Dot(n2))).Normalized();
+                        float spec_ret = refl_dir2.Dot(to_sensor);
+
+                        // Require hit2 to face both the incoming bounce-1 ray and the sensor,
+                        // and have a plausible reflection lobe returning toward the sensor.
+                        if (cos_inc2 > 1e-3f && cos_ret > 1e-3f && spec_ret > 0.25f) {
+                            // Verify unobstructed line-of-sight return path from hit2 back to sensor_origin.
+                            Vec3f ret_origin = hit2.position + n2 * kLosEps;
+                            Vec3f ret_delta = sensor_origin - ret_origin;
+                            float ret_dist = ret_delta.Length();
+                            bool return_occluded = false;
+                            if (ret_dist > 2.0f * kLosEps) {
+                                RayQuery rq_ret;
+                                rq_ret.origin = ret_origin;
+                                rq_ret.direction = ret_delta / ret_dist;
+                                rq_ret.t_min = kLosEps;
+                                rq_ret.t_max = ret_dist - kLosEps;
+                                rq_ret.layer = RayProxyLayer::kRanging;
+                                rq_ret.query_time = header.sample_time_end;
+                                RayHit hit_ret = raycast.TraceRay(rq_ret);
+                                return_occluded = hit_ret.hit;
+                            }
+
+                            if (!return_occluded) {
+                                float refl2 = 0.85f;
+                                if (materials != nullptr && hit2.material.IsValid()) {
+                                    MaterialQuery mq2;
+                                    mq2.domain = MaterialDomain::kAcoustic;
+                                    mq2.frequency_hz = config_.frequency_hz;
+                                    mq2.incidence_angle_rad = std::acos(std::clamp(cos_inc2, 0.0f, 1.0f));
+                                    MaterialEvalResult eval2 =
+                                        materials->Evaluate(hit2.material, env_state, mq2);
+                                    if (eval2.valid) refl2 = std::clamp(eval2.reflectance, 0.0f, 1.0f);
+                                }
+                                Vec3f rx_vec = -to_sensor;
+                                float rx_align = std::max(0.0f, sensor_forward.Dot(rx_vec));
+                                float mp_strength =
+                                    g * rx_align * refl1 * refl2 * cos_inc1 * cos_inc2 * cos_ret * spec_ret /
+                                    std::max(1e-4f, (total_path * 0.5f) * (total_path * 0.5f));
+                                if (mp_strength >= config_.detection_threshold) {
+                                    out.candidates.push_back(
+                                        {total_path / c, total_path, mp_strength, true, false});
+                                }
+                            }
                         }
                     }
                 }

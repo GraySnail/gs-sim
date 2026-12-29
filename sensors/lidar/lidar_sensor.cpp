@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 
 namespace gs {
@@ -140,6 +141,22 @@ std::vector<LidarBeamSpec> MakeUniformLidarFiringTable(uint16_t num_rings,
     return table;
 }
 
+float ResolveLidarScanPeriodSeconds(const LidarConfig& cfg) {
+    constexpr float kDefaultScanPeriodS = 0.1f;
+    const bool valid_scan_period =
+        std::isfinite(cfg.scan_period_s) && cfg.scan_period_s > 1e-6f;
+    const bool valid_rotation_hz =
+        std::isfinite(cfg.rotation_hz) && cfg.rotation_hz > 1e-6f;
+    if (valid_scan_period &&
+        std::abs(cfg.scan_period_s - kDefaultScanPeriodS) > 1e-6f) {
+        return cfg.scan_period_s;
+    }
+    if (valid_rotation_hz) {
+        return 1.0f / cfg.rotation_hz;
+    }
+    return valid_scan_period ? cfg.scan_period_s : kDefaultScanPeriodS;
+}
+
 LidarSensor::LidarSensor(LidarConfig config) : config_(std::move(config)) {}
 
 void LidarSensor::ResetAccumulator() {
@@ -165,10 +182,7 @@ void LidarSensor::TraceBeams(const std::vector<size_t>& beam_indices,
     Transform3f t_ref_inv = t_w_s_start.Inverse();
     bool realistic = (header.mode == MeasurementMode::kRealistic);
 
-    const float scan_period_s =
-        (config_.scan_period_s > 1e-6f)
-            ? config_.scan_period_s
-            : ((config_.rotation_hz > 1e-6f) ? (1.0f / config_.rotation_hz) : 0.1f);
+    const float scan_period_s = ResolveLidarScanPeriodSeconds(config_);
     const uint32_t sub_ray_count = (config_.sub_rays_per_beam >= 5u) ? 5u : 1u;
     const float sub_ray_weight = 1.0f / static_cast<float>(sub_ray_count);
     const float half_div_rad = 0.5f * std::max(0.0f, config_.beam_divergence_rad);
@@ -285,13 +299,26 @@ void LidarSensor::TraceBeams(const std::vector<size_t>& beam_indices,
                 mat_eval.transmittance = hit.is_transparent ? 0.8f : 0.0f;
 
                 if (materials != nullptr && hit.material.IsValid()) {
+                    // Evaluate diffuse reflectance at normal incidence (0 rad) so MaterialDatabase's
+                    // angular_falloff_vs_rad is not double-counted on top of ComputeLidarDiffuseEchoEnergy's
+                    // Lambertian cos(theta) factor (matching GPU lidar_rt.comp and docs/sensor-system.md).
                     MaterialQuery mq;
                     mq.domain = MaterialDomain::kLidar;
                     mq.wavelength_nm = config_.wavelength_nm;
-                    mq.incidence_angle_rad = incidence_rad;
+                    mq.incidence_angle_rad = 0.0f;
                     MaterialEvalResult queried = materials->Evaluate(hit.material, env_state, mq);
                     if (queried.valid) {
                         mat_eval = queried;
+                        // Preserve directional retro-reflective lobe roll-off vs true incidence angle.
+                        if (queried.retro_reflection > 0.0f && incidence_rad > 1e-4f) {
+                            MaterialQuery mq_retro = mq;
+                            mq_retro.incidence_angle_rad = incidence_rad;
+                            MaterialEvalResult retro_eval =
+                                materials->Evaluate(hit.material, env_state, mq_retro);
+                            if (retro_eval.valid) {
+                                mat_eval.retro_reflection = retro_eval.retro_reflection;
+                            }
+                        }
                     }
                 }
 
@@ -367,8 +394,10 @@ void LidarSensor::TraceBeams(const std::vector<size_t>& beam_indices,
                         rng.NextGaussian(0.0, config_.range_noise_stddev_m));
                 }
                 if (config_.intensity_noise_stddev > 0.0f) {
-                    measured_energy += static_cast<float>(
-                        rng.NextGaussian(0.0, config_.intensity_noise_stddev));
+                    float noise_floor = config_.detection_threshold * 0.1f;
+                    float sigma_energy =
+                        std::max(noise_floor, config_.intensity_noise_stddev * measured_energy);
+                    measured_energy += static_cast<float>(rng.NextGaussian(0.0, sigma_energy));
                 }
                 if (has_drift_fault) {
                     measured_range += drift_fault.scalar_drift;
@@ -522,6 +551,19 @@ bool LidarSensor::SaveScanAsPcd(const std::string& path,
         return false;
     }
 
+    // Filter out non-finite points BEFORE emitting header WIDTH/POINTS so header matches payload.
+    std::vector<const LidarPoint*> valid_points;
+    valid_points.reserve(scan.points.size());
+    for (const LidarPoint& pt : scan.points) {
+        if (std::isfinite(pt.position_sensor.x) &&
+            std::isfinite(pt.position_sensor.y) &&
+            std::isfinite(pt.position_sensor.z) &&
+            std::isfinite(pt.intensity) &&
+            std::isfinite(pt.relative_time_s)) {
+            valid_points.push_back(&pt);
+        }
+    }
+
     std::error_code ec;
     std::filesystem::path p(path);
     if (p.has_parent_path()) {
@@ -537,9 +579,11 @@ bool LidarSensor::SaveScanAsPcd(const std::string& path,
         if (error_out) *error_out = "Failed to open PCD output file: " + path;
         return false;
     }
+    ofs.imbue(std::locale::classic());
 
-    const size_t n = scan.points.size();
+    const size_t n = valid_points.size();
     std::ostringstream hdr;
+    hdr.imbue(std::locale::classic());
     hdr << "# .PCD v0.7 - Point Cloud Data file format\n";
     hdr << "VERSION 0.7\n";
     hdr << "FIELDS x y z intensity ring echo_index rel_time\n";
@@ -554,9 +598,14 @@ bool LidarSensor::SaveScanAsPcd(const std::string& path,
 
     const std::string hdr_str = hdr.str();
     ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    if (!ofs.good()) {
+        if (error_out) *error_out = "I/O error while writing PCD header: " + path;
+        return false;
+    }
 
     if (binary) {
-        for (const LidarPoint& pt : scan.points) {
+        for (const LidarPoint* pt_ptr : valid_points) {
+            const LidarPoint& pt = *pt_ptr;
             const float vals[4] = {
                 pt.position_sensor.x,
                 pt.position_sensor.y,
@@ -570,10 +619,15 @@ bool LidarSensor::SaveScanAsPcd(const std::string& path,
             ofs.write(reinterpret_cast<const char*>(&ring), sizeof(ring));
             ofs.write(reinterpret_cast<const char*>(&echo), sizeof(echo));
             ofs.write(reinterpret_cast<const char*>(&rel_t), sizeof(rel_t));
+            if (!ofs.good()) {
+                if (error_out) *error_out = "I/O error while writing binary PCD payload: " + path;
+                return false;
+            }
         }
     } else {
         ofs << std::fixed << std::setprecision(6);
-        for (const LidarPoint& pt : scan.points) {
+        for (const LidarPoint* pt_ptr : valid_points) {
+            const LidarPoint& pt = *pt_ptr;
             ofs << pt.position_sensor.x << ' '
                 << pt.position_sensor.y << ' '
                 << pt.position_sensor.z << ' '
@@ -581,12 +635,16 @@ bool LidarSensor::SaveScanAsPcd(const std::string& path,
                 << pt.ring_id << ' '
                 << static_cast<uint32_t>(pt.echo_index) << ' '
                 << pt.relative_time_s << '\n';
+            if (!ofs.good()) {
+                if (error_out) *error_out = "I/O error while writing ASCII PCD payload: " + path;
+                return false;
+            }
         }
     }
 
     ofs.flush();
     if (!ofs.good()) {
-        if (error_out) *error_out = "I/O error while writing PCD file: " + path;
+        if (error_out) *error_out = "I/O error while flushing PCD file: " + path;
         return false;
     }
     return true;
