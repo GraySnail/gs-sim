@@ -1,0 +1,138 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float SHARC_FIXED_SCALE = 256.0;
+
+layout(push_constant) uniform SharcResolvePush {
+    uint capacity;
+    uint mode;           // 0 = full reset, 1 = resolve-only (intra-suite), 2 = age/decay + resolve (inter-frame)
+    uint max_age;        // Maximum untouched frames before LRU eviction
+    float decay_factor;  // Inter-frame exponential decay in (0, 1]
+    float min_samples;   // Informational minimum sample confidence
+    uint max_accum_cnt;  // Cap on retained sample count to prevent overflow & keep cache responsive
+    uint pad0;
+    uint pad1;
+} pc;
+
+struct GpuSharcAccumCell {
+    uint key_lo;      // 0 = empty slot
+    uint key_hi;      // upper hash tag for collision rejection
+    uint r_q;         // fixed-point quantized R * SHARC_FIXED_SCALE
+    uint g_q;         // fixed-point quantized G * SHARC_FIXED_SCALE
+    uint b_q;         // fixed-point quantized B * SHARC_FIXED_SCALE
+    uint sample_cnt;  // accumulated sample count
+    uint age;         // frames since last deposit
+    uint pad;
+};
+
+struct GpuSharcResolvedCell {
+    uint key_lo;        // 0 = empty/invalid
+    uint key_hi;
+    uint pad0;
+    uint pad1;
+    vec4 radiance_conf; // rgb = averaged incoming indirect radiance, a = sample confidence
+};
+
+layout(set = 0, binding = 0, std430) buffer SharcAccumBuffer {
+    GpuSharcAccumCell cells[];
+} sharc_accum;
+
+layout(set = 0, binding = 1, std430) buffer SharcResolvedBuffer {
+    GpuSharcResolvedCell cells[];
+} sharc_resolved;
+
+void ClearSlot(uint idx) {
+    sharc_accum.cells[idx].key_lo = 0u;
+    sharc_accum.cells[idx].key_hi = 0u;
+    sharc_accum.cells[idx].r_q = 0u;
+    sharc_accum.cells[idx].g_q = 0u;
+    sharc_accum.cells[idx].b_q = 0u;
+    sharc_accum.cells[idx].sample_cnt = 0u;
+    sharc_accum.cells[idx].age = 0u;
+    sharc_accum.cells[idx].pad = 0u;
+
+    sharc_resolved.cells[idx].key_lo = 0u;
+    sharc_resolved.cells[idx].key_hi = 0u;
+    sharc_resolved.cells[idx].pad0 = 0u;
+    sharc_resolved.cells[idx].pad1 = 0u;
+    sharc_resolved.cells[idx].radiance_conf = vec4(0.0);
+}
+
+void ClearResolvedOnly(uint idx) {
+    sharc_resolved.cells[idx].key_lo = 0u;
+    sharc_resolved.cells[idx].key_hi = 0u;
+    sharc_resolved.cells[idx].pad0 = 0u;
+    sharc_resolved.cells[idx].pad1 = 0u;
+    sharc_resolved.cells[idx].radiance_conf = vec4(0.0);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.capacity) {
+        return;
+    }
+
+    if (pc.mode == 0u) {
+        ClearSlot(idx);
+        return;
+    }
+
+    GpuSharcAccumCell c = sharc_accum.cells[idx];
+    if (c.key_lo == 0u || c.sample_cnt == 0u) {
+        ClearResolvedOnly(idx);
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // Intra-suite resolve (same timestamp): publish averaged radiance without decaying accumulation.
+        float inv_scale = 1.0 / (SHARC_FIXED_SCALE * float(c.sample_cnt));
+        vec3 rad = vec3(float(c.r_q), float(c.g_q), float(c.b_q)) * inv_scale;
+        sharc_resolved.cells[idx].key_lo = c.key_lo;
+        sharc_resolved.cells[idx].key_hi = c.key_hi;
+        sharc_resolved.cells[idx].pad0 = 0u;
+        sharc_resolved.cells[idx].pad1 = 0u;
+        sharc_resolved.cells[idx].radiance_conf = vec4(max(rad, vec3(0.0)), float(c.sample_cnt));
+        return;
+    }
+
+    // Mode 2: Inter-frame aging, exponential decay, overflow clamping, and LRU eviction.
+    uint next_age = c.age + 1u;
+    uint max_age = max(pc.max_age, 1u);
+    if (next_age > max_age) {
+        ClearSlot(idx);
+        return;
+    }
+
+    float decay = clamp(pc.decay_factor, 0.1, 1.0);
+    uint cap_cnt = max(pc.max_accum_cnt, 16u);
+    if (c.sample_cnt > cap_cnt) {
+        decay *= float(cap_cnt) / float(c.sample_cnt);
+    }
+
+    uint new_cnt = uint(floor(float(c.sample_cnt) * decay + 0.5));
+    if (new_cnt == 0u) {
+        ClearSlot(idx);
+        return;
+    }
+
+    // Keep quantized radiance strictly proportional to the integer sample count ratio.
+    float exact_ratio = float(new_cnt) / float(c.sample_cnt);
+    uint new_r = uint(floor(float(c.r_q) * exact_ratio + 0.5));
+    uint new_g = uint(floor(float(c.g_q) * exact_ratio + 0.5));
+    uint new_b = uint(floor(float(c.b_q) * exact_ratio + 0.5));
+
+    sharc_accum.cells[idx].r_q = new_r;
+    sharc_accum.cells[idx].g_q = new_g;
+    sharc_accum.cells[idx].b_q = new_b;
+    sharc_accum.cells[idx].sample_cnt = new_cnt;
+    sharc_accum.cells[idx].age = next_age;
+
+    float inv_scale = 1.0 / (SHARC_FIXED_SCALE * float(new_cnt));
+    vec3 rad = vec3(float(new_r), float(new_g), float(new_b)) * inv_scale;
+    sharc_resolved.cells[idx].key_lo = c.key_lo;
+    sharc_resolved.cells[idx].key_hi = c.key_hi;
+    sharc_resolved.cells[idx].pad0 = 0u;
+    sharc_resolved.cells[idx].pad1 = 0u;
+    sharc_resolved.cells[idx].radiance_conf = vec4(max(rad, vec3(0.0)), float(new_cnt));
+}

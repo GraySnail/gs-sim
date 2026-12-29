@@ -26,6 +26,18 @@ layout(set = 0, binding = 1, std140) uniform PhotorealCameraUbo {
     vec4 clip_planes;              // x = t_min, y = t_max, z = sun_disk_scale, w = ddgi_intensity
     vec4 ddgi_tier_origin[3];      // xyz = grid min world pos, w = radius_m
     vec4 ddgi_tier_spacing[3];     // xyz = spacing (sx, sy, sz), w = valid
+    mat4 prev_world_to_cam;        // Inverse of previous frame's t_world_cam
+    vec4 cam_quat_start;           // Start-of-frame camera world rotation quat (x,y,z,w)
+    vec4 cam_quat_end;             // End-of-frame camera world rotation quat (x,y,z,w), sign-aligned
+    vec4 cam_pos_start_rs;         // xyz = start camera pos, w = rolling shutter time weight
+    vec4 cam_pos_end_mb;           // xyz = end camera pos, w = motion blur time weight
+    vec4 sharc_ego_params;         // xyz = shared suite ego world pos, w = sharc_min_samples
+    uvec4 extra_flags;             // x = enable_sharc, y = has_prev_pose, z = shutter_flags (bit0=rs, bit1=mb), w = fisheye_model_kind
+    vec4 fisheye_intrinsics;       // fx, fy, cx, cy for fisheye reprojection
+    vec4 fisheye_k1_k4;            // k1, k2, k3, k4
+    vec4 fisheye_k0_center_scale;  // x = k0, y = pixel_center, z = scale_x, w = scale_y
+    vec4 fisheye_crop_fov;         // x = crop_x, y = crop_y, z = max_fov_rad, w = reserved
+    uvec4 tex_format_flags;        // x = base_srgb_mask, y = normal_bc5_mask, z = sharc_capacity, w = reserved
 } ubo;
 
 struct GpuPhotorealVertex {
@@ -82,6 +94,52 @@ layout(set = 0, binding = 12, rgba32f) uniform writeonly image2D out_hdr_color;
 layout(set = 0, binding = 13, rgba16f) uniform writeonly image2D out_albedo;
 layout(set = 0, binding = 14, rgba32f) uniform writeonly image2D out_normal_depth;
 layout(set = 0, binding = 15, rg32ui) uniform writeonly uimage2D out_ids;
+layout(set = 0, binding = 16, rg16f) uniform writeonly image2D out_motion_vec;
+
+const float SHARC_FIXED_SCALE = 256.0;
+const uint SHARC_PROBE_LIMIT = 8u;
+
+struct GpuSharcAccumCell {
+    uint key_lo;
+    uint key_hi;
+    uint r_q;
+    uint g_q;
+    uint b_q;
+    uint sample_cnt;
+    uint age;
+    uint pad;
+};
+
+struct GpuSharcResolvedCell {
+    uint key_lo;
+    uint key_hi;
+    uint pad0;
+    uint pad1;
+    vec4 radiance_conf;
+};
+
+layout(set = 0, binding = 17, std430) buffer SharcAccumBuffer {
+    GpuSharcAccumCell cells[];
+} sharc_accum;
+
+layout(set = 0, binding = 18, std430) readonly buffer SharcResolvedBuffer {
+    GpuSharcResolvedCell cells[];
+} sharc_resolved;
+
+layout(set = 0, binding = 19, std430) buffer SharcStatsBuffer {
+    uint primary_rays;
+    uint sharc_hits;
+    uint sharc_misses;
+    uint reserved;
+} sharc_stats;
+
+layout(set = 0, binding = 20, std430) readonly buffer PrevInstanceMatBuffer {
+    mat4 prev_model_mats[];
+} prev_inst_buf;
+
+shared uint s_wg_primary;
+shared uint s_wg_hits;
+shared uint s_wg_misses;
 
 // ============================================================================
 // PRNG & Math Helpers
@@ -199,6 +257,9 @@ vec3 SampleBaseTex(int slot, vec2 uv, float lod) {
     else if (slot == 5) s = textureLod(tex_base[5], uv, lod).rgb;
     else if (slot == 6) s = textureLod(tex_base[6], uv, lod).rgb;
     else s = textureLod(tex_base[7], uv, lod).rgb;
+    if ((ubo.tex_format_flags.x & (1u << uint(slot))) != 0u) {
+        return s;
+    }
     return SrgbToLinear(s);
 }
 
@@ -212,8 +273,14 @@ vec3 SampleNormalTex(int slot, vec2 uv, float lod) {
     else if (slot == 5) n = textureLod(tex_normal[5], uv, lod).rgb;
     else if (slot == 6) n = textureLod(tex_normal[6], uv, lod).rgb;
     else n = textureLod(tex_normal[7], uv, lod).rgb;
-    vec3 tn = n * 2.0 - 1.0;
-    tn.z = max(tn.z, 0.05);
+    vec2 xy = n.xy * 2.0 - 1.0;
+    vec3 tn;
+    if ((ubo.tex_format_flags.y & (1u << uint(slot))) != 0u) {
+        float z = sqrt(max(1.0 - dot(xy, xy), 0.0025));
+        tn = vec3(xy, z);
+    } else {
+        tn = vec3(xy, max(n.z * 2.0 - 1.0, 0.05));
+    }
     return normalize(tn);
 }
 
@@ -852,19 +919,212 @@ float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backli
 }
 
 // ============================================================================
+// World-Space Hash Radiance Cache (SHaRC) — 3-Tier Adaptive Grid
+// ============================================================================
+
+uint SharcSelectLevel(vec3 world_pos, vec3 ego_pos) {
+    float dist = length(world_pos - ego_pos);
+    if (dist < 25.0) return 0u;
+    if (dist < 100.0) return 1u;
+    return 2u;
+}
+
+float SharcCellSize(uint level) {
+    if (level == 0u) return 0.25;
+    if (level == 1u) return 1.0;
+    return 4.0;
+}
+
+uint EncodeOctNormal3Bit(vec3 n) {
+    vec3 a = abs(n);
+    if (a.z >= a.x && a.z >= a.y) {
+        return (n.z >= 0.0) ? 0u : 1u;
+    }
+    if (a.x >= a.y) {
+        return (n.x >= 0.0) ? 2u : 3u;
+    }
+    return (n.y >= 0.0) ? 4u : 5u;
+}
+
+void SharcComputeKey(vec3 world_pos, vec3 geom_N, uint mat_id,
+                     out uint out_slot, out uint out_key_lo, out uint out_key_hi) {
+    uint level = SharcSelectLevel(world_pos, ubo.sharc_ego_params.xyz);
+    float csz = SharcCellSize(level);
+    ivec3 cell = ivec3(floor(world_pos / csz));
+    uint n3 = EncodeOctNormal3Bit(geom_N);
+    uint mat_bucket = mat_id & 0x1Fu;
+    uint meta = (level & 0x3u) | ((n3 & 0x7u) << 2u) | (mat_bucket << 5u);
+
+    uint cx = uint(cell.x);
+    uint cy = uint(cell.y);
+    uint cz = uint(cell.z);
+
+    uint h0 = PcgHash(cx ^ PcgHash(cy ^ PcgHash(cz ^ PcgHash(meta + 0x9e3779b9u))));
+    uint h1 = PcgHash(cx * 73856093u ^ cy * 19349663u ^ cz * 83492791u ^ (meta * 2654435761u + 17u));
+    uint h2 = PcgHash((cx + 31337u) ^ PcgHash((cy + 7919u) ^ PcgHash((cz + 104729u) ^ (meta * 2246822519u))));
+
+    uint cap_mask = max(ubo.tex_format_flags.z, 1u) - 1u;
+    out_slot = h0 & cap_mask;
+    out_key_lo = (h1 == 0u) ? 1u : h1;
+    out_key_hi = h2;
+}
+
+bool SharcQuery(vec3 world_pos, vec3 geom_N, uint mat_id, out vec3 out_rad) {
+    out_rad = vec3(0.0);
+    uint cap = ubo.tex_format_flags.z;
+    if (cap == 0u) return false;
+    uint mask = cap - 1u;
+
+    uint base_slot, key_lo, key_hi;
+    SharcComputeKey(world_pos, geom_N, mat_id, base_slot, key_lo, key_hi);
+    float min_samples = max(ubo.sharc_ego_params.w, 1.0);
+
+    for (uint p = 0u; p < SHARC_PROBE_LIMIT; ++p) {
+        uint idx = (base_slot + p) & mask;
+        GpuSharcResolvedCell cell = sharc_resolved.cells[idx];
+        if (cell.key_lo == 0u) {
+            return false;
+        }
+        if (cell.key_lo == key_lo && cell.key_hi == key_hi) {
+            if (cell.radiance_conf.a >= min_samples) {
+                out_rad = max(cell.radiance_conf.rgb, vec3(0.0));
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+void SharcDeposit(vec3 world_pos, vec3 geom_N, uint mat_id, vec3 incoming_rad) {
+    uint cap = ubo.tex_format_flags.z;
+    if (cap == 0u) return;
+    uint mask = cap - 1u;
+
+    vec3 clamped = clamp(incoming_rad, vec3(0.0), vec3(32.0));
+    uint rq = uint(clamped.r * SHARC_FIXED_SCALE + 0.5);
+    uint gq = uint(clamped.g * SHARC_FIXED_SCALE + 0.5);
+    uint bq = uint(clamped.b * SHARC_FIXED_SCALE + 0.5);
+
+    uint base_slot, key_lo, key_hi;
+    SharcComputeKey(world_pos, geom_N, mat_id, base_slot, key_lo, key_hi);
+
+    for (uint p = 0u; p < SHARC_PROBE_LIMIT; ++p) {
+        uint idx = (base_slot + p) & mask;
+        uint prev = atomicCompSwap(sharc_accum.cells[idx].key_lo, 0u, key_lo);
+        if (prev == 0u) {
+            sharc_accum.cells[idx].key_hi = key_hi;
+            atomicAdd(sharc_accum.cells[idx].r_q, rq);
+            atomicAdd(sharc_accum.cells[idx].g_q, gq);
+            atomicAdd(sharc_accum.cells[idx].b_q, bq);
+            atomicAdd(sharc_accum.cells[idx].sample_cnt, 1u);
+            atomicExchange(sharc_accum.cells[idx].age, 0u);
+            return;
+        }
+        if (prev == key_lo) {
+            if (sharc_accum.cells[idx].sample_cnt < 4096u) {
+                atomicAdd(sharc_accum.cells[idx].r_q, rq);
+                atomicAdd(sharc_accum.cells[idx].g_q, gq);
+                atomicAdd(sharc_accum.cells[idx].b_q, bq);
+                atomicAdd(sharc_accum.cells[idx].sample_cnt, 1u);
+            }
+            atomicExchange(sharc_accum.cells[idx].age, 0u);
+            return;
+        }
+    }
+}
+
+// ============================================================================
+// Quaternion SLERP, Rolling Shutter / Motion Blur & Motion Vector Reprojection
+// ============================================================================
+
+vec4 QuatSlerp(vec4 q0, vec4 q1, float t) {
+    float d = dot(q0, q1);
+    if (d < 0.0) {
+        q1 = -q1;
+        d = -d;
+    }
+    d = clamp(d, -1.0, 1.0);
+    if (d > 0.9995) {
+        return normalize(mix(q0, q1, t));
+    }
+    float theta0 = acos(d);
+    float theta = theta0 * t;
+    float sin_t = sin(theta);
+    float sin_t0 = max(sin(theta0), 1e-6);
+    float s0 = cos(theta) - d * sin_t / sin_t0;
+    float s1 = sin_t / sin_t0;
+    return normalize(s0 * q0 + s1 * q1);
+}
+
+vec3 QuatRotate(vec4 q, vec3 v) {
+    vec3 u = q.xyz;
+    vec3 t = 2.0 * cross(u, v);
+    return v + q.w * t + cross(u, t);
+}
+
+vec2 ComputeMotionVector(uint u, uint v, vec3 prev_world_pos) {
+    if (ubo.extra_flags.y == 0u) {
+        return vec2(0.0, 0.0);
+    }
+    vec3 p_cam = (ubo.prev_world_to_cam * vec4(prev_world_pos, 1.0)).xyz;
+
+    if (ubo.cam_flags.x == 1u) {
+        // Fisheye equidistant / OpenCV Fisheye / Kannala-Brandt polynomial reprojection.
+        float p_len = length(p_cam);
+        if (p_len <= 1e-5) {
+            return vec2(-8192.0, -8192.0);
+        }
+        float r_xy = length(p_cam.xy);
+        float theta = atan(r_xy, p_cam.z);
+        if (ubo.fisheye_crop_fov.z > 0.0 && theta > 0.5 * ubo.fisheye_crop_fov.z + 0.05) {
+            return vec2(-8192.0, -8192.0);
+        }
+        float t2 = theta * theta;
+        float k0 = ubo.fisheye_k0_center_scale.x;
+        vec4 kf = ubo.fisheye_k1_k4;
+        float theta_d = theta * (k0 + t2 * (kf.x + t2 * (kf.y + t2 * (kf.z + t2 * kf.w))));
+        vec2 dir_xy = (r_xy > 1e-6) ? (p_cam.xy / r_xy) : vec2(0.0);
+        vec2 prev_px_model = vec2(
+            dir_xy.x * theta_d * ubo.fisheye_intrinsics.x + ubo.fisheye_intrinsics.z,
+            dir_xy.y * theta_d * ubo.fisheye_intrinsics.y + ubo.fisheye_intrinsics.w);
+        vec2 prev_lut_uv = (prev_px_model - ubo.fisheye_crop_fov.xy) * ubo.fisheye_k0_center_scale.zw -
+                           vec2(ubo.fisheye_k0_center_scale.y);
+        return clamp(vec2(float(u), float(v)) - prev_lut_uv, vec2(-8192.0), vec2(8192.0));
+    }
+
+    // Perspective Pinhole / Brown-Conrady reprojection.
+    if (p_cam.z <= 1e-4) {
+        return vec2(-8192.0, -8192.0);
+    }
+    float xn = p_cam.x / p_cam.z;
+    float yn = p_cam.y / p_cam.z;
+    vec4 k = ubo.distortion_k;
+    float r2 = xn * xn + yn * yn;
+    float rad = 1.0 + k.x * r2 + k.y * r2 * r2;
+    float xd = xn * rad + 2.0 * k.z * xn * yn + k.w * (r2 + 2.0 * xn * xn);
+    float yd = yn * rad + k.z * (r2 + 2.0 * yn * yn) + 2.0 * k.w * xn * yn;
+    vec2 prev_px = vec2(xd * ubo.intrinsics.x + ubo.intrinsics.z,
+                        yd * ubo.intrinsics.y + ubo.intrinsics.w);
+    vec2 curr_px = vec2(float(u) + 0.5, float(v) + 0.5);
+    return clamp(curr_px - prev_px, vec2(-8192.0), vec2(8192.0));
+}
+
+// ============================================================================
 // Camera Ray Generation (Perspective Brown-Conrady + 190° Fisheye LUT with AA)
 // ============================================================================
 
-bool GenerateCameraRay(uint u, uint v, vec2 jitter, out vec3 ro, out vec3 rd) {
-    ro = (ubo.cam_to_world * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+bool GenerateCameraRay(uint u, uint v, vec2 jitter, float t_sub, out vec3 ro, out vec3 rd) {
     uint width = ubo.dims_spp.x;
     uint height = ubo.dims_spp.y;
 
+    vec3 dir_cam;
     if (ubo.cam_flags.x == 1u) {
         // 190-deg Fisheye RayDirectionLut with subpixel bilinear ray interpolation AA!
         uint px_idx = v * width + u;
         vec4 r00 = ray_lut.rays[px_idx];
         if (r00.w < 0.5) {
+            ro = ubo.cam_pos_start_rs.xyz;
             rd = vec3(0.0, 0.0, 1.0);
             return false;
         }
@@ -877,32 +1137,41 @@ bool GenerateCameraRay(uint u, uint v, vec2 jitter, out vec3 ro, out vec3 rd) {
         vec3 ray_c = r00.xyz;
         if (r10.w > 0.5) ray_c = mix(ray_c, r10.xyz, abs(d.x));
         if (r01.w > 0.5) ray_c = mix(ray_c, r01.xyz, abs(d.y));
-        rd = normalize(mat3(ubo.cam_to_world) * normalize(ray_c));
-        return true;
-    }
+        dir_cam = normalize(ray_c);
+    } else {
+        // Perspective Pinhole / Brown-Conrady camera optical frame (+X right, +Y down, +Z forward).
+        float px = float(u) + jitter.x;
+        float py = float(v) + jitter.y;
+        float xd = (px - ubo.intrinsics.z) / max(ubo.intrinsics.x, 1e-3);
+        float yd = (py - ubo.intrinsics.w) / max(ubo.intrinsics.y, 1e-3);
 
-    // Perspective Pinhole / Brown-Conrady camera optical frame (+X right, +Y down, +Z forward).
-    float px = float(u) + jitter.x;
-    float py = float(v) + jitter.y;
-    float xd = (px - ubo.intrinsics.z) / max(ubo.intrinsics.x, 1e-3);
-    float yd = (py - ubo.intrinsics.w) / max(ubo.intrinsics.y, 1e-3);
-
-    float x = xd;
-    float y = yd;
-    vec4 k = ubo.distortion_k;
-    if (abs(k.x) + abs(k.y) + abs(k.z) + abs(k.w) > 1e-7) {
-        for (int iter = 0; iter < 4; ++iter) {
-            float r2 = x * x + y * y;
-            float rad = 1.0 + k.x * r2 + k.y * r2 * r2;
-            float dx = 2.0 * k.z * x * y + k.w * (r2 + 2.0 * x * x);
-            float dy = k.z * (r2 + 2.0 * y * y) + 2.0 * k.w * x * y;
-            x = (xd - dx) / max(rad, 0.25);
-            y = (yd - dy) / max(rad, 0.25);
+        float x = xd;
+        float y = yd;
+        vec4 k = ubo.distortion_k;
+        if (abs(k.x) + abs(k.y) + abs(k.z) + abs(k.w) > 1e-7) {
+            for (int iter = 0; iter < 4; ++iter) {
+                float r2 = x * x + y * y;
+                float rad = 1.0 + k.x * r2 + k.y * r2 * r2;
+                float dx = 2.0 * k.z * x * y + k.w * (r2 + 2.0 * x * x);
+                float dy = k.z * (r2 + 2.0 * y * y) + 2.0 * k.w * x * y;
+                x = (xd - dx) / max(rad, 0.25);
+                y = (yd - dy) / max(rad, 0.25);
+            }
         }
+        dir_cam = normalize(vec3(x, y, 1.0));
     }
 
-    vec3 dir_cam = normalize(vec3(x, y, 1.0));
-    rd = normalize(mat3(ubo.cam_to_world) * dir_cam);
+    if (ubo.extra_flags.z == 0u) {
+        ro = (ubo.cam_to_world * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        rd = normalize(mat3(ubo.cam_to_world) * dir_cam);
+    } else {
+        // Rolling shutter (row_frac = y / height) and/or motion blur (t_sub in [0, 1]).
+        float row_frac = (float(v) + jitter.y) / max(float(height), 1.0);
+        float t_ray = clamp(row_frac * ubo.cam_pos_start_rs.w + t_sub * ubo.cam_pos_end_mb.w, 0.0, 1.0);
+        ro = mix(ubo.cam_pos_start_rs.xyz, ubo.cam_pos_end_mb.xyz, t_ray);
+        vec4 q = QuatSlerp(ubo.cam_quat_start, ubo.cam_quat_end, t_ray);
+        rd = normalize(QuatRotate(q, dir_cam));
+    }
     return true;
 }
 
@@ -911,332 +1180,449 @@ bool GenerateCameraRay(uint u, uint v, vec2 jitter, out vec3 ro, out vec3 rd) {
 // ============================================================================
 
 void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        s_wg_primary = 0u;
+        s_wg_hits = 0u;
+        s_wg_misses = 0u;
+    }
+    barrier();
+
     uint u = gl_GlobalInvocationID.x;
     uint v = gl_GlobalInvocationID.y;
     uint width = ubo.dims_spp.x;
     uint height = ubo.dims_spp.y;
-    if (u >= width || v >= height) {
-        return;
-    }
+    bool is_active = (u < width && v < height);
 
-    ivec2 px = ivec2(u, v);
-    uint spp = clamp(ubo.dims_spp.z, 1u, 64u);
-    uint max_bounces = clamp(ubo.dims_spp.w, 1u, 5u);
-    uint mask = ubo.cam_flags.w & 0xFFu;
-    float t_min = max(ubo.clip_planes.x, 1e-4);
-    float t_max = max(ubo.clip_planes.y, 10.0);
+    uint local_primary = 0u;
+    uint local_sharc_hits = 0u;
+    uint local_sharc_misses = 0u;
 
-    vec3 sun_dir = normalize(ubo.sun_dir_intensity.xyz);
-    vec3 sun_rad = ubo.sun_color_radius.rgb * ubo.sun_dir_intensity.w;
-    float fog_density = max(ubo.env_params.w, 0.0);
+    if (is_active) {
+        ivec2 px = ivec2(u, v);
+        uint spp = clamp(ubo.dims_spp.z, 1u, 64u);
+        uint max_bounces = clamp(ubo.dims_spp.w, 1u, 5u);
+        uint mask = ubo.cam_flags.w & 0xFFu;
+        float t_min = max(ubo.clip_planes.x, 1e-4);
+        float t_max = max(ubo.clip_planes.y, 10.0);
+        bool sharc_enabled = (ubo.extra_flags.x != 0u);
+        bool motion_blur_enabled = ((ubo.extra_flags.z & 2u) != 0u);
 
-    uint seed = PcgHash(u * 1973u + v * 9277u + ubo.cam_flags.y * 26699u + 911u);
+        vec3 sun_dir = normalize(ubo.sun_dir_intensity.xyz);
+        vec3 sun_rad = ubo.sun_color_radius.rgb * ubo.sun_dir_intensity.w;
+        float fog_density = max(ubo.env_params.w, 0.0);
 
-    // Stratified 2D grid dimensions for subpixel AA.
-    uint strata = max(uint(ceil(sqrt(float(spp)))), 1u);
+        uint seed = PcgHash(u * 1973u + v * 9277u + ubo.cam_flags.y * 26699u + 911u);
 
-    vec3 accum_radiance = vec3(0.0);
-    vec3 primary_albedo = vec3(0.0);
-    vec3 primary_normal = vec3(0.0, 0.0, 1.0);
-    float primary_depth = 0.0;
-    uvec2 primary_ids = uvec2(0u, 0u);
-    bool valid_pixel = false;
+        // Stratified 2D grid dimensions for subpixel AA.
+        uint strata = max(uint(ceil(sqrt(float(spp)))), 1u);
 
-    for (uint s = 0u; s < spp; ++s) {
-        // Sample 0 uses exact pixel center (0.5, 0.5) so G-buffer IDs & depth have zero subpixel jitter!
-        vec2 jitter;
-        if (s == 0u) {
-            jitter = vec2(0.5, 0.5);
-        } else {
-            uint sx = s % strata;
-            uint sy = (s / strata) % strata;
-            jitter = (vec2(float(sx), float(sy)) + vec2(Rand01(seed), Rand01(seed))) / float(strata);
-        }
+        vec3 accum_radiance = vec3(0.0);
+        vec3 primary_albedo = vec3(0.0);
+        vec3 primary_normal = vec3(0.0, 0.0, 1.0);
+        float primary_depth = 0.0;
+        uvec2 primary_ids = uvec2(0u, 0u);
+        vec2 primary_mv = vec2(0.0, 0.0);
+        bool valid_pixel = false;
 
-        vec3 ro, rd;
-        if (!GenerateCameraRay(u, v, jitter, ro, rd)) {
+        for (uint s = 0u; s < spp; ++s) {
+            // Sample 0 uses exact pixel center (0.5, 0.5) so G-buffer IDs & depth have zero subpixel jitter!
+            vec2 jitter;
             if (s == 0u) {
-                break;
-            }
-            continue;
-        }
-        valid_pixel = true;
-
-        vec3 throughput = vec3(1.0);
-        vec3 sample_rad = vec3(0.0);
-        bool primary_specular_or_cam = true;
-        bool last_bounce_is_mirror = false;
-
-        for (uint bounce = 0u; bounce <= max_bounces; ++bounce) {
-            rayQueryEXT rq;
-            rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, mask,
-                                  ro, (bounce == 0u) ? t_min : 0.008, rd, t_max);
-            while (rayQueryProceedEXT(rq)) {
+                jitter = vec2(0.5, 0.5);
+            } else {
+                uint sx = s % strata;
+                uint sy = (s / strata) % strata;
+                jitter = (vec2(float(sx), float(sy)) + vec2(Rand01(seed), Rand01(seed))) / float(strata);
             }
 
-            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-                vec3 sky = SampleHdriEnvironment(rd, primary_specular_or_cam);
-                vec3 sky_contrib = throughput * sky;
-                if (bounce >= 1u) {
-                    float max_lum = last_bounce_is_mirror ? 8.0 : 4.5;
-                    sky_contrib = ClampRadianceLuminance(sky_contrib, max_lum);
-                }
-                sample_rad += sky_contrib;
-                break;
+            float t_sub = 0.0;
+            if (motion_blur_enabled) {
+                t_sub = (spp > 1u) ? clamp((float(s) + Rand01(seed)) / float(spp), 0.0, 1.0) : 0.5;
             }
 
-            float t_hit = rayQueryGetIntersectionTEXT(rq, true);
-            uint inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, true);
-            uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
-            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-            float b0 = 1.0 - bary.x - bary.y;
-
-            GpuInstanceDesc inst = inst_buf.insts[inst_idx];
-            uint base_v = inst.offsets_ids.x;
-            uint base_i = inst.offsets_ids.y + prim_id * 3u;
-            uint i0 = ibuf.indices[base_i + 0u];
-            uint i1 = ibuf.indices[base_i + 1u];
-            uint i2 = ibuf.indices[base_i + 2u];
-
-            GpuPhotorealVertex v0 = vbuf.verts[base_v + i0];
-            GpuPhotorealVertex v1 = vbuf.verts[base_v + i1];
-            GpuPhotorealVertex v2 = vbuf.verts[base_v + i2];
-
-            vec3 local_n = v0.norm_v.xyz * b0 + v1.norm_v.xyz * bary.x + v2.norm_v.xyz * bary.y;
-            vec3 local_t = v0.tangent_w.xyz * b0 + v1.tangent_w.xyz * bary.x + v2.tangent_w.xyz * bary.y;
-            vec2 mesh_uv = vec2(v0.pos_u.w, v0.norm_v.w) * b0 +
-                           vec2(v1.pos_u.w, v1.norm_v.w) * bary.x +
-                           vec2(v2.pos_u.w, v2.norm_v.w) * bary.y;
-            float handedness = (v0.tangent_w.w < 0.0) ? -1.0 : 1.0;
-
-            vec3 e1 = v1.pos_u.xyz - v0.pos_u.xyz;
-            vec3 e2 = v2.pos_u.xyz - v0.pos_u.xyz;
-            vec3 geom_local_n = cross(e1, e2);
-            mat3 nmat = mat3(inst.normal_mat);
-            vec3 geom_N = (dot(geom_local_n, geom_local_n) > 1e-12)
-                              ? normalize(nmat * geom_local_n)
-                              : vec3(0.0, 0.0, 1.0);
-            vec3 smooth_N = (dot(local_n, local_n) > 1e-12) ? normalize(nmat * local_n) : geom_N;
-            vec3 world_T = (dot(local_t, local_t) > 1e-12) ? normalize(mat3(inst.model_mat) * local_t) : vec3(1.0, 0.0, 0.0);
-
-            if (dot(geom_N, rd) > 0.0) {
-                geom_N = -geom_N;
-            }
-            if (dot(smooth_N, geom_N) < 0.0) {
-                smooth_N = -smooth_N;
-            }
-
-            uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
-            uint mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
-            uint part_id = tri.y + inst.mat_info.z;
-            uint sem_id = (inst.mat_info.y != 0u) ? inst.mat_info.y : tri.z;
-
-            vec3 hit_pos = ro + rd * t_hit;
-            SurfaceEval mat = EvaluateMaterial(
-                mat_id, inst.offsets_ids.w, part_id,
-                hit_pos, geom_N, smooth_N, world_T, handedness,
-                mesh_uv, t_hit, inst.paint_tint_rgba);
-
-            // Smoothly pull grazing normal-mapped normals back toward geometric normal to avoid microfacet spikes.
-            vec3 V = -rd;
-            float ndv = dot(mat.normal, V);
-            if (ndv < 0.05) {
-                float blend_g = clamp((0.05 - ndv) / max(dot(geom_N, V) - ndv, 1e-3), 0.0, 1.0);
-                mat.normal = normalize(mix(mat.normal, geom_N, max(blend_g, 0.5)));
-            }
-
-            // Record exact primary G-buffer outputs on sample 0, bounce 0.
-            if (s == 0u && bounce == 0u) {
-                primary_albedo = mat.albedo;
-                primary_normal = mat.normal;
-                primary_depth = t_hit;
-                primary_ids = uvec2(inst.offsets_ids.w, (mat_id & 0xFFFFu) | ((sem_id & 0xFFFFu) << 16u));
-            }
-
-            // Atmospheric aerial perspective on primary hit.
-            vec3 fog_trans = vec3(1.0);
-            vec3 fog_inscatter = vec3(0.0);
-            if (bounce == 0u && fog_density > 1e-6) {
-                float tr = exp(-fog_density * t_hit);
-                fog_trans = vec3(tr);
-                vec3 horizon_col = SampleHdriEnvironment(normalize(vec3(rd.x, rd.y, max(rd.z, 0.06))), false);
-                horizon_col = ClampRadianceLuminance(horizon_col, 1.5);
-                fog_inscatter = mix(horizon_col, ubo.haze_color_emissive.rgb, 0.45) * (1.0 - tr);
-            }
-
-            // 1. Emissive radiance + 2. Direct Sun Next-Event Estimation (NEE) with soft area-light shadows.
-            // Preserve direct primary-hit emissives (headlights/taillights/traffic lights) unclamped;
-            // clamp indirect bounce contributions (bounce >= 1) by luminance to eliminate fireflies.
-            vec3 hit_contrib = throughput * fog_trans * mat.emissive;
-            if (ubo.sun_dir_intensity.w > 0.001) {
-                vec3 brdf_sun = EvaluateDirectBrdf(mat, V, sun_dir);
-                if (dot(brdf_sun, brdf_sun) > 1e-9) {
-                    float vis = TraceSoftSunShadow(hit_pos, geom_N, mask, (mat.translucency > 0.01), seed);
-                    hit_contrib += throughput * fog_trans * brdf_sun * sun_rad * vis;
-                }
-            }
-            if (bounce >= 1u) {
-                float max_lum = last_bounce_is_mirror ? 8.0 : 4.5;
-                hit_contrib = ClampRadianceLuminance(hit_contrib, max_lum);
-            }
-            sample_rad += hit_contrib;
-
-            // Add aerial perspective inscatter once on bounce 0.
-            if (bounce == 0u) {
-                sample_rad += throughput * fog_inscatter;
-                throughput *= fog_trans;
-            }
-
-            // If we hit the final bounce, add 3-tier DDGI diffuse indirect irradiance fallback & stop.
-            if (bounce == max_bounces) {
-                vec3 ddgi_irr = SampleDdgiIrradiance(hit_pos + geom_N * 0.05, mat.normal);
-                float diff_w = (1.0 - mat.metallic) * (1.0 - mat.transmission);
-                vec3 ddgi_contrib = throughput * mat.albedo * diff_w * ddgi_irr;
-                if (bounce >= 1u) {
-                    ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 8.0 : 4.5);
-                }
-                sample_rad += ddgi_contrib;
-                break;
-            }
-
-            // 3. Multi-Bounce Path Continuation:
-            //    Importance-sample Clearcoat / Glass Transmission / Specular GGX / Diffuse GI!
-            float NdotV = max(dot(mat.normal, V), 1e-4);
-
-            // Automotive Glass (mat 5): exact Fresnel reflection vs Beer-Lambert transmission into cabin.
-            if (mat.transmission > 0.01) {
-                float f0_g = pow((mat.clearcoat_ior - 1.0) / (mat.clearcoat_ior + 1.0), 2.0);
-                float Fg = FresnelSchlick(NdotV, vec3(f0_g)).x;
-                float p_refl = clamp(Fg, 0.08, 0.92);
-                if (Rand01(seed) < p_refl) {
-                    vec3 H = SampleGGXHalfVector(mat.normal, mat.clearcoat_rough, seed);
-                    vec3 L_refl = reflect(-V, H);
-                    if (dot(L_refl, geom_N) <= 0.0) L_refl = reflect(-V, geom_N);
-                    throughput *= min(Fg / p_refl, 4.0);
-                    ro = hit_pos + geom_N * 0.015;
-                    rd = normalize(L_refl);
-                    primary_specular_or_cam = true;
-                    last_bounce_is_mirror = true;
-                } else {
-                    // Continue through thin automotive glass with Beer-Lambert tint attenuation.
-                    vec3 beer = exp(-mat.absorption * 0.45);
-                    throughput *= ((1.0 - Fg) / (1.0 - p_refl)) * beer * mat.transmission;
-                    ro = hit_pos - geom_N * 0.02;
-                    // Subtle refraction bend toward interior.
-                    rd = normalize(rd);
-                    primary_specular_or_cam = false;
-                    last_bounce_is_mirror = false;
+            vec3 ro, rd;
+            if (!GenerateCameraRay(u, v, jitter, t_sub, ro, rd)) {
+                if (s == 0u) {
+                    break;
                 }
                 continue;
             }
+            valid_pixel = true;
+            local_primary += 1u;
 
-            // Compute lobe probabilities: Clearcoat, Base Specular, Diffuse.
-            float f0_cc = pow((mat.clearcoat_ior - 1.0) / (mat.clearcoat_ior + 1.0), 2.0);
-            float F_cc = (mat.clearcoat > 0.005) ? (FresnelSchlick(NdotV, vec3(f0_cc)).x * mat.clearcoat) : 0.0;
+            vec3 throughput = vec3(1.0);
+            vec3 sample_rad = vec3(0.0);
+            bool primary_specular_or_cam = true;
+            bool last_bounce_is_mirror = false;
 
-            vec3 F0_base = mix(vec3(0.04), mat.albedo, mat.metallic);
-            vec3 F_base = FresnelSchlick(NdotV, F0_base) * (1.0 - F_cc);
-            float lum_spec = max(F_base.r, max(F_base.g, F_base.b));
-            vec3 diff_albedo = mat.albedo * (1.0 - mat.metallic) * (1.0 - F_cc) * (vec3(1.0) - F_base);
-            float lum_diff = max(diff_albedo.r, max(diff_albedo.g, diff_albedo.b));
+            // SHaRC per-sample incoming indirect radiance tracker (decoupled from bounce-0 surface albedo).
+            bool sharc_recording = false;
+            vec3 sharc_rec_pos = vec3(0.0);
+            vec3 sharc_rec_n = vec3(0.0, 0.0, 1.0);
+            uint sharc_rec_mat = 0u;
+            vec3 sharc_rec_tp = vec3(1.0);
+            vec3 sharc_rec_rad = vec3(0.0);
 
-            float w_cc = F_cc * 1.4;
-            float w_sp = lum_spec;
-            float w_df = lum_diff;
-            float w_tot = max(w_cc + w_sp + w_df, 1e-4);
-
-            float p_cc = w_cc / w_tot;
-            float p_sp = w_sp / w_tot;
-            float xi = Rand01(seed);
-
-            if (xi < p_cc && p_cc > 0.005) {
-                // Crisp clearcoat GGX reflection ray (car clearcoat / wet road puddle / window).
-                vec3 H = SampleGGXHalfVector(mat.normal, mat.clearcoat_rough, seed);
-                vec3 L_dir = reflect(-V, H);
-                if (dot(L_dir, geom_N) <= 0.0) {
-                    L_dir = reflect(-V, geom_N);
-                    H = normalize(V + L_dir);
+            for (uint bounce = 0u; bounce <= max_bounces; ++bounce) {
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, mask,
+                                      ro, (bounce == 0u) ? t_min : 0.008, rd, t_max);
+                while (rayQueryProceedEXT(rq)) {
                 }
-                float VdotH = max(dot(V, H), 1e-4);
-                float Fc_h = FresnelSchlick(VdotH, vec3(f0_cc)).x * mat.clearcoat;
-                throughput *= min(Fc_h / max(p_cc, 0.02), 4.0);
-                ro = hit_pos + geom_N * 0.015;
-                rd = normalize(L_dir);
-                primary_specular_or_cam = (mat.clearcoat_rough < 0.08);
-                last_bounce_is_mirror = (mat.clearcoat_rough < 0.08);
-            } else if (xi < p_cc + p_sp && p_sp > 0.005) {
-                // Basecoat metallic/dielectric GGX specular ray with rough microfacet firefly guard.
-                vec3 H = SampleGGXHalfVector(mat.normal, mat.roughness, seed);
-                vec3 L_dir = reflect(-V, H);
-                if (dot(L_dir, geom_N) <= 0.0) {
-                    L_dir = reflect(-V, geom_N);
-                    H = normalize(V + L_dir);
+
+                if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+                    vec3 sky = SampleHdriEnvironment(rd, primary_specular_or_cam);
+                    vec3 sky_contrib = throughput * sky;
+                    if (bounce >= 1u) {
+                        float max_lum = last_bounce_is_mirror ? 8.0 : 4.5;
+                        sky_contrib = ClampRadianceLuminance(sky_contrib, max_lum);
+                        if (sharc_recording) {
+                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * sky, 6.0);
+                        }
+                    }
+                    sample_rad += sky_contrib;
+                    break;
                 }
-                float VdotH = max(dot(V, H), 1e-4);
-                float NdotL = max(dot(mat.normal, L_dir), 1e-4);
-                float NdotH = max(dot(mat.normal, H), 1e-4);
-                vec3 F_h = FresnelSchlick(VdotH, F0_base) * (1.0 - F_cc);
-                float G = GeometrySmith(NdotV, NdotL, mat.roughness);
-                bool is_rough_ggx = (mat.roughness > 0.25);
-                float denom = max(NdotV * NdotH, is_rough_ggx ? 1e-3 : 1e-4);
-                vec3 weight = F_h * G * VdotH / denom;
-                if (is_rough_ggx) {
-                    weight = min(weight, vec3(4.0));
-                    throughput *= clamp(weight / max(p_sp, 0.05), vec3(0.0), vec3(2.8));
-                } else {
-                    throughput *= clamp(weight / max(p_sp, 0.02), vec3(0.0), vec3(4.0));
+
+                float t_hit = rayQueryGetIntersectionTEXT(rq, true);
+                uint inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+                uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+                vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+                float b0 = 1.0 - bary.x - bary.y;
+
+                GpuInstanceDesc inst = inst_buf.insts[inst_idx];
+                uint base_v = inst.offsets_ids.x;
+                uint base_i = inst.offsets_ids.y + prim_id * 3u;
+                uint i0 = ibuf.indices[base_i + 0u];
+                uint i1 = ibuf.indices[base_i + 1u];
+                uint i2 = ibuf.indices[base_i + 2u];
+
+                GpuPhotorealVertex v0 = vbuf.verts[base_v + i0];
+                GpuPhotorealVertex v1 = vbuf.verts[base_v + i1];
+                GpuPhotorealVertex v2 = vbuf.verts[base_v + i2];
+
+                vec3 local_pos = v0.pos_u.xyz * b0 + v1.pos_u.xyz * bary.x + v2.pos_u.xyz * bary.y;
+                vec3 local_n = v0.norm_v.xyz * b0 + v1.norm_v.xyz * bary.x + v2.norm_v.xyz * bary.y;
+                vec3 local_t = v0.tangent_w.xyz * b0 + v1.tangent_w.xyz * bary.x + v2.tangent_w.xyz * bary.y;
+                vec2 mesh_uv = vec2(v0.pos_u.w, v0.norm_v.w) * b0 +
+                               vec2(v1.pos_u.w, v1.norm_v.w) * bary.x +
+                               vec2(v2.pos_u.w, v2.norm_v.w) * bary.y;
+                float handedness = (v0.tangent_w.w < 0.0) ? -1.0 : 1.0;
+
+                vec3 e1 = v1.pos_u.xyz - v0.pos_u.xyz;
+                vec3 e2 = v2.pos_u.xyz - v0.pos_u.xyz;
+                vec3 geom_local_n = cross(e1, e2);
+                mat3 nmat = mat3(inst.normal_mat);
+                vec3 geom_N = (dot(geom_local_n, geom_local_n) > 1e-12)
+                                  ? normalize(nmat * geom_local_n)
+                                  : vec3(0.0, 0.0, 1.0);
+                vec3 smooth_N = (dot(local_n, local_n) > 1e-12) ? normalize(nmat * local_n) : geom_N;
+                vec3 world_T = (dot(local_t, local_t) > 1e-12) ? normalize(mat3(inst.model_mat) * local_t) : vec3(1.0, 0.0, 0.0);
+
+                if (dot(geom_N, rd) > 0.0) {
+                    geom_N = -geom_N;
                 }
-                ro = hit_pos + geom_N * 0.015;
-                rd = normalize(L_dir);
-                primary_specular_or_cam = (mat.roughness < 0.12);
-                last_bounce_is_mirror = (mat.roughness < 0.12);
-            } else {
-                // Cosine-weighted Diffuse GI bounce.
-                float p_df = max(1.0 - p_cc - p_sp, 0.05);
-                // On bounce >= 1, blend in DDGI probe irradiance smoothly for low-noise multi-bounce GI!
-                if (bounce >= 1u && ubo.cam_flags.z != 0u) {
+                if (dot(smooth_N, geom_N) < 0.0) {
+                    smooth_N = -smooth_N;
+                }
+
+                uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
+                uint mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
+                uint part_id = tri.y + inst.mat_info.z;
+                uint sem_id = (inst.mat_info.y != 0u) ? inst.mat_info.y : tri.z;
+
+                vec3 hit_pos = ro + rd * t_hit;
+                SurfaceEval mat = EvaluateMaterial(
+                    mat_id, inst.offsets_ids.w, part_id,
+                    hit_pos, geom_N, smooth_N, world_T, handedness,
+                    mesh_uv, t_hit, inst.paint_tint_rgba);
+
+                // Smoothly pull grazing normal-mapped normals back toward geometric normal to avoid microfacet spikes.
+                vec3 V = -rd;
+                float ndv = dot(mat.normal, V);
+                if (ndv < 0.05) {
+                    float blend_g = clamp((0.05 - ndv) / max(dot(geom_N, V) - ndv, 1e-3), 0.0, 1.0);
+                    mat.normal = normalize(mix(mat.normal, geom_N, max(blend_g, 0.5)));
+                }
+
+                // Record exact primary G-buffer outputs + motion vector on sample 0, bounce 0.
+                if (s == 0u && bounce == 0u) {
+                    primary_albedo = mat.albedo;
+                    primary_normal = mat.normal;
+                    primary_depth = t_hit;
+                    primary_ids = uvec2(inst.offsets_ids.w, (mat_id & 0xFFFFu) | ((sem_id & 0xFFFFu) << 16u));
+                    vec3 prev_world_pos = (prev_inst_buf.prev_model_mats[inst_idx] * vec4(local_pos, 1.0)).xyz;
+                    primary_mv = ComputeMotionVector(u, v, prev_world_pos);
+                }
+
+                // Atmospheric aerial perspective on primary hit.
+                vec3 fog_trans = vec3(1.0);
+                vec3 fog_inscatter = vec3(0.0);
+                if (bounce == 0u && fog_density > 1e-6) {
+                    float tr = exp(-fog_density * t_hit);
+                    fog_trans = vec3(tr);
+                    vec3 horizon_col = SampleHdriEnvironment(normalize(vec3(rd.x, rd.y, max(rd.z, 0.06))), false);
+                    horizon_col = ClampRadianceLuminance(horizon_col, 1.5);
+                    fog_inscatter = mix(horizon_col, ubo.haze_color_emissive.rgb, 0.45) * (1.0 - tr);
+                }
+
+                // 1. Emissive radiance + 2. Direct Sun Next-Event Estimation (NEE) with soft area-light shadows.
+                vec3 local_direct = fog_trans * mat.emissive;
+                if (ubo.sun_dir_intensity.w > 0.001) {
+                    vec3 brdf_sun = EvaluateDirectBrdf(mat, V, sun_dir);
+                    if (dot(brdf_sun, brdf_sun) > 1e-9) {
+                        float vis = TraceSoftSunShadow(hit_pos, geom_N, mask, (mat.translucency > 0.01), seed);
+                        local_direct += fog_trans * brdf_sun * sun_rad * vis;
+                    }
+                }
+                vec3 hit_contrib = throughput * local_direct;
+                if (bounce >= 1u) {
+                    float max_lum = last_bounce_is_mirror ? 8.0 : 4.5;
+                    hit_contrib = ClampRadianceLuminance(hit_contrib, max_lum);
+                    if (sharc_recording) {
+                        sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * local_direct, 6.0);
+                    }
+                }
+                sample_rad += hit_contrib;
+
+                // Add aerial perspective inscatter once on bounce 0.
+                if (bounce == 0u) {
+                    sample_rad += throughput * fog_inscatter;
+                    throughput *= fog_trans;
+                }
+
+                // If we hit the final bounce, add 3-tier DDGI diffuse indirect irradiance fallback & stop.
+                if (bounce == max_bounces) {
                     vec3 ddgi_irr = SampleDdgiIrradiance(hit_pos + geom_N * 0.05, mat.normal);
-                    vec3 ddgi_contrib = throughput * (diff_albedo / p_df) * ddgi_irr;
-                    ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 8.0 : 4.5);
+                    float diff_w = (1.0 - mat.metallic) * (1.0 - mat.transmission);
+                    vec3 local_ddgi = mat.albedo * diff_w * ddgi_irr;
+                    vec3 ddgi_contrib = throughput * local_ddgi;
+                    if (bounce >= 1u) {
+                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 8.0 : 4.5);
+                        if (sharc_recording) {
+                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * local_ddgi, 6.0);
+                        }
+                    }
                     sample_rad += ddgi_contrib;
                     break;
                 }
-                vec3 L_dir = SampleCosineHemisphere(mat.normal, seed);
-                if (dot(L_dir, geom_N) <= 0.0) L_dir = SampleCosineHemisphere(geom_N, seed);
-                throughput *= (diff_albedo / p_df);
-                ro = hit_pos + geom_N * 0.015;
-                rd = normalize(L_dir);
-                primary_specular_or_cam = false;
-                last_bounce_is_mirror = false;
+
+                // 3. Multi-Bounce Path Continuation:
+                //    Importance-sample Clearcoat / Glass Transmission / Specular GGX / Diffuse GI!
+                float NdotV = max(dot(mat.normal, V), 1e-4);
+
+                // Automotive Glass (mat 5): exact Fresnel reflection vs Beer-Lambert transmission into cabin.
+                if (mat.transmission > 0.01) {
+                    float f0_g = pow((mat.clearcoat_ior - 1.0) / (mat.clearcoat_ior + 1.0), 2.0);
+                    float Fg = FresnelSchlick(NdotV, vec3(f0_g)).x;
+                    float p_refl = clamp(Fg, 0.08, 0.92);
+                    if (Rand01(seed) < p_refl) {
+                        vec3 H = SampleGGXHalfVector(mat.normal, mat.clearcoat_rough, seed);
+                        vec3 L_refl = reflect(-V, H);
+                        if (dot(L_refl, geom_N) <= 0.0) L_refl = reflect(-V, geom_N);
+                        float step_f = min(Fg / p_refl, 4.0);
+                        throughput *= step_f;
+                        if (sharc_recording && bounce >= 1u) sharc_rec_tp *= step_f;
+                        ro = hit_pos + geom_N * 0.015;
+                        rd = normalize(L_refl);
+                        primary_specular_or_cam = true;
+                        last_bounce_is_mirror = true;
+                    } else {
+                        vec3 beer = exp(-mat.absorption * 0.45);
+                        vec3 step_v = ((1.0 - Fg) / (1.0 - p_refl)) * beer * mat.transmission;
+                        throughput *= step_v;
+                        if (sharc_recording && bounce >= 1u) sharc_rec_tp *= step_v;
+                        ro = hit_pos - geom_N * 0.02;
+                        rd = normalize(rd);
+                        primary_specular_or_cam = false;
+                        last_bounce_is_mirror = false;
+                    }
+                    continue;
+                }
+
+                // Compute lobe probabilities: Clearcoat, Base Specular, Diffuse.
+                float f0_cc = pow((mat.clearcoat_ior - 1.0) / (mat.clearcoat_ior + 1.0), 2.0);
+                float F_cc = (mat.clearcoat > 0.005) ? (FresnelSchlick(NdotV, vec3(f0_cc)).x * mat.clearcoat) : 0.0;
+
+                vec3 F0_base = mix(vec3(0.04), mat.albedo, mat.metallic);
+                vec3 F_base = FresnelSchlick(NdotV, F0_base) * (1.0 - F_cc);
+                float lum_spec = max(F_base.r, max(F_base.g, F_base.b));
+                vec3 diff_albedo = mat.albedo * (1.0 - mat.metallic) * (1.0 - F_cc) * (vec3(1.0) - F_base);
+                float lum_diff = max(diff_albedo.r, max(diff_albedo.g, diff_albedo.b));
+
+                float w_cc = F_cc * 1.4;
+                float w_sp = lum_spec;
+                float w_df = lum_diff;
+                float w_tot = max(w_cc + w_sp + w_df, 1e-4);
+
+                float p_cc = w_cc / w_tot;
+                float p_sp = w_sp / w_tot;
+                float xi = Rand01(seed);
+
+                if (xi < p_cc && p_cc > 0.005) {
+                    // Crisp clearcoat GGX reflection ray (car clearcoat / wet road puddle / window).
+                    vec3 H = SampleGGXHalfVector(mat.normal, mat.clearcoat_rough, seed);
+                    vec3 L_dir = reflect(-V, H);
+                    if (dot(L_dir, geom_N) <= 0.0) {
+                        L_dir = reflect(-V, geom_N);
+                        H = normalize(V + L_dir);
+                    }
+                    float VdotH = max(dot(V, H), 1e-4);
+                    float Fc_h = FresnelSchlick(VdotH, vec3(f0_cc)).x * mat.clearcoat;
+                    float step_f = min(Fc_h / max(p_cc, 0.02), 4.0);
+                    throughput *= step_f;
+                    if (sharc_recording && bounce >= 1u) sharc_rec_tp *= step_f;
+                    ro = hit_pos + geom_N * 0.015;
+                    rd = normalize(L_dir);
+                    primary_specular_or_cam = (mat.clearcoat_rough < 0.08);
+                    last_bounce_is_mirror = (mat.clearcoat_rough < 0.08);
+                } else if (xi < p_cc + p_sp && p_sp > 0.005) {
+                    // Basecoat metallic/dielectric GGX specular ray with rough microfacet firefly guard.
+                    vec3 H = SampleGGXHalfVector(mat.normal, mat.roughness, seed);
+                    vec3 L_dir = reflect(-V, H);
+                    if (dot(L_dir, geom_N) <= 0.0) {
+                        L_dir = reflect(-V, geom_N);
+                        H = normalize(V + L_dir);
+                    }
+                    float VdotH = max(dot(V, H), 1e-4);
+                    float NdotL = max(dot(mat.normal, L_dir), 1e-4);
+                    float NdotH = max(dot(mat.normal, H), 1e-4);
+                    vec3 F_h = FresnelSchlick(VdotH, F0_base) * (1.0 - F_cc);
+                    float G = GeometrySmith(NdotV, NdotL, mat.roughness);
+                    bool is_rough_ggx = (mat.roughness > 0.25);
+                    float denom = max(NdotV * NdotH, is_rough_ggx ? 1e-3 : 1e-4);
+                    vec3 weight = F_h * G * VdotH / denom;
+                    vec3 step_v;
+                    if (is_rough_ggx) {
+                        weight = min(weight, vec3(4.0));
+                        step_v = clamp(weight / max(p_sp, 0.05), vec3(0.0), vec3(2.8));
+                    } else {
+                        step_v = clamp(weight / max(p_sp, 0.02), vec3(0.0), vec3(4.0));
+                    }
+
+                    // Query SHaRC on rough glossy bounces (roughness >= 0.35) to share indirect radiance across cameras!
+                    if (sharc_enabled && mat.roughness >= 0.35 && !sharc_recording) {
+                        vec3 cached_rad;
+                        if (SharcQuery(hit_pos, geom_N, mat_id, cached_rad)) {
+                            local_sharc_hits += 1u;
+                            vec3 sharc_contrib = ClampRadianceLuminance(throughput * step_v * cached_rad, 6.0);
+                            sample_rad += sharc_contrib;
+                            break;
+                        } else {
+                            local_sharc_misses += 1u;
+                            sharc_recording = true;
+                            sharc_rec_pos = hit_pos;
+                            sharc_rec_n = geom_N;
+                            sharc_rec_mat = mat_id;
+                            sharc_rec_tp = vec3(1.0);
+                            sharc_rec_rad = vec3(0.0);
+                        }
+                    } else if (sharc_recording && bounce >= 1u) {
+                        sharc_rec_tp *= step_v;
+                    }
+
+                    throughput *= step_v;
+                    ro = hit_pos + geom_N * 0.015;
+                    rd = normalize(L_dir);
+                    primary_specular_or_cam = (mat.roughness < 0.12);
+                    last_bounce_is_mirror = (mat.roughness < 0.12);
+                } else {
+                    // Cosine-weighted Diffuse GI bounce.
+                    float p_df = max(1.0 - p_cc - p_sp, 0.05);
+                    vec3 diff_step = diff_albedo / p_df;
+
+                    // Query World-Space SHaRC before tracing secondary diffuse rays!
+                    if (sharc_enabled && !sharc_recording) {
+                        vec3 cached_rad;
+                        if (SharcQuery(hit_pos, geom_N, mat_id, cached_rad)) {
+                            local_sharc_hits += 1u;
+                            vec3 sharc_contrib = ClampRadianceLuminance(throughput * diff_step * cached_rad, 6.0);
+                            sample_rad += sharc_contrib;
+                            break;
+                        } else {
+                            local_sharc_misses += 1u;
+                            sharc_recording = true;
+                            sharc_rec_pos = hit_pos;
+                            sharc_rec_n = geom_N;
+                            sharc_rec_mat = mat_id;
+                            sharc_rec_tp = vec3(1.0);
+                            sharc_rec_rad = vec3(0.0);
+                        }
+                    } else if (sharc_recording && bounce >= 1u) {
+                        sharc_rec_tp *= diff_step;
+                    }
+
+                    // On bounce >= 1, blend in DDGI probe irradiance smoothly for low-noise multi-bounce GI!
+                    if (bounce >= 1u && ubo.cam_flags.z != 0u) {
+                        vec3 ddgi_irr = SampleDdgiIrradiance(hit_pos + geom_N * 0.05, mat.normal);
+                        vec3 ddgi_contrib = throughput * diff_step * ddgi_irr;
+                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 8.0 : 4.5);
+                        sample_rad += ddgi_contrib;
+                        if (sharc_recording) {
+                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * ddgi_irr, 6.0);
+                        }
+                        break;
+                    }
+                    vec3 L_dir = SampleCosineHemisphere(mat.normal, seed);
+                    if (dot(L_dir, geom_N) <= 0.0) L_dir = SampleCosineHemisphere(geom_N, seed);
+                    throughput *= diff_step;
+                    ro = hit_pos + geom_N * 0.015;
+                    rd = normalize(L_dir);
+                    primary_specular_or_cam = false;
+                    last_bounce_is_mirror = false;
+                }
+
+                // Clamp throughput & mild Russian Roulette after bounce 1.
+                throughput = min(throughput, vec3(6.0));
+                if (sharc_recording) {
+                    sharc_rec_tp = min(sharc_rec_tp, vec3(6.0));
+                }
+                if (bounce >= 1u) {
+                    float p_surv = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.1, 0.95);
+                    if (Rand01(seed) > p_surv) {
+                        break;
+                    }
+                    throughput /= p_surv;
+                    if (sharc_recording) {
+                        sharc_rec_tp /= p_surv;
+                    }
+                }
             }
 
-            // Clamp throughput & mild Russian Roulette after bounce 1.
-            throughput = min(throughput, vec3(6.0));
-            if (bounce >= 1u) {
-                float p_surv = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.1, 0.95);
-                if (Rand01(seed) > p_surv) {
-                    break;
-                }
-                throughput /= p_surv;
+            if (sharc_recording) {
+                SharcDeposit(sharc_rec_pos, sharc_rec_n, sharc_rec_mat, sharc_rec_rad);
             }
+
+            // Firefly clamping per sample (preserves bright headlights/sun while preventing extreme variance spikes).
+            sample_rad = clamp(sample_rad, vec3(0.0), vec3(45.0));
+            accum_radiance += sample_rad;
         }
 
-        // Firefly clamping per sample (preserves bright headlights/sun while preventing extreme variance spikes).
-        sample_rad = clamp(sample_rad, vec3(0.0), vec3(45.0));
-        accum_radiance += sample_rad;
+        if (!valid_pixel) {
+            imageStore(out_hdr_color, px, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(out_albedo, px, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(out_normal_depth, px, vec4(0.0, 0.0, 1.0, 0.0));
+            imageStore(out_ids, px, uvec4(0u, 0u, 0u, 0u));
+            imageStore(out_motion_vec, px, vec4(0.0, 0.0, 0.0, 0.0));
+        } else {
+            vec3 final_hdr = accum_radiance / float(spp);
+            imageStore(out_hdr_color, px, vec4(max(final_hdr, vec3(0.0)), 1.0));
+            imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), 1.0));
+            imageStore(out_normal_depth, px, vec4(primary_normal, primary_depth));
+            imageStore(out_ids, px, uvec4(primary_ids, 0u, 0u));
+            imageStore(out_motion_vec, px, vec4(primary_mv, 0.0, 0.0));
+        }
+
+        if (local_primary > 0u) atomicAdd(s_wg_primary, local_primary);
+        if (local_sharc_hits > 0u) atomicAdd(s_wg_hits, local_sharc_hits);
+        if (local_sharc_misses > 0u) atomicAdd(s_wg_misses, local_sharc_misses);
     }
 
-    if (!valid_pixel) {
-        imageStore(out_hdr_color, px, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(out_albedo, px, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(out_normal_depth, px, vec4(0.0, 0.0, 1.0, 0.0));
-        imageStore(out_ids, px, uvec4(0u, 0u, 0u, 0u));
-        return;
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        if (s_wg_primary > 0u) atomicAdd(sharc_stats.primary_rays, s_wg_primary);
+        if (s_wg_hits > 0u) atomicAdd(sharc_stats.sharc_hits, s_wg_hits);
+        if (s_wg_misses > 0u) atomicAdd(sharc_stats.sharc_misses, s_wg_misses);
     }
-
-    vec3 final_hdr = accum_radiance / float(spp);
-    imageStore(out_hdr_color, px, vec4(max(final_hdr, vec3(0.0)), 1.0));
-    imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), 1.0));
-    imageStore(out_normal_depth, px, vec4(primary_normal, primary_depth));
-    imageStore(out_ids, px, uvec4(primary_ids, 0u, 0u));
 }
+

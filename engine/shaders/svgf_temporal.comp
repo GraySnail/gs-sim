@@ -1,0 +1,208 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform SvgfTemporalPush {
+    uint width;
+    uint height;
+    uint has_prev_history;   // 0 = no valid previous frame yet, 1 = reproject from prev_*
+    uint reset_history;      // 1 = force clean history reset
+    float alpha_min;         // Minimum color blend weight (default 0.12)
+    float moments_alpha_min; // Minimum moments blend weight (default 0.20)
+    float max_rel_depth;     // Max relative depth diff for reprojection (default 0.05)
+    float min_normal_dot;    // Min normal dot product for reprojection (default 0.90)
+} pc;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D img_curr_hdr;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D img_curr_normal_depth;
+layout(set = 0, binding = 2, rg32ui) uniform readonly uimage2D img_curr_ids;
+layout(set = 0, binding = 3, rg16f) uniform readonly image2D img_curr_motion_vec;
+
+layout(set = 0, binding = 4, rgba32f) uniform readonly image2D img_prev_hdr;
+layout(set = 0, binding = 5, rg16f) uniform readonly image2D img_prev_moments;
+layout(set = 0, binding = 6, rg16f) uniform readonly image2D img_prev_variance_hist;
+layout(set = 0, binding = 7, rgba32f) uniform readonly image2D img_prev_normal_depth;
+layout(set = 0, binding = 8, rg32ui) uniform readonly uimage2D img_prev_ids;
+
+layout(set = 0, binding = 9, rgba32f) uniform writeonly image2D img_out_temporal_hdr;
+layout(set = 0, binding = 10, rg16f) uniform writeonly image2D img_out_moments_next;
+layout(set = 0, binding = 11, rg16f) uniform writeonly image2D img_out_variance_hist;
+layout(set = 0, binding = 12, rgba32f) uniform writeonly image2D img_out_hist_normal_depth;
+layout(set = 0, binding = 13, rg32ui) uniform writeonly uimage2D img_out_hist_ids;
+
+float Luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float ComputeSpatial3x3Variance(ivec2 px, float curr_z, vec3 curr_n, uvec2 curr_id, float curr_lum) {
+    float sum_l = curr_lum;
+    float sum_l2 = curr_lum * curr_lum;
+    float sum_w = 1.0;
+    uint curr_mat = curr_id.y & 0xFFFFu;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        int qy = px.y + dy;
+        if (qy < 0 || qy >= int(pc.height)) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int qx = px.x + dx;
+            if (qx < 0 || qx >= int(pc.width)) continue;
+            ivec2 q = ivec2(qx, qy);
+
+            vec4 q_nd = imageLoad(img_curr_normal_depth, q);
+            if (q_nd.w <= 0.0) continue;
+            uvec2 q_id = imageLoad(img_curr_ids, q).xy;
+            if (q_id.x != curr_id.x || (q_id.y & 0xFFFFu) != curr_mat) continue;
+
+            float rel_z = abs(q_nd.w - curr_z) / max(curr_z, 0.05);
+            if (rel_z > 0.08) continue;
+            vec3 q_n = normalize(q_nd.xyz + vec3(0.0, 0.0, 1e-6));
+            if (dot(curr_n, q_n) < 0.85) continue;
+
+            float ql = Luminance(max(imageLoad(img_curr_hdr, q).rgb, vec3(0.0)));
+            sum_l += ql;
+            sum_l2 += ql * ql;
+            sum_w += 1.0;
+        }
+    }
+
+    float m1 = sum_l / sum_w;
+    float m2 = sum_l2 / sum_w;
+    return max(0.0, m2 - m1 * m1);
+}
+
+bool ValidatePrevTap(ivec2 q, float curr_z, vec3 curr_n, uvec2 curr_id) {
+    if (q.x < 0 || q.y < 0 || q.x >= int(pc.width) || q.y >= int(pc.height)) {
+        return false;
+    }
+    vec4 prev_nd = imageLoad(img_prev_normal_depth, q);
+    if (prev_nd.w <= 0.0) {
+        return false;
+    }
+    uvec2 prev_id = imageLoad(img_prev_ids, q).xy;
+    if (prev_id.x != curr_id.x) {
+        return false;
+    }
+    if ((prev_id.y & 0xFFFFu) != (curr_id.y & 0xFFFFu)) {
+        return false;
+    }
+    float rel_z = abs(prev_nd.w - curr_z) / max(curr_z, 0.05);
+    if (rel_z >= pc.max_rel_depth) {
+        return false;
+    }
+    vec3 prev_n = normalize(prev_nd.xyz + vec3(0.0, 0.0, 1e-6));
+    if (dot(curr_n, prev_n) <= pc.min_normal_dot) {
+        return false;
+    }
+    return true;
+}
+
+void main() {
+    uint u = gl_GlobalInvocationID.x;
+    uint v = gl_GlobalInvocationID.y;
+    if (u >= pc.width || v >= pc.height) {
+        return;
+    }
+
+    ivec2 px = ivec2(u, v);
+    vec4 curr_hdr = imageLoad(img_curr_hdr, px);
+    vec3 curr_rgb = max(curr_hdr.rgb, vec3(0.0));
+    vec4 curr_nd = imageLoad(img_curr_normal_depth, px);
+    uvec4 curr_id_full = imageLoad(img_curr_ids, px);
+    uvec2 curr_id = curr_id_full.xy;
+
+    // Persist current G-buffer into this camera's isolated temporal history slot.
+    imageStore(img_out_hist_normal_depth, px, curr_nd);
+    imageStore(img_out_hist_ids, px, curr_id_full);
+
+    float curr_lum = Luminance(curr_rgb);
+    float curr_z = curr_nd.w;
+
+    // Sky or invalid fisheye pixels bypass temporal reprojection cleanly.
+    if (curr_z <= 0.0) {
+        imageStore(img_out_temporal_hdr, px, vec4(curr_rgb, 1.0));
+        imageStore(img_out_moments_next, px, vec4(curr_lum, curr_lum * curr_lum, 0.0, 0.0));
+        imageStore(img_out_variance_hist, px, vec4(0.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 curr_n = normalize(curr_nd.xyz + vec3(0.0, 0.0, 1e-6));
+    float spatial_var = ComputeSpatial3x3Variance(px, curr_z, curr_n, curr_id, curr_lum);
+
+    if (pc.has_prev_history == 0u || pc.reset_history != 0u) {
+        imageStore(img_out_temporal_hdr, px, vec4(curr_rgb, 1.0));
+        imageStore(img_out_moments_next, px, vec4(curr_lum, curr_lum * curr_lum, 0.0, 0.0));
+        imageStore(img_out_variance_hist, px, vec4(min(spatial_var, 1000.0), 1.0, 0.0, 0.0));
+        return;
+    }
+
+    // Reproject using screen-space motion vector (mv = curr_px - prev_px).
+    vec2 mv = imageLoad(img_curr_motion_vec, px).xy;
+    vec2 prev_pos = vec2(float(px.x), float(px.y)) - mv;
+
+    bool in_bounds = (prev_pos.x >= -0.5 && prev_pos.y >= -0.5 &&
+                      prev_pos.x <= float(pc.width) - 0.5 && prev_pos.y <= float(pc.height) - 0.5);
+
+    vec3 sum_hdr = vec3(0.0);
+    vec2 sum_moments = vec2(0.0);
+    float sum_hlen = 0.0;
+    float sum_w = 0.0;
+
+    if (in_bounds) {
+        ivec2 p0 = ivec2(floor(prev_pos));
+        vec2 frac = clamp(prev_pos - vec2(p0), vec2(0.0), vec2(1.0));
+        float wx[2] = float[2](1.0 - frac.x, frac.x);
+        float wy[2] = float[2](1.0 - frac.y, frac.y);
+
+        for (int dy = 0; dy <= 1; ++dy) {
+            for (int dx = 0; dx <= 1; ++dx) {
+                ivec2 q = p0 + ivec2(dx, dy);
+                if (!ValidatePrevTap(q, curr_z, curr_n, curr_id)) {
+                    continue;
+                }
+                float w = wx[dx] * wy[dy];
+                if (w <= 1e-5) continue;
+
+                vec3 ph = max(imageLoad(img_prev_hdr, q).rgb, vec3(0.0));
+                vec2 pm = max(imageLoad(img_prev_moments, q).xy, vec2(0.0));
+                float phlen = max(imageLoad(img_prev_variance_hist, q).y, 1.0);
+
+                sum_hdr += ph * w;
+                sum_moments += pm * w;
+                sum_hlen += phlen * w;
+                sum_w += w;
+            }
+        }
+    }
+
+    if (sum_w > 1e-4) {
+        vec3 prev_col = sum_hdr / sum_w;
+        vec2 prev_m = sum_moments / sum_w;
+        float prev_hlen = sum_hlen / sum_w;
+
+        float history_len = min(prev_hlen + 1.0, 32.0);
+        float alpha = max(pc.alpha_min, 1.0 / history_len);
+        float alpha_m = max(pc.moments_alpha_min, 1.0 / history_len);
+
+        vec3 temporal_hdr = mix(prev_col, curr_rgb, alpha);
+        vec2 curr_m = vec2(curr_lum, curr_lum * curr_lum);
+        vec2 next_m = mix(prev_m, curr_m, alpha_m);
+        float temporal_var = max(0.0, next_m.y - next_m.x * next_m.x);
+
+        // Blend spatial variance during short history warmup (< 4 frames) per SVGF.
+        float var_out = temporal_var;
+        if (history_len < 4.0) {
+            float spatial_w = clamp((4.0 - history_len) / 4.0, 0.0, 1.0);
+            var_out = mix(temporal_var, max(temporal_var, spatial_var), spatial_w);
+        }
+
+        imageStore(img_out_temporal_hdr, px, vec4(max(temporal_hdr, vec3(0.0)), 1.0));
+        imageStore(img_out_moments_next, px, vec4(next_m.x, next_m.y, 0.0, 0.0));
+        imageStore(img_out_variance_hist, px, vec4(min(var_out, 1000.0), history_len, 0.0, 0.0));
+    } else {
+        // Strict disocclusion rejection: start fresh history cleanly with zero ghosting.
+        imageStore(img_out_temporal_hdr, px, vec4(curr_rgb, 1.0));
+        imageStore(img_out_moments_next, px, vec4(curr_lum, curr_lum * curr_lum, 0.0, 0.0));
+        imageStore(img_out_variance_hist, px, vec4(min(spatial_var, 1000.0), 1.0, 0.0, 0.0));
+    }
+}

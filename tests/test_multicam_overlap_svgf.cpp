@@ -1,0 +1,602 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "engine/assets/mesh_asset.hpp"
+#include "engine/core/math/geo_coord.hpp"
+#include "engine/core/math/math_types.hpp"
+#include "engine/renderer/raytracing/photoreal_vulkan_renderer.hpp"
+#include "engine/rhi/vulkan/vulkan_context.hpp"
+#include "sensors/camera/distortion/ray_lut.hpp"
+#include "sensors/camera/models/camera_models.hpp"
+
+namespace gs {
+namespace {
+
+std::string AssetLibraryPath() {
+#ifdef GS_SOURCE_DIR
+    return (std::filesystem::path(GS_SOURCE_DIR) / "asset_library").string();
+#else
+    return "asset_library";
+#endif
+}
+
+MeshGeometry MakeBoxMesh(const Vec3f& mn, const Vec3f& mx,
+                         uint32_t material_id, uint32_t semantic_id, uint32_t part_id = 0) {
+    MeshGeometry g;
+    auto add_quad = [&](Vec3f p0, Vec3f p1, Vec3f p2, Vec3f p3, Vec3f n) {
+        uint32_t base = static_cast<uint32_t>(g.vertices.size());
+        g.vertices.push_back({p0, n, {0.0f, 0.0f}});
+        g.vertices.push_back({p1, n, {1.0f, 0.0f}});
+        g.vertices.push_back({p2, n, {1.0f, 1.0f}});
+        g.vertices.push_back({p3, n, {0.0f, 1.0f}});
+        g.indices.insert(g.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+        PrimitiveMapping pm{};
+        pm.part_id = part_id;
+        pm.material_id = material_id;
+        pm.semantic_class_id = semantic_id;
+        g.primitive_mappings.push_back(pm);
+        g.primitive_mappings.push_back(pm);
+    };
+
+    add_quad({mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z}, {mx.x, mx.y, mx.z}, {mn.x, mx.y, mx.z}, {0, 0, 1});
+    add_quad({mn.x, mx.y, mn.z}, {mx.x, mx.y, mn.z}, {mx.x, mn.y, mn.z}, {mn.x, mn.y, mn.z}, {0, 0, -1});
+    add_quad({mx.x, mn.y, mn.z}, {mx.x, mx.y, mn.z}, {mx.x, mx.y, mx.z}, {mx.x, mn.y, mx.z}, {1, 0, 0});
+    add_quad({mn.x, mx.y, mn.z}, {mn.x, mn.y, mn.z}, {mn.x, mn.y, mx.z}, {mn.x, mx.y, mx.z}, {-1, 0, 0});
+    add_quad({mx.x, mx.y, mn.z}, {mn.x, mx.y, mn.z}, {mn.x, mx.y, mx.z}, {mx.x, mx.y, mx.z}, {0, 1, 0});
+    add_quad({mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mx.x, mn.y, mx.z}, {mn.x, mn.y, mx.z}, {0, -1, 0});
+
+    g.RecomputeBounds();
+    return g;
+}
+
+void BuildUrbanAvScene(std::vector<PhotorealMeshInput>& meshes,
+                       std::vector<PhotorealInstanceInput>& instances) {
+    meshes.clear();
+    instances.clear();
+
+    // Mesh 1: Asphalt road (mat=1)
+    meshes.push_back({1u, MakeBoxMesh({-20.0f, -8.0f, -0.15f}, {90.0f, 8.0f, 0.0f}, 1u, SemanticClassId::kRoad)});
+    // Mesh 2: Concrete sidewalk slab (mat=2)
+    meshes.push_back({2u, MakeBoxMesh({-20.0f, -3.0f, 0.0f}, {90.0f, 3.0f, 0.18f}, 2u, SemanticClassId::kCurb)});
+    // Mesh 3: Sedan body block (mat=4 clearcoat crimson)
+    meshes.push_back({3u, MakeBoxMesh({-2.2f, -0.95f, 0.25f}, {2.2f, 0.95f, 1.45f}, 4u, SemanticClassId::kVehicle)});
+    // Mesh 4: Architectural building block (mat=11)
+    meshes.push_back({4u, MakeBoxMesh({-6.0f, -5.0f, 0.0f}, {6.0f, 5.0f, 14.0f}, 11u, SemanticClassId::kBuilding)});
+    // Mesh 5: Tall vertical street pole / sign mast (mat=18 satin aluminum)
+    meshes.push_back({5u, MakeBoxMesh({-0.18f, -0.18f, 0.0f}, {0.18f, 0.18f, 7.0f}, 18u, SemanticClassId::kTrafficSign)});
+
+    // Road + Sidewalks
+    instances.push_back({1u, 10u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu});
+    instances.push_back({2u, 11u, Transform3f{{0.0f, 11.0f, 0.0f}, Quatf::Identity()}, {1, 1, 1}, 0u, 0u, {}, 0xFFu});
+    instances.push_back({2u, 12u, Transform3f{{0.0f, -11.0f, 0.0f}, Quatf::Identity()}, {1, 1, 1}, 0u, 0u, {}, 0xFFu});
+    // Lead sedan directly ahead
+    instances.push_back({3u, 20u, Transform3f{{14.0f, -1.0f, 0.0f}, Quatf::Identity()}, {1, 1, 1},
+                         0u, 0u, {0.68f, 0.08f, 0.06f, 1.0f}, 0xFFu});
+    // Roadside buildings flanking the corridor
+    instances.push_back({4u, 30u, Transform3f{{24.0f, 18.0f, 0.0f}, Quatf::Identity()}, {1, 1, 1}, 0u, 0u, {}, 0xFFu});
+    instances.push_back({4u, 31u, Transform3f{{26.0f, -18.0f, 0.0f}, Quatf::Identity()}, {1, 1, 1}, 0u, 0u, {}, 0xFFu});
+    // Vertical pole ahead-left for rolling shutter skew testing
+    instances.push_back({5u, 40u, Transform3f{{11.0f, 0.4f, 0.0f}, Quatf::Identity()}, {1, 1, 1}, 0u, 0u, {}, 0xFFu});
+}
+
+double Luminance(const Vec4f& c) {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+}
+
+double MeanInstanceLuminance(const PhotorealRenderOutput& out, uint32_t inst_id, uint32_t* count_out = nullptr) {
+    double sum = 0.0;
+    uint32_t cnt = 0;
+    for (size_t i = 0; i < out.hdr_color.size() && i < out.instance_ids.size(); ++i) {
+        if (out.instance_ids[i] == inst_id) {
+            sum += Luminance(out.hdr_color[i]);
+            cnt++;
+        }
+    }
+    if (count_out) *count_out = cnt;
+    return (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
+}
+
+double MeanRgbLuminance(const std::vector<uint8_t>& rgb24) {
+    const size_t n = rgb24.size() / 3;
+    if (n == 0) return 0.0;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double r = static_cast<double>(rgb24[i * 3 + 0]) / 255.0;
+        double g = static_cast<double>(rgb24[i * 3 + 1]) / 255.0;
+        double b = static_cast<double>(rgb24[i * 3 + 2]) / 255.0;
+        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    return sum / static_cast<double>(n);
+}
+
+double ComputeLocalSpatialVariance(const std::vector<Vec4f>& img,
+                                   const std::vector<uint32_t>& inst_ids,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t target_inst_id) {
+    double sum_sq = 0.0;
+    uint64_t count = 0;
+    for (uint32_t y = 1; y + 1 < height; ++y) {
+        for (uint32_t x = 1; x + 1 < width; ++x) {
+            size_t i = static_cast<size_t>(y) * width + x;
+            if (inst_ids[i] != target_inst_id) continue;
+            if (inst_ids[i - 1] != target_inst_id || inst_ids[i + 1] != target_inst_id ||
+                inst_ids[i - width] != target_inst_id || inst_ids[i + width] != target_inst_id) {
+                continue;
+            }
+            double lc = Luminance(img[i]);
+            double mean = 0.25 * (Luminance(img[i - 1]) + Luminance(img[i + 1]) +
+                                  Luminance(img[i - width]) + Luminance(img[i + width]));
+            double diff = lc - mean;
+            sum_sq += diff * diff;
+            count++;
+        }
+    }
+    return (count > 0) ? (sum_sq / static_cast<double>(count)) : 0.0;
+}
+
+bool InitRendererWithScene(VulkanContext& ctx,
+                           PhotorealVulkanRenderer& renderer,
+                           std::vector<PhotorealMeshInput>& meshes,
+                           std::vector<PhotorealInstanceInput>& instances,
+                           std::string* err_out) {
+    VulkanContextConfig cfg{};
+    cfg.app_name = "gs_multicam_svgf_test";
+    cfg.require_hardware_rt = true;
+    VulkanInitResult init = ctx.Initialize(cfg);
+    if (!init.ok) {
+        if (err_out) *err_out = init.message;
+        return false;
+    }
+    if (!renderer.Initialize(&ctx, AssetLibraryPath(), "", err_out)) {
+        return false;
+    }
+    BuildUrbanAvScene(meshes, instances);
+    if (!renderer.UploadSceneMeshesAndInstances(meshes, instances, err_out)) {
+        return false;
+    }
+    PhotorealEnvConfig env = PhotorealEnvConfig::FromPreset(
+        PhotorealEnvPreset::kDaySunny, AssetLibraryPath());
+    env.spp = 2;
+    env.max_bounces = 3;
+    env.enable_ddgi = true;
+    env.enable_denoiser = true;
+    env.enable_bloom = false;
+    return renderer.SetEnvironment(env, err_out);
+}
+
+// ============================================================================
+// 1. Overlapping 3-Camera AV Suite (Front 60 deg + Front-Left 100 deg + Fisheye 190 deg)
+//    Verifies narrow-FOV-first SHaRC population, hit ratio > 15%, brightness consistency,
+//    and public Vulkan resource accessors / UnloadUnusedMeshes.
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, ThreeOverlappingAvCamerasShareSharcAndStayConsistent) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    // Verify public Vulkan resource accessors exposed for downstream streaming/ranging modules.
+    EXPECT_EQ(renderer.Context(), &ctx);
+    EXPECT_NE(renderer.TlasHandle(), VK_NULL_HANDLE);
+    EXPECT_NE(renderer.VertexBuffer(), VK_NULL_HANDLE);
+    EXPECT_NE(renderer.IndexBuffer(), VK_NULL_HANDLE);
+    EXPECT_NE(renderer.TriMetaBuffer(), VK_NULL_HANDLE);
+    EXPECT_NE(renderer.InstanceDescBuffer(), VK_NULL_HANDLE);
+    EXPECT_EQ(renderer.ActiveInstanceCount(), static_cast<uint32_t>(instances.size()));
+
+    // Build 190-deg OpenCV Fisheye LUT.
+    OpenCvFisheyeParams fp{};
+    fp.intrinsics = {224, 168, 60.0f, 60.0f, 111.5f, 83.5f, 0.0f};
+    fp.k1 = -0.02f;
+    fp.k2 = 0.004f;
+    fp.max_fov_rad = 190.0f * kPiF / 180.0f;
+    OpenCvFisheyeCameraModel fisheye_model(fp);
+    RayLutCache lut_cache;
+    auto fish_lut = lut_cache.GetOrBuild(RayLutKey::FromOpenCvFisheye(fisheye_model), fisheye_model);
+    ASSERT_NE(fish_lut, nullptr);
+
+    // Intentionally pass cameras in WIDE-FIRST order to verify RenderCameraSuite sorts narrow-FOV-first!
+    std::vector<PhotorealCameraView> views(3);
+
+    // View 0: Front 190-deg Fisheye
+    views[0].camera_id = "surround_front_190";
+    views[0].projection_kind = CameraProjectionKind::kFisheye;
+    views[0].width = 224;
+    views[0].height = 168;
+    views[0].ray_lut = fish_lut;
+    views[0].t_world_cam = MakeForwardCameraExtrinsics({0.4f, 0.0f, 1.35f}, 0.0f);
+    views[0].enable_sharc = true;
+    views[0].enable_svgf = true;
+    views[0].frame_index = 1;
+
+    // View 1: Front-Left 100-deg HFOV (yawed +18 deg left, overlaps strongly with Front 60 deg)
+    views[1].camera_id = "front_left_100";
+    views[1].projection_kind = CameraProjectionKind::kPerspective;
+    views[1].width = 240;
+    views[1].height = 135;
+    float fx100 = 0.5f * 240.0f / std::tan(50.0f * kPiF / 180.0f);  // 100 deg HFOV
+    views[1].intrinsics = {240, 135, fx100, fx100, 119.5f, 67.0f, 0.0f};
+    views[1].t_world_cam = MakeForwardCameraExtrinsics({0.1f, 0.35f, 1.45f}, 18.0f * kPiF / 180.0f);
+    views[1].enable_sharc = true;
+    views[1].enable_svgf = true;
+    views[1].frame_index = 1;
+
+    // View 2: Front Narrow 60-deg HFOV (highest angular density -> rendered first internally!)
+    views[2].camera_id = "front_narrow_60";
+    views[2].projection_kind = CameraProjectionKind::kPerspective;
+    views[2].width = 240;
+    views[2].height = 135;
+    float fx60 = 0.5f * 240.0f / std::tan(30.0f * kPiF / 180.0f);   // 60 deg HFOV
+    views[2].intrinsics = {240, 135, fx60, fx60, 119.5f, 67.0f, 0.0f};
+    views[2].t_world_cam = MakeForwardCameraExtrinsics({0.0f, 0.0f, 1.50f}, 0.0f);
+    views[2].enable_sharc = true;
+    views[2].enable_svgf = true;
+    views[2].frame_index = 1;
+
+    std::vector<PhotorealRenderOutput> outputs;
+    MultiCamOverlapStats stats{};
+    ASSERT_TRUE(renderer.RenderCameraSuite(views, outputs, &stats, &err)) << err;
+    ASSERT_EQ(outputs.size(), 3u);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(outputs[i].ok) << "Camera " << i << ": " << outputs[i].message;
+    }
+
+    EXPECT_EQ(stats.overlap_camera_pairs, 3u) << "All 3 front-hemisphere AV cameras overlap pairwise";
+    EXPECT_GT(stats.total_primary_rays, 50000u);
+    EXPECT_GT(stats.sharc_cache_hits, 0u) << "Overlapping wide/fisheye cameras must hit SHaRC cells populated by Front 60 deg";
+    EXPECT_GT(stats.secondary_rays_saved_ratio, 0.15)
+        << "Expected > 15% secondary bounce rays saved via SHaRC! hits="
+        << stats.sharc_cache_hits << " misses=" << stats.sharc_cache_misses
+        << " ratio=" << stats.secondary_rays_saved_ratio;
+    EXPECT_GT(stats.total_suite_gpu_ms, 0.0);
+
+    // Cross-camera brightness consistency on shared road surface (instance_id == 10).
+    uint32_t cnt_fish = 0, cnt_fl = 0, cnt_front = 0;
+    double lum_fish = MeanInstanceLuminance(outputs[0], 10u, &cnt_fish);
+    double lum_fl = MeanInstanceLuminance(outputs[1], 10u, &cnt_fl);
+    double lum_front = MeanInstanceLuminance(outputs[2], 10u, &cnt_front);
+    ASSERT_GT(cnt_fish, 2000u);
+    ASSERT_GT(cnt_fl, 2000u);
+    ASSERT_GT(cnt_front, 2000u);
+    EXPECT_GT(lum_front, 0.05);
+    EXPECT_GT(lum_fl, 0.05);
+    EXPECT_GT(lum_fish, 0.05);
+
+    double rel_diff_fl = std::abs(lum_fl - lum_front) / std::max(lum_front, 1e-4);
+    double rel_diff_fish = std::abs(lum_fish - lum_front) / std::max(lum_front, 1e-4);
+    EXPECT_LT(rel_diff_fl, 0.35)
+        << "Front-Left 100 deg vs Front 60 deg road brightness should stay consistent! front="
+        << lum_front << " fl=" << lum_fl;
+    EXPECT_LT(rel_diff_fish, 0.45)
+        << "Front-Fisheye 190 deg vs Front 60 deg road brightness should stay consistent! front="
+        << lum_front << " fish=" << lum_fish;
+
+    // Verify UnloadUnusedMeshes cleanly frees an unused BLAS without disrupting active meshes.
+    meshes.push_back({99u, MakeBoxMesh({-1, -1, 0}, {1, 1, 2}, 2u, SemanticClassId::kBuilding)});
+    ASSERT_TRUE(renderer.UploadSceneMeshesAndInstances(meshes, instances, &err)) << err;
+    EXPECT_TRUE(renderer.UnloadUnusedMeshes({1u, 2u, 3u, 4u, 5u}));
+}
+
+// ============================================================================
+// 2. SVGF Multi-Frame Temporal Accumulation, Motion Vectors & Clean Reset
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, SvgfTemporalReducesNoiseAndResetsCleanly) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    // Disable spatial A-Trous and use 1 SPP so we measure pure SVGF temporal noise reduction directly!
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 3;
+    env.enable_denoiser = false;
+    env.enable_bloom = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    PhotorealCameraView view{};
+    view.camera_id = "front_svgf";
+    view.projection_kind = CameraProjectionKind::kPerspective;
+    view.width = 240;
+    view.height = 135;
+    view.intrinsics = {240, 135, 200.0f, 200.0f, 119.5f, 67.0f, 0.0f};
+    view.t_world_cam = MakeForwardCameraExtrinsics({0.0f, -0.5f, 1.45f});
+    view.enable_svgf = true;
+    view.enable_sharc = false;  // Isolate pure Monte Carlo path noise -> SVGF temporal convergence
+    view.readback_hdr = true;
+    view.readback_ids = true;
+    view.readback_motion_vectors = true;
+
+    std::vector<double> road_variances;
+    PhotorealRenderOutput out{};
+    for (uint32_t f = 0; f < 4; ++f) {
+        view.frame_index = f;
+        view.has_prev_pose = (f > 0);
+        view.prev_t_world_cam = view.t_world_cam;
+        ASSERT_TRUE(renderer.RenderCamera(view, out, &err)) << err;
+        ASSERT_TRUE(out.ok);
+        double var = ComputeLocalSpatialVariance(out.hdr_color, out.instance_ids, view.width, view.height, 10u);
+        road_variances.push_back(var);
+    }
+
+    ASSERT_GT(road_variances[0], 0.0);
+    EXPECT_LT(road_variances[3], road_variances[0] * 0.72)
+        << "SVGF multi-frame temporal accumulation must reduce noise variance vs frame 1! f0="
+        << road_variances[0] << " f3=" << road_variances[3];
+
+    // Verify non-zero screen-space motion vectors when ego moves forward smoothly.
+    PhotorealCameraView moving_view = view;
+    moving_view.frame_index = 4;
+    moving_view.prev_t_world_cam = view.t_world_cam;
+    moving_view.t_world_cam = MakeForwardCameraExtrinsics({0.35f, -0.5f, 1.45f});
+    moving_view.has_prev_pose = true;
+    PhotorealRenderOutput moving_out{};
+    ASSERT_TRUE(renderer.RenderCamera(moving_view, moving_out, &err)) << err;
+    ASSERT_EQ(moving_out.motion_vectors.size(), static_cast<size_t>(view.width) * view.height);
+
+    double mv_mag_sum = 0.0;
+    uint32_t mv_road_cnt = 0;
+    for (size_t i = 0; i < moving_out.motion_vectors.size(); ++i) {
+        if (moving_out.instance_ids[i] == 10u) {
+            const auto& mv = moving_out.motion_vectors[i];
+            ASSERT_TRUE(std::isfinite(mv.x) && std::isfinite(mv.y));
+            mv_mag_sum += std::hypot(mv.x, mv.y);
+            mv_road_cnt++;
+        }
+    }
+    ASSERT_GT(mv_road_cnt, 2000u);
+    EXPECT_GT(mv_mag_sum / static_cast<double>(mv_road_cnt), 0.25)
+        << "Forward ego motion must generate non-zero road screen-space motion vectors";
+
+    // Reset temporal history and move the lead car away -> verify zero ghosting on old car pixels!
+    uint64_t gen_before = renderer.TemporalHistory().WorldGeneration();
+    renderer.ResetTemporalHistory("front_svgf");
+    EXPECT_GT(renderer.TemporalHistory().WorldGeneration(), gen_before);
+
+    // Move lead car far off to the side so its previous pixels now show open asphalt road.
+    instances[3].transform.translation.y = 40.0f;
+    ASSERT_TRUE(renderer.UpdateInstances(instances, &err)) << err;
+
+    PhotorealCameraView post_reset_view = view;
+    post_reset_view.frame_index = 10;
+    post_reset_view.has_prev_pose = false;
+    post_reset_view.readback_raw_hdr = true;
+    PhotorealRenderOutput post_reset_out{};
+    ASSERT_TRUE(renderer.RenderCamera(post_reset_view, post_reset_out, &err)) << err;
+    ASSERT_EQ(post_reset_out.hdr_color.size(), post_reset_out.raw_hdr_color.size());
+
+    // After ResetTemporalHistory with spatial denoiser off, SVGF output must equal fresh raw HDR (zero ghosting!).
+    double max_ghost_diff = 0.0;
+    for (size_t i = 0; i < post_reset_out.hdr_color.size(); ++i) {
+        double d = std::abs(Luminance(post_reset_out.hdr_color[i]) - Luminance(post_reset_out.raw_hdr_color[i]));
+        max_ghost_diff = std::max(max_ghost_diff, d);
+    }
+    EXPECT_LT(max_ghost_diff, 1e-3)
+        << "After ResetTemporalHistory(), frame 1 must show zero residual ghosting from prior frames";
+}
+
+// ============================================================================
+// 3. Rolling Shutter Horizontal Skew & Motion Blur Verification
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, RollingShutterProducesMeasurableHorizontalSkewOnVerticalPole) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 2;
+    env.enable_denoiser = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    Transform3f pose_start = MakeForwardCameraExtrinsics({0.0f, 0.0f, 1.5f}, 0.0f);
+    // Lateral camera motion (+2.2m left) + mild yaw during 30ms row readout.
+    Transform3f pose_end = MakeForwardCameraExtrinsics({0.0f, 2.2f, 1.5f}, -6.0f * kPiF / 180.0f);
+
+    auto measure_pole_skew = [&](const PhotorealRenderOutput& out,
+                                 double& x_top_out, double& x_bot_out,
+                                 uint32_t& top_cnt_out, uint32_t& bot_cnt_out) {
+        std::vector<uint32_t> pole_rows;
+        for (uint32_t y = 0; y < out.height; ++y) {
+            for (uint32_t x = 0; x < out.width; ++x) {
+                if (out.instance_ids[static_cast<size_t>(y) * out.width + x] == 40u) {
+                    pole_rows.push_back(y);
+                    break;
+                }
+            }
+        }
+        if (pole_rows.size() < 10) {
+            top_cnt_out = 0;
+            bot_cnt_out = 0;
+            return;
+        }
+        uint32_t y_min = pole_rows.front();
+        uint32_t y_max = pole_rows.back();
+        uint32_t band = std::max(3u, (y_max - y_min) / 5u);
+
+        double top_x_sum = 0.0, bot_x_sum = 0.0;
+        uint32_t tc = 0, bc = 0;
+        for (uint32_t y = y_min; y <= y_min + band && y < out.height; ++y) {
+            for (uint32_t x = 0; x < out.width; ++x) {
+                if (out.instance_ids[static_cast<size_t>(y) * out.width + x] == 40u) {
+                    top_x_sum += static_cast<double>(x);
+                    tc++;
+                }
+            }
+        }
+        for (uint32_t y = (y_max > band ? y_max - band : 0); y <= y_max && y < out.height; ++y) {
+            for (uint32_t x = 0; x < out.width; ++x) {
+                if (out.instance_ids[static_cast<size_t>(y) * out.width + x] == 40u) {
+                    bot_x_sum += static_cast<double>(x);
+                    bc++;
+                }
+            }
+        }
+        top_cnt_out = tc;
+        bot_cnt_out = bc;
+        x_top_out = (tc > 0) ? (top_x_sum / static_cast<double>(tc)) : 0.0;
+        x_bot_out = (bc > 0) ? (bot_x_sum / static_cast<double>(bc)) : 0.0;
+    };
+
+    PhotorealCameraView view{};
+    view.camera_id = "front_shutter";
+    view.projection_kind = CameraProjectionKind::kPerspective;
+    view.width = 240;
+    view.height = 180;
+    view.intrinsics = {240, 180, 210.0f, 210.0f, 119.5f, 89.5f, 0.0f};
+    view.t_world_cam = pose_start;
+    view.enable_svgf = false;
+    view.enable_sharc = false;
+    view.shutter.t_world_cam_end = pose_end;
+    view.shutter.row_readout_time_s = 0.030f;
+
+    // 3A. Global shutter baseline: vertical pole must remain vertical.
+    view.shutter.enable_rolling_shutter = false;
+    PhotorealRenderOutput out_global{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_global, &err)) << err;
+    double gx_top = 0.0, gx_bot = 0.0;
+    uint32_t gtc = 0, gbc = 0;
+    measure_pole_skew(out_global, gx_top, gx_bot, gtc, gbc);
+    ASSERT_GT(gtc, 5u);
+    ASSERT_GT(gbc, 5u);
+    double global_skew = std::abs(gx_bot - gx_top);
+    EXPECT_LT(global_skew, 2.0) << "Global shutter pole must stay vertical! top=" << gx_top << " bot=" << gx_bot;
+
+    // 3B. Rolling shutter enabled: bottom rows read out later -> measurable horizontal skew!
+    view.shutter.enable_rolling_shutter = true;
+    PhotorealRenderOutput out_rs{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_rs, &err)) << err;
+    double rx_top = 0.0, rx_bot = 0.0;
+    uint32_t rtc = 0, rbc = 0;
+    measure_pole_skew(out_rs, rx_top, rx_bot, rtc, rbc);
+    ASSERT_GT(rtc, 5u);
+    ASSERT_GT(rbc, 5u);
+    double rolling_skew = std::abs(rx_bot - rx_top);
+    EXPECT_GT(rolling_skew, 5.0)
+        << "Rolling shutter must produce measurable horizontal skew on vertical pole! top="
+        << rx_top << " bot=" << rx_bot;
+    EXPECT_GT(rolling_skew, global_skew + 4.0);
+
+    // 3C. Motion blur enabled: jittered exposure across SPP samples produces clean finite HDR output.
+    env.spp = 4;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+    view.shutter.enable_rolling_shutter = false;
+    view.shutter.enable_motion_blur = true;
+    view.shutter.exposure_time_s = 0.020f;
+    PhotorealRenderOutput out_mb{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_mb, &err)) << err;
+    ASSERT_TRUE(out_mb.ok);
+    for (const auto& px : out_mb.hdr_color) {
+        ASSERT_TRUE(std::isfinite(px.x) && std::isfinite(px.y) && std::isfinite(px.z));
+    }
+}
+
+// ============================================================================
+// 4. Auto-Exposure Convergence from Under-Exposed & Over-Exposed Initial States
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, AutoExposureConvergesFromUnderAndOverExposedStarts) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    PhotorealCameraView view{};
+    view.camera_id = "front_ae";
+    view.projection_kind = CameraProjectionKind::kPerspective;
+    view.width = 160;
+    view.height = 90;
+    view.intrinsics = {160, 90, 140.0f, 140.0f, 79.5f, 44.5f, 0.0f};
+    view.t_world_cam = MakeForwardCameraExtrinsics({0.0f, -0.5f, 1.45f});
+    view.enable_svgf = false;
+    view.enable_sharc = false;
+    view.shutter.enable_auto_exposure = true;
+    view.shutter.ae_target_luma = 0.22f;
+    view.shutter.ae_adapt_speed = 0.40f;
+
+    // 4A. Severely under-exposed start (exposure = 0.04) -> converges upward smoothly.
+    PhotorealEnvConfig under_env = renderer.Environment();
+    under_env.spp = 1;
+    under_env.enable_denoiser = false;
+    under_env.exposure = 0.04f;
+    ASSERT_TRUE(renderer.SetEnvironment(under_env, &err)) << err;
+
+    std::vector<float> under_exps;
+    double under_rgb_first = 0.0, under_rgb_last = 0.0;
+    for (uint32_t f = 0; f < 7; ++f) {
+        view.frame_index = f;
+        PhotorealRenderOutput out{};
+        ASSERT_TRUE(renderer.RenderCamera(view, out, &err)) << err;
+        under_exps.push_back(out.adapted_exposure);
+        if (f == 0) under_rgb_first = MeanRgbLuminance(out.encoded_color);
+        if (f == 6) under_rgb_last = MeanRgbLuminance(out.encoded_color);
+    }
+    EXPECT_FLOAT_EQ(under_exps.front(), 0.04f);
+    EXPECT_GT(under_exps.back(), under_exps.front() * 3.0f)
+        << "AE must ramp up exposure from under-exposed start! first="
+        << under_exps.front() << " last=" << under_exps.back();
+    EXPECT_GT(under_rgb_last, under_rgb_first + 0.15)
+        << "Rendered sRGB brightness must brighten measurably as AE adapts";
+    for (size_t i = 1; i < under_exps.size(); ++i) {
+        EXPECT_GE(under_exps[i], under_exps[i - 1] - 1e-4f)
+            << "AE adaptation from under-exposed should increase monotonically";
+    }
+
+    // 4B. Severely over-exposed start (exposure = 8.0) -> converges downward toward same equilibrium!
+    PhotorealEnvConfig over_env = under_env;
+    over_env.exposure = 8.0f;
+    ASSERT_TRUE(renderer.SetEnvironment(over_env, &err)) << err;
+
+    std::vector<float> over_exps;
+    double over_rgb_first = 0.0, over_rgb_last = 0.0;
+    for (uint32_t f = 0; f < 7; ++f) {
+        view.frame_index = f;
+        PhotorealRenderOutput out{};
+        ASSERT_TRUE(renderer.RenderCamera(view, out, &err)) << err;
+        over_exps.push_back(out.adapted_exposure);
+        if (f == 0) over_rgb_first = MeanRgbLuminance(out.encoded_color);
+        if (f == 6) over_rgb_last = MeanRgbLuminance(out.encoded_color);
+    }
+    EXPECT_FLOAT_EQ(over_exps.front(), 8.0f);
+    EXPECT_LT(over_exps.back(), over_exps.front() * 0.35f)
+        << "AE must ramp down exposure from over-exposed start! first="
+        << over_exps.front() << " last=" << over_exps.back();
+    EXPECT_LT(over_rgb_last, over_rgb_first - 0.15);
+    for (size_t i = 1; i < over_exps.size(); ++i) {
+        EXPECT_LE(over_exps[i], over_exps[i - 1] + 1e-4f)
+            << "AE adaptation from over-exposed should decrease monotonically";
+    }
+
+    // Both under-exposed and over-exposed runs should converge near the same equilibrium exposure!
+    double eq_ratio = static_cast<double>(over_exps.back()) / std::max<double>(under_exps.back(), 1e-4);
+    EXPECT_GT(eq_ratio, 0.55) << "under=" << under_exps.back() << " over=" << over_exps.back();
+    EXPECT_LT(eq_ratio, 1.85) << "under=" << under_exps.back() << " over=" << over_exps.back();
+
+    // 4C. Ideal mode (enable_auto_exposure = false): exposure stays pinned strictly to env_.exposure.
+    view.shutter.enable_auto_exposure = false;
+    PhotorealRenderOutput ideal_out{};
+    ASSERT_TRUE(renderer.RenderCamera(view, ideal_out, &err)) << err;
+    EXPECT_FLOAT_EQ(ideal_out.adapted_exposure, over_env.exposure);
+}
+
+}  // namespace
+}  // namespace gs
