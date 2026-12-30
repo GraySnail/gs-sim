@@ -55,9 +55,12 @@
 
 ## 物理后端锁定：Jolt Physics v5.2.0
 
-GS-Sim 已锁定 **[Jolt Physics v5.2.0](https://github.com/jrouwe/JoltPhysics)** 作为 `IPhysicsBackend` 与 `IRaycastBackend` 的**唯一生产级刚体碰撞与射线查询后端**（实现位于 `simulation/physics/jolt_physics_backend.{hpp,cpp}`，通过 `simulation/collision/CMakeLists.txt` 以 `FetchContent` 或离线 `GS_JOLT_SOURCE_DIR` 集成）。
+GS-Sim 采用 **[Jolt Physics v5.2.0](https://github.com/jrouwe/JoltPhysics)** 作为 `IPhysicsBackend` 与 `IRaycastBackend` 的**唯一生产级刚体碰撞与射线查询后端**（实现位于 `simulation/physics/jolt_physics_backend.{hpp,cpp}`，通过 `simulation/collision/CMakeLists.txt` 以 `FetchContent` 或离线 `GS_JOLT_SOURCE_DIR` 集成），彻底消除并行碰撞影子节点与求解分歧：
 
-- **严格封装与零依赖泄漏：** `Jolt` 仅作为 `PRIVATE` 依赖链接进 `sim_collision`，Jolt 头文件与宏不向 `sim_world`、`sim_runtime`、`gs_sim_c_api` 或任何下游目标暴露；同时 `sim_collision` 保持零 Vulkan/CUDA/窗口依赖。
-- **跨平台确定性构建：** 强制启用 `CROSS_PLATFORM_DETERMINISTIC=ON` 与 `-fPIC`，并通过确定性接触监听器（`DeterministicContactListener`）按规范化 `(EntityId, PartId)` 顺序归并与输出接触事件及 `proposed_states`。
-- **与主车动力学耦合：** 主车 14-DOF 模型通过 Jolt 射线查询回调（`GroundContactQueryFn`）获取车轮下方的 3D 路面高度、法线与附着系数缩放，刚体碰撞与车轮接地分层处理，避免双求解器重复积分。
-- **后端配置与回归基线：** `engine.yaml` 中 `physics_backend` 默认值为 `"jolt"`（锁定唯一后端）；`simulation/physics/local_solver.{hpp,cpp}` 仅作为隔离单元测试的轻量解析对照基准，不再作为并行生产物理后端演进。
+- **严格封装与零依赖泄漏：** `Jolt` 仅作为 `PRIVATE` 依赖链接进 `sim_collision`，Jolt 头文件与宏不向 `sim_world`、`sim_runtime`、`gs_sim_c_api` 或任何下游目标暴露；同时 `sim_collision` 保持零 Vulkan/CUDA/窗口依赖，`gs_sim_nogpu` 与 `gs_sim_server` 的全部刚体碰撞及传感器 CPU 射线查询均统一路由至 Jolt 静态/动态 BVH。
+- **跨平台确定性与 O(N log N) 宽相：** 强制启用 `CROSS_PLATFORM_DETERMINISTIC=ON` 与 `-fPIC`；动态实体对宽相采用确定性 O(N log N) 扫描裁剪（Sweep-and-Prune）筛选候选对，并通过确定性接触监听器（`DeterministicContactListener`）按规范化 `(EntityId, PartId)` 顺序归并与输出接触事件及 `proposed_states`。
+- **无 GPU 异步静态碰撞分块流送（`CollisionChunkStreamer`）：** `engine/streaming/collision_chunk_streamer.{hpp,cpp}` 在独立于渲染后端的后台线程中异步加载离线地图包中各分块的 `collision_path` 静态三角网格，并在 `gs_sim_server` 与 `gs_sim_nogpu` 中统一注册为 Jolt `kStaticMesh` 碰撞体，采用批量 `OptimizeBroadPhase()` 刷新宽相结构，确保无 GPU 纯逻辑仿真与立交/坡道碰撞代理完全一致。
+- **与主车高保真动力学耦合（14-DOF & FMI 2.0）：**
+  - 主车 14-DOF 标定模型（`CalibratedFourWheelModel`）支持无界世界高程 Z（适配立交桥与连续起伏坡道）、完整 3D `Rotation3d` 车体系↔世界系线速度/角速度变换，以及基于 Jolt BVH 的四轮接地射线查询回调（`GroundContactQueryFn`，缺失静态碰撞网格时自动回退至 OpenDRIVE 高程查询）；刚体碰撞与车轮接地分层处理，避免双求解器重复积分。
+  - 外部 FMI 2.0 联合仿真模型（`Fmi2VehicleDynamicsModel`）同样接入地形高程查询回调、阶段 `04` `CommitSolvedState` 碰撞后状态回写接口以及原生 FMU 状态序列化/反序列化，保障与 Jolt 碰撞及检查点恢复的端到端一致性。
+- **后端配置基线：** `engine.yaml` 中 `physics_backend` 固定为 `"jolt"` 唯一生产后端；`simulation/physics/local_solver.{hpp,cpp}` 仅保留为隔离单元测试的轻量解析对照基准。

@@ -73,10 +73,10 @@ U 表示 Cb，V 表示 Cr。两种 4:2:0 格式均要求偶数宽高。每路协
 | 配置项 | 初始约定 |
 |---|---|
 | 相机布局 | 透视可配置前视、左右前、左右侧、左右后。鱼眼可配置前、后、左、右。方向和安装位置由外参决定 |
-| 模型 | 支持针孔、Brown–Conrady、OpenCV Fisheye 和 Kannala–Brandt。预留 F-theta 和厂商 LUT |
+| 模型 | 完整支持针孔（`Pinhole`）、`Brown–Conrady`、`OpenCV Fisheye`、`Kannala–Brandt`、`F-theta`（`FThetaCameraModel`）、`Mei Unified`（`MeiUnifiedCameraModel`）与厂商查找表（`VendorLutCameraModel`），统一由 `CreateCameraModel` 工厂创建 |
 | 内参 | 输出宽高、焦距 fx/fy、主点 cx/cy、畸变系数及顺序、有效像素掩码、裁剪区域 |
 | 外参 | 明确变换方向，建议保存相机到车体的刚体变换。车体 x 前、y 左、z 上，相机 x 右、y 下、z 前，长度用米 |
-| 采样 | 保存相机 ID、帧组 ID、采样时间、曝光区间、标定版本和姿态。初版同步全局快门，预留滚动快门及行时间 |
+| 采样 | 保存相机 ID、帧组 ID、采样时间、曝光区间、标定版本和姿态。支持全局快门及动态物体逐行滚动快门 |
 
 若实车提供 1280 × 960 等其他格式，应按其原生标定输出。变更裁剪、缩放或补边时同步变换内参、有效区域及映射表，禁止直接拉伸。明确像素中心约定，用中心、边缘和视场极限处的标定点验证投影与反投影。
 
@@ -84,7 +84,7 @@ U 表示 Cb，V 表示 Cr。两种 4:2:0 格式均要求偶数宽高。每路协
 
 ## 相机数学模型与接口
 
-相机局部坐标取 x 右、y 下、z 前，长度用米。示例以整数像素坐标表示像素中心。导入标定时显式处理半像素差异。提议的 CPU 接口如下。
+相机局部坐标取 x 右、y 下、z 前，长度用米。示例以整数像素坐标表示像素中心。导入标定时显式处理半像素差异。CPU 接口如下，并由统一工厂 `CreateCameraModel(config, ...)` 按配置实例化：
 
 ~~~cpp
 class ICameraModel {
@@ -97,10 +97,10 @@ public:
 
 | 模型 | 使用条件与检查 |
 |---|---|
-| Pinhole | z > 0，归一化坐标为 x/z、y/z，再乘焦距并加主点 |
-| Brown–Conrady | 针孔归一化坐标上叠加径向与切向项。反解规定收敛阈值、最大迭代数和失败掩码 |
-| OpenCV Fisheye、Kannala–Brandt | 根据标定文件分别解释角度多项式和系数排列，验证单调区间，不套用针孔的 z > 0 裁剪 |
-| F-theta、Mei Unified、厂商 LUT | 作为扩展，记录角度单位、有效视场、模型特有参数及逆映射支持范围 |
+| `Pinhole` | z > 0，归一化坐标为 x/z、y/z，再乘焦距并加主点 |
+| `Brown–Conrady` | 针孔归一化坐标上叠加径向与切向项。反解规定收敛阈值、最大迭代数和失败掩码 |
+| `OpenCV Fisheye`、`Kannala–Brandt` | 根据标定文件分别解释角度多项式和系数排列，验证单调区间，不套用针孔的 z > 0 裁剪 |
+| `FThetaCameraModel`、`MeiUnifiedCameraModel`、`VendorLutCameraModel` | 完整支持车载 F-theta 多项式、统一球面镜模型（含镜像参数 $\xi$ 与畸变）及双线性/单调厂商射线 LUT，显式校验有效视场、角度单位与逆映射收敛域 |
 
 无效成像圈、零向量、不可逆区域和不收敛像素返回失败。验收覆盖主点、四边、角点、有效圆边界与大于 180° 镜头的后半球方向。计算像素往返误差和射线夹角误差，另用独立标定板观测防止正反模型同时出错。
 
@@ -123,14 +123,14 @@ public:
 
 ## 物理镜头与光学效果
 
-实时档采用标定投影、配置化曝光、白平衡、响应曲线、噪声和格式转换。与台架确认 ISP 分工，避免重复处理。高质量实验分开启用快门积分、有限光圈与景深、色差、眩光和鬼影。真实镜组追迹需要曲率、间距、折射率和光阑等数据，只有内参时将相关效果标为近似。保持无噪真值分支，记录曝光积分对应的标签参考时刻。用移动条纹、逆光点源和闪烁灯验证时间响应。
+实时档采用标定投影、配置化曝光、白平衡/色彩校正矩阵（WB/CCM）、响应曲线、Sim2Real CMOS 光子散粒与读出噪声、色差、眩光、雨滴及 ACES 格式转换。与台架确认 ISP 分工，避免重复处理。高质量实验分开启用快门积分、有限光圈与景深、色差、眩光和鬼影。真实镜组追迹需要曲率、间距、折射率和光阑等数据，只有内参时将相关效果标为近似。保持无噪真值分支，记录曝光积分对应的标签参考时刻。用移动条纹、逆光点源和闪烁灯验证时间响应。
 
 | 可选效果 | 需要的输入与处理 | 对照场景 |
 |---|---|---|
 | 景深与光圈形状 | 焦距、光圈、对焦距离及孔径形状。离线按孔径采样并积分 | 固定对焦面，比较前后点光源的弥散斑 |
 | 色差 | 各通道单独标定映射，记录对齐真值所用的参考通道 | 高反差直线从中心移向边缘 |
 | 鬼影与眩光 | 镜组反射模型或标定的光源响应核，明确是否支持画外光源 | 扫动太阳方向，遮挡后不应残留旧光斑 |
-| 运动模糊与滚动快门 | 保存首行时间、行周期、曝光长度和读出方向，分行取轨迹 | 移动竖线与闪灯，核对倾斜方向和曝光时段 |
+| 运动模糊与滚动快门 | 保存首行时间、行周期、曝光长度和读出方向，分行取轨迹及动态目标运动（`GpuInstanceMotion`） | 移动竖线、动态横穿车辆与闪灯，核对倾斜方向和曝光时段 |
 
 所有效果关闭后应回到标定投影的基准图。禁止将光学模糊和色调映射应用到实例 ID 或物理距离。
 
@@ -140,10 +140,10 @@ public:
 
 | 模块 | 当前实现与输出 | 标定及扩展 |
 |---|---|---|
-| 透视及鱼眼 | 按本文的标定参数成像，曝光、镜头模型、滚动快门及 ACES ISP 按配置启用。彩色图像按[四种格式](#相机像素格式与交付)之一输出，真值独立订阅 | 标定板重投影、同步闪灯、视野重叠、滚动快门逐行姿态 |
-| LiDAR | CPU 射线或 **Vulkan 1.3 GPU 光追（`lidar_rt.comp`）**，按发射表逐束插值自车运动位姿，结合 905/1550 nm 反射率、光束发散、大气透射与多回波聚类，输出点、强度、线号、相对时间、回波序号及 `.pcd` v0.7 导出 | 对照不同距离和角度的反射板，验证玻璃、逆反射、光束发散、多回波及去畸变。10 Hz 为扫描周期频率，单束有独立时间 |
+| 透视及鱼眼 | 按本文的标定参数成像，曝光、镜头模型、滚动快门及 Sim2Real ACES ISP 按配置启用。彩色图像按[四种格式](#相机像素格式与交付)之一输出，真值独立订阅 | 标定板重投影、同步闪灯、视野重叠、滚动快门逐行姿态 |
+| LiDAR | CPU 射线（路由至 Jolt BVH）或 **Vulkan 1.3 GPU 光追（`lidar_rt.comp`）**，支持 TLAS 对齐去畸变与逐束动态 NPC 运动畸变、雨雾体散射杂波、湿路掠射镜面丢点、逆反射饱和测距偏移与光晕、Alpha-Masked 植被穿透及 GPU 原子流压缩回读，输出 `.pcd` v0.7 | 对照不同距离和角度的反射板，验证玻璃、逆反射、光束发散、多回波及去畸变。10 Hz 为扫描周期频率，单束有独立时间 |
 | 超声波 USS | 按探头波束方向图加权采样多条路径，按总路径长度除以环境声速计算回波时间，叠加时间窗内回波后检测。输出到达时间、距离、强度和有效状态 | 单站直达往返距离为声速乘飞行时间再除以 2。校准温度、盲区、斜墙、细杆及串扰。几何模型对绕射和干涉有限制 |
-| 毫米波雷达 | CPU 检测模型或 **Vulkan 1.3 GPU SBR 2 弹射光追（`radar_rt.comp`）**，支持对称 2 弹射多径、角速度微多普勒、ITU-R P.838/P.840 大气衰减与测量空间聚类（非相干功率叠加），输出距离、方位、仰角、径向速度、RCS 与强度 | 用角反射器和运动车辆校准，评估多径、杂波和虚警。原始 ADC/IQ 需要另建波形和接收链模型 |
+| 毫米波雷达 | CPU 检测模型或 **Vulkan 1.3 GPU SBR 3 弹射光追（`radar_rt.comp`）**，支持二面角/车底-地面 3 弹射多径与双站可见性、Rayleigh/Weibull 斑点噪声、CFAR 门限、MIMO 旁瓣、雨杂波、多普勒混叠与车轮/行人微多普勒展宽、立体角射线密度功率归一化及 GPU 原子流压缩 | 用角反射器和运动车辆校准，评估多径、杂波和虚警。原始 ADC/IQ 需要另建波形和接收链模型 |
 | [底盘传感器](vehicle-control.md#底盘状态) | 统一发布车身运动、各轮、转向、驱动、制动、挡位、驻车、灯光和控制状态 | 核对模型字段能力、源时间与实际执行反馈，关闭相机后独立运行 |
 | IMU | 按安装位姿计算传感器点加速度，扣除重力并转至传感器系得到比力，叠加角速度、偏置及噪声 | 包含杆臂效应，检查静止重力方向、匀速转弯和偏置漂移 |
 | GNSS | 用统一 ENU 原点转换天线位置及速度，WGS84 与 ECEF 转换用 double，按配置加入噪声、延迟及失锁状态 | 检查基准点、天线偏移和隧道失锁，后续可建卫星可见性与多径模型 |
@@ -153,18 +153,17 @@ public:
 
 ## 统一 Vulkan 1.3 GPU 光追 LiDAR 与毫米波雷达
 
-为消除多传感器几何分歧并免除重复加速结构显存开销，GS-Sim 在 `engine/renderer/raytracing/gpu_ranging_sensor.{hpp,cpp}` 实现了统一的 **`GpuRangingSensorPipeline`**，与相机渲染直接共享同一套 Vulkan 1.3 BLAS/TLAS 与合并几何缓冲（`GpuRangingSceneBindings`，零几何显存复制），在 NVIDIA RTX 硬件光追与 Mesa Lavapipe 软件 Vulkan 1.3 上行为一致：
+为消除多传感器几何分歧并免除重复加速结构显存开销，GS-Sim 在 `engine/renderer/raytracing/gpu_ranging_sensor.{hpp,cpp}` 实现了统一的 **`GpuRangingSensorPipeline`**，与相机渲染直接共享同一套 Vulkan 1.3 BLAS/TLAS 与合并几何缓冲（`GpuRangingSceneBindings`，零几何显存复制），并采用 `DEVICE_LOCAL` 驻留工作缓冲与 **GPU 原子流压缩（atomic stream compaction）** 仅回读有效命中结果以大幅削减 PCIe 回读流量，在 NVIDIA RTX 硬件光追与 Mesa Lavapipe 软件 Vulkan 1.3 上行为一致：
 
-- **规范材质命名空间映射（`MaterialIdNamespace`）：** 场景三角形/实例的 `material_id` 通过显式命名空间枚举解析——`MaterialIdNamespace::kBuiltin` 直接索引标准 `BuiltinMaterialId`（1..8 及自定义库 ID），`MaterialIdNamespace::kPhotorealSlot` 通过 `PhotorealSlotToBuiltinMaterialId()` 将 23 个照片级视觉材质槽（`PhotorealMaterialSlot`）规范映射至五域 `MaterialDatabase`，确保相机、LiDAR（905/1550 nm 反射率）与 77 GHz Radar（介电常数/RCS/镜面反射率）在同一资产上物理自洽。
+- **规范材质命名空间与动态 glTF 材质查询（`MaterialIdNamespace`）：** 场景三角形/实例的 `material_id` 通过显式命名空间解析——`MaterialIdNamespace::kBuiltin` 索引标准 `BuiltinMaterialId`，`MaterialIdNamespace::kPhotorealSlot` 将照片级视觉材质槽映射至五域 `MaterialDatabase`；对动态流送/导入的 glTF 材质（`mat_id >= 32`）直接关联动态 PBR/物理材质表查询，确保相机、LiDAR（905/1550 nm 反射率）与 77 GHz Radar（介电常数/RCS/镜面反射率）在同一资产上物理自洽。
 - **GPU LiDAR（`engine/shaders/lidar_rt.comp`）：**
-  - **扫帧内自车运动畸变与可选去畸变：** 当启用 `enable_motion_distortion` 时，每条光束按 `alpha = clamp(time_offset_s / scan_period_s, 0, 1)` 在扫描起止位姿 `t_sensor_start` 与 `t_sensor_end` 间线性插值原点并球面线性插值四元数（`QuatSlerp`）；开启 `deskew` 时进一步将世界命中点反变换至参考时刻坐标系。
-  - **多子射线发散与多回波：** 支持 1 或 5 子射线模拟光束发散（`sub_rays_per_beam`）、905 nm / 1550 nm 波长响应与最多 3 回波簇选择（首回波/最强回波/双回波）。
-  - **标准点云导出：** `sensors/lidar/` 支持将扫描帧导出为标准 PCL **`.pcd` v0.7** 格式（ASCII 与 Binary），便于直接对接外部点云感知与标定工具链。
+  - **TLAS 对齐去畸变与逐束动态目标运动畸变：** 每条光束按 `alpha = clamp(time_offset_s / scan_period_s, 0, 1)` 在扫描起止位姿间插值自车传感器位姿，同时结合动态 NPC 速度向量计算逐束目标运动位移以模拟真实旋转扫描畸变；开启 `deskew` 时以与当前 TLAS 严格对齐的参考坐标系执行反变换，消除去畸变基准漂移。
+  - **全天候与非理想物理退化建模：** 集成雨/雾体散射 Mie 后向散射近场杂波点生成、湿滑沥青路面掠射角 Fresnel 镜面反射能量衰减与丢点（specular dropout）、高逆反射交通标志/车牌触发的接收机饱和测距偏移（range-walk）与邻近波束光晕（blooming halo），以及支持 Alpha-Masked 镂空植被穿透求交。
+  - **多子射线发散、多回波与标准导出：** 支持 1 或 5 子射线模拟光束发散（`sub_rays_per_beam`）、905 nm / 1550 nm 波长响应与最多 3 回波簇选择（首回波/最强回波/双回波），并通过 GPU 原子流压缩仅拷回有效点云；`sensors/lidar/` 支持导出标准 PCL **`.pcd` v0.7** 格式（ASCII 与 Binary）。
 - **GPU 毫米波雷达（`engine/shaders/radar_rt.comp` + 测量空间聚类）：**
-  - **2 弹射对称多径（`d1 + d2`）：** 通过 SBR 射线弹射追踪直达路径与二次反射路径，对称单站双程路径为 $2(d_1 + d_2)$，输出等效单站视距 $R_{\text{mp}} = d_1 + d_2$（沿首弹射方位/仰角方向）以及对应的路径变化率多普勒，并在诊断元数据中记录 `target_instance_id`、`reflector_instance_id` 与 `bounce1_range_m` / `bounce2_range_m`。
-  - **角速度微多普勒（Micro-Doppler）：** 实例速度缓冲（`GpuInstanceVelocity`）同时携带 World ENU 线速度 `vel_world_xyz` 与角速度 `ang_vel_xyz`，在命中点按 $\mathbf{v}_{\text{hit}} = \mathbf{v}_{\text{lin}} + \boldsymbol{\omega} \times (\mathbf{p}_{\text{hit}} - \mathbf{p}_{\text{inst}})$ 计算局部速度投影，准确反映转向车身、旋转车轮等刚体局部微多普勒展宽。
-  - **77 GHz 大气衰减（ITU-R P.838-3 / P.840）：** 按工作频率（24–81 GHz，标称 77 GHz）实时计算 **ITU-R P.838-3** 降雨幂律衰减与 **ITU-R P.840** 雾液态水衰减（dB/km），按双程路径施加至直达与多径回波功率。
-  - **测量空间聚类与非相干功率叠加：** 仅依据测量域特征（距离、方位、仰角、径向速度）对原始 `GpuRadarHit` 聚类，簇内采用**非相干功率求和（incoherent power sum）**计算合成回波强度 `intensity_db`；真值实例 ID 与多径标记仅归并至 `GpuRadarClusterMeta` 诊断结构，不泄漏至感知聚类判定逻辑。
+  - **3 弹射二面角/车底多径与双站可见性：** 通过 SBR 射线弹射追踪直达路径与最多 3 弹射反射路径（覆盖护栏二面角及地面-车底多径，结合 77 GHz 干燥沥青介电常数标定与回波路径双站可见性遮挡检验），准确计算等效单站距离与路径变化率多普勒，并在诊断元数据中记录目标与反射体实例 ID。
+  - **信号链物理效应与微多普勒展宽：** 集成立体角射线密度功率归一化（消除不同 FOV/射线密度的绝对功率偏移）、ITU-R P.838-3 降雨与 ITU-R P.840 雾液态水双程大气衰减、Rayleigh/Weibull 斑点起伏、CFAR 检测门限筛选、MIMO 天线旁瓣伪影、降雨体杂波、最大不模糊速度多普勒混叠（Doppler wrapping），以及基于实例线/角速度与车轮/行人周期微动的微多普勒展宽（micro-Doppler spread）。
+  - **分辨率自适应聚类与流压缩回读：** 原始有效命中经 GPU 原子流压缩后回读，在测量空间按雷达距离/方位/仰角/多普勒物理分辨率自动推导聚类门限（resolution-derived clustering gates），簇内采用**非相干功率求和（incoherent power sum）**计算合成回波强度 `intensity_db`；真值实例 ID 与多径标记仅归并至 `GpuRadarClusterMeta` 诊断结构，不泄漏至感知聚类判定逻辑。
 
 ## LiDAR 回波能量
 

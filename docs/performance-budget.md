@@ -39,7 +39,7 @@
 
 - **畸变过采样（Distortion Overscan）：** Brown-Conrady 大畸变透视镜头在光栅化后重采样阶段通常需要 1.15–1.30× 渲染像素余量以防止边角缺像素；鱼眼镜头直接使用基于预计算 `Ray LUT` 的 `GL_EXT_ray_query` 主射线求交，无过采样浪费。
 - **射线开销：** 四路鱼眼若每像素 1 条主射线，30 Hz 约 1.659 亿条/秒（20 Hz 约 1.106 亿条/秒）；全组平均每像素再加 0.25–1 条反射射线，则额外约 1.503–6.013 亿条/秒。若同时启用 GPU LiDAR/Radar 共用求交，需将其射线数（典型 128 线 × 10 Hz ≈ 2.3M rays/s）纳入同帧 TLAS 预算。
-- **PCIe DMA 回读/导出与单次合批提交：** 相机组内多视角合批录制为单一 `vkQueueSubmit`（配合复用命令缓冲/Fence 与 256 槽硬件时间戳池，消除逐相机 CPU↔GPU 同步气泡），且 `denoise_isp.comp` 直接在 GPU 端完成 ACES 色调映射与紧排 `NV12`/`YUV420`/`RGB24`/`RGBA32` 编码并拷贝至持久化宿主缓存暂存池（零稳态显存分配、零 CPU 像素转换）。以 Config C NV12（30.07 MB/帧组，较 RGBA32 降低 62.5% 回读流量）为例，PCIe Gen4 x16 有效拷贝仅需 ~1.3–1.5 ms（已计入上表“格式转换与 PCIe DMA 异步导出”）；若切换 RGB24（60.13 MB/帧组）或 RGBA32（80.18 MB/帧组），DMA 耗时将升至 2.5–4.0 ms，须与后续视图渲染异步重叠或走本机 CUDA `OPAQUE_FD` 零拷贝。
+- **2 帧在途流水线、单次合批提交与 PCIe DMA 导出：** 渲染管线采用 `kMaxFramesInFlight = 2` 双在途命令槽、逐相机渲染目标隔离、缓存描述符集（稳态零描述符重写）与按提交序号延迟销毁（热路径零 `vkDeviceWaitIdle`），并将相机组内多视角合批录制为单一 `vkQueueSubmit`（配合 256 槽硬件时间戳池与可选异步计算/DMA 队列，消除逐相机 CPU↔GPU 同步气泡）；自动曝光在 GPU 侧完成归约统计，`denoise_isp.comp` 直接在 GPU 端完成 Sim2Real ISP、ACES 色调映射与任意宽度紧排 `NV12`/`YUV420`/`RGB24`/`RGBA32` 编码并写入 BAR 安全 `VMA_MEMORY_USAGE_AUTO_PREFER_HOST` 暂存池（零稳态显存分配、零 CPU 像素转换）。以 Config C NV12（30.07 MB/帧组，较 RGBA32 降低 62.5% 回读流量）为例，PCIe Gen4 x16 有效拷贝仅需 ~1.3–1.5 ms（已计入上表“格式转换与 PCIe DMA 异步导出”）；若切换 RGB24（60.13 MB/帧组）或 RGBA32（80.18 MB/帧组），DMA 耗时将升至 2.5–4.0 ms，须与后续视图渲染异步重叠或走本机 Vulkan `OPAQUE_FD` → UDS `SCM_RIGHTS` → CUDA 零拷贝。
 
 **预算复核。** 20 Hz 的 11 项相加为 34.0 ms，另留 1.0 ms 机动（上限 35.0 ms）。30 Hz 分项合计 23.0 ms。实测采用 Vulkan GPU 硬件时间戳标记每个阶段的开始和完成（合批模式下为每路相机独立分配 8 个时间戳槽位）；有重叠时分别报告单项耗时和首个 GPU 作业到最后一个必要输出完成的跨度。P99 从整组测量样本统计，不能累加各阶段的 P99。
 
@@ -61,17 +61,17 @@
 
 | `VramCategory` | RTX 5070 12 GB / RTX 3060 12 GB<br>（10 GiB = 10,240 MiB 目标） | RTX 5080 16 GB<br>（14 GiB = 14,336 MiB 目标） | 关键占用明细与工程依据 |
 |---|---:|---:|---|
-| `kTextures` | **3,584 MiB**（3.50 GiB） | **5,120 MiB**（5.00 GiB） | 单路径 `.gstex` BC5/BC7 实现 4:1 压缩，较原 4.0 GiB 预算削减 512 MiB |
-| `kMeshes` | **1,024 MiB**（1.00 GiB） | **1,536 MiB**（1.50 GiB） | 车辆/建筑/道路分块顶点与索引缓冲（含 meshoptimizer 优化后网格） |
+| `kTextures` | **3,584 MiB**（3.50 GiB） | **5,120 MiB**（5.00 GiB） | 单路径 `.gstex` BC5/BC7 实现 4:1 压缩，配合引用计数动态槽位回收控峰 |
+| `kMeshes` | **1,024 MiB**（1.00 GiB） | **1,536 MiB**（1.50 GiB） | 车辆/建筑/道路分块 Free-List 几何 Arena（含 meshoptimizer 优化后网格） |
 | `kRtAs` | **1,536 MiB**（1.50 GiB） | **2,048 MiB**（2.00 GiB） | 5 级地图流送静态 BLAS + 动态车辆 BLAS + 共享 TLAS 与实例描述 |
-| `kRenderTargets` | **1,228 MiB**（1.20 GiB） | **1,638 MiB**（1.60 GiB） | 当帧 G-Buffer、HDR 中间缓冲与透视畸变过采样渲染目标（分批复用） |
+| `kRenderTargets` | **1,228 MiB**（1.20 GiB） | **1,638 MiB**（1.60 GiB） | 2 帧在途逐相机隔离 G-Buffer、HDR 中间缓冲与透视畸变过采样目标（按池复用） |
 | `kShadows` | **614 MiB**（0.60 GiB） | **819 MiB**（0.80 GiB） | 级联方向光阴影与局部光源阴影图 |
-| `kLightingDenoise` | **1,228 MiB**（1.20 GiB） | **1,536 MiB**（1.50 GiB） | 11 路隔离 SVGF 双缓冲历史 **917.6 MiB** + SHaRC **16 MiB** + 3 级 DDGI + 瞬态方差/降噪缓冲 |
-| `kOutputBuffers` | **512 MiB**（0.50 GiB） | **819 MiB**（0.80 GiB） | 导出环形缓冲、PCIe DMA 暂存池与外部内存共享槽 |
-| `kOther` | **514 MiB**（0.50 GiB） | **820 MiB**（0.80 GiB） | 11 路相机预计算 **Ray LUT**（~306 MiB 上界，按畸变/鱼眼按需分配）、间接命令、步进 AE 暂存与描述符池 |
+| `kLightingDenoise` | **1,228 MiB**（1.20 GiB） | **1,536 MiB**（1.50 GiB） | 逐相机隔离 SVGF 历史（LRU 上限控制）+ SHaRC **16 MiB** + 3 级 DDGI + ReSTIR DI 蓄水池与瞬态方差缓冲 |
+| `kOutputBuffers` | **512 MiB**（0.50 GiB） | **819 MiB**（0.80 GiB） | 导出环形缓冲、BAR 安全 `AUTO_PREFER_HOST` PCIe DMA 暂存池与外部内存共享槽 |
+| `kOther` | **514 MiB**（0.50 GiB） | **820 MiB**（0.80 GiB） | 11 路相机预计算 **Ray LUT**（~306 MiB 上界，按畸变/鱼眼按需分配与 LRU 回收）、间接命令、GPU AE 归约缓冲与缓存描述符池 |
 | **合计（精确二进制）** | **10,240 MiB（10.00 GiB）** | **14,336 MiB（14.00 GiB）** | 每卡均保留约 2 GiB 给 Linux 驱动、Vulkan 管线缓存与系统开销 |
 
-**11 路相机 SVGF 时域历史精确核算：** `svgf_temporal.comp` 为每路相机维护 2 组紧凑乒乓历史图像（`hdr` `rgba16f` = 8 B/px 并在 `.a` 存储 `history_len`、`moments` `rg16f` = 4 B/px、`normal_depth` `rgba16f` = 8 B/px、`ids` `r32ui` = 4 B/px），每像素常驻历史精确为 $2 \times (8 + 4 + 8 + 4) = 48\text{ B/px}$。在配置 C（20,044,800 像素）下合计 $20{,}044{,}800 \times 48\text{ B} = 962{,}150{,}400\text{ B} \approx \mathbf{917.58\text{ MiB}}$（约 **917.6 MiB**）。正因旧版 0.7 GiB 无法容纳 11 路 SVGF 历史，当前实装依托单路径 BC5/BC7 释放纹理预算，将 `kLightingDenoise` 明确扩容至 **1,228 MiB（10 GiB 档） / 1,536 MiB（14 GiB 档）**。每额外增加一套 11 路全分辨率 4 B/px 缓冲约增加 76.46 MiB（80.18 MB 十进制），须通过分批渲染、临时资源别名复用与 `.gstex` 流送控峰。
+**11 路相机时域历史（SVGF + ReSTIR DI）显存核算：** Tier 2 照片级管线为每路活跃相机维护双缓冲乒乓历史：基础漫反射/法线/矩/ID 历史（`hdr` `rgba16f` 8 B + `moments` `rg16f` 4 B + `normal_depth` `rgba16f` 8 B + `ids` `r32ui` 4 B，双缓冲合计 `48 B/px`，Config C 20,044,800 像素约 **917.6 MiB**）；开启漫反射/镜面分离通道（`spec_hdr` `rgba16f`，双缓冲 +16 B/px，约 +305.9 MiB）及 ReSTIR DI 时域蓄水池（`restir_reservoirs` `rgba32ui`，双缓冲 +32 B/px，约 +611.7 MiB）时，全分辨率 11 路总时域占用将达约 **1.79 GiB**。因此 10 GiB 档全 11 路 Config C 实时 HIL 采用 Tier 1 / 选择性降噪或按分辨率/相机组控制时域槽位上限（LRU 淘汰闲置视图历史与延迟销毁回收），而高保真 Tier 2 全 11 路全分辨率运行以 14 GiB（RTX 5080）或多 GPU 分相机组为目标。每额外增加一套 11 路全分辨率 4 B/px 缓冲约增加 76.46 MiB（80.18 MB 十进制），须通过分批渲染、临时资源别名复用与 `.gstex` 流送控峰。
 
 早期七路压力测试可把 5070 的单路平均 100–200 万、5080 的 150–300 万作为扫描区间，七路累计分别为 700–1,400 万和 1,050–2,100 万。扩展至十一视图时分开记录光栅提交、独立可见实例与求交成本，不能把射线数量折算成绘制三角形。记录实际绘制命令数和材质切换数。
 
@@ -128,7 +128,7 @@
 
 另用可控负载验证[过载恢复算例](simulation-runtime.md#默认非严格模式)。分别报告世界实时因子、生成帧率及按期交付率。严格模式下用相同负载验证超期时间、故障定位与停止边界。单独验证图像交付上限超过一个采样周期的配置（如 30 Hz 下 `delivery_deadline = 40 ms` 的 2 帧在途流水线），防止把采样周期误当作交付时限。
 
-分级验收路径：先在本地 **RTX 3060 12 GB** 上通过 `./scripts/verify_rtx_gpu.sh` 完成全功能硬件回归；随后用 A、B 组在 **RTX 5070 12 GB** 与 **RTX 5080 16 GB** 上达成 30 Hz；再锁定 **RTX 5070 12 GB 上 Config C 20 Hz** 为正式单卡基线、**RTX 5080 16 GB（或双卡）上 Config C 30 Hz** 为高帧率基线。GPU 指标仅作优化门槛，HIL 仍按上述实收与闭环时限验收。按任务耗时和依赖选择双缓冲或有界环形缓冲。使用异步拷贝、独立传输、预编译管线和预加载资源时，同步记录在途帧数，防止吞吐改善掩盖排队延迟。
+分级验收路径：先在本地 **RTX 3060 12 GB** 上通过 `./scripts/verify_rtx_gpu.sh`（支持 `--gpu-index` 指定显卡、`--soak-steps` 连续步进校验稳态 RSS/VRAM 泄漏斜率、`--golden-dir` 执行 SSIM/PSNR 视觉回归门禁及实时 IPC MCAP 录包校验）完成全功能硬件回归；随后用 A、B 组在 **RTX 5070 12 GB** 与 **RTX 5080 16 GB** 上达成 30 Hz；再锁定 **RTX 5070 12 GB 上 Config C 20 Hz** 为正式单卡基线、**RTX 5080 16 GB（或双卡）上 Config C 30 Hz** 为高帧率基线。GPU 指标仅作优化门槛，HIL 仍按上述实收与闭环时限验收。按任务耗时和依赖选择双缓冲或有界环形缓冲。使用异步拷贝、独立传输、预编译管线和预加载资源时，同步记录在途帧数，防止吞吐改善掩盖排队延迟。
 
 ## 与 CARLA UE5 的对照方法
 

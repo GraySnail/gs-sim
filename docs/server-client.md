@@ -22,18 +22,20 @@ flowchart LR
     C -->|参与端屏障确认| I
 ~~~
 
-**并发多客户端会话模型（`SimIpcServer`）：**
-- 服务端（`app/ipc_server.{hpp,cpp}`）在单个共享 `SimEngineApp` 上支持**并发多客户端接入**：同一时刻最多允许一个活跃的推进者会话（`ClientRole::kAdvancingClient`，再次请求推进角色将被显式拒绝以防并发抢占步进），同时允许多个并发只读观察端（`ClientRole::kObserver`，如 `gs_sim_viz_bridge --observer-only` 或外部评价端）通过独立有界非阻塞出站队列并行订阅实时遥测与传感器流，**绝不阻塞主推进循环或同步完成屏障**。
+**并发多客户端会话与锁分离模型（`SimIpcServer`）：**
+- 服务端（`app/ipc_server.{hpp,cpp}`）在单个共享 `SimEngineApp` 上支持**并发多客户端接入**：同一时刻最多允许一个活跃的推进者会话（`ClientRole::kAdvancingClient`，再次请求推进角色将被显式拒绝以防并发抢占步进），同时允许多个并发只读观察端（`ClientRole::kObserver`，如 `gs_sim_viz_bridge --observer-only` 或外部评价端）通过独立有界非阻塞出站队列与 `std::condition_variable` 驱动的观察者泵线程并行订阅实时遥测与传感器流，**绝不阻塞主推进循环或同步完成屏障**。
+- **步进执行与状态查询锁分离：** 服务端将耗时仿真步进执行锁（`step_exec_mu`）与轻量会话/遥测状态锁（`state_mu`）严格拆分，使并发观察端、状态轮询与租约回收操作在长时间渲染或物理步进期间仍保持低延迟响应；遥测接口直接上报真实测量的 `physics_ms` 与 `sensor_cpu_ms` 分项耗时。
 - 每个会话协商接口版本、运行批次、能力、角色、时钟基准、有效配置版本和数据布局。车辆控制按车辆和控制域授权。未授权的算法端收不到真值。
 
 | 通道 | 当前实现 | 交互约束 |
 |---|---|---|
-| 会话和命令 | Unix 域套接字（`UnixDomainSocketServer`）或 TCP（`TcpLoopbackServer`），固定宽度长度前缀与版本化消息 | 请求 ID、运行批次、超时、错误码与幂等处理。高频车辆控制与大块数据分队列 |
-| 传感器数据（无 64 KiB 截断） | 本机 POSIX 共享内存环形缓冲（`ShmRingChannel`，默认每槽 **8 MiB** 且按需自动扩容），GPU 共享经动态 `dlopen("libcuda.so.1")` + `OPAQUE_FD` 按能力启用；跨机内联载荷上限 **16 MiB**、HIL 分片 MTU **256 KiB** | **全量相机图像、高密 LiDAR 点云与 Radar 帧均完整无截断传输**（彻底消除 64 KiB 载荷截断限制）。逐路独立订阅，SDK 每次回调交付一个样本；缓冲描述符携带槽位、代次、大小和布局，完成后释放 |
-| 事件与诊断 | 独立订阅流，按时间、通道和车辆过滤；可视化端由 `gs_sim_viz_bridge` 桥接至 Foxglove WS / MCAP v1.0 / Web 控制台 | 运行状态、故障、接触、控制锁存、采样和交付记录。慢消费者不能阻塞世界推进，缺口显式标记 |
+| 会话和命令 | Unix 域套接字（`UnixDomainSocketServer`，支持 `SCM_RIGHTS` 文件描述符传递）或 TCP（`TcpLoopbackServer`），固定宽度长度前缀与版本化消息 | 请求 ID、运行批次、超时、错误码与幂等处理。高频车辆控制、检查点 RPC 与大块数据分队列 |
+| 传感器数据（零截断与零拷贝） | 本机 POSIX 共享内存环形缓冲（`ShmRingChannel`，支持零拷贝 `Peek`/`Release` 与每客户端有界 SHM 池及显式背压，默认每槽 **8 MiB** 且按需扩容），GPU 共享经 Vulkan `OPAQUE_FD` + UDS `SCM_RIGHTS` + 动态 `dlopen("libcuda.so.1")` 按能力启用；跨机内联载荷上限 **16 MiB**、HIL 分片 MTU **256 KiB** | **全量相机图像、高密 LiDAR 点云、Radar 帧以及完整 6-DOF IMU、GNSS 速度/定位状态与 GroundTruth 3D 包围盒均按真实二进制格式完整无截断序列化传输**。逐路独立订阅，SDK 每次回调交付一个样本；缓冲描述符携带槽位、代次、大小和布局，完成后释放 |
+| 事件、诊断与零 ROS 可视化 | 独立订阅流，按时间、通道和车辆过滤；可视化端由零 GPU/零 ROS 的 `sim_viz`（`gs_sim_viz_bridge`）桥接至 **Foxglove WebSocket**（Lichtblick / Foxglove Studio）、分块 **MCAP v1.0** 录制器与回环加固 Web 控制台 | 覆盖多相机/多传感器主题、纯 CPU JPEG `foxglove.CompressedImage` 编码与 BT.709 `NV12`/`YUV420`→RGB 转换、实时 3D GT 包围盒、`foxglove.CameraCalibration` 与标定 TF 四元数姿态、纯 C++ 标准 LZ4 Frame 分块压缩 MCAP，以及 HTTP API 与 `FoxgloveWsServer` 一致的 `--auth-token` 鉴权。慢消费者不能阻塞世界推进，缺口显式标记 |
 
 **公开 C ABI 向前兼容契约（`interfaces/c_api/gs_sim_c_api.h`）：**
 - 编译为版本化动态库 `libgs_sim_c_api.so.1.0.0`（`-fvisibility=hidden` + 链接器版本脚本 `gs_sim_c_api.map`，仅导出 `gs_sim_*` 符号、零 C++ `_Z*` 符号泄漏），严格兼容 C11 与 `-std=c++14`。
+- **完整远程 UDS/TCP + SHM 与检查点能力：** 除进程内接入外，公开 C ABI 完整暴露远程端点接入与样本轮询接口（`gs_sim_client_connect_endpoint`、`gs_sim_client_poll_samples`、`gs_sim_client_release_lease`）以及确定性检查点保存/恢复接口（`gs_sim_client_checkpoint`、`gs_sim_client_restore_checkpoint`）。
 - **向前兼容 `struct_size` 校验：** 所有公开选项与状态结构体均以 `uint32_t struct_size` 作为首字段；服务端/C ABI 入口显式验证调用方传入的 `struct_size`（拒绝过小或非法结构体尺寸，同时为未来追加尾字段保持二进制向前兼容）。
 
 网络消息使用固定宽度字段，明确单位、字节序及负载长度。禁止直接传进程内指针或依赖编译器的结构体布局。仿真时间以有理数或带约定舍入规则的整数时间戳传输，不能用网络到达时刻替代采样时刻。
@@ -43,12 +45,12 @@ flowchart LR
 | 接口组 | 建议操作 | 约束 |
 |---|---|---|
 | 建立会话 | Connect、GetCapabilities、AcquireRole、Disconnect | 返回会话 ID、版本和允许操作。角色冲突（如重复请求 `kAdvancingClient`）须明确拒绝 |
-| 生命周期 | Load、GetStatus、Start、Pause、Resume、Stop、Reset、Reload、Checkpoint | Load 校验地图包、场景、模型及因果依赖。Ready 公布推进参数、发布计划和标定版本。并发操作按[生命周期矩阵](operations.md#生命周期操作矩阵)处理 |
+| 生命周期 | Load、GetStatus、Start、Pause、Resume、Stop、Reset、Reload、`Checkpoint`、`RestoreCheckpoint` | Load 校验地图包、场景、模型及因果依赖。Ready 公布推进参数、发布计划和标定版本；`Checkpoint`/`RestoreCheckpoint` 在安全边界原子保存与恢复完整确定性世界状态。并发操作按[生命周期矩阵](operations.md#生命周期操作矩阵)处理 |
 | 时间 | Step、GetStepStatus、GetTime | 仅同步模式接受 Step。其他模式可等待或订阅时间进度 |
 | 对象 | ListActors、GetActor、Spawn、Destroy | 写操作须授权并进入调度队列。状态引用附带对象代次 |
 | 传感器 | ListSensors、Subscribe、Unsubscribe、Release | 发现设备与输出流，每次订阅一路，回调一次交付一个样本。释放仅作用于匹配的租约 |
 | 车辆 | AcquireControl、SubmitControl、GetCommandStatus、ReleaseControl | 按[执行器契约](vehicle-control.md#控制输入)区分接收、锁存、执行和拒绝 |
-| 诊断与外部评价 | SubscribeEvents、GetMetrics、GetRunInfo | 只读。返回事件、版本、时间与有效性，测试结论由外部生成 |
+| 诊断与外部评价 | SubscribeEvents、GetMetrics、GetRunInfo | 只读。返回事件、版本、时间、真实 `physics_ms`/`sensor_cpu_ms` 遥测与有效性，测试结论由外部生成 |
 
 ## 独立传感器订阅
 
@@ -81,9 +83,9 @@ const auto status = client.Step();  // 默认成功时，本步应到样本的�
 
 共享内存、GPU 导出、零拷贝 SDK 和传输缓冲共用 `BufferLease`。字段为 run_id、pool_id、slot_index、generation、lease_id。槽位代次与订阅代次各自维护。每个消费者持有独立租约，释放时核对完整标识及持有人。
 
-- 正常路径为 `Free → Writing → Ready → InUse → Released → Free`。写入完成并满足可见性条件才可交付。所有读者归还且 GPU、DMA、网卡或编码器的相关完成信号均满足后才可复用，复用前递增代次。远端收件确认不代表本地硬件已停止访问。
+- 正常路径为 `Free → Writing → Ready → InUse → Released → Free`。`ShmRingChannel` 消费端通过零拷贝 `Peek()` 直接读取共享内存槽位、处理完毕后显式调用 `Release()` 归还租约，避免额外整帧内存拷贝。写入完成并满足可见性条件才可交付；所有读者归还且 GPU、DMA、网卡或编码器的相关完成信号均满足后才可复用，复用前递增代次。每客户端配置有界 SHM 槽位配额，池满时施加显式背压，绝不静默覆盖在用槽位。远端收件确认不代表本地硬件已停止访问。
 - [Reset 或 Reload](operations.md#生命周期操作矩阵)先停止旧池发放，排空或将仍有引用的池标为 `Retired`（并在 IPC 层调用 `ReclaimLeasesForOldRunLocked` 回收旧运行批次挂起租约）。新批次不能从退役池分配。旧批次合法 Release 仅路由到原池，重复释放幂等，伪造或不匹配的租约不得改变引用计数。最后一个消费者和硬件释放后销毁旧池。
-- **SHM 崩溃与 TTL 自动租约回收：** 当客户端进程异常崩溃、主动断开或长时间停滞未归还租约时，`BufferLeasePoolManager` 与 `SimIpcServer` 分别通过 **按客户端会话回收（`ReclaimClientLeases(client_id)`）** 与 **TTL 超期回收（`ReclaimExpiredLeases(now_ns, ttl_ns)`）** 释放孤儿 SHM 槽位并累计 `TotalReclaimedLeases()` 遥测计数，同时递增槽位代次以拒绝迟到旧句柄；对于硬件 DMA 尚未确认结束的槽位仍保持隔离保护，绝不强制覆写硬件在用内存。退役池总量达到预算时阻止新批次启动并进入故障处理。
+- **SHM 崩溃、定期扫描与 TTL 自动租约回收：** 当客户端进程异常崩溃、主动断开或长时间停滞未归还租约时，`BufferLeasePoolManager` 与 `SimIpcServer` 通过 **按客户端会话回收（`ReclaimClientLeases(client_id)`）** 与 **周期性 TTL 超期回收（`ReclaimExpiredLeases(now_ns, ttl_ns)`）** 释放孤儿 SHM 槽位并累计 `TotalReclaimedLeases()` 遥测计数，同时递增槽位代次以拒绝迟到旧句柄；对于硬件 DMA 尚未确认结束的槽位仍保持隔离保护，绝不强制覆写硬件在用内存。退役池总量达到预算时阻止新批次启动并进入故障处理。
 
 **回归。** 回调持有槽时 Reset，新池复用相同槽号。延迟旧 Release、重复一次并推迟 DMA 完成，检查新池引用不变，旧池仅在最后一个完成信号到达后回收一次；另模拟客户端进程崩溃与 TTL 超期，确认 SHM 槽位可靠回收且不影响活跃会话。
 

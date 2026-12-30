@@ -17,12 +17,12 @@ GS-Sim 采用严格分层的**两层无头 Vulkan 1.3 渲染架构**，共享同
 
 Tier 2 照片级路径的核心架构与关键机制：
 
-- **256 槽 Bindless 逐资产 PBR 与物理光学（`photoreal_pt.comp`）：** 支持从 glTF 2.0 资产直接提取每材质 BaseColor/Normal/ORM/Emissive 贴图经单路径 `.gstex` BC5/BC7 上传至 256 槽 Bindless 纹理数组；路径追踪集成主射线 Alpha-Test Cutout 镂空遍历与次级反弹硬件不透明早停阴影、各向同性 Ray Cone Mip LOD、Snell 玻璃折射、Rayleigh+Mie 大气散射雾与近场（`< 35 m`）逐像素复用接触 AO。
-- **SHaRC 多相机世界空间辐射缓存（`sharc_resolve.comp`）：** 固定容量 `kSharcCapacity = 262,144` 哈希槽（累积缓冲 + 解析缓冲共 16 MiB），按窄视场优先顺序在多路相机之间共享世界空间间接光辐射度；同帧组内相机间执行 `mode=1`（仅解析复用），跨帧执行 `mode=2`（指数衰减 `decay_factor = 0.85` 与 `max_age = 16` 墓碑线性探测淘汰），显著降低重叠视角二次光线开销并消除跨镜头亮度差。
-- **逐相机隔离 Albedo 解调 SVGF 与 4 KiB 复用 LDS 分块滤波（`svgf_temporal.comp` + `denoise_isp.comp`）：** 每路相机持有严格隔离的紧凑双缓冲历史（`hdr` `rgba16f` 并在 `.a` 中复用存储 `history_len`、`moments` `rg16f`、`normal_depth` `rgba16f`、`ids` `r32ui`，合计 `48 B/px`）。重投影消费屏幕空间运动矢量与预期上一帧深度（`expected_prev_z`）防止运动自车误判遮挡；路径追踪输出解调辐照度供 SVGF 与 3 遍标准 3×3 À-Trous 滤波后再重调制主反照率，宽步长遍次对解调像素跳过邻域反照率采样；À-Trous 首遍（10×10 压缩 Tile）、可分离 Bloom H/V 与 ISP 紧排共享同一 **4 KiB 复用 LDS 缓冲**，确保 SM 满载占用率并大幅降低显存带宽。
-- **单次提交多相机合批与 GPU 直出紧排 ISP（`RenderCameraSuite` + `denoise_isp.comp`）：** 最多 16 路相机共享复用命令缓冲与 Fence，将跨帧 SHaRC 衰减、各相机路径追踪/SHaRC 解析/SVGF/À-Trous/Bloom/ACES ISP 与回读拷贝合批录制至 **1 次 `vkQueueSubmit`** 并按每路 8 个硬件时间戳独立计时；静态场景/Bindless 描述符通过场景代次脏追踪跳过稳态重写，输出端由 `denoise_isp.comp` 直接在 GPU 上编码紧排 `RGBA32`/`RGB24`/`NV12`/`YUV420` 写入持久化宿主缓存暂存池，消除 CPU 格式转换并使 NV12 PCIe 回读带宽较 RGBA32 降低 62.5%。
-- **3 级环形滚动 DDGI（`ddgi_update.comp`）：** 以自车为中心的 3 级 `8 × 8 × 4` 探针级联（总计 **768 探针**），覆盖半径 `15 m / 50 m / 150 m`、垂向 Z 跨度 `6 m / 12 m / 24 m`。按自车 `2.5 m` 位移阈值与重置/天气变化按需触发整数环形滚动更新（避免高频重复提交），并结合 Chebyshev 可见性检验抑制薄墙与桥底漏光。
-- **滚动快门与步进自动曝光（AE）：** `photoreal_pt.comp` 支持逐行时间插值相机位姿与子帧运动模糊；配合 16 行步进宿主缓存暂存缓冲低开销采样对数亮度，支持单相机独立 AE 与跨相机组锁定 AE（`ae_group_lock`）。
+- **256 槽 Bindless 逐资产 PBR、ReSTIR DI 与物理光学（`photoreal_pt.comp`）：** 支持从 glTF 2.0 资产提取每材质 BaseColor/Normal/ORM/Emissive 贴图经单路径 `.gstex` BC5/BC7 上传至 256 槽 Bindless 纹理数组（支持引用计数动态回收复用）；直接光照采用解析光源 SSBO 与 **ReSTIR DI**（RIS 重要性重采样 + 时域/空域蓄水池复用），在全天候夜间/隧道场景下高效收敛多路灯、车灯与逆反射交通标志照明；采样采用低差异 R2 序列与 Cranley-Patterson 旋转抖动；同时集成主射线 Alpha-Test Cutout 镂空遍历与次级反弹硬件不透明早停阴影、各向同性 Ray Cone Mip LOD、Snell 玻璃折射、Rayleigh+Mie 大气散射雾与近场（`< 35 m`）逐像素复用接触 AO。
+- **SHaRC 多相机世界空间辐射缓存（`sharc_resolve.comp`）：** 固定容量 `kSharcCapacity = 262,144` 哈希槽（累积缓冲 + 解析缓冲共 16 MiB），按窄视场优先顺序在多路相机之间共享世界空间间接光辐射度；同帧组内相机间执行 `mode=1`（仅解析复用），跨帧执行 `mode=2`（指数衰减 `decay_factor = 0.85` 与 `max_age = 16` 周期性墓碑槽位回收，防止长稳运行下线性探测链退化），显著降低重叠视角二次光线开销并消除跨镜头亮度差。
+- **逐相机隔离漫反射/镜面分离 SVGF 与 Sim2Real GPU ISP（`svgf_temporal.comp` + `denoise_isp.comp`）：** 每路相机持有严格隔离的双缓冲时域状态（`hdr` 漫反射 + `.a` 复用 `history_len`、`spec_hdr` 独立镜面/清漆、`moments`、`normal_depth`、`ids` 及 `restir_reservoirs`），并按 LRU 上限淘汰闲置相机历史；重投影结合屏幕空间运动矢量、预期上一帧深度（`expected_prev_z`）、虚拟反射深度重投影与 YCoCg 3×3 方差邻域钳制抑制运动残影与遮挡鬼影；漫反射通道执行 Albedo 解调/复调，镜面/清漆通道保持未解调独立降噪，À-Trous 滤波器采用屏幕空间深度梯度自适应 `sigma_z` 并与可分离 Bloom H/V 复用同一 **4 KiB LDS 缓冲**；ISP 阶段内置 Sim2Real 相机成像模型（CMOS 光子散粒噪声与读出噪声、白平衡与色彩校正矩阵 WB/CCM、镜头色差、眩光与雨滴效果）及 ACES 色调映射，直接按任意宽度（含非对齐宽度）在 GPU 上紧排编码 `RGBA32`/`RGB24`/`NV12`/`YUV420`。
+- **2 帧在途流水线、缓存描述符与零热路径同步（`RenderCameraSuite`）：** 渲染管线支持 `kMaxFramesInFlight = 2` 双槽在途命令缓冲/Fence 与逐相机渲染目标槽位隔离，可选启用独立异步计算与 DMA 传输队列，最多 16 路相机合批录制至单次 `vkQueueSubmit` 并为每路分配 8 个硬件时间戳；PT/SVGF/降噪描述符集按资源绑定键缓存实现稳态零 `vkUpdateDescriptorSets` 写入，过期图像/缓冲挂入按提交序号（`submit_serial_ + 1`）推进的延迟销毁队列（热路径零 `vkDeviceWaitIdle`），宿主回读暂存缓冲统一使用 BAR 安全 `VMA_MEMORY_USAGE_AUTO_PREFER_HOST` 持久化映射池（NV12 较 RGBA32 降低 62.5% PCIe 流量）。
+- **3 级环形滚动 DDGI（`ddgi_update.comp`）：** 以自车为中心的 3 级 `8 × 8 × 4` 探针级联（总计 **768 探针**），覆盖半径 `15 m / 50 m / 150 m`、垂向 Z 跨度 `6 m / 12 m / 24 m`，直接绑定 `PbrMaterialBuffer` 以准确捕获动态 glTF 自发光表面，并结合隧道天空遮蔽判定、Alpha-Masked 植被穿透与 Chebyshev 可见性检验抑制薄墙及桥底漏光；按自车 `2.5 m` 位移阈值与重置/天气变化按需触发整数环形滚动更新。
+- **动态物体滚动快门与 GPU 计算自动曝光（AE）：** `photoreal_pt.comp` 结合逐行时间插值相机位姿与 `GpuInstanceMotion` 实例运动数据模拟相机及动态目标的滚动快门与子帧运动模糊；AE 通过 GPU 计算着色器直接归约场景对数亮度统计至小型主机缓冲（零全帧 CPU 亮度回读），支持单相机独立 AE 与跨相机组锁定 AE（`ae_group_lock`）。
 - **Free-List GPU 几何 Arena 与 5 级离线地图 BLAS 流送（`MapStreamingSceneBridge`）：** 衔接离线 `map.json` 地图包、5 级 `ChunkStreamer`（Core / Active / Preload / FarHlod / Release + 速度前瞻）与 `.gstex` 压缩纹理。GPU 顶点/索引/图元缓冲采用合并 Free-List 子分配 Arena，新块通过增量散射 `vkCmdCopyBuffer` 写入空闲槽位，淘汰块与旧 TLAS 挂入按提交序号回收的延迟销毁队列，全程消除全量几何重建与 `vkDeviceWaitIdle` 同步卡顿，且远景流送不破坏相机 SVGF/SHaRC/AE 时域历史。
 
 ## 每个采样时刻的数据流
@@ -31,7 +31,7 @@ Tier 2 照片级路径的核心架构与关键机制：
 2. 共享网格、`.gstex` BC5/BC7 纹理、实例变换、静态底层加速结构（BLAS）和顶层实例结构（TLAS）。刚性车辆移动主要更新实例变换，变形网格单独评估更新成本。光追场景保留可能产生反射、阴影或 LiDAR/Radar 测距命中的画外物体；GPU LiDAR 与 Radar 管线（`GpuRangingSensorPipeline`）直接只读复用同一套 BLAS/TLAS，零额外几何显存拷贝。
 3. Tier 1 对每个实例生成相机可见性掩码，按视图选择细节层级，并对比间接批量绘制与 Vulkan Multiview；Tier 2 统一走 `photoreal_pt.comp` 射线求交并复用共享 SHaRC/DDGI。两层均保留各相机独立的曝光、运动矢量与时域历史。
 4. 复用主可见性获取深度、实例 ID、语义、法线和运动信息。按需启用多渲染目标，避免 HIL 为未订阅的真值支付带宽。玻璃、反射物体和透明表面的标注规则随传感器输出配置保存。
-5. 本机优先支持 Vulkan `VK_KHR_external_memory_fd` / CUDA `OPAQUE_FD` 动态共享显存和信号量（通过 `dlopen("libcuda.so.1")` 加载，零链接期 CUDA 依赖）。面向外部 PC 或域控制器时，按[HIL 逐路流水线](hil-architecture.md#逐路流水线)执行格式转换、异步传输及接收确认。每路导出依赖自身及共享前置任务，禁止人为增加整组完成屏障。
+5. 本机 GPU 零拷贝路径支持 Vulkan `VK_KHR_external_memory_fd` 专用显存分配与 `VK_KHR_external_semaphore_fd` 时间线信号量导出（通过 `ExternalExportHook` 触发），经 UDS `SCM_RIGHTS` 传递文件描述符至 `CudaExternalInteropAdapter`（运行时经 `dlopen("libcuda.so.1")` 加载，零链接期 CUDA 依赖，绑定主 CUDA 上下文、显式 `CUstream` 同步并支持线性缓冲与 2D Mipmapped Array 导入）。面向外部 PC 或域控制器时，按[HIL 逐路流水线](hil-architecture.md#逐路流水线)执行格式转换、异步传输及接收确认。每路导出依赖自身及共享前置任务，禁止人为增加整组完成屏障。
 
 ## GPU Scene 数据共享
 
@@ -52,8 +52,8 @@ Tier 2 照片级路径的核心架构与关键机制：
 
 | 贴图语义 | Vulkan 硬件格式 | 通道布局与 Mipmap 规则 | 压缩比 |
 |---|---|---|---|
-| BaseColor / Albedo | `VK_FORMAT_BC7_SRGB_BLOCK`（`BcFormat::kBC7_SRGB`） | RGBA（BC7 Mode 6）；**线性空间 sRGB Mipmap**（先转线性空间盒滤降采样，再编码回 sRGB） | 4:1（16 B / 4×4 块） |
-| 合并 ORM 贴图 | `VK_FORMAT_BC7_UNORM_BLOCK`（`BcFormat::kBC7_UNORM`） | **`R = AO, G = Roughness, B = Metallic`**，A = 1.0；线性空间盒滤降采样 | 4:1（16 B / 4×4 块） |
+| BaseColor / Albedo | `VK_FORMAT_BC7_SRGB_BLOCK`（`BcFormat::kBC7_SRGB`） | RGBA（纯 CPU 多模式 BC7 编码器支持 Mode 1/3/5/6/7 与完整 Mode 0–7 解码及 AVX2 加速）；**线性空间 sRGB Mipmap**（先转线性空间盒滤降采样，再编码回 sRGB） | 4:1（16 B / 4×4 块） |
+| 合并 ORM 贴图 | `VK_FORMAT_BC7_UNORM_BLOCK`（`BcFormat::kBC7_UNORM`） | **`R = AO, G = Roughness, B = Metallic`**，A = 1.0；多模式 BC7 线性空间盒滤降采样 | 4:1（16 B / 4×4 块） |
 | 切线空间法线贴图 | `VK_FORMAT_BC5_UNORM_BLOCK`（`BcFormat::kBC5_UNORM`） | 两通道 BC4 存储 X、Y，着色器以 $z = \sqrt{\max(0, 1 - x^2 - y^2)}$ 重建；**逐级 Mipmap 重归一化法线** | 4:1（16 B / 4×4 块） |
 
 - **容器与防篡改校验：** `.gstex` 文件使用固定 `GSTX` v1 二进制头、完整 Mip 表和连续块载荷，头部内置覆盖规范前缀、Mip 表与全部块数据的 SHA-256 摘要，加载阶段拒绝任何单字节损坏或篡改。
@@ -186,11 +186,11 @@ flowchart TD
 
 | 效果 | Tier 1 实时 HIL/SIL 路径 | Tier 2 照片级路径追踪路径 |
 |---|---|---|
-| 车漆、金属 | PBR 清漆层、环境探针、近场选择性光追反射 | 多反弹路径追踪 + SHaRC 缓存 + 清漆微表面着色 |
+| 车漆、金属 | PBR 清漆层、环境探针、近场选择性光追反射 | 多反弹路径追踪 + SHaRC 缓存 + 独立镜面/清漆 SVGF 分离通道 |
 | 车窗、建筑玻璃 | 透射近似、菲涅耳反射、限定折射开销 | 物理菲涅耳透射/折射与车内可见性校验 |
-| 湿路、积水 | 水膜、粗糙度调制、局部光追反射 | 物理湿滑粗糙度衰减、积水倒影与间接光耦合 |
-| 太阳、天空 | 共享方向光阴影、局部接触阴影、2K HDRI 天空光 | 物理太阳圆盘软阴影、2K HDRI、3 级环形 DDGI + SHaRC |
-| 镜头与成像 | 标定投影、固定/自适应曝光、ACES 色调映射、可配置噪声 | 滚动快门逐行插值、步进 AE、SVGF + À-Trous 降噪、ACES ISP 与暗角/泛光 |
+| 湿路、积水 | 水膜、粗糙度调制、局部光追反射 | 物理湿滑粗糙度衰减、积水倒影（虚拟反射深度重投影）与间接光耦合 |
+| 太阳、天空与夜间多光源 | 共享方向光阴影、局部接触阴影、2K HDRI 天空光 | 物理太阳圆盘软阴影、2K HDRI、Analytic Light SSBO + **ReSTIR DI**（含逆反射标志）、3 级环形 DDGI（动态 glTF 自发光 + 隧道天空遮蔽）+ SHaRC |
+| 镜头与成像 | 标定投影、固定/自适应曝光、ACES 色调映射、可配置噪声 | 动态物体滚动快门（`GpuInstanceMotion`）、GPU 归约 AE、漫反射/镜面分离 SVGF + 自适应 `sigma_z` À-Trous、Sim2Real ISP（CMOS 噪声/WB/CCM/色差/眩光/雨滴）与 ACES 紧排编码 |
 
 HIL 从单次反射、限定作用范围和按材质分配射线起步，按实测调整。必须检查降噪产生的拖影、细杆消失、车灯闪烁与相机间亮度差。GPU 激光雷达与毫米波雷达直接复用同一套 BLAS/TLAS，独立定义扫描时序、多径回波、噪声和五域物理材质响应（见[传感器系统](sensor-system.md)）。
 
@@ -214,26 +214,26 @@ Tier 1 实时路径采用三级反射：基础层使用共享环境探针；中�
 
 ## 多 GPU 扩展
 
-单卡基准达标后（RTX 5070 12 GB 配置 C 20 Hz、RTX 5080 16 GB 配置 C 30 Hz），面向更高分辨率或双卡 30 Hz 配置 C HIL 可按相机组分卡。每卡保留本地场景副本和独立视图历史，广播同一批次的快照与资源版本。先测试七路透视和四路鱼眼分别排队，再按实测成本均衡。可分别计算共享光照或显式同步缓存，对比一致性和传输成本。各卡逐路提交输出，接收端按帧组和时间戳汇合，慢卡超期按台架协议处理。验收看最慢卡、跨卡等待与实际交付延迟，不将两卡显存简单相加。
+单卡基准达标后（RTX 5070 12 GB 配置 C 20 Hz、RTX 5080 16 GB 配置 C 30 Hz），面向更高分辨率或双卡 30 Hz 配置 C HIL 可按相机组分卡。引擎启动阶段通过 `--gpu-index <N>` 或 `--gpu-uuid <UUID>` 显式绑定目标 Vulkan 物理设备（消除多卡宿主机上的非确定性设备枚举），每卡保留本地场景副本和独立视图历史，广播同一批次的快照与资源版本。先测试七路透视和四路鱼眼分别排队，再按实测成本均衡。可分别计算共享光照或显式同步缓存，对比一致性和传输成本。各卡逐路提交输出，接收端按帧组和时间戳汇合，慢卡超期按台架协议处理。验收看最慢卡、跨卡等待与实际交付延迟，不将两卡显存简单相加。
 
 每个工作端回传运行批次、帧组 ID、相机 ID、标定和资源版本。聚合端先校验再合并。固定 HIL 运行中不迁移带历史的相机。离线迁移时传递或重建历史并标记预热帧。模拟一张卡延迟、重复上报和版本不一致，验证不会混入上组结果。
 
 ## 渲染验证顺序
 
-1. **共享光照（DDGI 与 SHaRC）。** 当前默认 3 级环形滚动 DDGI 探针网格为每级 `8 × 8 × 4`（共 768 探针），覆盖半径 `15 m / 50 m / 150 m`、垂向跨度 `6 m / 12 m / 24 m`（对应实际水平间距 `4.29 m / 14.29 m / 42.86 m`，垂向间距 `2.0 m / 4.0 m / 8.0 m`，每探针 24 条射线，Chebyshev 可见性检验）；高密离线档可扩展探针分辨率向 1/3/8 m 间距逼近。配合 262,144 槽 SHaRC 世界空间辐射缓存验证桥底、薄墙、隧道出入口、急转弯与 11 路重叠区一致性。
-2. **受控画质对照。** 固定回放，依次测 Tier 1 纯光栅 PBR、增加环境探针、启用 DDGI、增加选择性光追反射、切换 Tier 2 路径追踪 + SHaRC + SVGF，并保留 UE5 Lumen 对照。对玻璃清漆、夜雨积水、跨视野重复目标进行画质评审。
+1. **共享光照（DDGI 与 SHaRC）。** 当前默认 3 级环形滚动 DDGI 探针网格为每级 `8 × 8 × 4`（共 768 探针），覆盖半径 `15 m / 50 m / 150 m`、垂向 Z 跨度 `6 m / 12 m / 24 m`（对应实际水平间距 `4.29 m / 14.29 m / 42.86 m`，垂向间距 `2.0 m / 4.0 m / 8.0 m`，每探针 24 条射线，Chebyshev 可见性检验与隧道天空遮蔽）；高密离线档可扩展探针分辨率向 1/3/8 m 间距逼近。配合 262,144 槽 SHaRC 世界空间辐射缓存与 ReSTIR DI 验证桥底、薄墙、隧道出入口、夜间车灯与 11 路重叠区一致性。
+2. **受控画质对照。** 固定回放，依次测 Tier 1 纯光栅 PBR、增加环境探针、启用 DDGI、增加选择性光追反射、切换 Tier 2 路径追踪 + ReSTIR DI + SHaRC + 漫反射/镜面分离 SVGF，并保留 UE5 Lumen 对照。对玻璃清漆、夜雨积水、跨视野重复目标进行画质评审。
 3. **真值与缓存。** 比较多渲染目标直接写出与按实例 ID 查表。评估深度、语义、实例、法线、光流依次开启的增量成本。关闭未订阅通道。测试重置、瞬移或重新标定后清理历史，防止降噪残影污染标签。超分辨率只作为独立实验，保留原生输出基准，禁止以生成帧计数。
-4. **大场景和资源。** 验证单路径 `.gstex` BC5/BC7 纹理压缩、5 级 `MapStreamingSceneBridge` 分块预取、静态 BLAS 压缩和临时缓冲复用。测量转弯露出新区时的峰值及长尾延迟。
+4. **大场景和资源。** 验证单路径 `.gstex` BC5/BC7 纹理压缩、5 级 `MapStreamingSceneBridge` 分块预取、静态 BLAS 压缩、LRU 时域上限与延迟资源回收。测量转弯露出新区时的峰值及长尾延迟。
 
 ## 后端与算法选型
 
 | 范围 | 锁定/当前实现 | 演进与备选 |
 |---|---|---|
-| 图形后端 | 直接无头 **Vulkan 1.3** RHI（`engine/rhi/vulkan/`），零 X11/Wayland 依赖，支持 NVIDIA RTX 与 Mesa Lavapipe | 避免引入额外抽象层导致多视图/外部内存/光追能力受阻，保持单一生产后端 |
-| 显存管理 | **VMA 3.0.1** + `VramBudgetTracker`（8 类水位监控） | 单一路径管理 Vulkan 分配，与 `.gstex` BC5/BC7 单路径纹理协同控峰 |
-| 漫反射间接光 | 自研 Vulkan 1.3 Compute 3 级环形 **DDGI**（`ddgi_update.comp`，8×8×4 × 3 级 + Chebyshev 可见性） | 高密档可扩展探针分辨率或与 RTXGI-DDGI 对照验证 |
-| 多相机间接辐射 | 自研 **SHaRC** 世界空间哈希辐射缓存（`sharc_resolve.comp`，262,144 槽） | 与 RTXGI 2.0 SHaRC/NRC 参考方案持续对照收敛速度与内存开销 |
-| 镜面反射与降噪 | Tier 1 近场 `GL_EXT_ray_query` + 探针；Tier 2 逐相机隔离 **SVGF**（`svgf_temporal.comp` + 3 遍 À-Trous） | 保持逐相机历史隔离；可选接入 NVIDIA NRD 做画质与耗时对照 |
+| 图形后端 | 直接无头 **Vulkan 1.3** RHI（`engine/rhi/vulkan/`），零 X11/Wayland 依赖，支持 `--gpu-index`/`--gpu-uuid` 指定设备、NVIDIA RTX 与 Mesa Lavapipe | 避免引入额外抽象层导致多视图/外部内存/光追能力受阻，保持单一生产后端 |
+| 显存管理 | **VMA 3.0.1** + `VramBudgetTracker`（8 类水位监控）+ BAR 安全主机暂存池 + 延迟回收队列 | 单一路径管理 Vulkan 分配，与 `.gstex` BC5/BC7 单路径纹理协同控峰 |
+| 直接多光源与漫反射间接光 | **ReSTIR DI**（Analytic Light SSBO + 时域/空域复用）+ 自研 3 级环形 **DDGI**（`ddgi_update.comp`，动态 `PbrMaterialBuffer` 自发光 + 隧道遮蔽 + Chebyshev 可见性） | 高密档可扩展探针分辨率或与 RTXGI-DDGI 对照验证 |
+| 多相机间接辐射 | 自研 **SHaRC** 世界空间哈希辐射缓存（`sharc_resolve.comp`，262,144 槽 + 墓碑回收） | 与 RTXGI 2.0 SHaRC/NRC 参考方案持续对照收敛速度与内存开销 |
+| 镜面反射与降噪 | Tier 1 近场 `GL_EXT_ray_query` + 探针；Tier 2 逐相机隔离 **漫反射/镜面分离 SVGF**（YCoCg 方差钳制 + 虚拟反射深度重投影 + 自适应 `sigma_z` À-Trous） | 保持逐相机历史隔离；可选接入 NVIDIA NRD 做画质与耗时对照 |
 | 测距传感器复用 | 统一 `GpuRangingSensorPipeline`（`lidar_rt.comp`、`radar_rt.comp`）共享同一 BLAS/TLAS | 零几何冗余，支持多径回波、微多普勒与五域材质联动 |
 | 对照与参考 | [CARLA UE5 Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)、[Falcor](https://github.com/NVIDIAGameWorks/Falcor)、[Vulkan-Samples](https://github.com/KhronosGroup/Vulkan-Samples) | 留在对照环境做画质与性能 A/B 基准评估 |
 
