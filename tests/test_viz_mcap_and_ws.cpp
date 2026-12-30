@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -17,8 +18,10 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "interfaces/network/wire_protocol.hpp"
 #include "interfaces/viz/foxglove_ws_server.hpp"
 #include "interfaces/viz/mcap_writer.hpp"
+#include "interfaces/viz/viz_helpers.hpp"
 #include "interfaces/viz/web_console_server.hpp"
 
 namespace {
@@ -1192,6 +1195,607 @@ TEST(FoxgloveWsServerTest, RejectsNonZeroRsvAndReservedOpcodes) {
     // Reserved non-control opcode 0x03 (0x83), masked, 0-byte payload
     const uint8_t reserved_op_frame[] = {0x83, 0x80, 0x11, 0x22, 0x33, 0x44};
     expect_protocol_error(reserved_op_frame, sizeof(reserved_op_frame));
+
+    server.Stop();
+}
+
+// ============================================================================
+// 7. Wave 2 [T6-3a]: Pure-CPU JPEG CompressedImage & Planar NV12/YUV420 BT.709
+// ============================================================================
+
+namespace {
+
+void RgbToYuvBt709Ref(uint8_t r8,
+                      uint8_t g8,
+                      uint8_t b8,
+                      bool full_range,
+                      uint8_t* y_out,
+                      uint8_t* u_out,
+                      uint8_t* v_out) {
+    constexpr double kKr = 0.2126;
+    constexpr double kKb = 0.0722;
+    constexpr double kKg = 1.0 - kKr - kKb;
+    const double r = static_cast<double>(r8) / 255.0;
+    const double g = static_cast<double>(g8) / 255.0;
+    const double b = static_cast<double>(b8) / 255.0;
+    const double y = kKr * r + kKg * g + kKb * b;
+    const double cb = 0.5 * (b - y) / (1.0 - kKb);
+    const double cr = 0.5 * (r - y) / (1.0 - kKr);
+    auto clamp_u8 = [](double v, double lo, double hi) -> uint8_t {
+        return static_cast<uint8_t>(std::lround(std::clamp(v, lo, hi)));
+    };
+    if (full_range) {
+        *y_out = clamp_u8(y * 255.0, 0.0, 255.0);
+        *u_out = clamp_u8(cb * 255.0 + 128.0, 0.0, 255.0);
+        *v_out = clamp_u8(cr * 255.0 + 128.0, 0.0, 255.0);
+    } else {
+        *y_out = clamp_u8(16.0 + y * 219.0, 16.0, 235.0);
+        *u_out = clamp_u8(128.0 + cb * 224.0, 16.0, 240.0);
+        *v_out = clamp_u8(128.0 + cr * 224.0, 16.0, 240.0);
+    }
+}
+
+}  // namespace
+
+TEST(VizCodecTest, PureCpuJpegCompressedImageMarkersAndCompressionRatio) {
+    constexpr uint32_t kW = 320u;
+    constexpr uint32_t kH = 180u;
+    gs::viz::RawImageFrame raw{};
+    raw.timestamp_ns = 4200000000ULL;
+    raw.frame_id = "cam_front";
+    raw.width = kW;
+    raw.height = kH;
+    raw.encoding = "rgb8";
+    raw.step = kW * 3u;
+    raw.data.resize(static_cast<size_t>(kW) * kH * 3u);
+
+    // Build a realistic road + sky gradient + vehicle block test scene.
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * kW + x) * 3u;
+            if (y < kH / 2u) {
+                raw.data[idx + 0] = static_cast<uint8_t>(60 + y);
+                raw.data[idx + 1] = static_cast<uint8_t>(130 + y / 2u);
+                raw.data[idx + 2] = 220u;
+            } else {
+                const bool lane = (std::abs(static_cast<int>(x) - static_cast<int>(kW / 2u)) < 3);
+                raw.data[idx + 0] = lane ? 230u : 52u;
+                raw.data[idx + 1] = lane ? 225u : 56u;
+                raw.data[idx + 2] = lane ? 180u : 62u;
+            }
+        }
+    }
+
+    gs::viz::CompressedImageFrame comp{};
+    ASSERT_TRUE(gs::viz::CompressRawImageToJpeg(raw, 80, &comp));
+    EXPECT_EQ(comp.frame_id, "cam_front");
+    EXPECT_EQ(comp.format, "jpeg");
+    ASSERT_GE(comp.data.size(), 4u);
+
+    // Valid JPEG SOI (0xFF 0xD8) and EOI (0xFF 0xD9) markers.
+    EXPECT_EQ(comp.data[0], 0xFFu);
+    EXPECT_EQ(comp.data[1], 0xD8u);
+    EXPECT_EQ(comp.data[comp.data.size() - 2u], 0xFFu);
+    EXPECT_EQ(comp.data[comp.data.size() - 1u], 0xD9u);
+
+    // >10x size reduction vs raw RGB24.
+    EXPECT_GT(raw.data.size(), comp.data.size() * 10u)
+        << "raw=" << raw.data.size() << " jpeg=" << comp.data.size();
+
+    // JSON schema & payload check.
+    const auto schema = nlohmann::json::parse(gs::viz::FoxgloveCompressedImageSchemaJson());
+    EXPECT_EQ(schema["title"], "foxglove.CompressedImage");
+    const auto j = gs::viz::BuildCompressedImageJson(comp);
+    EXPECT_EQ(j["frame_id"], "cam_front");
+    EXPECT_EQ(j["format"], "jpeg");
+    EXPECT_FALSE(j["data"].get<std::string>().empty());
+
+    // RGBA32 input also encodes cleanly to JPEG.
+    gs::viz::RawImageFrame rgba = raw;
+    rgba.encoding = "rgba8";
+    rgba.step = kW * 4u;
+    rgba.data.resize(static_cast<size_t>(kW) * kH * 4u);
+    for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i) {
+        rgba.data[i * 4u + 0u] = raw.data[i * 3u + 0u];
+        rgba.data[i * 4u + 1u] = raw.data[i * 3u + 1u];
+        rgba.data[i * 4u + 2u] = raw.data[i * 3u + 2u];
+        rgba.data[i * 4u + 3u] = 255u;
+    }
+    gs::viz::CompressedImageFrame comp_rgba{};
+    ASSERT_TRUE(gs::viz::CompressRawImageToJpeg(rgba, 80, &comp_rgba));
+    EXPECT_EQ(comp_rgba.data[0], 0xFFu);
+    EXPECT_EQ(comp_rgba.data[1], 0xD8u);
+    EXPECT_GT(rgba.data.size(), comp_rgba.data.size() * 10u);
+}
+
+TEST(VizCodecTest, PlanarNv12AndYuv420Bt709ColorConversionAccuracyAndSafety) {
+    // 6 distinct 2x2 color blocks (12x2 image): Red, Green, Blue, White, Black, Mid-Gray.
+    constexpr uint32_t kW = 12u;
+    constexpr uint32_t kH = 2u;
+    const std::array<std::array<uint8_t, 3>, 6> kPalette = {{
+        {{255u, 0u, 0u}},
+        {{0u, 255u, 0u}},
+        {{0u, 0u, 255u}},
+        {{255u, 255u, 255u}},
+        {{0u, 0u, 0u}},
+        {{128u, 128u, 128u}},
+    }};
+
+    for (bool full_range : {true, false}) {
+        std::vector<uint8_t> nv12(kW * kH + (kW * kH) / 2u, 0u);
+        std::vector<uint8_t> yuv420(kW * kH + (kW * kH) / 2u, 0u);
+        const size_t y_size = kW * kH;
+        const size_t c_size = (kW / 2u) * (kH / 2u);
+
+        for (uint32_t blk = 0; blk < 6u; ++blk) {
+            uint8_t y8 = 0, u8 = 0, v8 = 0;
+            RgbToYuvBt709Ref(kPalette[blk][0], kPalette[blk][1], kPalette[blk][2],
+                             full_range, &y8, &u8, &v8);
+            for (uint32_t dy = 0; dy < 2u; ++dy) {
+                for (uint32_t dx = 0; dx < 2u; ++dx) {
+                    const size_t idx = static_cast<size_t>(dy) * kW + (blk * 2u + dx);
+                    nv12[idx] = y8;
+                    yuv420[idx] = y8;
+                }
+            }
+            // NV12 interleaved UV plane
+            nv12[y_size + blk * 2u + 0u] = u8;
+            nv12[y_size + blk * 2u + 1u] = v8;
+            // YUV420 (I420) planar U then V
+            yuv420[y_size + blk] = u8;
+            yuv420[y_size + c_size + blk] = v8;
+        }
+
+        std::vector<uint8_t> rgb_from_nv12;
+        std::vector<uint8_t> rgb_from_i420;
+        ASSERT_TRUE(gs::viz::ConvertNv12ToRgb24Bt709(
+            nv12.data(), nv12.size(), kW, kH, &rgb_from_nv12, full_range));
+        ASSERT_TRUE(gs::viz::ConvertYuv420ToRgb24Bt709(
+            yuv420.data(), yuv420.size(), kW, kH, &rgb_from_i420, full_range));
+        EXPECT_EQ(rgb_from_nv12, rgb_from_i420);
+
+        for (uint32_t blk = 0; blk < 6u; ++blk) {
+            const size_t px = (blk * 2u) * 3u;
+            EXPECT_NEAR(rgb_from_nv12[px + 0u], kPalette[blk][0], 2) << "block=" << blk;
+            EXPECT_NEAR(rgb_from_nv12[px + 1u], kPalette[blk][1], 2) << "block=" << blk;
+            EXPECT_NEAR(rgb_from_nv12[px + 2u], kPalette[blk][2], 2) << "block=" << blk;
+        }
+
+        // Verify BuildRawImageJson NEVER forwards raw "nv12" or "yuv420" broken into RawImage.
+        if (full_range) {
+            gs::viz::RawImageFrame nv12_frame{};
+            nv12_frame.timestamp_ns = 1000ULL;
+            nv12_frame.frame_id = "left_fisheye";
+            nv12_frame.width = kW;
+            nv12_frame.height = kH;
+            nv12_frame.encoding = "nv12";
+            nv12_frame.step = kW;
+            nv12_frame.data = nv12;
+
+            const auto raw_json = gs::viz::BuildRawImageJson(nv12_frame);
+            EXPECT_EQ(raw_json["encoding"], "rgb8");
+            EXPECT_EQ(raw_json["step"], kW * 3u);
+
+            // Also confirm NV12 -> JPEG compression succeeds cleanly.
+            gs::viz::CompressedImageFrame comp{};
+            ASSERT_TRUE(gs::viz::CompressRawImageToJpeg(nv12_frame, 85, &comp));
+            EXPECT_EQ(comp.data[0], 0xFFu);
+            EXPECT_EQ(comp.data[1], 0xD8u);
+        }
+    }
+}
+
+// ============================================================================
+// 8. Wave 2 [T6-3b]: Multi-Camera, Multi-Sensor, 3D GT Boxes, Real TF & Calib
+// ============================================================================
+
+TEST(VizMultiSensorTest, MultiCameraMultiLidarRadarImuGnssGtBoxesAndRealQuaternionTf) {
+    // 1. SensorCalibrationRegistry parses repo example config + dynamic multi-sensor suite.
+    gs::viz::SensorCalibrationRegistry reg;
+    EXPECT_TRUE(reg.LoadFromConfigPath("examples/map01_cut_in/run.yaml"));
+    EXPECT_TRUE(reg.Sensors().count("front_cam") > 0u);
+    EXPECT_TRUE(reg.Sensors().count("left_fisheye") > 0u);
+    EXPECT_TRUE(reg.Sensors().count("roof_lidar") > 0u);
+
+    reg.RegisterOrUpdate("cam_front", gs::viz::VizSensorType::kCamera, 1920u, 1080u,
+                         "builtin/front_pinhole", "pinhole");
+    reg.RegisterOrUpdate("cam_rear", gs::viz::VizSensorType::kCamera, 1280u, 720u,
+                         "builtin/rear_fisheye", "fisheye");
+    reg.RegisterOrUpdate("cam_left", gs::viz::VizSensorType::kCamera, 1280u, 720u,
+                         "builtin/left_fisheye", "fisheye");
+    reg.RegisterOrUpdate("lidar_top", gs::viz::VizSensorType::kLidar);
+    reg.RegisterOrUpdate("lidar_front", gs::viz::VizSensorType::kLidar);
+    reg.RegisterOrUpdate("radar_front", gs::viz::VizSensorType::kRadar);
+    reg.RegisterOrUpdate("imu_main", gs::viz::VizSensorType::kImu);
+    reg.RegisterOrUpdate("gnss_main", gs::viz::VizSensorType::kGnss);
+
+    // Verify CameraCalibration for both pinhole and equidistant fisheye cameras.
+    const auto cal_front = reg.BuildCameraCalibration("cam_front", 1000ULL, 960u, 540u);
+    EXPECT_EQ(cal_front.width, 960u);
+    EXPECT_EQ(cal_front.height, 540u);
+    EXPECT_EQ(cal_front.distortion_model, "plumb_bob");
+    EXPECT_NEAR(cal_front.k[0], 480.0, 1e-6);  // 960 * (960 / 1920)
+    EXPECT_NEAR(cal_front.k[2], 479.5, 1e-6);
+    const auto cal_front_json = gs::viz::BuildCameraCalibrationJson(cal_front);
+    EXPECT_EQ(cal_front_json["K"].size(), 9u);
+    EXPECT_EQ(cal_front_json["R"].size(), 9u);
+    EXPECT_EQ(cal_front_json["P"].size(), 12u);
+
+    const auto cal_left = reg.BuildCameraCalibration("cam_left", 1000ULL, 1280u, 720u);
+    EXPECT_EQ(cal_left.distortion_model, "equidistant");
+    ASSERT_GE(cal_left.d.size(), 4u);
+    EXPECT_LT(cal_left.d[0], 0.0);
+
+    // 2. EgoPoseOrientationTracker: stationary & reversing NEVER snap to 0 or flip 180 deg!
+    gs::viz::EgoPoseOrientationTracker tracker;
+    const double kHeading = 1.25;  // ~71.6 deg
+    tracker.UpdateFromKinematics(10.0 * std::cos(kHeading), 10.0 * std::sin(kHeading), 0.0, false);
+    EXPECT_NEAR(tracker.YawRad(), kHeading, 1e-4);
+
+    // Stop completely (vx = 0, vy = 0): heading MUST remain 1.25 rad (NOT snap to 0!).
+    tracker.UpdateFromKinematics(0.0, 0.0, 0.0, false);
+    EXPECT_NEAR(tracker.YawRad(), kHeading, 1e-4);
+
+    // Reverse at -3.5 m/s along -heading (both with gear="R" and without explicit gear):
+    tracker.UpdateFromKinematics(-3.5 * std::cos(kHeading), -3.5 * std::sin(kHeading), 0.0, true);
+    EXPECT_NEAR(tracker.YawRad(), kHeading, 1e-4);
+    tracker.UpdateFromKinematics(-3.5 * std::cos(kHeading), -3.5 * std::sin(kHeading), 0.0, false);
+    EXPECT_NEAR(tracker.YawRad(), kHeading, 1e-4);
+
+    // Authoritative 3D quaternion with pitch + roll + yaw preserved verbatim in map -> base_link TF.
+    const gs::Quatf q_slope = gs::Quatf::FromEulerZYX(0.05f, -0.08f, static_cast<float>(kHeading));
+    tracker.UpdateFromQuaternion(q_slope.x, q_slope.y, q_slope.z, q_slope.w);
+    const auto tf = reg.BuildMultiSensorTfTree(
+        2000ULL, 15.0, -4.0, 1.2, tracker.Qx(), tracker.Qy(), tracker.Qz(), tracker.Qw());
+    bool found_map_base = false;
+    bool found_cam_rear = false;
+    bool found_lidar_front = false;
+    for (const auto& item : tf.transforms) {
+        if (item.parent_frame_id == "map" && item.child_frame_id == "base_link") {
+            found_map_base = true;
+            EXPECT_NEAR(item.qx, q_slope.x, 1e-5);
+            EXPECT_NEAR(item.qy, q_slope.y, 1e-5);
+            EXPECT_NEAR(item.qz, q_slope.z, 1e-5);
+            EXPECT_NEAR(item.qw, q_slope.w, 1e-5);
+        }
+        if (item.parent_frame_id == "base_link" && item.child_frame_id == "cam_rear") {
+            found_cam_rear = true;
+            EXPECT_LT(item.tx, -1.0);
+        }
+        if (item.parent_frame_id == "base_link" && item.child_frame_id == "lidar_front") {
+            found_lidar_front = true;
+            EXPECT_GT(item.tx, 1.0);
+        }
+    }
+    EXPECT_TRUE(found_map_base);
+    EXPECT_TRUE(found_cam_rear);
+    EXPECT_TRUE(found_lidar_front);
+
+    // 3. Live 3D GroundTruth Bounding Boxes + Velocity Arrows (/perception/gt_objects).
+    gs::WireGroundTruthPayload gt{};
+    gt.boxes.push_back({{1, 1}, "ego", 7, 0, 0, 0.75f, q_slope.x, q_slope.y, q_slope.z, q_slope.w,
+                        2.3f, 0.96f, 0.74f, 12.0f, 0.0f, 0.0f, true, false, false});
+    gt.boxes.push_back({{2, 1}, "sedan_lead", 7, 25, 0, 0.75f, 0, 0, 0, 1,
+                        2.25f, 0.92f, 0.72f, 10.0f, 0.0f, 0.0f, false, false, false});
+    gt.boxes.push_back({{3, 1}, "delivery_truck", 7, 15, -3.5f, 1.35f, 0, 0, 0, 1,
+                        3.6f, 1.2f, 1.35f, 8.0f, 0.0f, 0.0f, false, false, false});
+    gt.boxes.push_back({{4, 1}, "pedestrian_cross", 8, 18, 4.0f, 0.9f, 0, 0, 0, 1,
+                        0.35f, 0.35f, 0.9f, 0.0f, -1.4f, 0.0f, false, false, false});
+    gt.boxes.push_back({{5, 1}, "cyclist_lane", 7, 12, 3.2f, 0.85f, 0, 0, 0, 1,
+                        0.9f, 0.35f, 0.85f, 5.0f, 0.0f, 0.0f, false, false, false});
+    gt.boxes.push_back({{6, 1}, "stop_sign", 6, 30, -5.0f, 1.5f, 0, 0, 0, 1,
+                        0.2f, 0.4f, 1.2f, 0.0f, 0.0f, 0.0f, false, true, false});
+
+    const auto gt_scene = gs::viz::BuildGroundTruthSceneUpdate(3000ULL, gt, "map");
+    EXPECT_TRUE(gt_scene.clear_previous);
+    EXPECT_EQ(gt_scene.boxes.size(), 6u);
+    EXPECT_EQ(gt_scene.arrows.size(), 5u);  // All moving actors except static stop_sign
+    const auto gt_json = gs::viz::BuildSceneUpdateJson(gt_scene);
+    ASSERT_EQ(gt_json["deletions"].size(), 1u);
+    EXPECT_EQ(gt_json["deletions"][0]["type"], 1);
+    EXPECT_EQ(gt_json["entities"].size(), 11u);  // 6 boxes + 5 velocity arrows
+
+    // 4. Radar SceneUpdate + PointCloud.
+    gs::viz::SceneUpdateFrame rscene{};
+    gs::viz::PointCloudFrame rcloud{};
+    gs::viz::BuildRadarSceneAndCloud(
+        3000ULL, "radar_front",
+        {{20.0f, 0.0f, -5.0f, 12.0f}, {35.0f, 0.15f, 3.0f, 8.5f}, {10.0f, -0.2f, 0.0f, 6.0f}},
+        &rscene, &rcloud);
+    EXPECT_EQ(rcloud.points.size(), 3u);
+    EXPECT_EQ(rscene.spheres.size(), 3u);
+    EXPECT_EQ(rscene.arrows.size(), 2u);  // Non-zero radial velocity detections
+
+    // 5. IMU (6-DOF gyro) & GNSS (LocationFix + ENU velocity/fix) wire round-trip.
+    {
+        gs::ByteWriter w;
+        w.WriteU64(1);
+        w.WriteU32(10);
+        w.WriteU64(1);
+        w.WriteU64(1);
+        w.WriteRationalTime(gs::RationalTime(1, 10));
+        w.WriteF32(0.5f);
+        w.WriteF32(-0.2f);
+        w.WriteF32(9.81f);
+        w.WriteF32(0.01f);
+        w.WriteF32(-0.02f);
+        w.WriteF32(0.15f);
+        gs::WireImuPayload wi{};
+        ASSERT_TRUE(gs::DecodeWireImuPayload(w.Buffer(), &wi));
+        const auto imu_f = gs::viz::BuildImuFrameFromWire(3000ULL, "imu_main", wi);
+        const auto imu_j = gs::viz::BuildImuJson(imu_f);
+        EXPECT_TRUE(imu_j["has_gyro"].get<bool>());
+        EXPECT_NEAR(imu_j["angular_velocity"]["z"].get<double>(), 0.15, 1e-5);
+    }
+    {
+        gs::ByteWriter w;
+        w.WriteU64(1);
+        w.WriteU32(11);
+        w.WriteU64(1);
+        w.WriteU64(1);
+        w.WriteRationalTime(gs::RationalTime(1, 10));
+        w.WriteF64(37.422);
+        w.WriteF64(-122.084);
+        w.WriteF64(12.5);
+        w.WriteF32(8.0f);
+        w.WriteF32(2.5f);
+        w.WriteF32(-0.1f);
+        w.WriteU8(2u);
+        w.WriteU8(1u);
+        gs::WireGnssPayload wg{};
+        ASSERT_TRUE(gs::DecodeWireGnssPayload(w.Buffer(), &wg));
+        const auto fix = gs::viz::BuildLocationFixFromWire(3000ULL, "gnss_main", wg);
+        const auto fix_j = gs::viz::BuildLocationFixJson(fix);
+        const auto tel_j = gs::viz::BuildGnssTelemetryJson(fix);
+        EXPECT_NEAR(fix_j["latitude"].get<double>(), 37.422, 1e-6);
+        EXPECT_EQ(fix_j["position_covariance_type"], 2u);
+        EXPECT_NEAR(tel_j["velocity_enu"]["east"].get<double>(), 8.0, 1e-5);
+        EXPECT_EQ(tel_j["fix_status"], 2u);
+        EXPECT_TRUE(tel_j["valid"].get<bool>());
+    }
+
+    // 6. Multi-camera + multi-LiDAR simultaneous MCAP recording (zero single-sensor drop).
+    const std::string path =
+        "/tmp/gs_sim_test_multisensor_" + std::to_string(::getpid()) + ".mcap";
+    std::remove(path.c_str());
+    {
+        gs::viz::McapWriter w;
+        ASSERT_TRUE(w.Open(path));
+        const uint16_t s_comp = w.EnsureSchema("foxglove.CompressedImage", "jsonschema",
+                                               gs::viz::FoxgloveCompressedImageSchemaJson());
+        const uint16_t s_cal = w.EnsureSchema("foxglove.CameraCalibration", "jsonschema",
+                                              gs::viz::FoxgloveCameraCalibrationSchemaJson());
+        const uint16_t s_pc = w.EnsureSchema("foxglove.PointCloud", "jsonschema",
+                                             gs::viz::FoxglovePointCloudSchemaJson());
+        const uint16_t s_gt = w.EnsureSchema("foxglove.SceneUpdate", "jsonschema",
+                                             gs::viz::FoxgloveSceneUpdateSchemaJson());
+
+        const uint16_t c_front = w.RegisterChannel(s_comp, "/camera/cam_front/image_compressed");
+        const uint16_t c_rear = w.RegisterChannel(s_comp, "/camera/cam_rear/image_compressed");
+        const uint16_t c_left = w.RegisterChannel(s_comp, "/camera/cam_left/image_compressed");
+        const uint16_t c_cal_front = w.RegisterChannel(s_cal, "/camera/cam_front/camera_info");
+        const uint16_t c_ltop = w.RegisterChannel(s_pc, "/lidar/lidar_top/points");
+        const uint16_t c_lfront = w.RegisterChannel(s_pc, "/lidar/lidar_front/points");
+        const uint16_t c_gt = w.RegisterChannel(s_gt, "/perception/gt_objects");
+
+        gs::viz::CompressedImageFrame dummy_jpg{3000ULL, "cam_front", "jpeg", {0xFF, 0xD8, 0xFF, 0xD9}};
+        ASSERT_TRUE(w.WriteCompressedImage(c_front, 1, dummy_jpg));
+        dummy_jpg.frame_id = "cam_rear";
+        ASSERT_TRUE(w.WriteCompressedImage(c_rear, 1, dummy_jpg));
+        dummy_jpg.frame_id = "cam_left";
+        ASSERT_TRUE(w.WriteCompressedImage(c_left, 1, dummy_jpg));
+        ASSERT_TRUE(w.WriteCameraCalibration(c_cal_front, 1, cal_front));
+        ASSERT_TRUE(w.WritePointCloud(c_ltop, 1, rcloud));
+        ASSERT_TRUE(w.WritePointCloud(c_lfront, 1, rcloud));
+        ASSERT_TRUE(w.WriteSceneUpdate(c_gt, 1, gt_scene));
+        ASSERT_TRUE(w.Close());
+    }
+
+    gs::viz::McapVerifySummary summary{};
+    ASSERT_TRUE(gs::viz::McapReaderVerify(path, summary)) << "Verify error: " << summary.error;
+    EXPECT_EQ(summary.channel_count, 7u);
+    EXPECT_EQ(summary.message_count, 7u);
+    EXPECT_EQ(summary.chunk_compression, "lz4");
+    std::remove(path.c_str());
+}
+
+// ============================================================================
+// 9. Wave 2 [T6-3c]: Pure-C++ LZ4 Frame Codec & MCAP v1.0 Chunk Compression
+// ============================================================================
+
+TEST(McapWriterTest, Lz4FrameCodecRoundTripAndMcapCompressedChunksVerify) {
+    // 1. Official XXH32 reference test vectors (seed = 0).
+    EXPECT_EQ(gs::viz::XxHash32(nullptr, 0u, 0u), 0x02CC5D05u);
+    const uint8_t kA = 'a';
+    EXPECT_EQ(gs::viz::XxHash32(&kA, 1u, 0u), 0x550D7456u);
+
+    // 2. LZ4 Frame round-trip across empty, tiny, repetitive JSON, and pseudo-random inputs.
+    std::vector<std::vector<uint8_t>> test_inputs;
+    test_inputs.push_back({});
+    test_inputs.push_back({'h', 'i', '!'});
+    {
+        const std::string rep =
+            R"({"timestamp":{"sec":10,"nsec":500000000},"ego":{"x":123.45,"y":67.89}})";
+        std::vector<uint8_t> big;
+        for (int i = 0; i < 64; ++i) {
+            big.insert(big.end(), rep.begin(), rep.end());
+        }
+        test_inputs.push_back(std::move(big));
+    }
+    {
+        // High-entropy pseudo-random payload (exercises uncompressed block fallback).
+        std::vector<uint8_t> rnd(4096u);
+        uint32_t s = 0x12345678u;
+        for (auto& b : rnd) {
+            s = s * 1664525u + 1013904223u;
+            b = static_cast<uint8_t>(s >> 24);
+        }
+        test_inputs.push_back(std::move(rnd));
+    }
+
+    for (size_t idx = 0; idx < test_inputs.size(); ++idx) {
+        std::vector<uint8_t> comp;
+        ASSERT_TRUE(gs::viz::Lz4FrameCompress(
+            test_inputs[idx].data(), test_inputs[idx].size(), &comp));
+        ASSERT_GE(comp.size(), 15u);
+        // Check standard LZ4 Frame magic 0x184D2204 (little-endian: 04 22 4D 18).
+        EXPECT_EQ(comp[0], 0x04u);
+        EXPECT_EQ(comp[1], 0x22u);
+        EXPECT_EQ(comp[2], 0x4Du);
+        EXPECT_EQ(comp[3], 0x18u);
+
+        std::vector<uint8_t> decomp;
+        ASSERT_TRUE(gs::viz::Lz4FrameDecompress(comp.data(), comp.size(), &decomp));
+        EXPECT_EQ(decomp, test_inputs[idx]) << "Mismatch at test_input " << idx;
+
+        // Flip header checksum byte (byte 14) -> must reject.
+        std::vector<uint8_t> bad_hc = comp;
+        bad_hc[14] ^= 0xFFu;
+        std::vector<uint8_t> ignored;
+        EXPECT_FALSE(gs::viz::Lz4FrameDecompress(bad_hc.data(), bad_hc.size(), &ignored));
+
+        // Flip content checksum byte (last byte) -> must reject.
+        std::vector<uint8_t> bad_cc = comp;
+        bad_cc.back() ^= 0xFFu;
+        EXPECT_FALSE(gs::viz::Lz4FrameDecompress(bad_cc.data(), bad_cc.size(), &ignored));
+    }
+
+    // 3. Compare LZ4-compressed MCAP v1.0 vs uncompressed MCAP v1.0 on realistic telemetry/scene.
+    const std::string path_lz4 =
+        "/tmp/gs_sim_test_lz4_" + std::to_string(::getpid()) + ".mcap";
+    const std::string path_raw =
+        "/tmp/gs_sim_test_uncomp_" + std::to_string(::getpid()) + ".mcap";
+    std::remove(path_lz4.c_str());
+    std::remove(path_raw.c_str());
+
+    auto write_recording = [](const std::string& p, const std::string& comp) {
+        gs::viz::McapWriterOptions opts{};
+        opts.use_chunks = true;
+        opts.compression = comp;
+        opts.chunk_max_messages = 10u;
+        gs::viz::McapWriter w;
+        if (!w.Open(p, opts)) return false;
+        const auto ch = w.RegisterStandardFoxgloveChannels();
+        for (int i = 0; i < 30; ++i) {
+            gs::viz::TelemetryFrame tf{};
+            tf.timestamp_ns = 1000000000ULL + static_cast<uint64_t>(i) * 50000000ULL;
+            tf.step_index = static_cast<uint64_t>(i + 1);
+            tf.speed_mps = 12.0 + 0.1 * i;
+            tf.weather_preset = "day";
+            if (!w.WriteTelemetry(ch.telemetry, static_cast<uint32_t>(i + 1), tf)) return false;
+        }
+        return w.Close();
+    };
+
+    ASSERT_TRUE(write_recording(path_lz4, "lz4"));
+    ASSERT_TRUE(write_recording(path_raw, "none"));
+
+    gs::viz::McapVerifySummary sum_lz4{};
+    ASSERT_TRUE(gs::viz::McapReaderVerify(path_lz4, sum_lz4)) << "LZ4 verify error: " << sum_lz4.error;
+    EXPECT_TRUE(sum_lz4.valid);
+    EXPECT_TRUE(sum_lz4.data_crc_valid);
+    EXPECT_TRUE(sum_lz4.summary_crc_valid);
+    EXPECT_TRUE(sum_lz4.statistics_match);
+    EXPECT_EQ(sum_lz4.chunk_count, 3u);
+    EXPECT_EQ(sum_lz4.message_count, 30u);
+    EXPECT_EQ(sum_lz4.chunk_compression, "lz4");
+    EXPECT_LT(sum_lz4.total_chunk_compressed_bytes, sum_lz4.total_chunk_uncompressed_bytes);
+
+    gs::viz::McapVerifySummary sum_raw{};
+    ASSERT_TRUE(gs::viz::McapReaderVerify(path_raw, sum_raw)) << "Raw verify error: " << sum_raw.error;
+    EXPECT_EQ(sum_raw.chunk_compression, "");
+    EXPECT_LT(sum_lz4.file_size_bytes, sum_raw.file_size_bytes);
+
+    // Unsupported compression codec is rejected cleanly.
+    {
+        gs::viz::McapWriterOptions bad_opts{};
+        bad_opts.compression = "unsupported_codec";
+        gs::viz::McapWriter w;
+        EXPECT_FALSE(w.Open("/tmp/gs_sim_should_not_open.mcap", bad_opts));
+    }
+
+    std::remove(path_lz4.c_str());
+    std::remove(path_raw.c_str());
+}
+
+// ============================================================================
+// 10. Wave 2 [T6-3d]: FoxgloveWsServer Authentication Parity (--auth-token)
+// ============================================================================
+
+TEST(FoxgloveWsServerTest, EnforcesAuthTokenOnWebSocketUpgradeHandshake) {
+    gs::viz::FoxgloveWsServer server("gs-sim");
+    server.SetAuthToken("ws-secret+42");
+    server.RegisterStandardFoxgloveChannels();
+    ASSERT_TRUE(server.Start(/*port=*/0, "127.0.0.1"));
+    const uint16_t port = server.BoundPort();
+    ASSERT_GT(port, 0u);
+
+    auto make_upgrade_req = [&](const std::string& target, const std::string& extra_hdr) {
+        return "GET " + target + " HTTP/1.1\r\n"
+               "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+               "Upgrade: websocket\r\n"
+               "Connection: Upgrade\r\n"
+               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+               "Sec-WebSocket-Version: 13\r\n"
+               "Sec-WebSocket-Protocol: foxglove.websocket.v1\r\n" +
+               extra_hdr + "\r\n";
+    };
+
+    // 1. Missing token -> 401 Unauthorized.
+    {
+        const std::string resp = DoHttpRequest(port, make_upgrade_req("/", ""));
+        EXPECT_NE(resp.find("HTTP/1.1 401 Unauthorized"), std::string::npos);
+        EXPECT_EQ(server.ClientCount(), 0u);
+    }
+
+    // 2. Wrong Bearer token -> 401 Unauthorized.
+    {
+        const std::string resp = DoHttpRequest(
+            port, make_upgrade_req("/", "Authorization: Bearer wrong-token\r\n"));
+        EXPECT_NE(resp.find("HTTP/1.1 401 Unauthorized"), std::string::npos);
+    }
+
+    // 3. Wrong ?token= query parameter -> 401 Unauthorized.
+    {
+        const std::string resp = DoHttpRequest(port, make_upgrade_req("/?token=wrong", ""));
+        EXPECT_NE(resp.find("HTTP/1.1 401 Unauthorized"), std::string::npos);
+    }
+
+    auto verify_authorized_upgrade = [&](const std::string& req) {
+        int cfd = ConnectLocalTcp(port);
+        ASSERT_GE(cfd, 0);
+        ASSERT_TRUE(SendAll(cfd, req.data(), req.size()));
+        std::string hdr_buf;
+        std::vector<uint8_t> extra;
+        char tmp[2048];
+        size_t hdr_end = std::string::npos;
+        while (hdr_end == std::string::npos) {
+            ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+            ASSERT_GT(n, 0);
+            hdr_buf.append(tmp, static_cast<size_t>(n));
+            hdr_end = hdr_buf.find("\r\n\r\n");
+        }
+        EXPECT_NE(hdr_buf.find("HTTP/1.1 101 Switching Protocols"), std::string::npos);
+        if (hdr_end + 4u < hdr_buf.size()) {
+            extra.assign(hdr_buf.begin() + static_cast<std::ptrdiff_t>(hdr_end + 4u), hdr_buf.end());
+        }
+        uint8_t op = 0;
+        std::vector<uint8_t> payload;
+        ASSERT_TRUE(RecvWsServerFrame(cfd, extra, &op, &payload));
+        EXPECT_EQ(op, 0x01u);
+        const auto info = nlohmann::json::parse(payload.begin(), payload.end());
+        EXPECT_EQ(info["op"], "serverInfo");
+        ::close(cfd);
+    };
+
+    // 4. Valid Authorization: Bearer <token> -> 101 Switching Protocols.
+    verify_authorized_upgrade(make_upgrade_req("/", "Authorization: Bearer ws-secret+42\r\n"));
+
+    // 5. Valid ?token=<token> query parameter (including percent-encoded '+') -> 101.
+    verify_authorized_upgrade(make_upgrade_req("/?foo=bar&token=ws-secret%2B42&baz=1", ""));
+
+    // 6. Valid X-GS-Sim-Token header -> 101 Switching Protocols.
+    verify_authorized_upgrade(make_upgrade_req("/", "X-GS-Sim-Token: ws-secret+42\r\n"));
 
     server.Stop();
 }

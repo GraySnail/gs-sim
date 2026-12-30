@@ -63,6 +63,11 @@ public:
     FoxgloveWsServer(const FoxgloveWsServer&) = delete;
     FoxgloveWsServer& operator=(const FoxgloveWsServer&) = delete;
 
+    // Optional bearer/query authentication token. When non-empty, WebSocket HTTP Upgrade
+    // requests MUST supply either `Authorization: Bearer <token>`, `X-GS-Sim-Token: <token>`,
+    // or `?token=<token>` query parameter (otherwise rejected with HTTP 401 Unauthorized).
+    void SetAuthToken(const std::string& token);
+
     // Start listening on TCP port (pass port = 0 to bind an ephemeral port).
     bool Start(uint16_t port = 8765, const std::string& bind_address = "127.0.0.1");
 
@@ -80,6 +85,9 @@ public:
                         const std::string& schema_name,
                         const std::string& schema,
                         const std::string& schema_encoding = "jsonschema");
+
+    // Return existing channel ID for topic (0 if not registered).
+    uint32_t FindChannelByTopic(const std::string& topic) const;
 
     // Pre-register the 5 standard Foxglove + GS-Sim JSON channels.
     FoxgloveStandardChannelIds RegisterStandardFoxgloveChannels();
@@ -169,6 +177,7 @@ private:
 
     mutable std::mutex state_mu_;
     std::string bound_address_;
+    std::string auth_token_;
     uint32_t next_channel_id_ = 1;
     std::vector<FoxgloveChannel> channels_;
     std::vector<std::shared_ptr<ClientSession>> clients_;

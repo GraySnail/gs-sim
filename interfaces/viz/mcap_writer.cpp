@@ -2,9 +2,27 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <set>
+
+// Isolated single-TU inclusion of stb_image_write with internal linkage only
+// (mirrors STB_IMAGE_STATIC invariant in AGENTS.md §2.4).
+#define STB_IMAGE_WRITE_STATIC
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#endif
+#include <stb/stb_image_write.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace gs {
 namespace viz {
@@ -221,6 +239,761 @@ std::string Base64Encode(const uint8_t* data, size_t len) {
 }
 
 // ============================================================================
+// Pure C++17 XXH32 & LZ4 Frame Format v1.6.1 Codec (ZERO external deps)
+// ============================================================================
+
+namespace {
+
+inline uint32_t Rotl32Local(uint32_t v, unsigned int r) {
+    return (v << r) | (v >> (32u - r));
+}
+
+inline uint32_t ReadU32LE(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline uint64_t ReadU64LE(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= (static_cast<uint64_t>(p[i]) << (i * 8));
+    }
+    return v;
+}
+
+inline void AppendLz4ExtLen(std::vector<uint8_t>& out, size_t len) {
+    while (len >= 255u) {
+        out.push_back(255u);
+        len -= 255u;
+    }
+    out.push_back(static_cast<uint8_t>(len));
+}
+
+bool Lz4BlockCompress(const uint8_t* src, size_t src_size, std::vector<uint8_t>* out) {
+    if (!out) return false;
+    out->clear();
+    if (src_size == 0) return true;
+    if (!src) return false;
+
+    constexpr size_t kMinMatch = 4u;
+    constexpr size_t kLastLiterals = 5u;
+    constexpr size_t kMfLimit = 12u;
+    constexpr size_t kMaxDistance = 65535u;
+    constexpr unsigned int kHashLog = 14u;
+    constexpr uint32_t kHashMult = 2654435761u;
+
+    auto hash4 = [](uint32_t seq) -> uint32_t {
+        return (seq * kHashMult) >> (32u - kHashLog);
+    };
+
+    out->reserve(src_size);
+
+    if (src_size < kMfLimit + 1u) {
+        // Emit single literal-only sequence.
+        const size_t lit = src_size;
+        out->push_back(static_cast<uint8_t>((std::min<size_t>(lit, 15u)) << 4));
+        if (lit >= 15u) {
+            AppendLz4ExtLen(*out, lit - 15u);
+        }
+        out->insert(out->end(), src, src + lit);
+        return true;
+    }
+
+    std::vector<uint32_t> table(1u << kHashLog, 0u);
+    const size_t match_limit = src_size - kLastLiterals;
+    const size_t mf_limit = src_size - kMfLimit;
+
+    table[hash4(ReadU32LE(src))] = 0u;
+    size_t anchor = 0u;
+    size_t ip = 1u;
+
+    while (ip <= mf_limit) {
+        size_t ref = 0u;
+        size_t step = 1u;
+        size_t search_miss = 64u;
+        bool found = false;
+
+        while (ip <= mf_limit) {
+            const uint32_t seq = ReadU32LE(src + ip);
+            const uint32_t h = hash4(seq);
+            ref = table[h];
+            table[h] = static_cast<uint32_t>(ip);
+
+            if (ip > ref && (ip - ref) <= kMaxDistance && ReadU32LE(src + ref) == seq) {
+                found = true;
+                break;
+            }
+            const size_t next_ip = ip + step;
+            ++search_miss;
+            step = search_miss >> 6;
+            if (step == 0u) step = 1u;
+            ip = next_ip;
+        }
+
+        if (!found) {
+            break;
+        }
+
+        // Extend match backwards while possible within anchor.
+        while (ip > anchor && ref > 0u && src[ip - 1u] == src[ref - 1u]) {
+            --ip;
+            --ref;
+        }
+
+        // Extend match forwards up to match_limit.
+        size_t match_len = kMinMatch;
+        while (ip + match_len < match_limit && src[ref + match_len] == src[ip + match_len]) {
+            ++match_len;
+        }
+
+        const size_t lit_len = ip - anchor;
+        const size_t offset = ip - ref;
+        const size_t ml_code = match_len - kMinMatch;
+
+        const uint8_t token = static_cast<uint8_t>(
+            (std::min<size_t>(lit_len, 15u) << 4) | std::min<size_t>(ml_code, 15u));
+        out->push_back(token);
+        if (lit_len >= 15u) {
+            AppendLz4ExtLen(*out, lit_len - 15u);
+        }
+        if (lit_len > 0u) {
+            out->insert(out->end(), src + anchor, src + anchor + lit_len);
+        }
+        out->push_back(static_cast<uint8_t>(offset & 0xFFu));
+        out->push_back(static_cast<uint8_t>((offset >> 8) & 0xFFu));
+        if (ml_code >= 15u) {
+            AppendLz4ExtLen(*out, ml_code - 15u);
+        }
+
+        ip += match_len;
+        anchor = ip;
+        if (ip <= mf_limit) {
+            table[hash4(ReadU32LE(src + ip - 2u))] = static_cast<uint32_t>(ip - 2u);
+        }
+    }
+
+    // Final literals (no offset/match after last sequence per LZ4 block spec).
+    const size_t last_lit = src_size - anchor;
+    out->push_back(static_cast<uint8_t>(std::min<size_t>(last_lit, 15u) << 4));
+    if (last_lit >= 15u) {
+        AppendLz4ExtLen(*out, last_lit - 15u);
+    }
+    if (last_lit > 0u) {
+        out->insert(out->end(), src + anchor, src + src_size);
+    }
+    return true;
+}
+
+bool Lz4BlockDecompressAppend(const uint8_t* src,
+                              size_t src_size,
+                              std::vector<uint8_t>* out,
+                              size_t max_total_bytes) {
+    if (!out) return false;
+    if (src_size == 0) return true;
+    if (!src) return false;
+
+    size_t ip = 0u;
+    while (ip < src_size) {
+        const uint8_t token = src[ip++];
+        size_t lit_len = static_cast<size_t>(token >> 4);
+        if (lit_len == 15u) {
+            uint8_t s = 255u;
+            while (s == 255u) {
+                if (ip >= src_size) return false;
+                s = src[ip++];
+                if (lit_len > max_total_bytes - s) return false;
+                lit_len += s;
+            }
+        }
+        if (lit_len > src_size - ip || lit_len > max_total_bytes - out->size()) {
+            return false;
+        }
+        if (lit_len > 0u) {
+            out->insert(out->end(), src + ip, src + ip + lit_len);
+            ip += lit_len;
+        }
+        if (ip == src_size) {
+            // Valid end of LZ4 block.
+            break;
+        }
+        if (src_size - ip < 2u) {
+            return false;
+        }
+        const uint16_t offset = static_cast<uint16_t>(src[ip]) |
+                                (static_cast<uint16_t>(src[ip + 1u]) << 8);
+        ip += 2u;
+        if (offset == 0u || offset > out->size()) {
+            return false;
+        }
+
+        size_t match_len = static_cast<size_t>(token & 0x0Fu) + 4u;
+        if ((token & 0x0Fu) == 15u) {
+            uint8_t s = 255u;
+            while (s == 255u) {
+                if (ip >= src_size) return false;
+                s = src[ip++];
+                if (match_len > max_total_bytes - s) return false;
+                match_len += s;
+            }
+        }
+        if (match_len > max_total_bytes - out->size()) {
+            return false;
+        }
+
+        const size_t dst_start = out->size();
+        out->resize(dst_start + match_len);
+        const size_t match_src = dst_start - offset;
+        for (size_t i = 0; i < match_len; ++i) {
+            (*out)[dst_start + i] = (*out)[match_src + i];
+        }
+    }
+    return true;
+}
+
+inline uint8_t ClampU8Double(double v) {
+    if (v <= 0.0) return 0u;
+    if (v >= 255.0) return 255u;
+    return static_cast<uint8_t>(std::lround(v));
+}
+
+inline void YuvBt709ToRgb(uint8_t y8,
+                          uint8_t u8,
+                          uint8_t v8,
+                          bool full_range,
+                          uint8_t* r_out,
+                          uint8_t* g_out,
+                          uint8_t* b_out) {
+    constexpr double kKr = 0.2126;
+    constexpr double kKb = 0.0722;
+    constexpr double kKg = 1.0 - kKr - kKb;  // 0.7152
+
+    double y = 0.0;
+    double cb = 0.0;
+    double cr = 0.0;
+    if (full_range) {
+        y = static_cast<double>(y8) / 255.0;
+        cb = (static_cast<double>(u8) - 128.0) / 255.0;
+        cr = (static_cast<double>(v8) - 128.0) / 255.0;
+    } else {
+        y = (static_cast<double>(y8) - 16.0) / 219.0;
+        cb = (static_cast<double>(u8) - 128.0) / 224.0;
+        cr = (static_cast<double>(v8) - 128.0) / 224.0;
+    }
+
+    const double r = y + 2.0 * (1.0 - kKr) * cr;
+    const double b = y + 2.0 * (1.0 - kKb) * cb;
+    const double g = (y - kKr * r - kKb * b) / kKg;
+
+    *r_out = ClampU8Double(r * 255.0);
+    *g_out = ClampU8Double(g * 255.0);
+    *b_out = ClampU8Double(b * 255.0);
+}
+
+std::string ToLowerEncoding(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+void StbiWriteToVectorCallback(void* context, void* data, int size) {
+    if (!context || !data || size <= 0) return;
+    auto* vec = static_cast<std::vector<uint8_t>*>(context);
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    vec->insert(vec->end(), bytes, bytes + static_cast<size_t>(size));
+}
+
+}  // namespace
+
+uint32_t XxHash32(const uint8_t* data, size_t len, uint32_t seed) {
+    constexpr uint32_t kP1 = 2654435761u;
+    constexpr uint32_t kP2 = 2246822519u;
+    constexpr uint32_t kP3 = 3266489917u;
+    constexpr uint32_t kP4 = 668265263u;
+    constexpr uint32_t kP5 = 374761393u;
+
+    const uint8_t* p = data;
+    const uint8_t* const end = (data != nullptr) ? (data + len) : nullptr;
+    uint32_t h32 = 0u;
+
+    if (len >= 16u && data != nullptr) {
+        const uint8_t* const limit = end - 16u;
+        uint32_t v1 = seed + kP1 + kP2;
+        uint32_t v2 = seed + kP2;
+        uint32_t v3 = seed;
+        uint32_t v4 = seed - kP1;
+        do {
+            v1 = Rotl32Local(v1 + ReadU32LE(p) * kP2, 13u) * kP1;
+            p += 4;
+            v2 = Rotl32Local(v2 + ReadU32LE(p) * kP2, 13u) * kP1;
+            p += 4;
+            v3 = Rotl32Local(v3 + ReadU32LE(p) * kP2, 13u) * kP1;
+            p += 4;
+            v4 = Rotl32Local(v4 + ReadU32LE(p) * kP2, 13u) * kP1;
+            p += 4;
+        } while (p <= limit);
+        h32 = Rotl32Local(v1, 1u) + Rotl32Local(v2, 7u) +
+              Rotl32Local(v3, 12u) + Rotl32Local(v4, 18u);
+    } else {
+        h32 = seed + kP5;
+    }
+
+    h32 += static_cast<uint32_t>(len);
+
+    if (data != nullptr) {
+        while (p + 4u <= end) {
+            h32 = Rotl32Local(h32 + ReadU32LE(p) * kP3, 17u) * kP4;
+            p += 4;
+        }
+        while (p < end) {
+            h32 = Rotl32Local(h32 + static_cast<uint32_t>(*p) * kP5, 11u) * kP1;
+            ++p;
+        }
+    }
+
+    h32 ^= h32 >> 15;
+    h32 *= kP2;
+    h32 ^= h32 >> 13;
+    h32 *= kP3;
+    h32 ^= h32 >> 16;
+    return h32;
+}
+
+bool Lz4FrameCompress(const uint8_t* src, size_t src_size, std::vector<uint8_t>* dst) {
+    if (!dst) return false;
+    if (src_size > 0 && !src) return false;
+
+    // LZ4 Frame Format v1.6.1:
+    //   Magic (4B LE: 0x184D2204)
+    //   Descriptor: FLG=0x6C (ver=01, B.Indep=1, B.Checksum=0, C.Size=1, C.Checksum=1, DictID=0)
+    //               BD =0x70 (Block MaxSize = 4 MiB)
+    //               ContentSize (8B LE)
+    //               HC = (XXH32(descriptor, 0) >> 8) & 0xFF
+    //   Blocks: [uint32 block_size (MSB=1 if uncompressed), block_data...]
+    //   EndMark: uint32(0)
+    //   ContentChecksum: uint32 XXH32(src, src_size, 0)
+    constexpr uint32_t kLz4FrameMagic = 0x184D2204u;
+    constexpr uint8_t kFlg = 0x6Cu;
+    constexpr uint8_t kBd = 0x70u;
+    constexpr size_t kMaxBlockBytes = 4u * 1024u * 1024u;
+
+    dst->clear();
+    dst->reserve(src_size + 32u);
+
+    AppendU32(*dst, kLz4FrameMagic);
+
+    std::vector<uint8_t> desc;
+    desc.reserve(10u);
+    desc.push_back(kFlg);
+    desc.push_back(kBd);
+    AppendU64(desc, static_cast<uint64_t>(src_size));
+    const uint8_t hc = static_cast<uint8_t>((XxHash32(desc.data(), desc.size(), 0u) >> 8) & 0xFFu);
+
+    dst->insert(dst->end(), desc.begin(), desc.end());
+    dst->push_back(hc);
+
+    std::vector<uint8_t> comp_block;
+    size_t offset = 0u;
+    while (offset < src_size) {
+        const size_t block_len = std::min(kMaxBlockBytes, src_size - offset);
+        if (!Lz4BlockCompress(src + offset, block_len, &comp_block)) {
+            return false;
+        }
+        if (comp_block.size() < block_len) {
+            AppendU32(*dst, static_cast<uint32_t>(comp_block.size()));
+            dst->insert(dst->end(), comp_block.begin(), comp_block.end());
+        } else {
+            // Store uncompressed block (highest bit set = 1).
+            AppendU32(*dst, 0x80000000u | static_cast<uint32_t>(block_len));
+            dst->insert(dst->end(), src + offset, src + offset + block_len);
+        }
+        offset += block_len;
+    }
+
+    // EndMark
+    AppendU32(*dst, 0u);
+    // Content Checksum
+    const uint32_t content_hash = XxHash32(src, src_size, 0u);
+    AppendU32(*dst, content_hash);
+    return true;
+}
+
+bool Lz4FrameDecompress(const uint8_t* src,
+                        size_t src_size,
+                        std::vector<uint8_t>* dst,
+                        size_t max_output_bytes) {
+    if (!dst || !src || src_size < 7u) return false;
+    dst->clear();
+
+    constexpr uint32_t kLz4FrameMagic = 0x184D2204u;
+    constexpr uint32_t kSkippableMagicMin = 0x184D2A50u;
+    constexpr uint32_t kSkippableMagicMax = 0x184D2A5Fu;
+
+    size_t pos = 0u;
+    bool decoded_any_frame = false;
+
+    while (pos < src_size) {
+        if (src_size - pos < 4u) return false;
+        const uint32_t magic = ReadU32LE(src + pos);
+        pos += 4u;
+
+        // Handle optional skippable frames per LZ4 Frame spec.
+        if (magic >= kSkippableMagicMin && magic <= kSkippableMagicMax) {
+            if (src_size - pos < 4u) return false;
+            const uint32_t skip_len = ReadU32LE(src + pos);
+            pos += 4u;
+            if (skip_len > src_size - pos) return false;
+            pos += skip_len;
+            continue;
+        }
+
+        if (magic != kLz4FrameMagic) {
+            return false;
+        }
+
+        if (src_size - pos < 3u) return false;
+        const size_t desc_start = pos;
+        const uint8_t flg = src[pos++];
+        const uint8_t bd = src[pos++];
+
+        const uint8_t version = (flg >> 6) & 0x03u;
+        const bool block_indep = ((flg & 0x20u) != 0u);
+        const bool block_checksum = ((flg & 0x10u) != 0u);
+        const bool has_content_size = ((flg & 0x08u) != 0u);
+        const bool has_content_checksum = ((flg & 0x04u) != 0u);
+        const bool reserved = ((flg & 0x02u) != 0u);
+        const bool has_dict_id = ((flg & 0x01u) != 0u);
+
+        if (version != 1u || reserved) return false;
+        if (!block_indep) return false;  // Dependent blocks unsupported in MCAP independent mode.
+        const uint8_t bd_id = (bd >> 4) & 0x07u;
+        if ((bd & 0x8Fu) != 0u || bd_id < 4u || bd_id > 7u) return false;
+
+        uint64_t expected_content_size = 0u;
+        if (has_content_size) {
+            if (src_size - pos < 8u) return false;
+            expected_content_size = ReadU64LE(src + pos);
+            pos += 8u;
+            if (expected_content_size > max_output_bytes) return false;
+        }
+        if (has_dict_id) {
+            if (src_size - pos < 4u) return false;
+            pos += 4u;
+        }
+
+        const size_t desc_len = pos - desc_start;
+        if (src_size - pos < 1u) return false;
+        const uint8_t expected_hc = src[pos++];
+        const uint8_t actual_hc =
+            static_cast<uint8_t>((XxHash32(src + desc_start, desc_len, 0u) >> 8) & 0xFFu);
+        if (actual_hc != expected_hc) {
+            return false;
+        }
+
+        const size_t frame_out_start = dst->size();
+        if (has_content_size && expected_content_size <= max_output_bytes - frame_out_start) {
+            dst->reserve(frame_out_start + static_cast<size_t>(expected_content_size));
+        }
+
+        bool saw_end_mark = false;
+        while (pos < src_size) {
+            if (src_size - pos < 4u) return false;
+            const uint32_t block_hdr = ReadU32LE(src + pos);
+            pos += 4u;
+            if (block_hdr == 0u) {
+                saw_end_mark = true;
+                break;
+            }
+            const bool is_uncompressed = ((block_hdr & 0x80000000u) != 0u);
+            const uint32_t block_size = block_hdr & 0x7FFFFFFFu;
+            if (block_size > src_size - pos) return false;
+
+            const uint8_t* block_data = src + pos;
+            pos += block_size;
+
+            if (block_checksum) {
+                if (src_size - pos < 4u) return false;
+                const uint32_t exp_bchk = ReadU32LE(src + pos);
+                pos += 4u;
+                if (XxHash32(block_data, block_size, 0u) != exp_bchk) {
+                    return false;
+                }
+            }
+
+            if (is_uncompressed) {
+                if (block_size > max_output_bytes - dst->size()) return false;
+                dst->insert(dst->end(), block_data, block_data + block_size);
+            } else {
+                if (!Lz4BlockDecompressAppend(block_data, block_size, dst, max_output_bytes)) {
+                    return false;
+                }
+            }
+        }
+
+        if (!saw_end_mark) return false;
+
+        const size_t frame_out_len = dst->size() - frame_out_start;
+        if (has_content_size && static_cast<uint64_t>(frame_out_len) != expected_content_size) {
+            return false;
+        }
+        if (has_content_checksum) {
+            if (src_size - pos < 4u) return false;
+            const uint32_t exp_cchk = ReadU32LE(src + pos);
+            pos += 4u;
+            const uint32_t actual_cchk =
+                XxHash32(dst->data() + frame_out_start, frame_out_len, 0u);
+            if (actual_cchk != exp_cchk) {
+                return false;
+            }
+        }
+        decoded_any_frame = true;
+    }
+
+    return decoded_any_frame;
+}
+
+// ============================================================================
+// Pure-CPU Planar YUV (NV12 / YUV420) BT.709 -> RGB24 & JPEG Compression
+// ============================================================================
+
+bool ConvertNv12ToRgb24Bt709(const uint8_t* nv12,
+                             size_t nv12_size,
+                             uint32_t width,
+                             uint32_t height,
+                             std::vector<uint8_t>* rgb24_out,
+                             bool full_range) {
+    if (!nv12 || !rgb24_out || width == 0u || height == 0u) return false;
+    if ((width % 2u) != 0u || (height % 2u) != 0u) return false;
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    if (w > (std::numeric_limits<size_t>::max() / 3u) / h) return false;
+    const size_t y_plane_size = w * h;
+    const size_t uv_plane_size = y_plane_size / 2u;
+    if (nv12_size < y_plane_size + uv_plane_size) return false;
+
+    const uint8_t* y_plane = nv12;
+    const uint8_t* uv_plane = nv12 + y_plane_size;
+    rgb24_out->resize(y_plane_size * 3u);
+
+    for (size_t y = 0; y < h; ++y) {
+        const size_t uv_row = (y / 2u) * w;
+        const size_t y_row = y * w;
+        for (size_t x = 0; x < w; ++x) {
+            const uint8_t yv = y_plane[y_row + x];
+            const size_t uv_idx = uv_row + (x & ~size_t(1u));
+            const uint8_t u = uv_plane[uv_idx];
+            const uint8_t v = uv_plane[uv_idx + 1u];
+            const size_t dst_idx = (y_row + x) * 3u;
+            YuvBt709ToRgb(yv, u, v, full_range,
+                          &(*rgb24_out)[dst_idx],
+                          &(*rgb24_out)[dst_idx + 1u],
+                          &(*rgb24_out)[dst_idx + 2u]);
+        }
+    }
+    return true;
+}
+
+bool ConvertYuv420ToRgb24Bt709(const uint8_t* yuv420,
+                               size_t yuv420_size,
+                               uint32_t width,
+                               uint32_t height,
+                               std::vector<uint8_t>* rgb24_out,
+                               bool full_range) {
+    if (!yuv420 || !rgb24_out || width == 0u || height == 0u) return false;
+    if ((width % 2u) != 0u || (height % 2u) != 0u) return false;
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    if (w > (std::numeric_limits<size_t>::max() / 3u) / h) return false;
+    const size_t y_plane_size = w * h;
+    const size_t chroma_w = w / 2u;
+    const size_t chroma_plane_size = chroma_w * (h / 2u);
+    if (yuv420_size < y_plane_size + 2u * chroma_plane_size) return false;
+
+    const uint8_t* y_plane = yuv420;
+    const uint8_t* u_plane = yuv420 + y_plane_size;
+    const uint8_t* v_plane = u_plane + chroma_plane_size;
+    rgb24_out->resize(y_plane_size * 3u);
+
+    for (size_t y = 0; y < h; ++y) {
+        const size_t c_row = (y / 2u) * chroma_w;
+        const size_t y_row = y * w;
+        for (size_t x = 0; x < w; ++x) {
+            const uint8_t yv = y_plane[y_row + x];
+            const size_t c_idx = c_row + (x / 2u);
+            const uint8_t u = u_plane[c_idx];
+            const uint8_t v = v_plane[c_idx];
+            const size_t dst_idx = (y_row + x) * 3u;
+            YuvBt709ToRgb(yv, u, v, full_range,
+                          &(*rgb24_out)[dst_idx],
+                          &(*rgb24_out)[dst_idx + 1u],
+                          &(*rgb24_out)[dst_idx + 2u]);
+        }
+    }
+    return true;
+}
+
+bool ConvertImageToRgb24(const RawImageFrame& src,
+                         RawImageFrame* rgb_out,
+                         bool yuv_full_range) {
+    if (!rgb_out || src.width == 0u || src.height == 0u || src.data.empty()) {
+        return false;
+    }
+    const std::string enc = ToLowerEncoding(src.encoding);
+    const size_t w = static_cast<size_t>(src.width);
+    const size_t h = static_cast<size_t>(src.height);
+    if (w > (std::numeric_limits<size_t>::max() / 4u) / h) return false;
+
+    RawImageFrame dst{};
+    dst.timestamp_ns = src.timestamp_ns;
+    dst.frame_id = src.frame_id;
+    dst.width = src.width;
+    dst.height = src.height;
+    dst.encoding = "rgb8";
+    dst.step = src.width * 3u;
+
+    if (enc == "nv12") {
+        if (!ConvertNv12ToRgb24Bt709(src.data.data(), src.data.size(),
+                                     src.width, src.height, &dst.data, yuv_full_range)) {
+            return false;
+        }
+    } else if (enc == "yuv420" || enc == "i420" || enc == "yuv420p") {
+        if (!ConvertYuv420ToRgb24Bt709(src.data.data(), src.data.size(),
+                                       src.width, src.height, &dst.data, yuv_full_range)) {
+            return false;
+        }
+    } else if (enc == "rgb8") {
+        const size_t row_bytes = w * 3u;
+        const size_t src_step = src.step > 0 ? static_cast<size_t>(src.step) : row_bytes;
+        if (src_step < row_bytes || src.data.size() < src_step * (h - 1u) + row_bytes) {
+            return false;
+        }
+        if (src_step == row_bytes && src.data.size() == row_bytes * h) {
+            dst.data = src.data;
+        } else {
+            dst.data.resize(row_bytes * h);
+            for (size_t y = 0; y < h; ++y) {
+                std::memcpy(dst.data.data() + y * row_bytes,
+                            src.data.data() + y * src_step,
+                            row_bytes);
+            }
+        }
+    } else if (enc == "rgba8" || enc == "bgra8") {
+        const bool is_bgra = (enc == "bgra8");
+        const size_t src_step = src.step > 0 ? static_cast<size_t>(src.step) : w * 4u;
+        if (src_step < w * 4u || src.data.size() < src_step * (h - 1u) + w * 4u) {
+            return false;
+        }
+        dst.data.resize(w * h * 3u);
+        for (size_t y = 0; y < h; ++y) {
+            const uint8_t* srow = src.data.data() + y * src_step;
+            uint8_t* drow = dst.data.data() + y * w * 3u;
+            for (size_t x = 0; x < w; ++x) {
+                drow[x * 3u + 0u] = srow[x * 4u + (is_bgra ? 2u : 0u)];
+                drow[x * 3u + 1u] = srow[x * 4u + 1u];
+                drow[x * 3u + 2u] = srow[x * 4u + (is_bgra ? 0u : 2u)];
+            }
+        }
+    } else if (enc == "bgr8") {
+        const size_t src_step = src.step > 0 ? static_cast<size_t>(src.step) : w * 3u;
+        if (src_step < w * 3u || src.data.size() < src_step * (h - 1u) + w * 3u) {
+            return false;
+        }
+        dst.data.resize(w * h * 3u);
+        for (size_t y = 0; y < h; ++y) {
+            const uint8_t* srow = src.data.data() + y * src_step;
+            uint8_t* drow = dst.data.data() + y * w * 3u;
+            for (size_t x = 0; x < w; ++x) {
+                drow[x * 3u + 0u] = srow[x * 3u + 2u];
+                drow[x * 3u + 1u] = srow[x * 3u + 1u];
+                drow[x * 3u + 2u] = srow[x * 3u + 0u];
+            }
+        }
+    } else if (enc == "mono8") {
+        const size_t src_step = src.step > 0 ? static_cast<size_t>(src.step) : w;
+        if (src_step < w || src.data.size() < src_step * (h - 1u) + w) {
+            return false;
+        }
+        dst.data.resize(w * h * 3u);
+        for (size_t y = 0; y < h; ++y) {
+            const uint8_t* srow = src.data.data() + y * src_step;
+            uint8_t* drow = dst.data.data() + y * w * 3u;
+            for (size_t x = 0; x < w; ++x) {
+                drow[x * 3u + 0u] = srow[x];
+                drow[x * 3u + 1u] = srow[x];
+                drow[x * 3u + 2u] = srow[x];
+            }
+        }
+    } else {
+        return false;
+    }
+
+    *rgb_out = std::move(dst);
+    return true;
+}
+
+bool EncodeRgbToJpeg(const uint8_t* pixels,
+                     uint32_t width,
+                     uint32_t height,
+                     int channels,
+                     int quality,
+                     std::vector<uint8_t>* jpeg_out) {
+    if (!pixels || !jpeg_out || width == 0u || height == 0u) return false;
+    if (channels != 1 && channels != 3 && channels != 4) return false;
+    if (width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        height > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    const int clamped_q = std::clamp(quality, 1, 100);
+    jpeg_out->clear();
+    jpeg_out->reserve(static_cast<size_t>(width) * static_cast<size_t>(height) / 4u + 1024u);
+
+    const int rc = stbi_write_jpg_to_func(
+        &StbiWriteToVectorCallback,
+        jpeg_out,
+        static_cast<int>(width),
+        static_cast<int>(height),
+        channels,
+        pixels,
+        clamped_q);
+    return rc != 0 && jpeg_out->size() >= 4u &&
+           (*jpeg_out)[0] == 0xFFu && (*jpeg_out)[1] == 0xD8u &&
+           (*jpeg_out)[jpeg_out->size() - 2u] == 0xFFu &&
+           (*jpeg_out)[jpeg_out->size() - 1u] == 0xD9u;
+}
+
+bool CompressRawImageToJpeg(const RawImageFrame& raw,
+                            int quality,
+                            CompressedImageFrame* out,
+                            bool yuv_full_range) {
+    if (!out || raw.width == 0u || raw.height == 0u || raw.data.empty()) return false;
+    const std::string enc = ToLowerEncoding(raw.encoding);
+    const size_t w = static_cast<size_t>(raw.width);
+    const size_t h = static_cast<size_t>(raw.height);
+
+    out->timestamp_ns = raw.timestamp_ns;
+    out->frame_id = raw.frame_id;
+    out->format = "jpeg";
+
+    // Fast path: tightly packed RGB24 or RGBA32 directly to JPEG without extra copy.
+    if (enc == "rgb8" && (raw.step == 0u || raw.step == raw.width * 3u) &&
+        raw.data.size() >= w * h * 3u) {
+        return EncodeRgbToJpeg(raw.data.data(), raw.width, raw.height, 3, quality, &out->data);
+    }
+    if (enc == "rgba8" && (raw.step == 0u || raw.step == raw.width * 4u) &&
+        raw.data.size() >= w * h * 4u) {
+        return EncodeRgbToJpeg(raw.data.data(), raw.width, raw.height, 4, quality, &out->data);
+    }
+
+    RawImageFrame rgb{};
+    if (!ConvertImageToRgb24(raw, &rgb, yuv_full_range)) {
+        return false;
+    }
+    return EncodeRgbToJpeg(rgb.data.data(), rgb.width, rgb.height, 3, quality, &out->data);
+}
+
+// ============================================================================
 // Standard Foxglove & GS-Sim JSON Schemas
 // ============================================================================
 
@@ -245,6 +1018,57 @@ const std::string& FoxgloveRawImageSchemaJson() {
     "encoding": {"type": "string"},
     "step": {"type": "integer", "minimum": 0},
     "data": {"type": "string", "contentEncoding": "base64"}
+  }
+})json";
+    return kSchema;
+}
+
+const std::string& FoxgloveCompressedImageSchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "foxglove.CompressedImage",
+  "description": "A compressed image",
+  "$comment": "Generated by gs-sim-mcap-1.0",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "object",
+      "title": "time",
+      "properties": {
+        "sec": {"type": "integer", "minimum": 0},
+        "nsec": {"type": "integer", "minimum": 0, "maximum": 999999999}
+      }
+    },
+    "frame_id": {"type": "string"},
+    "data": {"type": "string", "contentEncoding": "base64"},
+    "format": {"type": "string"}
+  }
+})json";
+    return kSchema;
+}
+
+const std::string& FoxgloveCameraCalibrationSchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "foxglove.CameraCalibration",
+  "description": "Camera calibration parameters",
+  "$comment": "Generated by gs-sim-mcap-1.0",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "object",
+      "title": "time",
+      "properties": {
+        "sec": {"type": "integer", "minimum": 0},
+        "nsec": {"type": "integer", "minimum": 0, "maximum": 999999999}
+      }
+    },
+    "frame_id": {"type": "string"},
+    "width": {"type": "integer", "minimum": 0},
+    "height": {"type": "integer", "minimum": 0},
+    "distortion_model": {"type": "string"},
+    "D": {"type": "array", "items": {"type": "number"}},
+    "K": {"type": "array", "items": {"type": "number"}, "minItems": 9, "maxItems": 9},
+    "R": {"type": "array", "items": {"type": "number"}, "minItems": 9, "maxItems": 9},
+    "P": {"type": "array", "items": {"type": "number"}, "minItems": 12, "maxItems": 12}
   }
 })json";
     return kSchema;
@@ -344,10 +1168,75 @@ const std::string& FoxgloveSceneUpdateSchemaJson() {
               "properties": {"key": {"type": "string"}, "value": {"type": "string"}}
             }
           },
+          "arrows": {
+            "type": "array",
+            "items": {
+              "title": "foxglove.ArrowPrimitive",
+              "type": "object",
+              "properties": {
+                "pose": {
+                  "title": "foxglove.Pose",
+                  "type": "object",
+                  "properties": {
+                    "position": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+                    },
+                    "orientation": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "w": {"type": "number"}}
+                    }
+                  }
+                },
+                "shaft_length": {"type": "number"},
+                "shaft_diameter": {"type": "number"},
+                "head_length": {"type": "number"},
+                "head_diameter": {"type": "number"},
+                "color": {
+                  "title": "foxglove.Color",
+                  "type": "object",
+                  "properties": {"r": {"type": "number"}, "g": {"type": "number"}, "b": {"type": "number"}, "a": {"type": "number"}}
+                }
+              }
+            }
+          },
           "cubes": {
             "type": "array",
             "items": {
               "title": "foxglove.CubePrimitive",
+              "type": "object",
+              "properties": {
+                "pose": {
+                  "title": "foxglove.Pose",
+                  "type": "object",
+                  "properties": {
+                    "position": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+                    },
+                    "orientation": {
+                      "type": "object",
+                      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "w": {"type": "number"}}
+                    }
+                  }
+                },
+                "size": {
+                  "title": "foxglove.Vector3",
+                  "type": "object",
+                  "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+                },
+                "color": {
+                  "title": "foxglove.Color",
+                  "type": "object",
+                  "properties": {"r": {"type": "number"}, "g": {"type": "number"}, "b": {"type": "number"}, "a": {"type": "number"}}
+                }
+              }
+            }
+          },
+          "spheres": {
+            "type": "array",
+            "items": {
+              "title": "foxglove.SpherePrimitive",
               "type": "object",
               "properties": {
                 "pose": {
@@ -503,6 +1392,88 @@ const std::string& FoxgloveFrameTransformsSchemaJson() {
     return kSchema;
 }
 
+const std::string& FoxgloveLocationFixSchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "foxglove.LocationFix",
+  "description": "A navigation satellite fix for any Global Navigation Satellite System",
+  "$comment": "Generated by gs-sim-mcap-1.0",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "object",
+      "title": "time",
+      "properties": {
+        "sec": {"type": "integer", "minimum": 0},
+        "nsec": {"type": "integer", "minimum": 0, "maximum": 999999999}
+      }
+    },
+    "frame_id": {"type": "string"},
+    "latitude": {"type": "number"},
+    "longitude": {"type": "number"},
+    "altitude": {"type": "number"},
+    "position_covariance": {
+      "type": "array",
+      "items": {"type": "number"},
+      "minItems": 9,
+      "maxItems": 9
+    },
+    "position_covariance_type": {"type": "integer", "minimum": 0, "maximum": 3}
+  }
+})json";
+    return kSchema;
+}
+
+const std::string& GsSimImuSchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "gs_sim.Imu",
+  "description": "GS-Sim 6-DOF IMU linear acceleration and angular velocity",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "object",
+      "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}
+    },
+    "frame_id": {"type": "string"},
+    "linear_acceleration": {
+      "type": "object",
+      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+    },
+    "angular_velocity": {
+      "type": "object",
+      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}
+    },
+    "has_gyro": {"type": "boolean"}
+  }
+})json";
+    return kSchema;
+}
+
+const std::string& GsSimGnssTelemetrySchemaJson() {
+    static const std::string kSchema = R"json({
+  "title": "gs_sim.GnssTelemetry",
+  "description": "GS-Sim GNSS position, ENU velocity, and fix status telemetry",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "object",
+      "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}
+    },
+    "frame_id": {"type": "string"},
+    "latitude": {"type": "number"},
+    "longitude": {"type": "number"},
+    "altitude": {"type": "number"},
+    "velocity_enu": {
+      "type": "object",
+      "properties": {"east": {"type": "number"}, "north": {"type": "number"}, "up": {"type": "number"}}
+    },
+    "has_velocity_and_fix": {"type": "boolean"},
+    "fix_status": {"type": "integer", "minimum": 0},
+    "valid": {"type": "boolean"}
+  }
+})json";
+    return kSchema;
+}
+
 const std::string& GsSimTelemetrySchemaJson() {
     static const std::string kSchema = R"json({
   "title": "gs_sim.Telemetry",
@@ -564,6 +1535,24 @@ const std::string& GsSimTelemetrySchemaJson() {
 // ============================================================================
 
 nlohmann::json BuildRawImageJson(const RawImageFrame& frame) {
+    // Never forward unsupported planar NV12/YUV420 directly into foxglove.RawImage;
+    // convert to true BT.709 RGB24 first so Foxglove/Lichtblick renders accurate colors.
+    const std::string enc_lower = ToLowerEncoding(frame.encoding);
+    if (enc_lower == "nv12" || enc_lower == "yuv420" || enc_lower == "i420" ||
+        enc_lower == "yuv420p") {
+        RawImageFrame rgb{};
+        if (ConvertImageToRgb24(frame, &rgb, /*yuv_full_range=*/true)) {
+            return nlohmann::json{
+                {"timestamp", MakeTimestampJson(rgb.timestamp_ns)},
+                {"frame_id", rgb.frame_id},
+                {"width", rgb.width},
+                {"height", rgb.height},
+                {"encoding", rgb.encoding},
+                {"step", rgb.step},
+                {"data", Base64Encode(rgb.data)},
+            };
+        }
+    }
     const uint32_t stride =
         frame.step > 0 ? frame.step : frame.width * BytesPerPixelForEncoding(frame.encoding);
     return nlohmann::json{
@@ -574,6 +1563,29 @@ nlohmann::json BuildRawImageJson(const RawImageFrame& frame) {
         {"encoding", frame.encoding},
         {"step", stride},
         {"data", Base64Encode(frame.data)},
+    };
+}
+
+nlohmann::json BuildCompressedImageJson(const CompressedImageFrame& frame) {
+    return nlohmann::json{
+        {"timestamp", MakeTimestampJson(frame.timestamp_ns)},
+        {"frame_id", frame.frame_id},
+        {"format", frame.format.empty() ? std::string("jpeg") : frame.format},
+        {"data", Base64Encode(frame.data)},
+    };
+}
+
+nlohmann::json BuildCameraCalibrationJson(const CameraCalibrationFrame& cal) {
+    return nlohmann::json{
+        {"timestamp", MakeTimestampJson(cal.timestamp_ns)},
+        {"frame_id", cal.frame_id},
+        {"width", cal.width},
+        {"height", cal.height},
+        {"distortion_model", cal.distortion_model},
+        {"D", cal.d},
+        {"K", cal.k},
+        {"R", cal.r},
+        {"P", cal.p},
     };
 }
 
@@ -621,8 +1633,17 @@ nlohmann::json BuildPointCloudJson(const PointCloudFrame& cloud) {
 }
 
 nlohmann::json BuildSceneUpdateJson(const SceneUpdateFrame& scene) {
+    nlohmann::json deletions = nlohmann::json::array();
     nlohmann::json entities = nlohmann::json::array();
     const nlohmann::json ts = MakeTimestampJson(scene.timestamp_ns);
+
+    if (scene.clear_previous) {
+        deletions.push_back({
+            {"timestamp", ts},
+            {"type", 1},  // foxglove.SceneEntityDeletion.Type.ALL
+            {"id", ""},
+        });
+    }
 
     for (const auto& box : scene.boxes) {
         nlohmann::json cube = {
@@ -658,9 +1679,81 @@ nlohmann::json BuildSceneUpdateJson(const SceneUpdateFrame& scene) {
             {"lifetime", {{"sec", 0}, {"nsec", 0}}},
             {"frame_locked", true},
             {"metadata", nlohmann::json::array()},
+            {"arrows", nlohmann::json::array()},
             {"cubes", nlohmann::json::array({std::move(cube)})},
+            {"spheres", nlohmann::json::array()},
             {"lines", nlohmann::json::array()},
             {"texts", std::move(texts)},
+        });
+    }
+
+    for (const auto& sp : scene.spheres) {
+        nlohmann::json sphere = {
+            {"pose",
+             {
+                 {"position", {{"x", sp.x}, {"y", sp.y}, {"z", sp.z}}},
+                 {"orientation", {{"x", 0.0}, {"y", 0.0}, {"z", 0.0}, {"w", 1.0}}},
+             }},
+            {"size", {{"x", sp.diameter}, {"y", sp.diameter}, {"z", sp.diameter}}},
+            {"color",
+             {{"r", sp.color.r}, {"g", sp.color.g}, {"b", sp.color.b}, {"a", sp.color.a}}},
+        };
+        nlohmann::json texts = nlohmann::json::array();
+        if (!sp.label.empty()) {
+            texts.push_back({
+                {"pose",
+                 {
+                     {"position", {{"x", sp.x}, {"y", sp.y}, {"z", sp.z + sp.diameter + 0.25}}},
+                     {"orientation", {{"x", 0.0}, {"y", 0.0}, {"z", 0.0}, {"w", 1.0}}},
+                 }},
+                {"billboard", true},
+                {"font_size", 0.35},
+                {"scale_invariant", false},
+                {"color", {{"r", 1.0}, {"g", 1.0}, {"b", 1.0}, {"a", 0.95}}},
+                {"text", sp.label},
+            });
+        }
+        entities.push_back({
+            {"timestamp", ts},
+            {"frame_id", scene.frame_id},
+            {"id", sp.id},
+            {"lifetime", {{"sec", 0}, {"nsec", 0}}},
+            {"frame_locked", true},
+            {"metadata", nlohmann::json::array()},
+            {"arrows", nlohmann::json::array()},
+            {"cubes", nlohmann::json::array()},
+            {"spheres", nlohmann::json::array({std::move(sphere)})},
+            {"lines", nlohmann::json::array()},
+            {"texts", std::move(texts)},
+        });
+    }
+
+    for (const auto& ar : scene.arrows) {
+        nlohmann::json arrow = {
+            {"pose",
+             {
+                 {"position", {{"x", ar.x}, {"y", ar.y}, {"z", ar.z}}},
+                 {"orientation", {{"x", ar.qx}, {"y", ar.qy}, {"z", ar.qz}, {"w", ar.qw}}},
+             }},
+            {"shaft_length", ar.shaft_length},
+            {"shaft_diameter", ar.shaft_diameter},
+            {"head_length", ar.head_length},
+            {"head_diameter", ar.head_diameter},
+            {"color",
+             {{"r", ar.color.r}, {"g", ar.color.g}, {"b", ar.color.b}, {"a", ar.color.a}}},
+        };
+        entities.push_back({
+            {"timestamp", ts},
+            {"frame_id", scene.frame_id},
+            {"id", ar.id},
+            {"lifetime", {{"sec", 0}, {"nsec", 0}}},
+            {"frame_locked", true},
+            {"metadata", nlohmann::json::array()},
+            {"arrows", nlohmann::json::array({std::move(arrow)})},
+            {"cubes", nlohmann::json::array()},
+            {"spheres", nlohmann::json::array()},
+            {"lines", nlohmann::json::array()},
+            {"texts", nlohmann::json::array()},
         });
     }
 
@@ -692,14 +1785,16 @@ nlohmann::json BuildSceneUpdateJson(const SceneUpdateFrame& scene) {
             {"lifetime", {{"sec", 0}, {"nsec", 0}}},
             {"frame_locked", true},
             {"metadata", nlohmann::json::array()},
+            {"arrows", nlohmann::json::array()},
             {"cubes", nlohmann::json::array()},
+            {"spheres", nlohmann::json::array()},
             {"lines", nlohmann::json::array({std::move(line)})},
             {"texts", nlohmann::json::array()},
         });
     }
 
     return nlohmann::json{
-        {"deletions", nlohmann::json::array()},
+        {"deletions", std::move(deletions)},
         {"entities", std::move(entities)},
     };
 }
@@ -718,6 +1813,43 @@ nlohmann::json BuildFrameTransformsJson(const FrameTransformsFrame& tf) {
     }
     return nlohmann::json{
         {"transforms", std::move(arr)},
+    };
+}
+
+nlohmann::json BuildImuJson(const ImuFrame& imu) {
+    return nlohmann::json{
+        {"timestamp", MakeTimestampJson(imu.timestamp_ns)},
+        {"frame_id", imu.frame_id},
+        {"linear_acceleration", {{"x", imu.accel_x}, {"y", imu.accel_y}, {"z", imu.accel_z}}},
+        {"angular_velocity", {{"x", imu.gyro_x}, {"y", imu.gyro_y}, {"z", imu.gyro_z}}},
+        {"has_gyro", imu.has_gyro},
+    };
+}
+
+nlohmann::json BuildLocationFixJson(const LocationFixFrame& fix) {
+    return nlohmann::json{
+        {"timestamp", MakeTimestampJson(fix.timestamp_ns)},
+        {"frame_id", fix.frame_id},
+        {"latitude", fix.latitude},
+        {"longitude", fix.longitude},
+        {"altitude", fix.altitude},
+        {"position_covariance", fix.position_covariance},
+        {"position_covariance_type", fix.position_covariance_type},
+    };
+}
+
+nlohmann::json BuildGnssTelemetryJson(const LocationFixFrame& fix) {
+    return nlohmann::json{
+        {"timestamp", MakeTimestampJson(fix.timestamp_ns)},
+        {"frame_id", fix.frame_id},
+        {"latitude", fix.latitude},
+        {"longitude", fix.longitude},
+        {"altitude", fix.altitude},
+        {"velocity_enu",
+         {{"east", fix.vel_east_mps}, {"north", fix.vel_north_mps}, {"up", fix.vel_up_mps}}},
+        {"has_velocity_and_fix", fix.has_velocity_and_fix},
+        {"fix_status", fix.fix_status},
+        {"valid", fix.valid},
     };
 }
 
@@ -794,6 +1926,17 @@ bool McapWriter::Open(const std::string& file_path,
         return false;
     }
 
+    McapWriterOptions normalized_opts = options;
+    const std::string comp_lower = ToLowerEncoding(normalized_opts.compression);
+    if (comp_lower.empty() || comp_lower == "none") {
+        normalized_opts.compression.clear();
+    } else if (comp_lower == "lz4") {
+        normalized_opts.compression = "lz4";
+    } else {
+        // Reject unsupported compression codec cleanly (fail closed).
+        return false;
+    }
+
     std::vector<uint8_t> hdr_body;
     if (!AppendString(hdr_body, profile) || !AppendString(hdr_body, library)) {
         return false;
@@ -805,7 +1948,7 @@ bool McapWriter::Open(const std::string& file_path,
     }
 
     file_path_ = file_path;
-    options_ = options;
+    options_ = std::move(normalized_opts);
     bytes_written_ = 0;
     data_crc_.Reset();
     next_schema_id_ = 1;
@@ -862,7 +2005,19 @@ bool McapWriter::FlushChunkLocked() {
 
     const uint64_t uncomp_size = static_cast<uint64_t>(chunk_buf_.size());
     const uint32_t uncomp_crc = Crc32::Compute(chunk_buf_.data(), chunk_buf_.size());
-    const std::string compression;  // "" == uncompressed per MCAP v1.0 specification
+    const std::string compression = options_.compression;  // "" or "lz4"
+
+    const uint8_t* payload_ptr = chunk_buf_.data();
+    size_t payload_size = chunk_buf_.size();
+    std::vector<uint8_t> compressed_buf;
+    if (compression == "lz4") {
+        if (!Lz4FrameCompress(chunk_buf_.data(), chunk_buf_.size(), &compressed_buf)) {
+            return false;
+        }
+        payload_ptr = compressed_buf.data();
+        payload_size = compressed_buf.size();
+    }
+    const uint64_t records_len = static_cast<uint64_t>(payload_size);
 
     // Chunk record body:
     //   uint64 message_start_time + uint64 message_end_time + uint64 uncompressed_size +
@@ -872,7 +2027,7 @@ bool McapWriter::FlushChunkLocked() {
     chunk_prefix.reserve(9u + 8u + 8u + 8u + 4u + 4u + compression.size() + 8u);
     const uint64_t chunk_body_len =
         8ULL + 8ULL + 8ULL + 4ULL + 4ULL + static_cast<uint64_t>(compression.size()) +
-        8ULL + uncomp_size;
+        8ULL + records_len;
 
     const uint64_t chunk_start_offset = bytes_written_;
     AppendU8(chunk_prefix, kOpChunk);
@@ -884,12 +2039,12 @@ bool McapWriter::FlushChunkLocked() {
     if (!AppendString(chunk_prefix, compression)) {
         return false;
     }
-    AppendU64(chunk_prefix, uncomp_size);
+    AppendU64(chunk_prefix, records_len);
 
     if (!WriteRawBytesLocked(chunk_prefix.data(), chunk_prefix.size(), /*update_data_crc=*/true)) {
         return false;
     }
-    if (!WriteRawBytesLocked(chunk_buf_.data(), chunk_buf_.size(), /*update_data_crc=*/true)) {
+    if (!WriteRawBytesLocked(payload_ptr, payload_size, /*update_data_crc=*/true)) {
         return false;
     }
     const uint64_t chunk_length = bytes_written_ - chunk_start_offset;
@@ -928,7 +2083,7 @@ bool McapWriter::FlushChunkLocked() {
     ci.message_index_offsets = std::move(msg_idx_offsets);
     ci.message_index_length = msg_idx_length;
     ci.compression = compression;
-    ci.compressed_size = uncomp_size;
+    ci.compressed_size = records_len;
     ci.uncompressed_size = uncomp_size;
     chunk_indexes_.push_back(std::move(ci));
 
@@ -1073,6 +2228,11 @@ uint32_t McapWriter::ChunkCount() const {
     return static_cast<uint32_t>(chunk_indexes_.size());
 }
 
+std::string McapWriter::Compression() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return options_.compression;
+}
+
 uint16_t McapWriter::RegisterSchema(const std::string& name,
                                     const std::string& encoding,
                                     const std::string& data) {
@@ -1102,6 +2262,20 @@ uint16_t McapWriter::RegisterSchema(const std::string& name,
     registered_schema_ids_.insert(rec.id);
     schemas_.push_back(std::move(rec));
     return schemas_.back().id;
+}
+
+uint16_t McapWriter::EnsureSchema(const std::string& name,
+                                  const std::string& encoding,
+                                  const std::string& data) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& s : schemas_) {
+            if (s.name == name && s.encoding == encoding) {
+                return s.id;
+            }
+        }
+    }
+    return RegisterSchema(name, encoding, data);
 }
 
 uint16_t McapWriter::RegisterChannel(uint16_t schema_id,
@@ -1139,6 +2313,16 @@ uint16_t McapWriter::RegisterChannel(uint16_t schema_id,
     registered_channel_ids_.insert(rec.id);
     channels_.push_back(std::move(rec));
     return channels_.back().id;
+}
+
+uint16_t McapWriter::FindChannelByTopic(const std::string& topic) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& c : channels_) {
+        if (c.topic == topic) {
+            return c.id;
+        }
+    }
+    return 0;
 }
 
 StandardChannelIds McapWriter::RegisterStandardFoxgloveChannels() {
@@ -1288,6 +2472,20 @@ bool McapWriter::WriteRawImage(uint16_t channel_id, uint32_t sequence, const Raw
     return WriteJsonMessage(channel_id, sequence, frame.timestamp_ns, payload);
 }
 
+bool McapWriter::WriteCompressedImage(uint16_t channel_id,
+                                      uint32_t sequence,
+                                      const CompressedImageFrame& frame) {
+    const std::string payload = BuildCompressedImageJson(frame).dump();
+    return WriteJsonMessage(channel_id, sequence, frame.timestamp_ns, payload);
+}
+
+bool McapWriter::WriteCameraCalibration(uint16_t channel_id,
+                                        uint32_t sequence,
+                                        const CameraCalibrationFrame& cal) {
+    const std::string payload = BuildCameraCalibrationJson(cal).dump();
+    return WriteJsonMessage(channel_id, sequence, cal.timestamp_ns, payload);
+}
+
 bool McapWriter::WritePointCloud(uint16_t channel_id, uint32_t sequence, const PointCloudFrame& cloud) {
     const std::string payload = BuildPointCloudJson(cloud).dump();
     return WriteJsonMessage(channel_id, sequence, cloud.timestamp_ns, payload);
@@ -1301,6 +2499,18 @@ bool McapWriter::WriteSceneUpdate(uint16_t channel_id, uint32_t sequence, const 
 bool McapWriter::WriteFrameTransforms(uint16_t channel_id, uint32_t sequence, const FrameTransformsFrame& tf) {
     const std::string payload = BuildFrameTransformsJson(tf).dump();
     return WriteJsonMessage(channel_id, sequence, tf.timestamp_ns, payload);
+}
+
+bool McapWriter::WriteImu(uint16_t channel_id, uint32_t sequence, const ImuFrame& imu) {
+    const std::string payload = BuildImuJson(imu).dump();
+    return WriteJsonMessage(channel_id, sequence, imu.timestamp_ns, payload);
+}
+
+bool McapWriter::WriteLocationFix(uint16_t channel_id,
+                                  uint32_t sequence,
+                                  const LocationFixFrame& fix) {
+    const std::string payload = BuildLocationFixJson(fix).dump();
+    return WriteJsonMessage(channel_id, sequence, fix.timestamp_ns, payload);
 }
 
 bool McapWriter::WriteTelemetry(uint16_t channel_id, uint32_t sequence, const TelemetryFrame& telem) {
@@ -1605,6 +2815,7 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
 
     struct ObservedChunkInfo {
         uint64_t chunk_length = 0;
+        uint64_t compressed_size = 0;
         uint64_t uncompressed_size = 0;
         uint64_t msg_start = 0;
         uint64_t msg_end = 0;
@@ -1856,8 +3067,13 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
                 return false;
             }
 
-            observed_chunks[rec_start] =
-                ObservedChunkInfo{9ULL + body_len, uncomp_size, msg_start, msg_end, compression};
+            observed_chunks[rec_start] = ObservedChunkInfo{
+                9ULL + body_len, records_len, uncomp_size, msg_start, msg_end, compression};
+            if (out.chunk_compression.empty() && !compression.empty()) {
+                out.chunk_compression = compression;
+            }
+            out.total_chunk_compressed_bytes += records_len;
+            out.total_chunk_uncompressed_bytes += uncomp_size;
 
             if (compression.empty() || compression == "none") {
                 if (uncomp_size != records_len) {
@@ -1941,6 +3157,94 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
                 }
                 if (chunk_msgs > 0 && (msg_start != chunk_min_ts || msg_end != chunk_max_ts)) {
                     out.error = "Chunk message_start_time/message_end_time mismatch";
+                    return false;
+                }
+            } else if (compression == "lz4") {
+                constexpr uint64_t kMaxLz4ChunkBytes = 256ULL * 1024ULL * 1024ULL;
+                if (records_len > kMaxLz4ChunkBytes || uncomp_size > kMaxLz4ChunkBytes) {
+                    out.error = "LZ4 Chunk exceeds maximum verifiable size";
+                    return false;
+                }
+                std::vector<uint8_t> comp_bytes(static_cast<size_t>(records_len));
+                if (records_len > 0 &&
+                    !StreamReadExact(in, comp_bytes.data(), comp_bytes.size(), &running_data_crc)) {
+                    out.error = "failed to read LZ4 Chunk payload";
+                    return false;
+                }
+                std::vector<uint8_t> uncomp_bytes;
+                if (!Lz4FrameDecompress(comp_bytes.data(), comp_bytes.size(), &uncomp_bytes,
+                                        static_cast<size_t>(kMaxLz4ChunkBytes))) {
+                    out.error = "LZ4 Chunk decompression failed";
+                    return false;
+                }
+                if (static_cast<uint64_t>(uncomp_bytes.size()) != uncomp_size) {
+                    out.error = "LZ4 Chunk decompressed size mismatch";
+                    return false;
+                }
+                if (uncomp_crc != 0 &&
+                    Crc32::Compute(uncomp_bytes.data(), uncomp_bytes.size()) != uncomp_crc) {
+                    out.error = "LZ4 Chunk uncompressed_crc mismatch";
+                    return false;
+                }
+
+                // Parse every inner record inside the decompressed chunk buffer.
+                SliceReader ur(uncomp_bytes.data(), uncomp_bytes.size());
+                uint64_t chunk_msgs = 0;
+                uint64_t chunk_min_ts = 0;
+                uint64_t chunk_max_ts = 0;
+                while (ur.Remaining() > 0) {
+                    uint8_t iop = 0;
+                    uint64_t ilen = 0;
+                    if (!ur.ReadU8(&iop) || !ur.ReadU64(&ilen) || ilen > ur.Remaining()) {
+                        out.error = "truncated record inside LZ4 Chunk";
+                        return false;
+                    }
+                    const uint8_t* ibody_ptr = ur.data + ur.pos;
+                    if (iop == kOpMessage) {
+                        if (ilen < 22ULL) {
+                            out.error = "malformed Message record inside LZ4 Chunk";
+                            return false;
+                        }
+                        SliceReader mr(ibody_ptr, static_cast<size_t>(ilen));
+                        uint16_t ch_id = 0;
+                        uint32_t seq = 0;
+                        uint64_t log_time = 0, pub_time = 0;
+                        mr.ReadU16(&ch_id);
+                        mr.ReadU32(&seq);
+                        mr.ReadU64(&log_time);
+                        mr.ReadU64(&pub_time);
+                        if (seen_channels.find(ch_id) == seen_channels.end()) {
+                            out.error = "LZ4 Chunk Message references undeclared channel_id";
+                            return false;
+                        }
+                        if (observed_messages == 0) {
+                            observed_start_ns = log_time;
+                            observed_end_ns = log_time;
+                        } else {
+                            observed_start_ns = std::min(observed_start_ns, log_time);
+                            observed_end_ns = std::max(observed_end_ns, log_time);
+                        }
+                        ++observed_messages;
+                        observed_ch_counts[ch_id] += 1;
+                        if (chunk_msgs == 0) {
+                            chunk_min_ts = log_time;
+                            chunk_max_ts = log_time;
+                        } else {
+                            chunk_min_ts = std::min(chunk_min_ts, log_time);
+                            chunk_max_ts = std::max(chunk_max_ts, log_time);
+                        }
+                        ++chunk_msgs;
+                    } else if (iop == kOpSchema) {
+                        std::vector<uint8_t> ibody(ibody_ptr, ibody_ptr + static_cast<size_t>(ilen));
+                        if (!parse_schema_body(ibody)) return false;
+                    } else if (iop == kOpChannel) {
+                        std::vector<uint8_t> ibody(ibody_ptr, ibody_ptr + static_cast<size_t>(ilen));
+                        if (!parse_channel_body(ibody)) return false;
+                    }
+                    ur.Skip(static_cast<size_t>(ilen));
+                }
+                if (chunk_msgs > 0 && (msg_start != chunk_min_ts || msg_end != chunk_max_ts)) {
+                    out.error = "LZ4 Chunk message_start_time/message_end_time mismatch";
                     return false;
                 }
             } else {
@@ -2079,6 +3383,7 @@ bool McapReaderVerify(const std::string& path, McapVerifySummary& out) {
                 const auto cit = observed_chunks.find(ci_offset);
                 if (cit == observed_chunks.end() ||
                     cit->second.chunk_length != ci_len ||
+                    cit->second.compressed_size != ci_comp_size ||
                     cit->second.uncompressed_size != ci_uncomp_size ||
                     cit->second.msg_start != ci_start ||
                     cit->second.msg_end != ci_end ||

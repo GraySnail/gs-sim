@@ -185,6 +185,64 @@ inline void AppendU64LE(std::vector<uint8_t>& out, uint64_t v) {
     }
 }
 
+bool ConstantTimeEquals(const std::string& a, const std::string& b) {
+    const size_t len_diff = a.size() ^ b.size();
+    volatile unsigned char diff = (len_diff != 0u) ? 1u : 0u;
+    const size_t max_len = std::max(a.size(), b.size());
+    for (size_t i = 0; i < max_len; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+        diff = static_cast<unsigned char>(diff | static_cast<unsigned char>(ca ^ cb));
+    }
+    return diff == 0u;
+}
+
+int HexDigitValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string PercentDecode(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2u < s.size()) {
+            const int hi = HexDigitValue(s[i + 1u]);
+            const int lo = HexDigitValue(s[i + 2u]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2u;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+std::string ExtractQueryParam(const std::string& target, const std::string& key) {
+    const size_t qpos = target.find('?');
+    if (qpos == std::string::npos) return {};
+    size_t pos = qpos + 1u;
+    while (pos <= target.size()) {
+        size_t amp = target.find('&', pos);
+        if (amp == std::string::npos) amp = target.size();
+        const std::string pair = target.substr(pos, amp - pos);
+        const size_t eq = pair.find('=');
+        if (eq != std::string::npos) {
+            const std::string k = pair.substr(0, eq);
+            if (k == key) {
+                return PercentDecode(pair.substr(eq + 1u));
+            }
+        }
+        if (amp == target.size()) break;
+        pos = amp + 1u;
+    }
+    return {};
+}
+
 }  // namespace
 
 // ============================================================================
@@ -239,6 +297,11 @@ FoxgloveWsServer::FoxgloveWsServer(std::string server_name)
 
 FoxgloveWsServer::~FoxgloveWsServer() {
     Stop();
+}
+
+void FoxgloveWsServer::SetAuthToken(const std::string& token) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    auth_token_ = token;
 }
 
 bool FoxgloveWsServer::Start(uint16_t port, const std::string& bind_address) {
@@ -391,6 +454,16 @@ uint32_t FoxgloveWsServer::AddChannel(const std::string& topic,
         SendTextFrame(c, adv_json, /*droppable=*/false, /*wake_loop=*/true);
     }
     return ch.id;
+}
+
+uint32_t FoxgloveWsServer::FindChannelByTopic(const std::string& topic) const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    for (const auto& ch : channels_) {
+        if (ch.topic == topic) {
+            return ch.id;
+        }
+    }
+    return 0;
 }
 
 FoxgloveStandardChannelIds FoxgloveWsServer::RegisterStandardFoxgloveChannels() {
@@ -734,6 +807,8 @@ bool FoxgloveWsServer::ProcessHttpHandshake(const std::shared_ptr<ClientSession>
     std::string ws_version;
     std::string ws_key;
     std::string ws_protocols;
+    std::string auth_hdr;
+    std::string custom_token_hdr;
     std::string line;
     while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -751,6 +826,54 @@ bool FoxgloveWsServer::ProcessHttpHandshake(const std::shared_ptr<ClientSession>
             ws_key = val;
         } else if (name == "sec-websocket-protocol") {
             ws_protocols = val;
+        } else if (name == "authorization") {
+            auth_hdr = val;
+        } else if (name == "x-gs-sim-token") {
+            custom_token_hdr = val;
+        }
+    }
+
+    // Enforce optional authentication token parity with WebConsoleServer before upgrading.
+    std::string expected_token;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        expected_token = auth_token_;
+    }
+    if (!expected_token.empty()) {
+        bool authorized = false;
+        if (!auth_hdr.empty()) {
+            const std::string lower_auth = ToLowerAscii(auth_hdr);
+            constexpr const char kBearerPrefix[] = "bearer ";
+            constexpr size_t kBearerPrefixLen = sizeof(kBearerPrefix) - 1u;
+            if (lower_auth.size() > kBearerPrefixLen &&
+                lower_auth.compare(0, kBearerPrefixLen, kBearerPrefix) == 0) {
+                const std::string supplied = TrimAscii(auth_hdr.substr(kBearerPrefixLen));
+                if (ConstantTimeEquals(supplied, expected_token)) {
+                    authorized = true;
+                }
+            }
+        }
+        if (!authorized && !custom_token_hdr.empty() &&
+            ConstantTimeEquals(custom_token_hdr, expected_token)) {
+            authorized = true;
+        }
+        if (!authorized) {
+            const std::string query_tok = ExtractQueryParam(target, "token");
+            if (!query_tok.empty() && ConstantTimeEquals(query_tok, expected_token)) {
+                authorized = true;
+            }
+        }
+        if (!authorized) {
+            const std::string resp =
+                "HTTP/1.1 401 Unauthorized\r\n"
+                "WWW-Authenticate: Bearer realm=\"gs-sim-ws\"\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            std::vector<uint8_t> bytes(resp.begin(), resp.end());
+            EnqueueFrame(client, std::move(bytes), /*droppable=*/false, /*wake_loop=*/false);
+            FlushClientOutbound(client);
+            client->closed.store(true, std::memory_order_release);
+            return false;
         }
     }
 

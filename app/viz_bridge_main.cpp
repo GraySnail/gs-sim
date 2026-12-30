@@ -11,17 +11,21 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <poll.h>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "app/ipc_protocol.hpp"
 #include "engine/core/math/math_types.hpp"
+#include "interfaces/network/wire_protocol.hpp"
 #include "interfaces/viz/foxglove_ws_server.hpp"
 #include "interfaces/viz/mcap_writer.hpp"
+#include "interfaces/viz/viz_helpers.hpp"
 #include "interfaces/viz/web_console_server.hpp"
 
 namespace {
@@ -77,7 +81,10 @@ void PrintUsage(const char* prog) {
         << "  --bind <addr>              Bind address for WebSocket & HTTP console (default: 127.0.0.1)\n"
         << "  --ws-port <port>           Foxglove WebSocket port (default: 8765; 0 = ephemeral)\n"
         << "  --http-port <port>         Web Control Console HTTP port (default: 8080; 0 = ephemeral)\n"
-        << "  --auth-token <token>       Require Bearer / X-GS-Sim-Token auth on Web Console /api/*\n"
+        << "  --auth-token <token>       Require Bearer / X-GS-Sim-Token / ?token= auth on WS & Console /api/*\n"
+        << "  --image-format <fmt>       Camera image format: jpeg|raw (default: jpeg)\n"
+        << "  --jpeg-quality <1..100>    Baseline JPEG quality when --image-format jpeg (default: 80)\n"
+        << "  --mcap-compression <alg>   MCAP v1.0 chunk compression: lz4|none (default: lz4)\n"
         << "  --mcap-dir <dir>           Restrict API MCAP recordings to this directory\n"
         << "  --mcap-out <path.mcap>     Record all visualization streams to an MCAP v1.0 file\n"
         << "  --observer-only            Attach as passive ClientRole::kObserver (never steals advancing role)\n"
@@ -104,10 +111,10 @@ struct BridgeControlState {
     bool reset_requested = false;
     std::string weather_preset = "day";
     std::string allowed_mcap_dir;
+    std::string mcap_compression = "lz4";
     std::shared_ptr<PendingPresetOp> pending_preset;
 
     std::unique_ptr<gs::viz::McapWriter> mcap;
-    gs::viz::StandardChannelIds mcap_ch{};
     std::string latest_mcap_path;
     std::string last_finalized_mcap_path;
     uint32_t mcap_counter = 0;
@@ -291,12 +298,15 @@ bool StartMcapRecordingLocked(BridgeControlState& st,
         }
     }
 
+    gs::viz::McapWriterOptions opts{};
+    opts.use_chunks = true;
+    opts.compression = st.mcap_compression;
+
     auto writer = std::make_unique<gs::viz::McapWriter>();
-    if (!writer->Open(validated_path)) {
+    if (!writer->Open(validated_path, opts)) {
         if (err_out) *err_out = "failed to open MCAP file: " + validated_path;
         return false;
     }
-    st.mcap_ch = writer->RegisterStandardFoxgloveChannels();
     st.mcap = std::move(writer);
     st.latest_mcap_path = validated_path;
     console.SetMcapDownloadPath(validated_path);
@@ -489,41 +499,207 @@ void BuildDemoPointCloud(uint64_t ts_ns,
     }
 }
 
-void PublishFrameToViz(BridgeControlState& st,
+struct VizStreamOptions {
+    bool use_jpeg = true;
+    int jpeg_quality = 80;
+};
+
+struct StepSensorBatch {
+    std::map<std::string, gs::viz::RawImageFrame> cameras;
+    std::map<std::string, gs::viz::PointCloudFrame> lidars;
+    std::map<std::string, std::pair<gs::viz::SceneUpdateFrame, gs::viz::PointCloudFrame>> radars;
+    std::map<std::string, gs::viz::ImuFrame> imus;
+    std::map<std::string, gs::viz::LocationFixFrame> gnsses;
+    bool has_gt = false;
+    uint64_t gt_ts_ns = 0;
+    gs::WireGroundTruthPayload gt_payload{};
+
+    void Clear() {
+        cameras.clear();
+        lidars.clear();
+        radars.clear();
+        imus.clear();
+        gnsses.clear();
+        has_gt = false;
+        gt_ts_ns = 0;
+        gt_payload = gs::WireGroundTruthPayload{};
+    }
+};
+
+struct PendingTopicPayload {
+    std::string topic;
+    std::string schema_name;
+    const std::string* schema_json = nullptr;
+    uint64_t ts_ns = 0;
+    std::string json_payload;
+};
+
+uint32_t EnsureWsChannel(gs::viz::FoxgloveWsServer& ws,
+                         const std::string& topic,
+                         const std::string& schema_name,
+                         const std::string& schema_json) {
+    uint32_t cid = ws.FindChannelByTopic(topic);
+    if (cid == 0u) {
+        cid = ws.AddChannel(topic, "json", schema_name, schema_json, "jsonschema");
+    }
+    return cid;
+}
+
+uint16_t EnsureMcapChannel(gs::viz::McapWriter& mcap,
+                           const std::string& topic,
+                           const std::string& schema_name,
+                           const std::string& schema_json) {
+    uint16_t cid = mcap.FindChannelByTopic(topic);
+    if (cid == 0u) {
+        const uint16_t sid = mcap.EnsureSchema(schema_name, "jsonschema", schema_json);
+        if (sid != 0u) {
+            cid = mcap.RegisterChannel(sid, topic, "json", {{"source", "gs-sim"}});
+        }
+    }
+    return cid;
+}
+
+void PublishBatchToViz(BridgeControlState& st,
                        gs::viz::FoxgloveWsServer& ws,
-                       const gs::viz::FoxgloveStandardChannelIds& ws_ch,
                        gs::viz::WebConsoleServer& console,
+                       const gs::viz::SensorCalibrationRegistry& calib,
+                       const VizStreamOptions& stream_opts,
                        uint32_t seq,
                        uint64_t ts_ns,
-                       const gs::viz::RawImageFrame* raw_img,
-                       const gs::viz::PointCloudFrame* lidar_pc,
+                       const StepSensorBatch& batch,
                        const gs::viz::SceneUpdateFrame& scene,
                        const gs::viz::FrameTransformsFrame& tf,
                        const gs::viz::TelemetryFrame& telem,
                        const gs::viz::ConsoleStatusSnapshot& status_in) {
     ws.BroadcastTime(ts_ns);
 
-    const std::string tf_json = gs::viz::BuildFrameTransformsJson(tf).dump();
-    const std::string scene_json = gs::viz::BuildSceneUpdateJson(scene).dump();
-    const std::string telem_json = gs::viz::BuildTelemetryJson(telem).dump();
-    std::string img_json;
-    std::string pc_json;
-    if (raw_img != nullptr) {
-        img_json = gs::viz::BuildRawImageJson(*raw_img).dump();
-    }
-    if (lidar_pc != nullptr) {
-        pc_json = gs::viz::BuildPointCloudJson(*lidar_pc).dump();
+    std::vector<PendingTopicPayload> outbound;
+    outbound.reserve(8u + batch.cameras.size() * 2u + batch.lidars.size() +
+                     batch.radars.size() * 2u + batch.imus.size() + batch.gnsses.size() * 2u);
+
+    auto push_msg = [&](const std::string& topic,
+                        const std::string& schema_name,
+                        const std::string& schema_json,
+                        uint64_t msg_ts,
+                        std::string payload) {
+        outbound.push_back(PendingTopicPayload{
+            topic, schema_name, &schema_json, msg_ts, std::move(payload)});
+    };
+
+    // Core visualization topics
+    push_msg("/tf", "foxglove.FrameTransforms", gs::viz::FoxgloveFrameTransformsSchemaJson(),
+             ts_ns, gs::viz::BuildFrameTransformsJson(tf).dump());
+    push_msg("/scene/entities", "foxglove.SceneUpdate", gs::viz::FoxgloveSceneUpdateSchemaJson(),
+             ts_ns, gs::viz::BuildSceneUpdateJson(scene).dump());
+    push_msg("/gs_sim/telemetry", "gs_sim.Telemetry", gs::viz::GsSimTelemetrySchemaJson(),
+             ts_ns, gs::viz::BuildTelemetryJson(telem).dump());
+
+    // Live 3D GroundTruth Bounding Boxes (/perception/gt_objects)
+    if (batch.has_gt) {
+        const uint64_t gt_ts = batch.gt_ts_ns > 0 ? batch.gt_ts_ns : ts_ns;
+        const auto gt_scene = gs::viz::BuildGroundTruthSceneUpdate(gt_ts, batch.gt_payload, "map");
+        push_msg("/perception/gt_objects", "foxglove.SceneUpdate",
+                 gs::viz::FoxgloveSceneUpdateSchemaJson(), gt_ts,
+                 gs::viz::BuildSceneUpdateJson(gt_scene).dump());
     }
 
-    // Stream live over Foxglove WebSocket
-    ws.BroadcastJson(ws_ch.frame_transforms, ts_ns, tf_json);
-    ws.BroadcastJson(ws_ch.scene_update, ts_ns, scene_json);
-    ws.BroadcastJson(ws_ch.telemetry, ts_ns, telem_json);
-    if (!img_json.empty()) {
-        ws.BroadcastJson(ws_ch.raw_image, ts_ns, img_json);
+    // All Cameras: JPEG compressed (or BT.709-converted RawImage) + CameraCalibration
+    for (const auto& kv : batch.cameras) {
+        const std::string& sensor_id = kv.first;
+        const auto& raw = kv.second;
+        const uint64_t cam_ts = raw.timestamp_ns > 0 ? raw.timestamp_ns : ts_ns;
+
+        if (stream_opts.use_jpeg) {
+            gs::viz::CompressedImageFrame comp{};
+            if (gs::viz::CompressRawImageToJpeg(raw, stream_opts.jpeg_quality, &comp)) {
+                push_msg("/camera/" + sensor_id + "/image_compressed",
+                         "foxglove.CompressedImage",
+                         gs::viz::FoxgloveCompressedImageSchemaJson(),
+                         cam_ts,
+                         gs::viz::BuildCompressedImageJson(comp).dump());
+            }
+        } else {
+            push_msg("/camera/" + sensor_id + "/image_raw",
+                     "foxglove.RawImage",
+                     gs::viz::FoxgloveRawImageSchemaJson(),
+                     cam_ts,
+                     gs::viz::BuildRawImageJson(raw).dump());
+        }
+
+        const auto cal = calib.BuildCameraCalibration(sensor_id, cam_ts, raw.width, raw.height);
+        push_msg("/camera/" + sensor_id + "/camera_info",
+                 "foxglove.CameraCalibration",
+                 gs::viz::FoxgloveCameraCalibrationSchemaJson(),
+                 cam_ts,
+                 gs::viz::BuildCameraCalibrationJson(cal).dump());
     }
-    if (!pc_json.empty()) {
-        ws.BroadcastJson(ws_ch.point_cloud, ts_ns, pc_json);
+
+    // All LiDARs
+    for (const auto& kv : batch.lidars) {
+        const std::string& sensor_id = kv.first;
+        const auto& pc = kv.second;
+        const uint64_t lts = pc.timestamp_ns > 0 ? pc.timestamp_ns : ts_ns;
+        push_msg("/lidar/" + sensor_id + "/points",
+                 "foxglove.PointCloud",
+                 gs::viz::FoxglovePointCloudSchemaJson(),
+                 lts,
+                 gs::viz::BuildPointCloudJson(pc).dump());
+    }
+
+    // All Radars (3D sphere/velocity-arrow SceneUpdate + PointCloud)
+    for (const auto& kv : batch.radars) {
+        const std::string& sensor_id = kv.first;
+        const auto& rscene = kv.second.first;
+        const auto& rcloud = kv.second.second;
+        const uint64_t rts = rscene.timestamp_ns > 0 ? rscene.timestamp_ns : ts_ns;
+        push_msg("/radar/" + sensor_id + "/detections",
+                 "foxglove.SceneUpdate",
+                 gs::viz::FoxgloveSceneUpdateSchemaJson(),
+                 rts,
+                 gs::viz::BuildSceneUpdateJson(rscene).dump());
+        push_msg("/radar/" + sensor_id + "/points",
+                 "foxglove.PointCloud",
+                 gs::viz::FoxglovePointCloudSchemaJson(),
+                 rts,
+                 gs::viz::BuildPointCloudJson(rcloud).dump());
+    }
+
+    // All IMUs (6-DOF accel + gyro)
+    for (const auto& kv : batch.imus) {
+        const std::string& sensor_id = kv.first;
+        const auto& imu = kv.second;
+        const uint64_t its = imu.timestamp_ns > 0 ? imu.timestamp_ns : ts_ns;
+        push_msg("/imu/" + sensor_id,
+                 "gs_sim.Imu",
+                 gs::viz::GsSimImuSchemaJson(),
+                 its,
+                 gs::viz::BuildImuJson(imu).dump());
+    }
+
+    // All GNSS (foxglove.LocationFix + velocity/fix telemetry JSON)
+    for (const auto& kv : batch.gnsses) {
+        const std::string& sensor_id = kv.first;
+        const auto& fix = kv.second;
+        const uint64_t gts = fix.timestamp_ns > 0 ? fix.timestamp_ns : ts_ns;
+        push_msg("/gnss/" + sensor_id,
+                 "foxglove.LocationFix",
+                 gs::viz::FoxgloveLocationFixSchemaJson(),
+                 gts,
+                 gs::viz::BuildLocationFixJson(fix).dump());
+        push_msg("/gnss/" + sensor_id + "/telemetry",
+                 "gs_sim.GnssTelemetry",
+                 gs::viz::GsSimGnssTelemetrySchemaJson(),
+                 gts,
+                 gs::viz::BuildGnssTelemetryJson(fix).dump());
+    }
+
+    // Stream live over Foxglove WebSocket (dynamic per-sensor channel advertisement)
+    for (const auto& item : outbound) {
+        const uint32_t ws_cid =
+            EnsureWsChannel(ws, item.topic, item.schema_name, *item.schema_json);
+        if (ws_cid != 0u) {
+            ws.BroadcastJson(ws_cid, item.ts_ns, item.json_payload);
+        }
     }
 
     // Record to MCAP if active
@@ -533,14 +709,12 @@ void PublishFrameToViz(BridgeControlState& st,
     {
         std::lock_guard<std::mutex> lk(st.mu);
         if (st.mcap && st.mcap->IsOpen()) {
-            st.mcap->WriteJsonMessage(st.mcap_ch.frame_transforms, seq, ts_ns, tf_json);
-            st.mcap->WriteJsonMessage(st.mcap_ch.scene_update, seq, ts_ns, scene_json);
-            st.mcap->WriteJsonMessage(st.mcap_ch.telemetry, seq, ts_ns, telem_json);
-            if (!img_json.empty()) {
-                st.mcap->WriteJsonMessage(st.mcap_ch.raw_image, seq, ts_ns, img_json);
-            }
-            if (!pc_json.empty()) {
-                st.mcap->WriteJsonMessage(st.mcap_ch.point_cloud, seq, ts_ns, pc_json);
+            for (const auto& item : outbound) {
+                const uint16_t mcap_cid =
+                    EnsureMcapChannel(*st.mcap, item.topic, item.schema_name, *item.schema_json);
+                if (mcap_cid != 0u) {
+                    st.mcap->WriteJsonMessage(mcap_cid, seq, item.ts_ns, item.json_payload);
+                }
             }
             status.recording_mcap = true;
             status.mcap_path = st.mcap->FilePath();
@@ -557,23 +731,15 @@ void PublishFrameToViz(BridgeControlState& st,
     console.UpdateStatus(status);
 }
 
-gs::viz::FrameTransformsFrame BuildStandardTfTree(uint64_t ts_ns,
-                                                  double ego_x,
-                                                  double ego_y,
-                                                  double ego_z,
-                                                  double yaw_rad) {
-    gs::viz::FrameTransformsFrame tf{};
-    tf.timestamp_ns = ts_ns;
-    const gs::Quatf ego_q = gs::Quatf::FromEulerZYX(0.0f, 0.0f, static_cast<float>(yaw_rad));
-
-    tf.transforms.push_back({ts_ns, "world", "ego", ego_x, ego_y, ego_z,
-                             ego_q.x, ego_q.y, ego_q.z, ego_q.w});
-    tf.transforms.push_back({ts_ns, "ego", "lidar_top", 0.4, 0.0, 1.85,
-                             0.0, 0.0, 0.0, 1.0});
-    // Optical frame rotation (camera forward +x -> optical +z)
-    tf.transforms.push_back({ts_ns, "ego", "camera_front", 1.55, 0.0, 1.38,
-                             -0.5, 0.5, -0.5, 0.5});
-    return tf;
+gs::viz::VizSensorType MapIpcSensorKindToViz(gs::ipc::IpcSensorKind kind) {
+    switch (kind) {
+        case gs::ipc::IpcSensorKind::kCamera: return gs::viz::VizSensorType::kCamera;
+        case gs::ipc::IpcSensorKind::kLidar: return gs::viz::VizSensorType::kLidar;
+        case gs::ipc::IpcSensorKind::kRadar: return gs::viz::VizSensorType::kRadar;
+        case gs::ipc::IpcSensorKind::kImu: return gs::viz::VizSensorType::kImu;
+        case gs::ipc::IpcSensorKind::kGnss: return gs::viz::VizSensorType::kGnss;
+        default: return gs::viz::VizSensorType::kUnknown;
+    }
 }
 
 }  // namespace
@@ -586,6 +752,9 @@ int main(int argc, char** argv) {
     std::string bind_address = "127.0.0.1";
     std::string auth_token;
     std::string mcap_dir;
+    std::string image_format = "jpeg";
+    std::string mcap_compression = "lz4";
+    int jpeg_quality = 80;
     bool demo_mode = false;
     bool observer_only = false;
     bool disable_shm = false;
@@ -626,6 +795,31 @@ int main(int argc, char** argv) {
             const char* v = require_val(arg);
             if (!v) return 2;
             auth_token = v;
+        } else if (arg == "--image-format") {
+            const char* v = require_val(arg);
+            if (!v) return 2;
+            image_format = v;
+            if (image_format != "jpeg" && image_format != "raw") {
+                std::cerr << "Error: --image-format must be 'jpeg' or 'raw'\n";
+                return 2;
+            }
+        } else if (arg == "--jpeg-quality") {
+            const char* v = require_val(arg);
+            if (!v) return 2;
+            long q = std::strtol(v, nullptr, 10);
+            if (q < 1 || q > 100) {
+                std::cerr << "Error: --jpeg-quality must be in [1, 100]\n";
+                return 2;
+            }
+            jpeg_quality = static_cast<int>(q);
+        } else if (arg == "--mcap-compression") {
+            const char* v = require_val(arg);
+            if (!v) return 2;
+            mcap_compression = v;
+            if (mcap_compression != "lz4" && mcap_compression != "none") {
+                std::cerr << "Error: --mcap-compression must be 'lz4' or 'none'\n";
+                return 2;
+            }
         } else if (arg == "--mcap-dir") {
             const char* v = require_val(arg);
             if (!v) return 2;
@@ -698,12 +892,27 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    VizStreamOptions stream_opts{};
+    stream_opts.use_jpeg = (image_format == "jpeg");
+    stream_opts.jpeg_quality = jpeg_quality;
+
     std::signal(SIGINT, HandleSignal);
     std::signal(SIGTERM, HandleSignal);
 
     // 1. Start Foxglove WebSocket server & Web Control Console (bound to 127.0.0.1 by default)
     gs::viz::FoxgloveWsServer ws_server("gs-sim");
-    const auto ws_channels = ws_server.RegisterStandardFoxgloveChannels();
+    if (!auth_token.empty()) {
+        ws_server.SetAuthToken(auth_token);
+    }
+    // Pre-register core Foxglove channels; per-sensor channels are registered dynamically
+    // upon SubscribeAck / first sample so multi-camera, multi-LiDAR, radar, IMU, GNSS, and
+    // 3D GT topics are advertised accurately without stale hardcoded single-sensor topics.
+    EnsureWsChannel(ws_server, "/tf", "foxglove.FrameTransforms",
+                    gs::viz::FoxgloveFrameTransformsSchemaJson());
+    EnsureWsChannel(ws_server, "/scene/entities", "foxglove.SceneUpdate",
+                    gs::viz::FoxgloveSceneUpdateSchemaJson());
+    EnsureWsChannel(ws_server, "/gs_sim/telemetry", "gs_sim.Telemetry",
+                    gs::viz::GsSimTelemetrySchemaJson());
     if (!ws_server.Start(ws_port, bind_address)) {
         std::cerr << "[gs_sim_viz_bridge] Failed to bind Foxglove WebSocket on "
                   << bind_address << ":" << ws_port << "\n";
@@ -726,6 +935,7 @@ int main(int argc, char** argv) {
 
     BridgeControlState ctrl;
     ctrl.allowed_mcap_dir = mcap_dir;
+    ctrl.mcap_compression = (mcap_compression == "none") ? "" : mcap_compression;
     if (!mcap_out_path.empty()) {
         std::string err;
         std::lock_guard<std::mutex> lk(ctrl.mu);
@@ -879,6 +1089,11 @@ int main(int argc, char** argv) {
         const double dt = 1.0 / rate_hz;
         const bool pace_realtime = (max_steps == 0);
 
+        gs::viz::SensorCalibrationRegistry demo_calib;
+        demo_calib.RegisterOrUpdate("camera_front", gs::viz::VizSensorType::kCamera, 160u, 90u,
+                                    "builtin/front_pinhole", "pinhole");
+        demo_calib.RegisterOrUpdate("lidar_top", gs::viz::VizSensorType::kLidar);
+
         while (!g_shutdown_requested.load()) {
             bool do_step = true;
             bool do_reset = false;
@@ -951,7 +1166,7 @@ int main(int argc, char** argv) {
             // Build SceneUpdate (ego + 3 NPCs + trajectory)
             gs::viz::SceneUpdateFrame scene{};
             scene.timestamp_ns = ts_ns;
-            scene.frame_id = "world";
+            scene.frame_id = "map";
             const gs::Quatf ego_q = gs::Quatf::FromEulerZYX(0.0f, 0.0f, static_cast<float>(ego_yaw));
 
             scene.boxes.push_back({"ego", "EGO", ego_x, ego_y, 0.75,
@@ -986,14 +1201,18 @@ int main(int argc, char** argv) {
             scene.trajectories.push_back(std::move(traj));
 
             // TF, LiDAR, Camera, Telemetry
-            const auto tf = BuildStandardTfTree(ts_ns, ego_x, ego_y, 0.0, ego_yaw);
+            const auto tf = demo_calib.BuildMultiSensorTfTree(
+                ts_ns, ego_x, ego_y, 0.0, ego_q.x, ego_q.y, ego_q.z, ego_q.w);
 
+            StepSensorBatch batch{};
             gs::viz::PointCloudFrame cloud{};
             BuildDemoPointCloud(ts_ns, lead_dist, oncoming_dx, &cloud);
+            batch.lidars["lidar_top"] = std::move(cloud);
 
             gs::viz::RawImageFrame img{};
             img.timestamp_ns = ts_ns;
             RenderSyntheticCamera(preset, step, steer, lead_dist, &img);
+            batch.cameras["camera_front"] = std::move(img);
 
             const double phys_ms = 0.85 + 0.15 * std::sin(sim_time_s);
             const double gpu_ms = 6.2 + 0.9 * std::cos(sim_time_s * 0.7);
@@ -1066,9 +1285,9 @@ int main(int argc, char** argv) {
             snap.render_gpu_ms = gpu_ms;
             snap.sensor_cpu_ms = cpu_ms;
 
-            PublishFrameToViz(ctrl, ws_server, ws_channels, web_console,
+            PublishBatchToViz(ctrl, ws_server, web_console, demo_calib, stream_opts,
                               static_cast<uint32_t>(step), ts_ns,
-                              &img, &cloud, scene, tf, telem, snap);
+                              batch, scene, tf, telem, snap);
 
             if (max_steps > 0 && step >= max_steps) {
                 break;
@@ -1173,6 +1392,11 @@ int main(int argc, char** argv) {
             }
         }
 
+        gs::viz::SensorCalibrationRegistry ipc_calib;
+        if (!config_path.empty()) {
+            ipc_calib.LoadFromConfigPath(config_path);
+        }
+
         if (exit_code == 0) {
             // In --observer-only mode, retry briefly if the advancing client has not yet
             // loaded the scene configuration.
@@ -1184,6 +1408,7 @@ int main(int argc, char** argv) {
                 gs::ipc::SubscribeReq sub_req{};
                 sub_req.sensor_ids = {"*"};
                 sub_req.hil_mode = false;
+                sub_req.include_ground_truth = true;
                 if (conn->SendFrame(gs::ipc::MakeFrame(gs::WireMessageType::kSubscribe,
                                                        gs::ipc::EncodeSubscribeReq(sub_req),
                                                        next_req_id++, run_id)) !=
@@ -1207,6 +1432,55 @@ int main(int argc, char** argv) {
             if (!subscribed_ok) {
                 std::cerr << "[gs_sim_viz_bridge] Subscribe failed: " << sub_ack.error_message << "\n";
                 exit_code = 1;
+            } else {
+                // Dynamically discover and pre-advertise ALL subscribed sensors.
+                for (const auto& stream : sub_ack.streams) {
+                    const std::string sid = stream.sensor_id;
+                    const auto vtype = MapIpcSensorKindToViz(stream.sensor_kind);
+                    if (vtype != gs::viz::VizSensorType::kUnknown && !sid.empty()) {
+                        ipc_calib.RegisterOrUpdate(sid, vtype, stream.width, stream.height);
+                    }
+                    if (stream.sensor_kind == gs::ipc::IpcSensorKind::kCamera && !sid.empty()) {
+                        if (stream_opts.use_jpeg) {
+                            EnsureWsChannel(ws_server, "/camera/" + sid + "/image_compressed",
+                                            "foxglove.CompressedImage",
+                                            gs::viz::FoxgloveCompressedImageSchemaJson());
+                        } else {
+                            EnsureWsChannel(ws_server, "/camera/" + sid + "/image_raw",
+                                            "foxglove.RawImage",
+                                            gs::viz::FoxgloveRawImageSchemaJson());
+                        }
+                        EnsureWsChannel(ws_server, "/camera/" + sid + "/camera_info",
+                                        "foxglove.CameraCalibration",
+                                        gs::viz::FoxgloveCameraCalibrationSchemaJson());
+                    } else if (stream.sensor_kind == gs::ipc::IpcSensorKind::kLidar && !sid.empty()) {
+                        EnsureWsChannel(ws_server, "/lidar/" + sid + "/points",
+                                        "foxglove.PointCloud",
+                                        gs::viz::FoxglovePointCloudSchemaJson());
+                    } else if (stream.sensor_kind == gs::ipc::IpcSensorKind::kRadar && !sid.empty()) {
+                        EnsureWsChannel(ws_server, "/radar/" + sid + "/detections",
+                                        "foxglove.SceneUpdate",
+                                        gs::viz::FoxgloveSceneUpdateSchemaJson());
+                        EnsureWsChannel(ws_server, "/radar/" + sid + "/points",
+                                        "foxglove.PointCloud",
+                                        gs::viz::FoxglovePointCloudSchemaJson());
+                    } else if (stream.sensor_kind == gs::ipc::IpcSensorKind::kImu && !sid.empty()) {
+                        EnsureWsChannel(ws_server, "/imu/" + sid,
+                                        "gs_sim.Imu",
+                                        gs::viz::GsSimImuSchemaJson());
+                    } else if (stream.sensor_kind == gs::ipc::IpcSensorKind::kGnss && !sid.empty()) {
+                        EnsureWsChannel(ws_server, "/gnss/" + sid,
+                                        "foxglove.LocationFix",
+                                        gs::viz::FoxgloveLocationFixSchemaJson());
+                        EnsureWsChannel(ws_server, "/gnss/" + sid + "/telemetry",
+                                        "gs_sim.GnssTelemetry",
+                                        gs::viz::GsSimGnssTelemetrySchemaJson());
+                    } else if (stream.sensor_kind == gs::ipc::IpcSensorKind::kGroundTruth) {
+                        EnsureWsChannel(ws_server, "/perception/gt_objects",
+                                        "foxglove.SceneUpdate",
+                                        gs::viz::FoxgloveSceneUpdateSchemaJson());
+                    }
+                }
             }
         }
 
@@ -1246,6 +1520,10 @@ int main(int argc, char** argv) {
 
         uint64_t step = 0;
         std::deque<gs::viz::ScenePoint3d> trajectory;
+        gs::viz::EgoPoseOrientationTracker ego_orientation;
+        double last_sim_time_s = 0.0;
+        bool step_has_imu_gyro = false;
+        double step_imu_gyro_z = 0.0;
         double last_steer = 0.0;
         double last_throttle = 0.0;
         double last_brake = 0.0;
@@ -1264,10 +1542,7 @@ int main(int argc, char** argv) {
         bool last_tcs = false;
 
         auto ingest_sensor_sample = [&](const gs::WireFrame& frame,
-                                        bool* has_camera,
-                                        gs::viz::RawImageFrame* camera_frame,
-                                        bool* has_lidar,
-                                        gs::viz::PointCloudFrame* lidar_frame,
+                                        StepSensorBatch* batch,
                                         std::vector<gs::BufferLease>* leases_out) {
             gs::ipc::SensorSampleMsg sm{};
             if (!gs::ipc::DecodeStandardSample(frame.payload, &sm)) {
@@ -1288,28 +1563,32 @@ int main(int argc, char** argv) {
             const uint64_t sample_ts_ns = static_cast<uint64_t>(
                 std::max<int64_t>(0, sm.header.sample_time_end.ToNanosecondsFloor()));
 
-            if (sm.sensor_kind == gs::ipc::IpcSensorKind::kCamera && !(*has_camera) &&
+            if (sm.sensor_kind == gs::ipc::IpcSensorKind::kCamera &&
                 sm.width > 0 && sm.height > 0 && !payload.empty()) {
-                camera_frame->timestamp_ns = sample_ts_ns;
-                camera_frame->frame_id =
+                const std::string sid =
                     sm.header.sensor_id.empty() ? "camera_front" : sm.header.sensor_id;
-                camera_frame->width = sm.width;
-                camera_frame->height = sm.height;
+                ipc_calib.RegisterOrUpdate(sid, gs::viz::VizSensorType::kCamera,
+                                           sm.width, sm.height);
+                gs::viz::RawImageFrame cam{};
+                cam.timestamp_ns = sample_ts_ns;
+                cam.frame_id = sid;
+                cam.width = sm.width;
+                cam.height = sm.height;
                 if (sm.pixel_format == gs::PixelFormat::kRGBA32) {
-                    camera_frame->encoding = "rgba8";
-                    camera_frame->step = sm.width * 4u;
+                    cam.encoding = "rgba8";
+                    cam.step = sm.width * 4u;
                 } else if (sm.pixel_format == gs::PixelFormat::kNV12) {
-                    camera_frame->encoding = "nv12";
-                    camera_frame->step = sm.width;
+                    cam.encoding = "nv12";
+                    cam.step = sm.width;
                 } else if (sm.pixel_format == gs::PixelFormat::kYUV420) {
-                    camera_frame->encoding = "yuv420";
-                    camera_frame->step = sm.width;
+                    cam.encoding = "yuv420";
+                    cam.step = sm.width;
                 } else {
-                    camera_frame->encoding = "rgb8";
-                    camera_frame->step = sm.width * 3u;
+                    cam.encoding = "rgb8";
+                    cam.step = sm.width * 3u;
                 }
-                camera_frame->data = std::move(payload);
-                *has_camera = true;
+                cam.data = std::move(payload);
+                batch->cameras[sid] = std::move(cam);
             } else if (sm.sensor_kind == gs::ipc::IpcSensorKind::kChassis) {
                 gs::ipc::IpcChassisPayload ch{};
                 if (gs::ipc::DecodeChassisPayload(payload, &ch)) {
@@ -1339,18 +1618,64 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            } else if (sm.sensor_kind == gs::ipc::IpcSensorKind::kLidar && !(*has_lidar)) {
+            } else if (sm.sensor_kind == gs::ipc::IpcSensorKind::kLidar) {
                 gs::ipc::IpcLidarPayload lp{};
                 if (gs::ipc::DecodeLidarPayload(payload, &lp) && !lp.points.empty()) {
-                    lidar_frame->timestamp_ns = sample_ts_ns;
-                    lidar_frame->frame_id =
+                    const std::string sid =
                         sm.header.sensor_id.empty() ? "lidar_top" : sm.header.sensor_id;
-                    lidar_frame->points.clear();
-                    lidar_frame->points.reserve(lp.points.size());
+                    ipc_calib.RegisterOrUpdate(sid, gs::viz::VizSensorType::kLidar);
+                    gs::viz::PointCloudFrame pc{};
+                    pc.timestamp_ns = sample_ts_ns;
+                    pc.frame_id = sid;
+                    pc.points.reserve(lp.points.size());
                     for (const auto& pt : lp.points) {
-                        lidar_frame->points.push_back({pt.x, pt.y, pt.z, pt.intensity});
+                        pc.points.push_back({pt.x, pt.y, pt.z, pt.intensity});
                     }
-                    *has_lidar = true;
+                    batch->lidars[sid] = std::move(pc);
+                }
+            } else if (sm.sensor_kind == gs::ipc::IpcSensorKind::kRadar) {
+                gs::ipc::IpcRadarPayload rp{};
+                if (gs::ipc::DecodeRadarPayload(payload, &rp)) {
+                    const std::string sid =
+                        sm.header.sensor_id.empty() ? "radar_front" : sm.header.sensor_id;
+                    ipc_calib.RegisterOrUpdate(sid, gs::viz::VizSensorType::kRadar);
+                    std::vector<gs::viz::RadarDetectionVizInput> dets;
+                    dets.reserve(rp.detections.size());
+                    for (const auto& d : rp.detections) {
+                        dets.push_back({d.range_m, d.azimuth_rad,
+                                        d.radial_velocity_mps, d.intensity_db});
+                    }
+                    gs::viz::SceneUpdateFrame rscene{};
+                    gs::viz::PointCloudFrame rcloud{};
+                    gs::viz::BuildRadarSceneAndCloud(sample_ts_ns, sid, dets, &rscene, &rcloud);
+                    batch->radars[sid] = std::make_pair(std::move(rscene), std::move(rcloud));
+                }
+            } else if (sm.sensor_kind == gs::ipc::IpcSensorKind::kImu) {
+                gs::WireImuPayload wp{};
+                if (gs::DecodeWireImuPayload(payload, &wp)) {
+                    const std::string sid =
+                        sm.header.sensor_id.empty() ? "imu" : sm.header.sensor_id;
+                    ipc_calib.RegisterOrUpdate(sid, gs::viz::VizSensorType::kImu);
+                    if (wp.has_gyro) {
+                        step_has_imu_gyro = true;
+                        step_imu_gyro_z = wp.gyro_z;
+                    }
+                    batch->imus[sid] = gs::viz::BuildImuFrameFromWire(sample_ts_ns, sid, wp);
+                }
+            } else if (sm.sensor_kind == gs::ipc::IpcSensorKind::kGnss) {
+                gs::WireGnssPayload gp{};
+                if (gs::DecodeWireGnssPayload(payload, &gp)) {
+                    const std::string sid =
+                        sm.header.sensor_id.empty() ? "gnss" : sm.header.sensor_id;
+                    ipc_calib.RegisterOrUpdate(sid, gs::viz::VizSensorType::kGnss);
+                    batch->gnsses[sid] = gs::viz::BuildLocationFixFromWire(sample_ts_ns, sid, gp);
+                }
+            } else if (sm.sensor_kind == gs::ipc::IpcSensorKind::kGroundTruth) {
+                gs::WireGroundTruthPayload gt{};
+                if (gs::DecodeWireGroundTruthPayload(payload, &gt)) {
+                    batch->has_gt = true;
+                    batch->gt_ts_ns = sample_ts_ns;
+                    batch->gt_payload = std::move(gt);
                 }
             }
             return true;
@@ -1359,28 +1684,55 @@ int main(int argc, char** argv) {
         auto publish_ipc_step = [&](const gs::ipc::StepRespMsg& step_resp,
                                     double measured_wall_ms,
                                     const std::string& preset,
-                                    bool has_camera,
-                                    const gs::viz::RawImageFrame& camera_frame,
-                                    bool has_lidar,
-                                    const gs::viz::PointCloudFrame& lidar_frame) {
+                                    const StepSensorBatch& batch) {
             const uint64_t ts_ns = static_cast<uint64_t>(
                 std::max<int64_t>(0, step_resp.t_end.ToNanosecondsFloor()));
             const double sim_time_s = step_resp.t_end.ToSecondsDouble();
+            const double dt_s = std::max(0.0, sim_time_s - last_sim_time_s);
+            last_sim_time_s = sim_time_s;
             const double speed = std::hypot(step_resp.ego_vx, step_resp.ego_vy);
-            const double yaw = speed > 0.05 ? std::atan2(step_resp.ego_vy, step_resp.ego_vx) : 0.0;
+
+            // Derive true Ego map -> base_link quaternion:
+            // Primary: authoritative 3D quaternion from GroundTruth Ego actor box (exact even
+            //          when stationary, reversing, or pitching/rolling on slopes).
+            // Fallback: IMU gyro integration or velocity heading with stationary preservation
+            //           and reverse-gear handling (never snapping to 0 via atan2(0,0)!).
+            bool got_gt_ego_quat = false;
+            if (batch.has_gt) {
+                for (const auto& b : batch.gt_payload.boxes) {
+                    if (b.is_ego) {
+                        ego_orientation.UpdateFromQuaternion(b.rot_x, b.rot_y, b.rot_z, b.rot_w);
+                        got_gt_ego_quat = true;
+                        break;
+                    }
+                }
+            }
+            if (!got_gt_ego_quat) {
+                const bool reversing = (last_gear == "R");
+                ego_orientation.UpdateFromKinematics(step_resp.ego_vx, step_resp.ego_vy,
+                                                     step_resp.ego_vz, reversing, dt_s,
+                                                     step_has_imu_gyro, step_imu_gyro_z);
+            }
+            step_has_imu_gyro = false;
+            step_imu_gyro_z = 0.0;
+
+            const double yaw = ego_orientation.YawRad();
 
             trajectory.push_back({step_resp.ego_x, step_resp.ego_y, step_resp.ego_z + 0.15});
             if (trajectory.size() > 200) trajectory.pop_front();
 
-            const auto tf = BuildStandardTfTree(ts_ns, step_resp.ego_x, step_resp.ego_y,
-                                                step_resp.ego_z, yaw);
-            const gs::Quatf ego_q = gs::Quatf::FromEulerZYX(0.0f, 0.0f, static_cast<float>(yaw));
+            const auto tf = ipc_calib.BuildMultiSensorTfTree(
+                ts_ns, step_resp.ego_x, step_resp.ego_y, step_resp.ego_z,
+                ego_orientation.Qx(), ego_orientation.Qy(),
+                ego_orientation.Qz(), ego_orientation.Qw());
 
             gs::viz::SceneUpdateFrame scene{};
             scene.timestamp_ns = ts_ns;
-            scene.frame_id = "world";
+            scene.frame_id = "map";
             scene.boxes.push_back({"ego", "EGO", step_resp.ego_x, step_resp.ego_y,
-                                   step_resp.ego_z + 0.75, ego_q.x, ego_q.y, ego_q.z, ego_q.w,
+                                   step_resp.ego_z + 0.75,
+                                   ego_orientation.Qx(), ego_orientation.Qy(),
+                                   ego_orientation.Qz(), ego_orientation.Qw(),
                                    4.6, 1.92, 1.48, {0.15, 0.78, 1.0, 0.92}});
             gs::viz::SceneTrajectory traj{};
             traj.id = "ego_trajectory";
@@ -1460,11 +1812,9 @@ int main(int argc, char** argv) {
             snap.render_gpu_ms = telem.render_gpu_ms;
             snap.sensor_cpu_ms = telem.sensor_cpu_ms;
 
-            PublishFrameToViz(ctrl, ws_server, ws_channels, web_console,
+            PublishBatchToViz(ctrl, ws_server, web_console, ipc_calib, stream_opts,
                               static_cast<uint32_t>(step), ts_ns,
-                              has_camera ? &camera_frame : nullptr,
-                              has_lidar ? &lidar_frame : nullptr,
-                              scene, tf, telem, snap);
+                              batch, scene, tf, telem, snap);
         };
 
         auto forward_pending_preset = [&]() {
@@ -1517,10 +1867,7 @@ int main(int argc, char** argv) {
 
         if (observer_only) {
             std::cout << "[gs_sim_viz_bridge] Attached in --observer-only mode (ClientRole::kObserver)\n";
-            bool has_camera = false;
-            gs::viz::RawImageFrame camera_frame{};
-            bool has_lidar = false;
-            gs::viz::PointCloudFrame lidar_frame{};
+            StepSensorBatch batch{};
             uint32_t step_samples = 0;
             std::vector<gs::BufferLease> step_leases;
             auto t_batch_start = std::chrono::steady_clock::now();
@@ -1545,8 +1892,7 @@ int main(int argc, char** argv) {
                     if (step_samples == 0) {
                         t_batch_start = std::chrono::steady_clock::now();
                     }
-                    if (ingest_sensor_sample(frame, &has_camera, &camera_frame, &has_lidar,
-                                             &lidar_frame, &step_leases)) {
+                    if (ingest_sensor_sample(frame, &batch, &step_leases)) {
                         ++step_samples;
                     }
                 } else if (frame.header.msg_type == gs::WireMessageType::kStepResponse) {
@@ -1584,13 +1930,9 @@ int main(int argc, char** argv) {
                         std::lock_guard<std::mutex> lk(ctrl.mu);
                         preset = ctrl.weather_preset;
                     }
-                    publish_ipc_step(step_resp, wall_ms, preset, has_camera, camera_frame,
-                                     has_lidar, lidar_frame);
+                    publish_ipc_step(step_resp, wall_ms, preset, batch);
 
-                    has_camera = false;
-                    camera_frame = gs::viz::RawImageFrame{};
-                    has_lidar = false;
-                    lidar_frame = gs::viz::PointCloudFrame{};
+                    batch.Clear();
                     step_samples = 0;
 
                     if (max_steps > 0 && step >= max_steps) {
@@ -1643,6 +1985,8 @@ int main(int argc, char** argv) {
                         run_id = rresp.run_id;
                         step = 0;
                         trajectory.clear();
+                        ego_orientation.Reset();
+                        last_sim_time_s = 0.0;
                         if (rresp.lifecycle_state == gs::LifecycleState::kReady) {
                             conn->SendFrame(gs::ipc::MakeControlFrame(
                                 gs::ipc::ControlOp::kStartReq, {}, next_req_id++, run_id));
@@ -1680,10 +2024,7 @@ int main(int argc, char** argv) {
                 bool got_step_resp = false;
                 gs::ipc::StepRespMsg step_resp{};
                 uint32_t step_samples = 0;
-                bool has_camera = false;
-                gs::viz::RawImageFrame camera_frame{};
-                bool has_lidar = false;
-                gs::viz::PointCloudFrame lidar_frame{};
+                StepSensorBatch batch{};
                 std::vector<gs::BufferLease> step_leases;
 
                 while (!got_step_resp) {
@@ -1694,8 +2035,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                     if (frame.header.msg_type == gs::WireMessageType::kSensorSample) {
-                        if (ingest_sensor_sample(frame, &has_camera, &camera_frame, &has_lidar,
-                                                 &lidar_frame, &step_leases)) {
+                        if (ingest_sensor_sample(frame, &batch, &step_leases)) {
                             ++step_samples;
                         }
                     } else if (frame.header.msg_type == gs::WireMessageType::kStepResponse) {
@@ -1728,8 +2068,7 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                               t_step_start)
                         .count();
-                publish_ipc_step(step_resp, step_wall_ms, preset, has_camera, camera_frame,
-                                 has_lidar, lidar_frame);
+                publish_ipc_step(step_resp, step_wall_ms, preset, batch);
 
                 if (max_steps > 0 && step >= max_steps) {
                     break;

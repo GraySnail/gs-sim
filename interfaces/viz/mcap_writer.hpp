@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -15,7 +16,7 @@ namespace gs {
 namespace viz {
 
 // ============================================================================
-// Low-level IEEE 802.3 CRC32 & Base64 Utilities (zero external dependencies)
+// Low-level IEEE 802.3 CRC32, XXH32, Base64 & LZ4 Frame Utilities (zero deps)
 // ============================================================================
 
 class Crc32 {
@@ -32,10 +33,19 @@ private:
     uint32_t crc_ = 0xFFFFFFFFu;
 };
 
+uint32_t XxHash32(const uint8_t* data, size_t len, uint32_t seed = 0u);
+
 std::string Base64Encode(const uint8_t* data, size_t len);
 inline std::string Base64Encode(const std::vector<uint8_t>& bytes) {
     return Base64Encode(bytes.data(), bytes.size());
 }
+
+// Pure C++17 standard LZ4 Frame Format v1.6.1 codec (magic 0x184D2204, header & content XXH32).
+bool Lz4FrameCompress(const uint8_t* src, size_t src_size, std::vector<uint8_t>* dst);
+bool Lz4FrameDecompress(const uint8_t* src,
+                        size_t src_size,
+                        std::vector<uint8_t>* dst,
+                        size_t max_output_bytes = 256u * 1024u * 1024u);
 
 // ============================================================================
 // Standard Foxglove & GS-Sim JSON Schemas (zero ROS 2 required)
@@ -43,9 +53,14 @@ inline std::string Base64Encode(const std::vector<uint8_t>& bytes) {
 // ============================================================================
 
 const std::string& FoxgloveRawImageSchemaJson();
+const std::string& FoxgloveCompressedImageSchemaJson();
+const std::string& FoxgloveCameraCalibrationSchemaJson();
 const std::string& FoxglovePointCloudSchemaJson();
 const std::string& FoxgloveSceneUpdateSchemaJson();
 const std::string& FoxgloveFrameTransformsSchemaJson();
+const std::string& FoxgloveLocationFixSchemaJson();
+const std::string& GsSimImuSchemaJson();
+const std::string& GsSimGnssTelemetrySchemaJson();
 const std::string& GsSimTelemetrySchemaJson();
 
 // ============================================================================
@@ -57,10 +72,60 @@ struct RawImageFrame {
     std::string frame_id = "camera_front";
     uint32_t width = 0;
     uint32_t height = 0;
-    std::string encoding = "rgb8";  // "rgb8", "rgba8", "mono8", etc.
+    std::string encoding = "rgb8";  // "rgb8", "rgba8", "mono8", "nv12", "yuv420", etc.
     uint32_t step = 0;              // Row stride in bytes (0 -> auto from width & encoding)
     std::vector<uint8_t> data;
 };
+
+struct CompressedImageFrame {
+    uint64_t timestamp_ns = 0;
+    std::string frame_id = "camera_front";
+    std::string format = "jpeg";  // "jpeg", "png", etc.
+    std::vector<uint8_t> data;
+};
+
+struct CameraCalibrationFrame {
+    uint64_t timestamp_ns = 0;
+    std::string frame_id = "camera_front";
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::string distortion_model = "plumb_bob";  // "plumb_bob" or "equidistant"
+    std::vector<double> d = {0.0, 0.0, 0.0, 0.0, 0.0};
+    std::array<double, 9> k = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    std::array<double, 9> r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    std::array<double, 12> p = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+};
+
+// Pure-CPU planar YUV (BT.709) -> RGB24 converters & baseline JPEG encoder.
+bool ConvertNv12ToRgb24Bt709(const uint8_t* nv12,
+                             size_t nv12_size,
+                             uint32_t width,
+                             uint32_t height,
+                             std::vector<uint8_t>* rgb24_out,
+                             bool full_range = true);
+
+bool ConvertYuv420ToRgb24Bt709(const uint8_t* yuv420,
+                               size_t yuv420_size,
+                               uint32_t width,
+                               uint32_t height,
+                               std::vector<uint8_t>* rgb24_out,
+                               bool full_range = true);
+
+bool ConvertImageToRgb24(const RawImageFrame& src,
+                         RawImageFrame* rgb_out,
+                         bool yuv_full_range = true);
+
+bool EncodeRgbToJpeg(const uint8_t* pixels,
+                     uint32_t width,
+                     uint32_t height,
+                     int channels,
+                     int quality,
+                     std::vector<uint8_t>* jpeg_out);
+
+bool CompressRawImageToJpeg(const RawImageFrame& raw,
+                            int quality,
+                            CompressedImageFrame* out,
+                            bool yuv_full_range = true);
 
 struct LidarPointXYZI {
     float x = 0.0f;
@@ -105,6 +170,32 @@ struct SceneBoxEntity {
     SceneColorRgba color{};
 };
 
+struct SceneSphereEntity {
+    std::string id;
+    std::string label;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    double diameter = 0.4;
+    SceneColorRgba color{1.0, 0.4, 0.1, 0.9};
+};
+
+struct SceneArrowEntity {
+    std::string id;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    double qx = 0.0;
+    double qy = 0.0;
+    double qz = 0.0;
+    double qw = 1.0;
+    double shaft_length = 1.0;
+    double shaft_diameter = 0.1;
+    double head_length = 0.35;
+    double head_diameter = 0.24;
+    SceneColorRgba color{0.1, 1.0, 0.4, 0.95};
+};
+
 struct ScenePoint3d {
     double x = 0.0;
     double y = 0.0;
@@ -121,7 +212,10 @@ struct SceneTrajectory {
 struct SceneUpdateFrame {
     uint64_t timestamp_ns = 0;
     std::string frame_id = "world";
+    bool clear_previous = false;
     std::vector<SceneBoxEntity> boxes;
+    std::vector<SceneSphereEntity> spheres;
+    std::vector<SceneArrowEntity> arrows;
     std::vector<SceneTrajectory> trajectories;
 };
 
@@ -141,6 +235,35 @@ struct FrameTransformItem {
 struct FrameTransformsFrame {
     uint64_t timestamp_ns = 0;
     std::vector<FrameTransformItem> transforms;
+};
+
+struct ImuFrame {
+    uint64_t timestamp_ns = 0;
+    std::string frame_id = "imu";
+    double accel_x = 0.0;
+    double accel_y = 0.0;
+    double accel_z = 0.0;
+    bool has_gyro = false;
+    double gyro_x = 0.0;
+    double gyro_y = 0.0;
+    double gyro_z = 0.0;
+};
+
+struct LocationFixFrame {
+    uint64_t timestamp_ns = 0;
+    std::string frame_id = "gnss";
+    double latitude = 0.0;
+    double longitude = 0.0;
+    double altitude = 0.0;
+    std::array<double, 9> position_covariance = {
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    uint8_t position_covariance_type = 0;  // 0=UNKNOWN, 1=APPROXIMATED, 2=DIAGONAL_KNOWN, 3=KNOWN
+    bool has_velocity_and_fix = false;
+    double vel_east_mps = 0.0;
+    double vel_north_mps = 0.0;
+    double vel_up_mps = 0.0;
+    uint8_t fix_status = 0;
+    bool valid = true;
 };
 
 struct TelemetryFrame {
@@ -192,9 +315,14 @@ struct TelemetryFrame {
 // ============================================================================
 
 nlohmann::json BuildRawImageJson(const RawImageFrame& frame);
+nlohmann::json BuildCompressedImageJson(const CompressedImageFrame& frame);
+nlohmann::json BuildCameraCalibrationJson(const CameraCalibrationFrame& cal);
 nlohmann::json BuildPointCloudJson(const PointCloudFrame& cloud);
 nlohmann::json BuildSceneUpdateJson(const SceneUpdateFrame& scene);
 nlohmann::json BuildFrameTransformsJson(const FrameTransformsFrame& tf);
+nlohmann::json BuildImuJson(const ImuFrame& imu);
+nlohmann::json BuildLocationFixJson(const LocationFixFrame& fix);
+nlohmann::json BuildGnssTelemetryJson(const LocationFixFrame& fix);
 nlohmann::json BuildTelemetryJson(const TelemetryFrame& telem);
 
 // ============================================================================
@@ -217,9 +345,11 @@ struct McapChannelRecord {
 };
 
 struct McapWriterOptions {
-    // Emit MCAP v1.0 uncompressed Chunk (0x06) + MessageIndex (0x07) + ChunkIndex (0x08)
+    // Emit MCAP v1.0 Chunk (0x06) + MessageIndex (0x07) + ChunkIndex (0x08)
     // records for O(log N) timeline seeking and per-chunk CRC32 verification.
     bool use_chunks = true;
+    // Chunk compression codec: "lz4" (default, standard LZ4 Frame Format v1.6.1), "" or "none".
+    std::string compression = "lz4";
     // Flush active chunk once uncompressed records reach this size (0 = message-count only).
     size_t chunk_max_bytes = 1024u * 1024u;
     // Flush active chunk every N messages (0 = byte-size only).
@@ -268,17 +398,26 @@ public:
     uint64_t MessageCount() const;
     uint64_t BytesWritten() const;
     uint32_t ChunkCount() const;
+    std::string Compression() const;
 
     // Register a schema (returns 1-based schema_id; 0 on failure).
     uint16_t RegisterSchema(const std::string& name,
                             const std::string& encoding,
                             const std::string& data);
 
+    // Return existing schema_id matching (name, encoding), or register a new schema.
+    uint16_t EnsureSchema(const std::string& name,
+                          const std::string& encoding,
+                          const std::string& data);
+
     // Register a channel referencing a previously registered schema_id (returns 1-based channel_id; 0 on failure).
     uint16_t RegisterChannel(uint16_t schema_id,
                              const std::string& topic,
                              const std::string& message_encoding = "json",
                              const std::map<std::string, std::string>& metadata = {});
+
+    // Return existing channel_id for topic (0 if not registered).
+    uint16_t FindChannelByTopic(const std::string& topic) const;
 
     // Pre-register the 5 standard Foxglove + GS-Sim JSON schemas and default topics.
     StandardChannelIds RegisterStandardFoxgloveChannels();
@@ -298,9 +437,17 @@ public:
 
     // Typed Foxglove/GS-Sim message helpers.
     bool WriteRawImage(uint16_t channel_id, uint32_t sequence, const RawImageFrame& frame);
+    bool WriteCompressedImage(uint16_t channel_id,
+                              uint32_t sequence,
+                              const CompressedImageFrame& frame);
+    bool WriteCameraCalibration(uint16_t channel_id,
+                                uint32_t sequence,
+                                const CameraCalibrationFrame& cal);
     bool WritePointCloud(uint16_t channel_id, uint32_t sequence, const PointCloudFrame& cloud);
     bool WriteSceneUpdate(uint16_t channel_id, uint32_t sequence, const SceneUpdateFrame& scene);
     bool WriteFrameTransforms(uint16_t channel_id, uint32_t sequence, const FrameTransformsFrame& tf);
+    bool WriteImu(uint16_t channel_id, uint32_t sequence, const ImuFrame& imu);
+    bool WriteLocationFix(uint16_t channel_id, uint32_t sequence, const LocationFixFrame& fix);
     bool WriteTelemetry(uint16_t channel_id, uint32_t sequence, const TelemetryFrame& telem);
 
 private:
@@ -402,14 +549,18 @@ struct McapVerifySummary {
     uint64_t message_start_time_ns = 0;
     uint64_t message_end_time_ns = 0;
 
+    std::string chunk_compression;
+    uint64_t total_chunk_compressed_bytes = 0;
+    uint64_t total_chunk_uncompressed_bytes = 0;
+
     std::map<uint16_t, uint64_t> channel_message_counts;
     std::map<uint16_t, std::string> channel_topics;
     std::map<uint16_t, std::string> schema_names;
 };
 
 // Stream-parse binary .mcap file, verify magic, Footer offsets, Chunk/DataEnd/Summary CRC32
-// checksums, ChunkIndex/MessageIndex integrity, and record/channel counts without loading
-// the entire file into RAM.
+// checksums, LZ4 chunk decompression round-trip, ChunkIndex/MessageIndex integrity, and
+// record/channel counts without loading the entire file into RAM.
 bool McapReaderVerify(const std::string& path, McapVerifySummary& out);
 
 }  // namespace viz
