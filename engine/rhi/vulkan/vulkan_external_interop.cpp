@@ -98,11 +98,17 @@ bool VulkanExternalInterop::CreateExportableBuffer(VulkanContext& vk,
     export_alloc.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
     export_alloc.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 
+    VkMemoryDedicatedAllocateInfo dedicated_alloc{};
+    dedicated_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicated_alloc.image = VK_NULL_HANDLE;
+    dedicated_alloc.buffer = out_buf.buffer;
+    export_alloc.pNext = &dedicated_alloc;
+
     VkMemoryAllocateFlagsInfo alloc_flags{};
     alloc_flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
     alloc_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0) {
-        export_alloc.pNext = &alloc_flags;
+        dedicated_alloc.pNext = &alloc_flags;
     }
 
     VkMemoryAllocateInfo alloc_ci{};
@@ -142,6 +148,7 @@ bool VulkanExternalInterop::CreateExportableBuffer(VulkanContext& vk,
     out_buf.memory_fd = exported_fd;
     out_buf.size = mem_req.size;
     out_buf.category = category;
+    out_buf.dedicated_allocation = true;
     if (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
         vkMapMemory(dev, out_buf.memory, 0, size, 0, &out_buf.mapped);
     }
@@ -172,6 +179,7 @@ void VulkanExternalInterop::DestroyExportableBuffer(VulkanContext& vk, ExportedE
         vk.VramTracker().RecordFree(buf.category, buf.size);
     }
     buf.size = 0;
+    buf.dedicated_allocation = false;
 }
 
 bool VulkanExternalInterop::CreateExportableImage2D(VulkanContext& vk,
@@ -239,6 +247,12 @@ bool VulkanExternalInterop::CreateExportableImage2D(VulkanContext& vk,
     export_alloc.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
     export_alloc.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 
+    VkMemoryDedicatedAllocateInfo dedicated_alloc{};
+    dedicated_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicated_alloc.image = out_img.image;
+    dedicated_alloc.buffer = VK_NULL_HANDLE;
+    export_alloc.pNext = &dedicated_alloc;
+
     VkMemoryAllocateInfo alloc_ci{};
     alloc_ci.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_ci.pNext = &export_alloc;
@@ -298,6 +312,7 @@ bool VulkanExternalInterop::CreateExportableImage2D(VulkanContext& vk,
     out_img.height = height;
     out_img.allocated_bytes = mem_req.size;
     out_img.category = category;
+    out_img.dedicated_allocation = true;
     vk.VramTracker().RecordAllocation(category, mem_req.size);
     if (error_code_out) *error_code_out = SimErrorCode::kOk;
     return true;
@@ -326,12 +341,15 @@ void VulkanExternalInterop::DestroyExportableImage(VulkanContext& vk, ExportedEx
     img.allocated_bytes = 0;
     img.width = 0;
     img.height = 0;
+    img.dedicated_allocation = false;
 }
 
 bool VulkanExternalInterop::CreateExportableSemaphore(VulkanContext& vk,
                                                       ExportedExternalSemaphore& out_sem,
                                                       SimErrorCode* error_code_out,
-                                                      std::string* error_out) {
+                                                      std::string* error_out,
+                                                      bool timeline,
+                                                      uint64_t initial_value) {
     auto fail = [&](SimErrorCode code, const std::string& msg) {
         if (error_code_out) *error_code_out = code;
         if (error_out) *error_out = msg;
@@ -345,14 +363,27 @@ bool VulkanExternalInterop::CreateExportableSemaphore(VulkanContext& vk,
         return fail(SimErrorCode::kHardwareCapabilityMissing,
                     "VK_KHR_external_semaphore_fd is not enabled on this Vulkan device");
     }
+    if (timeline && !vk.Capabilities().timeline_semaphore) {
+        return fail(SimErrorCode::kHardwareCapabilityMissing,
+                    "Vulkan timelineSemaphore feature is not enabled on this device");
+    }
 
     DestroyExportableSemaphore(vk, out_sem);
 
     VkDevice dev = vk.Device();
 
+    VkSemaphoreTypeCreateInfo type_ci{};
+    type_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    type_ci.semaphoreType =
+        timeline ? VK_SEMAPHORE_TYPE_TIMELINE : VK_SEMAPHORE_TYPE_BINARY;
+    type_ci.initialValue = timeline ? initial_value : 0u;
+
     VkExportSemaphoreCreateInfo export_sem_ci{};
     export_sem_ci.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
     export_sem_ci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    if (timeline) {
+        export_sem_ci.pNext = &type_ci;
+    }
 
     VkSemaphoreCreateInfo sem_ci{};
     sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -372,11 +403,13 @@ bool VulkanExternalInterop::CreateExportableSemaphore(VulkanContext& vk,
     if (fd_res != VK_SUCCESS || exported_fd < 0) {
         vkDestroySemaphore(dev, out_sem.semaphore, nullptr);
         out_sem = {};
-        return fail(SimErrorCode::kInvalidState,
+        return fail(timeline ? SimErrorCode::kHardwareCapabilityMissing : SimErrorCode::kInvalidState,
                     "vkGetSemaphoreFdKHR failed (VkResult=" + std::to_string(fd_res) + ")");
     }
 
     out_sem.semaphore_fd = exported_fd;
+    out_sem.is_timeline = timeline;
+    out_sem.initial_value = timeline ? initial_value : 0u;
     if (error_code_out) *error_code_out = SimErrorCode::kOk;
     return true;
 }
@@ -389,6 +422,8 @@ void VulkanExternalInterop::DestroyExportableSemaphore(VulkanContext& vk,
         vkDestroySemaphore(dev, sem.semaphore, nullptr);
     }
     sem.semaphore = VK_NULL_HANDLE;
+    sem.is_timeline = false;
+    sem.initial_value = 0;
 }
 
 }  // namespace gs

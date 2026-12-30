@@ -27,6 +27,9 @@ GS_SIM_C_ABI_1.0 {
         gs_sim_client_step;
         gs_sim_client_acquire_control;
         gs_sim_client_submit_control;
+        gs_sim_client_poll_samples;
+        gs_sim_client_checkpoint;
+        gs_sim_client_restore_checkpoint;
     local:
         *;
 };

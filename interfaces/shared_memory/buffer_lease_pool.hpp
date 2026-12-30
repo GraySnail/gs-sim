@@ -209,6 +209,16 @@ private:
     uint64_t retired_pools_destroyed_count_ = 0;
 };
 
+// Zero-copy view into an occupied ShmRingChannel slot.
+// The backing slot remains pinned until passed to ShmRingChannel::Release().
+struct ShmSpan {
+    const uint8_t* data = nullptr;
+    uint32_t size = 0;
+    uint64_t seq = 0;
+    uint64_t read_index = 0;
+    bool valid = false;
+};
+
 // POSIX shared-memory SPSC/local ring channel wrapper (shm_open + mmap) for local low-copy IPC.
 class ShmRingChannel {
 public:
@@ -227,13 +237,22 @@ public:
     // Push a message into the ring. Returns kBufferPoolExhausted if ring is full.
     SimErrorCode Push(const void* data, uint32_t size, uint64_t seq);
 
-    // Pop the oldest message from the ring. Returns kNotFound if ring is empty.
+    // Zero-copy read of the oldest occupied slot without allocating/copying into std::vector.
+    // Returns kNotFound if ring is empty. Caller MUST call Release(span) once finished reading.
+    SimErrorCode Peek(ShmSpan* span_out);
+
+    // Release a previously Peek()-ed slot, advancing read_index so the producer may reuse it.
+    SimErrorCode Release(const ShmSpan& span);
+
+    // Pop the oldest message from the ring (copies into *out). Returns kNotFound if ring is empty.
     SimErrorCode Pop(std::vector<uint8_t>* out, uint64_t* seq_out);
 
     void Close();
     bool IsOpen() const { return mapped_ != nullptr; }
     uint32_t SlotCount() const;
     uint32_t SlotPayloadBytes() const;
+    uint32_t PendingCount() const;
+    uint32_t FreeCount() const;
 
 private:
     struct RingHeader {

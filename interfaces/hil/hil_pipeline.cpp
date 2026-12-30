@@ -191,10 +191,21 @@ HilEdfSender::HilEdfSender(size_t max_queue_size, size_t high_watermark)
 
 SimErrorCode HilEdfSender::Enqueue(HilSendTask task, int64_t now_wall_ns) {
     if (queue_.size() >= max_queue_size_) {
+        ++high_watermark_hits_;
         return SimErrorCode::kBufferPoolExhausted;
     }
     queue_.push_back(QueuedItem{std::move(task), now_wall_ns});
+    if (queue_.size() >= high_watermark_) {
+        ++high_watermark_hits_;
+    }
     return SimErrorCode::kOk;
+}
+
+void HilEdfSender::Reset() {
+    queue_.clear();
+    link_free_ns_ = 0;
+    shed_expired_count_ = 0;
+    high_watermark_hits_ = 0;
 }
 
 bool HilEdfSender::DispatchNext(int64_t current_wall_ns, HilSendRecord* record_out) {
@@ -258,11 +269,10 @@ bool HilEdfSender::DispatchNext(int64_t current_wall_ns, HilSendRecord* record_o
     return true;
 }
 
-uint32_t HilEdfSender::ComputeChecksum(const std::vector<uint8_t>& data) {
+uint32_t HilEdfSender::ComputeChecksum(const uint8_t* ptr, size_t len) {
     const auto& t = GetCrc32Tables().t;
     uint32_t crc = 0xFFFFFFFFu;
-    const uint8_t* ptr = data.data();
-    size_t len = data.size();
+    if (!ptr) len = 0;
 
     while (len >= 4) {
         uint32_t word = 0;
@@ -281,6 +291,37 @@ uint32_t HilEdfSender::ComputeChecksum(const std::vector<uint8_t>& data) {
     }
     crc ^= 0xFFFFFFFFu;
     return crc == 0 ? 1u : crc;
+}
+
+uint32_t HilEdfSender::ComputeChecksum(const std::vector<uint8_t>& data) {
+    return ComputeChecksum(data.data(), data.size());
+}
+
+HilFrameFragment HilEdfSender::MakeInvalidFragment(const FrameGroupManifest& manifest,
+                                                   const HilStreamSpec& spec,
+                                                   uint64_t sample_id,
+                                                   uint64_t stream_seq,
+                                                   uint64_t snapshot_id) {
+    HilFrameFragment frag{};
+    frag.key = manifest.key;
+    frag.camera_id = spec.camera_id;
+    frag.stream_id = spec.stream_id;
+    frag.sample_id = sample_id;
+    frag.stream_seq = stream_seq;
+    frag.pacing_version = manifest.pacing_version;
+    frag.config_version = manifest.config_version;
+    frag.calibration_version = manifest.calibration_version;
+    frag.snapshot_id = snapshot_id;
+    frag.pixel_format = spec.pixel_format;
+    frag.width = spec.width;
+    frag.height = spec.height;
+    frag.stride_bytes = spec.stride_bytes;
+    frag.total_bytes = 0;
+    frag.fragment_offset = 0;
+    frag.fragment_length = 0;
+    frag.stream_checksum = 0;
+    frag.sample_valid = false;
+    return frag;
 }
 
 std::vector<HilFrameFragment> HilEdfSender::FragmentPayload(
@@ -329,7 +370,78 @@ std::vector<HilFrameFragment> HilEdfSender::FragmentPayload(
 // ============================================================================
 
 HilFrameAssembler::HilFrameAssembler(const HilStreamCatalog& catalog, size_t max_open_groups)
-    : catalog_(catalog), max_open_groups_(max_open_groups) {}
+    : catalog_(catalog), max_open_groups_(max_open_groups) {
+    const size_t num_streams = std::max<size_t>(1u, catalog_.Streams().size());
+    max_pool_buffers_ = std::min<size_t>(std::max<size_t>(num_streams * 4u, 16u), 128u);
+
+    // Pre-allocate reusable frame slabs bounded to 64 MiB upfront so steady-state frame
+    // assembly avoids heap allocations without over-committing memory on huge catalogs.
+    constexpr size_t kInitialPoolBudgetBytes = 64u * 1024u * 1024u;
+    size_t allocated_bytes = 0;
+    const size_t prealloc_sets = std::min<size_t>(max_open_groups_, 3u);
+    for (size_t set_idx = 0; set_idx < prealloc_sets; ++set_idx) {
+        for (const auto& sp : catalog_.Streams()) {
+            if (sp.frame_bytes == 0) continue;
+            if (buffer_pool_.size() >= max_pool_buffers_ ||
+                allocated_bytes + sp.frame_bytes > kInitialPoolBudgetBytes) {
+                break;
+            }
+            std::vector<uint8_t> slab;
+            slab.reserve(sp.frame_bytes);
+            buffer_pool_.push_back(std::move(slab));
+            allocated_bytes += sp.frame_bytes;
+        }
+    }
+}
+
+std::vector<uint8_t> HilFrameAssembler::AcquireBuffer(uint32_t required_bytes) {
+    // Best-fit search for an already-allocated slab with capacity >= required_bytes.
+    size_t best_idx = buffer_pool_.size();
+    size_t best_cap = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < buffer_pool_.size(); ++i) {
+        const size_t cap = buffer_pool_[i].capacity();
+        if (cap >= required_bytes && cap < best_cap) {
+            best_cap = cap;
+            best_idx = i;
+        }
+    }
+    if (best_idx < buffer_pool_.size()) {
+        std::vector<uint8_t> buf = std::move(buffer_pool_[best_idx]);
+        if (best_idx + 1u < buffer_pool_.size()) {
+            buffer_pool_[best_idx] = std::move(buffer_pool_.back());
+        }
+        buffer_pool_.pop_back();
+        buf.resize(required_bytes);
+        ++buffer_pool_hits_;
+        return buf;
+    }
+    ++buffer_pool_misses_;
+    std::vector<uint8_t> fresh;
+    fresh.resize(required_bytes);
+    return fresh;
+}
+
+void HilFrameAssembler::RecycleBuffer(std::vector<uint8_t>&& buf) {
+    if (buf.capacity() == 0 || buffer_pool_.size() >= max_pool_buffers_) {
+        return;
+    }
+    buf.clear();  // Preserves heap capacity for zero-alloc reuse.
+    buffer_pool_.push_back(std::move(buf));
+}
+
+void HilFrameAssembler::RecycleFrameGroup(AssembledFrameGroup&& group) {
+    for (auto& kv : group.streams) {
+        RecycleBuffer(std::move(kv.second.data));
+    }
+    group.streams.clear();
+}
+
+void HilFrameAssembler::RecycleGroupEntryBuffers(GroupEntry& g) {
+    for (auto& kv : g.streams) {
+        RecycleBuffer(std::move(kv.second.data));
+    }
+    g.streams.clear();
+}
 
 void HilFrameAssembler::SetPtpStatus(const PtpClockStatus& ptp) {
     ptp_ = ptp;
@@ -441,6 +553,14 @@ void HilFrameAssembler::FailGroup(GroupEntry& g, SimErrorCode code, const std::s
 }
 
 SimErrorCode HilFrameAssembler::IngestFragment(const HilFrameFragment& frag, int64_t now_wall_ns) {
+    return IngestFragmentView(frag, frag.data.data(), static_cast<uint32_t>(frag.data.size()),
+                              now_wall_ns);
+}
+
+SimErrorCode HilFrameAssembler::IngestFragmentView(const HilFrameFragment& frag,
+                                                   const uint8_t* payload_data,
+                                                   uint32_t payload_len,
+                                                   int64_t now_wall_ns) {
     if (frag.key.run_batch != catalog_.run_batch ||
         frag.key.sync_group_id != catalog_.sync_group_id) {
         ++rejected_late_fragments_;
@@ -481,8 +601,8 @@ SimErrorCode HilFrameAssembler::IngestFragment(const HilFrameFragment& frag, int
     }
 
     // Fragment bounds check.
-    if (frag.total_bytes == 0 || frag.fragment_length == 0 ||
-        frag.data.size() != frag.fragment_length ||
+    if (frag.total_bytes == 0 || frag.fragment_length == 0 || !payload_data ||
+        payload_len != frag.fragment_length ||
         static_cast<uint64_t>(frag.fragment_offset) + frag.fragment_length > frag.total_bytes) {
         FailGroup(g, SimErrorCode::kInvalidArgument, "Fragment offset/length out of bounds");
         AdvanceDeliveries(now_wall_ns);
@@ -503,8 +623,9 @@ SimErrorCode HilFrameAssembler::IngestFragment(const HilFrameFragment& frag, int
         sa.stride_bytes = frag.stride_bytes;
         sa.total_bytes = frag.total_bytes;
         sa.expected_checksum = frag.stream_checksum;
-        sa.data.resize(frag.total_bytes);
+        sa.data = AcquireBuffer(frag.total_bytes);
         sa.received_ranges.clear();
+        sa.received_ranges.reserve(16);
     } else if (sa.total_bytes != frag.total_bytes || sa.stream_seq != frag.stream_seq) {
         FailGroup(g, SimErrorCode::kInvalidArgument, "Conflicting stream metadata within group");
         AdvanceDeliveries(now_wall_ns);
@@ -527,7 +648,7 @@ SimErrorCode HilFrameAssembler::IngestFragment(const HilFrameFragment& frag, int
         if (ov_start < ov_end) {
             size_t ov_len = static_cast<size_t>(ov_end - ov_start);
             if (std::memcmp(sa.data.data() + ov_start,
-                            frag.data.data() + (ov_start - frag_start), ov_len) != 0) {
+                            payload_data + (ov_start - frag_start), ov_len) != 0) {
                 FailGroup(g, SimErrorCode::kInvalidArgument,
                           "Conflicting byte payload in overlapping fragment");
                 AdvanceDeliveries(now_wall_ns);
@@ -543,8 +664,7 @@ SimErrorCode HilFrameAssembler::IngestFragment(const HilFrameFragment& frag, int
          ++gap_it) {
         if (copy_pos < gap_it->first) {
             uint32_t gap_len = gap_it->first - copy_pos;
-            std::memcpy(sa.data.data() + copy_pos, frag.data.data() + (copy_pos - frag_start),
-                        gap_len);
+            std::memcpy(sa.data.data() + copy_pos, payload_data + (copy_pos - frag_start), gap_len);
             new_bytes += gap_len;
         }
         if (gap_it->second > copy_pos) {
@@ -553,7 +673,7 @@ SimErrorCode HilFrameAssembler::IngestFragment(const HilFrameFragment& frag, int
     }
     if (copy_pos < frag_end) {
         uint32_t gap_len = frag_end - copy_pos;
-        std::memcpy(sa.data.data() + copy_pos, frag.data.data() + (copy_pos - frag_start), gap_len);
+        std::memcpy(sa.data.data() + copy_pos, payload_data + (copy_pos - frag_start), gap_len);
         new_bytes += gap_len;
     }
 
@@ -618,6 +738,7 @@ void HilFrameAssembler::AdvanceDeliveries(int64_t now_wall_ns) {
         const uint64_t group_id = it->first;
         GroupEntry& g = it->second;
         if (g.closed) {
+            RecycleGroupEntryBuffers(g);
             groups_.erase(it);
             RecordClosedGroup(group_id);
             next_deliver_group_id_ += 1;
@@ -639,6 +760,7 @@ void HilFrameAssembler::AdvanceDeliveries(int64_t now_wall_ns) {
             ack.reason = g.fail_reason;
             pending_acks_.push_back(std::move(ack));
 
+            RecycleGroupEntryBuffers(g);
             groups_.erase(it);
             RecordClosedGroup(group_id);
             next_deliver_group_id_ += 1;
@@ -670,9 +792,11 @@ void HilFrameAssembler::AdvanceDeliveries(int64_t now_wall_ns) {
         if (!deadline_ok) {
             ack.status = SimErrorCode::kRealtimeDeadlineExceeded;
             ack.reason = "Group completed after delivery_deadline";
+            RecycleGroupEntryBuffers(g);
         } else if (!ptp_ok) {
             ack.status = SimErrorCode::kInvalidState;
             ack.reason = "PTP clock unlocked or error bound exceeded";
+            RecycleGroupEntryBuffers(g);
         } else {
             ack.status = SimErrorCode::kOk;
             AssembledFrameGroup out;

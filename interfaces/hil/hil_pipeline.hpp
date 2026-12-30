@@ -142,6 +142,7 @@ struct HilSendTask {
     uint64_t effective_bit_rate_bps = 25000000000ULL;  // 25 GbE default
     BufferLease lease{};
     std::vector<uint8_t> payload;
+    bool sample_valid = true;
 };
 
 struct HilSendRecord {
@@ -182,13 +183,21 @@ public:
     // Selects highest-urgency ready task (deadline_ns, priority, stream_id, frame_group_id)
     // and computes single-link serialization window.
     bool DispatchNext(int64_t current_wall_ns, HilSendRecord* record_out);
+    void Reset();
 
     size_t QueueSize() const { return queue_.size(); }
     bool HighWatermarkReached() const { return queue_.size() >= high_watermark_; }
+    uint64_t HighWatermarkHitCount() const { return high_watermark_hits_; }
     int64_t LinkFreeNs() const { return link_free_ns_; }
     uint64_t ShedExpiredCount() const { return shed_expired_count_; }
 
+    static uint32_t ComputeChecksum(const uint8_t* data, size_t len);
     static uint32_t ComputeChecksum(const std::vector<uint8_t>& data);
+    static HilFrameFragment MakeInvalidFragment(const FrameGroupManifest& manifest,
+                                                const HilStreamSpec& spec,
+                                                uint64_t sample_id,
+                                                uint64_t stream_seq,
+                                                uint64_t snapshot_id);
     static std::vector<HilFrameFragment> FragmentPayload(const FrameGroupManifest& manifest,
                                                          const HilStreamSpec& spec,
                                                          uint64_t sample_id,
@@ -207,6 +216,7 @@ private:
     size_t high_watermark_ = 192;
     int64_t link_free_ns_ = 0;
     uint64_t shed_expired_count_ = 0;
+    uint64_t high_watermark_hits_ = 0;
     std::vector<QueuedItem> queue_;
 };
 
@@ -249,6 +259,7 @@ struct AssembledFrameGroup {
 // Receiver-side atomic group assembler keyed by (run_batch, sync_group, frame_group_id, sample_time).
 // Enforces fragment bounds/conflict/duplicate/gap checks, strict group-order atomic delivery,
 // whole-group failure without cross-group frame borrowing or stale padding, and pacing_version rules.
+// Uses a pre-allocated reusable slab/buffer pool to eliminate per-frame heap allocation churn.
 class HilFrameAssembler {
 public:
     explicit HilFrameAssembler(const HilStreamCatalog& catalog, size_t max_open_groups = 64);
@@ -259,10 +270,19 @@ public:
     void SetPtpStatus(const PtpClockStatus& ptp);
 
     SimErrorCode IngestFragment(const HilFrameFragment& frag, int64_t now_wall_ns);
+    // Zero-copy fragment payload ingestion from an external span (e.g., ShmRingChannel::Peek).
+    SimErrorCode IngestFragmentView(const HilFrameFragment& meta,
+                                    const uint8_t* payload_data,
+                                    uint32_t payload_len,
+                                    int64_t now_wall_ns);
     void CheckTimeouts(int64_t now_wall_ns);
 
     std::vector<AssembledFrameGroup> TakeDeliveredGroups();
     std::vector<DeliveryAck> TakeDeliveryAcks();
+
+    // Return consumed frame buffers back to the internal slab pool for zero-alloc reuse.
+    void RecycleBuffer(std::vector<uint8_t>&& buf);
+    void RecycleFrameGroup(AssembledFrameGroup&& group);
 
     std::optional<int64_t> GetGroupScheduledReleaseNs(uint64_t frame_group_id) const;
     size_t OpenGroupCount() const { return groups_.size(); }
@@ -270,6 +290,9 @@ public:
     uint64_t NextDeliverGroupId() const { return next_deliver_group_id_; }
     uint64_t RejectedLateFragments() const { return rejected_late_fragments_; }
     uint64_t DuplicateFragmentsIgnored() const { return duplicate_fragments_ignored_; }
+    uint64_t BufferPoolHits() const { return buffer_pool_hits_; }
+    uint64_t BufferPoolMisses() const { return buffer_pool_misses_; }
+    size_t BufferPoolAvailable() const { return buffer_pool_.size(); }
 
 private:
     static constexpr size_t kMaxRecentClosedGroups = 4096;
@@ -306,6 +329,8 @@ private:
         std::unordered_map<uint32_t, StreamAssembly> streams;
     };
 
+    std::vector<uint8_t> AcquireBuffer(uint32_t required_bytes);
+    void RecycleGroupEntryBuffers(GroupEntry& g);
     void FailGroup(GroupEntry& g, SimErrorCode code, const std::string& reason);
     void AdvanceDeliveries(int64_t now_wall_ns);
     void RecordClosedGroup(uint64_t group_id);
@@ -320,6 +345,12 @@ private:
     uint64_t next_deliver_group_id_ = 1;
     uint64_t rejected_late_fragments_ = 0;
     uint64_t duplicate_fragments_ignored_ = 0;
+
+    // Pre-allocated reusable frame buffer pool (eliminates per-group heap churn).
+    size_t max_pool_buffers_ = 32;
+    std::vector<std::vector<uint8_t>> buffer_pool_;
+    uint64_t buffer_pool_hits_ = 0;
+    uint64_t buffer_pool_misses_ = 0;
 
     std::map<uint64_t, GroupEntry> groups_;
     std::deque<uint64_t> recent_closed_order_;

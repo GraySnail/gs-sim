@@ -27,6 +27,7 @@ struct ExportedExternalBuffer {
     VramCategory category = VramCategory::kOutputBuffers;
     void* mapped = nullptr;
     int memory_fd = -1;
+    bool dedicated_allocation = false;
 
     bool IsValid() const {
         return buffer != VK_NULL_HANDLE && memory != VK_NULL_HANDLE && memory_fd >= 0;
@@ -43,6 +44,7 @@ struct ExportedExternalImage {
     VkDeviceSize allocated_bytes = 0;
     VramCategory category = VramCategory::kOutputBuffers;
     int memory_fd = -1;
+    bool dedicated_allocation = false;
 
     bool IsValid() const {
         return image != VK_NULL_HANDLE && memory != VK_NULL_HANDLE && memory_fd >= 0;
@@ -52,6 +54,8 @@ struct ExportedExternalImage {
 struct ExportedExternalSemaphore {
     VkSemaphore semaphore = VK_NULL_HANDLE;
     int semaphore_fd = -1;
+    bool is_timeline = false;
+    uint64_t initial_value = 0;
 
     bool IsValid() const {
         return semaphore != VK_NULL_HANDLE && semaphore_fd >= 0;
@@ -69,6 +73,7 @@ public:
     static bool ClosePosixFd(int& fd);
 
     // Creates a VkBuffer with VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT and exports its POSIX FD.
+    // Chains VkMemoryDedicatedAllocateInfo for NVIDIA Vulkan <-> CUDA OPAQUE_FD compatibility.
     static bool CreateExportableBuffer(VulkanContext& vk,
                                        VkDeviceSize size,
                                        VkBufferUsageFlags usage,
@@ -81,6 +86,7 @@ public:
     static void DestroyExportableBuffer(VulkanContext& vk, ExportedExternalBuffer& buf);
 
     // Creates a 2D VkImage with VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT and exports its POSIX FD.
+    // Chains VkMemoryDedicatedAllocateInfo for optimal-tiled Vulkan <-> CUDA image import.
     static bool CreateExportableImage2D(VulkanContext& vk,
                                         uint32_t width,
                                         uint32_t height,
@@ -95,13 +101,15 @@ public:
 
     static void DestroyExportableImage(VulkanContext& vk, ExportedExternalImage& img);
 
-    // Creates an exportable VkSemaphore with VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT
-    // and exports its POSIX FD via vkGetSemaphoreFdKHR.
-    // Fails cleanly with SimErrorCode::kHardwareCapabilityMissing if VK_KHR_external_semaphore_fd is absent.
+    // Creates an exportable VkSemaphore (binary by default, or VK_SEMAPHORE_TYPE_TIMELINE when
+    // timeline == true) with VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT and exports its FD.
+    // Fails cleanly with SimErrorCode::kHardwareCapabilityMissing if required extensions are absent.
     static bool CreateExportableSemaphore(VulkanContext& vk,
                                           ExportedExternalSemaphore& out_sem,
                                           SimErrorCode* error_code_out = nullptr,
-                                          std::string* error_out = nullptr);
+                                          std::string* error_out = nullptr,
+                                          bool timeline = false,
+                                          uint64_t initial_value = 0);
 
     static void DestroyExportableSemaphore(VulkanContext& vk, ExportedExternalSemaphore& sem);
 };

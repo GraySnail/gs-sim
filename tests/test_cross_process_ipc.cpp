@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <regex>
 #include <sstream>
@@ -693,7 +694,11 @@ TEST(CrossProcessIpcTest, FullCameraPayloadOver64KiBAndRealLidarPointsNoTruncati
                 EXPECT_EQ(payload.size(), sm.payload_bytes);
                 EXPECT_EQ(payload.size(), sm.original_payload_bytes)
                     << "Payload silently truncated for sensor " << sm.header.sensor_id;
-                EXPECT_EQ(HilEdfSender::ComputeChecksum(payload), sm.checksum);
+                if (sm.payload_in_shm) {
+                    EXPECT_EQ(sm.checksum, 0u);
+                } else {
+                    EXPECT_EQ(HilEdfSender::ComputeChecksum(payload), sm.checksum);
+                }
                 EXPECT_TRUE(sm.header.lease.IsValid());
                 leases.push_back(sm.header.lease);
 
@@ -1147,8 +1152,11 @@ TEST(CrossProcessIpcTest, ConcurrentAdvancingAndObserverClientsWithLeaseAndBarri
                     } else {
                         payload = std::move(sm.inline_payload);
                     }
-                    if (HilEdfSender::ComputeChecksum(payload) != sm.checksum ||
-                        !sm.header.lease.IsValid()) {
+                    const bool crc_ok = sm.payload_in_shm
+                                            ? (sm.checksum == 0u ||
+                                               HilEdfSender::ComputeChecksum(payload) == sm.checksum)
+                                            : (HilEdfSender::ComputeChecksum(payload) == sm.checksum);
+                    if (!crc_ok || !sm.header.lease.IsValid()) {
                         obs_ok.store(false);
                         return;
                     }
@@ -1223,7 +1231,11 @@ TEST(CrossProcessIpcTest, ConcurrentAdvancingAndObserverClientsWithLeaseAndBarri
                 } else {
                     payload = std::move(sm.inline_payload);
                 }
-                EXPECT_EQ(HilEdfSender::ComputeChecksum(payload), sm.checksum);
+                if (sm.payload_in_shm) {
+                    EXPECT_EQ(sm.checksum, 0u);
+                } else {
+                    EXPECT_EQ(HilEdfSender::ComputeChecksum(payload), sm.checksum);
+                }
                 EXPECT_TRUE(sm.header.lease.IsValid());
                 leases.push_back(sm.header.lease);
                 adv_sensor_seq_log.push_back(sm.header.sensor_id + "#" +
@@ -1289,4 +1301,303 @@ TEST(CrossProcessIpcTest, ConcurrentAdvancingAndObserverClientsWithLeaseAndBarri
     ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << "Server hung:\n" << server.Output();
     EXPECT_EQ(server_rc, 0) << server.Output();
     EXPECT_NE(server.Output().find("sessions=3"), std::string::npos) << server.Output();
+}
+
+// ============================================================================
+// Test 6 (T3-1): Full IMU gyro + GNSS vel/fix + GroundTruth 3D bboxes,
+//                Real StepRespMsg physics_ms/sensor_cpu_ms Telemetry,
+//                Checkpoint/RestoreCheckpoint RPC & Dynamic PacingUpdate
+// ============================================================================
+TEST(CrossProcessIpcTest, CompleteSensorSerializationImuGnssGroundTruthTelemetryAndCheckpointRpc) {
+    // Write a temporary config directory extending docs/examples with IMU & GNSS sensors.
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("gs_sim_ipc_full_sensors_" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    ASSERT_TRUE(fs::create_directories(tmp_dir));
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code ec; fs::remove_all(p, ec); }
+    } cleanup{tmp_dir};
+
+    const fs::path ex_dir = fs::path(GS_SOURCE_DIR) / "docs/examples";
+    fs::copy_file(ex_dir / "engine.yaml", tmp_dir / "engine.yaml",
+                  fs::copy_options::overwrite_existing);
+    fs::copy_file(ex_dir / "rig.yaml", tmp_dir / "rig.yaml",
+                  fs::copy_options::overwrite_existing);
+    fs::copy_file(ex_dir / "run.yaml", tmp_dir / "run.yaml",
+                  fs::copy_options::overwrite_existing);
+    {
+        std::ofstream sf(tmp_dir / "sensors.yaml");
+        sf << "schema_version: 1\n"
+           << "sensors:\n"
+           << "  chassis:\n"
+           << "    type: chassis\n"
+           << "    frequency_hz: 100\n"
+           << "    phase_s: 0\n"
+           << "    measurement: ideal\n"
+           << "    fields: all\n"
+           << "  imu0:\n"
+           << "    type: imu\n"
+           << "    calibration: builtin/imu\n"
+           << "    frequency_hz: 100\n"
+           << "    phase_s: 0\n"
+           << "    measurement: ideal\n"
+           << "  gnss0:\n"
+           << "    type: gnss\n"
+           << "    calibration: builtin/gnss\n"
+           << "    frequency_hz: 30\n"
+           << "    phase_s: 0\n"
+           << "    measurement: ideal\n";
+    }
+
+    ScopedSocketPath sock("full_sensors_cp");
+    ChildProcess server;
+    ASSERT_TRUE(server.Start({BinPath("gs_sim_nogpu"), "--serve-uds", sock.path, "--config",
+                              (tmp_dir / "run.yaml").string(), "--max-sessions", "1"}));
+    ASSERT_TRUE(server.WaitForOutputContains("Listening UDS", 5000)) << server.Output();
+
+    auto conn = ipc::ConnectUdsWithRetry(sock.path, 5000);
+    ASSERT_NE(conn, nullptr);
+
+    uint64_t req_id = 1;
+    ipc::ConnectReq creq{};
+    creq.client_name = "full_sensor_test";
+    creq.protocol_version = kWireProtocolVersion;
+    creq.requested_roles = static_cast<uint32_t>(ClientRole::kAdvancingClient) |
+                           static_cast<uint32_t>(ClientRole::kControlClient) |
+                           static_cast<uint32_t>(ClientRole::kExternalEvaluator);
+    creq.prefer_shm = true;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kConnect,
+                                             ipc::EncodeConnectReq(creq), req_id++)),
+              SimErrorCode::kOk);
+    WireFrame rf{};
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ipc::ConnectAck cack{};
+    ASSERT_TRUE(ipc::DecodeConnectAck(rf.payload, &cack));
+    ASSERT_EQ(cack.status, SimErrorCode::kOk);
+    const RunBatchId run_id = cack.run_id;
+
+    ShmRingChannel shm;
+    ASSERT_TRUE(cack.supports_shm);
+    ASSERT_EQ(shm.Open(cack.shm_name), SimErrorCode::kOk);
+
+    ipc::SubscribeReq sub_req{};
+    sub_req.sensor_ids = {"*"};
+    sub_req.include_ground_truth = true;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kSubscribe,
+                                             ipc::EncodeSubscribeReq(sub_req), req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ipc::SubscribeAckMsg sack{};
+    ASSERT_TRUE(ipc::DecodeSubscribeAck(rf.payload, &sack));
+    ASSERT_EQ(sack.status, SimErrorCode::kOk);
+
+    // Execute 2 steps and decode IMU (with gyro), GNSS (with vel & fix), and GroundTruth 3D bboxes.
+    uint32_t imu_samples = 0;
+    uint32_t gnss_samples = 0;
+    uint32_t gt_samples = 0;
+    RationalTime time_at_step2{0, 1};
+
+    auto run_one_step = [&](uint64_t expected_step, ipc::StepRespMsg* out_resp) {
+        const uint64_t sreq_id = req_id++;
+        ipc::StepReqMsg sreq{};
+        sreq.expected_step = expected_step;
+        ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kStepRequest,
+                                                 ipc::EncodeStepReq(sreq), sreq_id, run_id)),
+                  SimErrorCode::kOk);
+        bool got_resp = false;
+        uint32_t rx_count = 0;
+        std::vector<BufferLease> leases;
+        while (!got_resp) {
+            ASSERT_EQ(conn->RecvFrame(&rf, 10000), SimErrorCode::kOk);
+            if (rf.header.msg_type == WireMessageType::kSensorSample) {
+                ipc::SensorSampleMsg sm{};
+                ASSERT_TRUE(ipc::DecodeStandardSample(rf.payload, &sm));
+                ShmSpan span{};
+                const uint8_t* ptr = nullptr;
+                size_t sz = 0;
+                bool used_shm = false;
+                if (sm.payload_in_shm) {
+                    ASSERT_EQ(shm.Peek(&span), SimErrorCode::kOk);
+                    EXPECT_EQ(span.seq, sm.shm_seq);
+                    ptr = span.data;
+                    sz = span.size;
+                    used_shm = true;
+                } else {
+                    ptr = sm.inline_payload.data();
+                    sz = sm.inline_payload.size();
+                }
+
+                if (sm.sensor_kind == ipc::IpcSensorKind::kImu) {
+                    WireImuPayload imu{};
+                    ASSERT_TRUE(DecodeWireImuPayload(ptr, sz, &imu));
+                    EXPECT_TRUE(imu.has_gyro);
+                    EXPECT_TRUE(std::isfinite(imu.accel_z));
+                    EXPECT_TRUE(std::isfinite(imu.gyro_x));
+                    EXPECT_TRUE(std::isfinite(imu.gyro_y));
+                    EXPECT_TRUE(std::isfinite(imu.gyro_z));
+                    ++imu_samples;
+                } else if (sm.sensor_kind == ipc::IpcSensorKind::kGnss) {
+                    WireGnssPayload gnss{};
+                    ASSERT_TRUE(DecodeWireGnssPayload(ptr, sz, &gnss));
+                    EXPECT_TRUE(gnss.has_velocity_and_fix);
+                    // builtin/straight_road_v1 has no georef -> GnssFixStatus::kNoGeoref (1).
+                    EXPECT_EQ(gnss.fix_status, 1u);
+                    EXPECT_FALSE(gnss.valid);
+                    EXPECT_TRUE(std::isfinite(gnss.lat_deg));
+                    EXPECT_TRUE(std::isfinite(gnss.lon_deg));
+                    EXPECT_TRUE(std::isfinite(gnss.vel_east_mps));
+                    EXPECT_TRUE(std::isfinite(gnss.vel_north_mps));
+                    EXPECT_TRUE(std::isfinite(gnss.vel_up_mps));
+                    ++gnss_samples;
+                } else if (sm.sensor_kind == ipc::IpcSensorKind::kGroundTruth) {
+                    WireGroundTruthPayload gt{};
+                    ASSERT_TRUE(DecodeWireGroundTruthPayload(ptr, sz, &gt));
+                    ASSERT_FALSE(gt.boxes.empty());
+                    bool found_ego = false;
+                    for (const auto& b : gt.boxes) {
+                        EXPECT_GT(b.half_extent_x, 0.0f);
+                        EXPECT_GT(b.half_extent_y, 0.0f);
+                        EXPECT_GT(b.half_extent_z, 0.0f);
+                        if (b.is_ego) found_ego = true;
+                    }
+                    EXPECT_TRUE(found_ego);
+                    ++gt_samples;
+                }
+
+                if (used_shm) shm.Release(span);
+                leases.push_back(sm.header.lease);
+                ++rx_count;
+            } else if (rf.header.msg_type == WireMessageType::kStepResponse) {
+                ASSERT_TRUE(ipc::DecodeStepResp(rf.payload, out_resp));
+                got_resp = true;
+            }
+        }
+        EXPECT_EQ(out_resp->error, SimErrorCode::kOk);
+        for (const auto& l : leases) {
+            ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kReleaseLease,
+                                                     ipc::EncodeReleaseLease(l), req_id++, run_id)),
+                      SimErrorCode::kOk);
+        }
+        ipc::BarrierAckMsg back{};
+        back.run_id = out_resp->run_id;
+        back.request_id = sreq_id;
+        back.step_index = out_resp->step_index;
+        back.received_samples = rx_count;
+        back.status = SimErrorCode::kOk;
+        ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kBarrierAck,
+                                                 ipc::EncodeBarrierAck(back), sreq_id,
+                                                 out_resp->run_id, out_resp->t_end)),
+                  SimErrorCode::kOk);
+    };
+
+    ipc::StepRespMsg sr1{}, sr2{};
+    run_one_step(1, &sr1);
+    run_one_step(2, &sr2);
+    time_at_step2 = sr2.t_end;
+
+    EXPECT_GT(sr1.step_wall_ms, 0.0);
+    EXPECT_GT(sr1.physics_ms, 0.0);
+    EXPECT_GT(sr1.sensor_cpu_ms, 0.0);
+    EXPECT_GE(imu_samples, 6u);
+    EXPECT_GE(gnss_samples, 2u);
+    EXPECT_GE(gt_samples, 2u);
+
+    // Dynamic PacingUpdate RPC advances server pacing_version from 1 -> 2.
+    WirePacingUpdateMsg pmsg{};
+    pmsg.run_batch = run_id;
+    pmsg.pacing_version = 2;
+    pmsg.first_affected_unreleased_group_id = 1;
+    pmsg.cumulative_offset_ns = 5000000LL;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kPacingUpdate,
+                                             EncodePacingUpdateMsg(pmsg), req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(rf.header.msg_type, WireMessageType::kPacingUpdate);
+    WirePacingUpdateMsg preply{};
+    ASSERT_TRUE(DecodePacingUpdateMsg(rf.payload, &preply));
+    EXPECT_EQ(preply.pacing_version, 2u);
+    EXPECT_EQ(preply.cumulative_offset_ns, 5000000LL);
+
+    // Checkpoint RPC at step 2 -> step to step 3 -> RestoreCheckpoint RPC -> step again gives step 3!
+    WireCheckpointReq cp_req{};
+    cp_req.binary_format = true;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kCheckpointRequest,
+                                             EncodeCheckpointReq(cp_req), req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(rf.header.msg_type, WireMessageType::kCheckpointResponse);
+    WireCheckpointResp cp_resp{};
+    ASSERT_TRUE(DecodeCheckpointResp(rf.payload, &cp_resp));
+    ASSERT_EQ(cp_resp.status, SimErrorCode::kOk);
+    EXPECT_EQ(cp_resp.step_index, 2u);
+    EXPECT_EQ(cp_resp.logical_time, time_at_step2);
+    ASSERT_FALSE(cp_resp.checkpoint_bytes.empty());
+
+    ipc::StepRespMsg sr3{};
+    run_one_step(3, &sr3);
+    EXPECT_EQ(sr3.step_index, 3u);
+    EXPECT_GT(sr3.t_end, time_at_step2);
+
+    WireRestoreCheckpointReq rc_req{};
+    rc_req.is_binary = true;
+    rc_req.checkpoint_bytes = cp_resp.checkpoint_bytes;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kRestoreCheckpointRequest,
+                                             EncodeRestoreCheckpointReq(rc_req), req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(rf.header.msg_type, WireMessageType::kRestoreCheckpointResponse);
+    WireRestoreCheckpointResp rc_resp{};
+    ASSERT_TRUE(DecodeRestoreCheckpointResp(rf.payload, &rc_resp));
+    ASSERT_EQ(rc_resp.status, SimErrorCode::kOk);
+    EXPECT_EQ(rc_resp.step_index, 2u);
+    EXPECT_EQ(rc_resp.logical_time, time_at_step2);
+
+    // Heartbeat must succeed immediately using state_mu cached snapshot.
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kHeartbeat, {}, req_id++,
+                                             rc_resp.run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(rf.header.msg_type, WireMessageType::kHeartbeat);
+
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(ipc::ControlOp::kDisconnectReq, {}, req_id++,
+                                                    rc_resp.run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    shm.Close();
+    conn->Close();
+
+    int server_rc = -1;
+    ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << server.Output();
+    EXPECT_EQ(server_rc, 0) << server.Output();
+}
+
+// ============================================================================
+// Test 7 (T3-4): gs_sim_hil_receiver --prefer-shm Zero-Copy SHM & Immediate DeliveryAck
+// ============================================================================
+TEST(CrossProcessIpcTest, UdsHilReceiverPreferShmImmediateAckAndSlabReuse) {
+    ScopedSocketPath sock("hil_shm");
+    ChildProcess server;
+    ASSERT_TRUE(
+        server.Start({BinPath("gs_sim_nogpu"), "--serve-uds", sock.path, "--max-sessions", "1"}));
+    ASSERT_TRUE(server.WaitForOutputContains("Listening UDS", 5000)) << server.Output();
+
+    ChildProcess receiver;
+    ASSERT_TRUE(receiver.Start({BinPath("gs_sim_hil_receiver"), "--uds", sock.path, "--config",
+                                RunYamlPath(), "--steps", "3", "--prefer-shm"}));
+
+    int rx_rc = -1;
+    ASSERT_TRUE(receiver.WaitForExit(&rx_rc, 15000)) << receiver.Output();
+    EXPECT_EQ(rx_rc, 0) << "HIL SHM receiver failed:\n" << receiver.Output()
+                        << "\nServer:\n" << server.Output();
+    EXPECT_NE(receiver.Output().find("transport=UDS+SHM"), std::string::npos) << receiver.Output();
+    EXPECT_NE(receiver.Output().find("completeness=100.0%"), std::string::npos) << receiver.Output();
+    EXPECT_NE(receiver.Output().find("torn_groups=0"), std::string::npos) << receiver.Output();
+    EXPECT_NE(receiver.Output().find("deadline_misses=0"), std::string::npos) << receiver.Output();
+    EXPECT_EQ(receiver.Output().find("shm_frames=0"), std::string::npos) << receiver.Output();
+    EXPECT_EQ(receiver.Output().find("pool_hits=0"), std::string::npos) << receiver.Output();
+
+    int server_rc = -1;
+    ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << server.Output();
+    EXPECT_EQ(server_rc, 0) << server.Output();
 }

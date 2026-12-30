@@ -665,7 +665,9 @@ SimErrorCode ShmRingChannel::Create(const std::string& shm_name,
         return SimErrorCode::kInvalidState;
     }
 
-    std::memset(mem, 0, total_bytes);
+    // ftruncate() on a freshly created shm_open(O_CREAT|O_EXCL) file is POSIX zero-filled on
+    // demand; zeroing only RingHeader avoids eagerly faulting tens/hundreds of MiB per client.
+    std::memset(mem, 0, sizeof(RingHeader));
     auto* hdr = reinterpret_cast<RingHeader*>(mem);
     hdr->magic = kShmRingMagic;
     hdr->version = kShmRingVersion;
@@ -782,8 +784,10 @@ SimErrorCode ShmRingChannel::Push(const void* data, uint32_t size, uint64_t seq)
     return SimErrorCode::kOk;
 }
 
-SimErrorCode ShmRingChannel::Pop(std::vector<uint8_t>* out, uint64_t* seq_out) {
-    if (!mapped_ || !out || slot_count_ == 0 || slot_stride_ <= sizeof(SlotHeader)) {
+SimErrorCode ShmRingChannel::Peek(ShmSpan* span_out) {
+    if (!span_out) return SimErrorCode::kInvalidArgument;
+    *span_out = ShmSpan{};
+    if (!mapped_ || slot_count_ == 0 || slot_stride_ <= sizeof(SlotHeader)) {
         return SimErrorCode::kInvalidState;
     }
     auto* hdr = reinterpret_cast<RingHeader*>(mapped_);
@@ -810,13 +814,44 @@ SimErrorCode ShmRingChannel::Pop(std::vector<uint8_t>* out, uint64_t* seq_out) {
         return SimErrorCode::kInvalidState;
     }
 
-    out->resize(payload_len);
-    if (payload_len > 0) {
-        std::memcpy(out->data(), slot_ptr + sizeof(SlotHeader), payload_len);
+    span_out->data = (payload_len > 0) ? (slot_ptr + sizeof(SlotHeader)) : nullptr;
+    span_out->size = payload_len;
+    span_out->seq = seq;
+    span_out->read_index = r;
+    span_out->valid = true;
+    return SimErrorCode::kOk;
+}
+
+SimErrorCode ShmRingChannel::Release(const ShmSpan& span) {
+    if (!mapped_ || slot_count_ == 0) {
+        return SimErrorCode::kInvalidState;
     }
-    if (seq_out) *seq_out = seq;
+    if (!span.valid) {
+        return SimErrorCode::kInvalidArgument;
+    }
+    auto* hdr = reinterpret_cast<RingHeader*>(mapped_);
+    uint64_t r = hdr->read_index.load(std::memory_order_relaxed);
+    uint64_t w = hdr->write_index.load(std::memory_order_acquire);
+    if (span.read_index != r || r >= w) {
+        return SimErrorCode::kInvalidState;
+    }
     hdr->read_index.store(r + 1, std::memory_order_release);
     return SimErrorCode::kOk;
+}
+
+SimErrorCode ShmRingChannel::Pop(std::vector<uint8_t>* out, uint64_t* seq_out) {
+    if (!out) return SimErrorCode::kInvalidArgument;
+    ShmSpan span{};
+    SimErrorCode rc = Peek(&span);
+    if (rc != SimErrorCode::kOk) {
+        return rc;
+    }
+    out->resize(span.size);
+    if (span.size > 0 && span.data) {
+        std::memcpy(out->data(), span.data, span.size);
+    }
+    if (seq_out) *seq_out = span.seq;
+    return Release(span);
 }
 
 void ShmRingChannel::Close() {
@@ -845,6 +880,22 @@ uint32_t ShmRingChannel::SlotCount() const {
 
 uint32_t ShmRingChannel::SlotPayloadBytes() const {
     return mapped_ ? slot_payload_bytes_ : 0u;
+}
+
+uint32_t ShmRingChannel::PendingCount() const {
+    if (!mapped_ || slot_count_ == 0) return 0u;
+    const auto* hdr = reinterpret_cast<const RingHeader*>(mapped_);
+    const uint64_t w = hdr->write_index.load(std::memory_order_acquire);
+    const uint64_t r = hdr->read_index.load(std::memory_order_acquire);
+    if (w <= r) return 0u;
+    const uint64_t diff = w - r;
+    return diff > slot_count_ ? slot_count_ : static_cast<uint32_t>(diff);
+}
+
+uint32_t ShmRingChannel::FreeCount() const {
+    if (!mapped_ || slot_count_ == 0) return 0u;
+    const uint32_t pending = PendingCount();
+    return pending >= slot_count_ ? 0u : (slot_count_ - pending);
 }
 
 }  // namespace gs

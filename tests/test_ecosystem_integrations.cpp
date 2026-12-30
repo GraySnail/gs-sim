@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unistd.h>
 #include <vector>
@@ -16,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "interfaces/cuda/cuda_external_interop.hpp"
+#include "interfaces/network/wire_protocol.hpp"
 #include "interfaces/ros/ros2_dds_bridge.hpp"
 #include "interfaces/shared_memory/buffer_lease_pool.hpp"
 #include "simulation/physics/physics_backend_adapter.hpp"
@@ -728,19 +730,117 @@ TEST(EcosystemIntegrationsTest, CudaExternalFdInteropLeaseZeroCopyAndCpuFallback
 
     ::close(mem_fd);
 
-    // 3. External semaphore FD import / signal / wait / release
+    // 3. External semaphore FD import / signal / wait / release with explicit CUstream parameter
     int ev_fd = CudaExternalInteropAdapter::CreateEventfdSemaphore(0);
     ASSERT_GE(ev_fd, 0);
     ExternalSemaphoreFdHandle sem_h;
     sem_h.fd = ev_fd;
-    sem_h.is_timeline = false;
+    sem_h.is_timeline = true;
+    sem_h.initial_value = 0;
     uint64_t sem_id = 0;
     ASSERT_EQ(adapter.ImportExternalSemaphore(sem_h, &sem_id), gs::SimErrorCode::kOk);
-    EXPECT_EQ(adapter.WaitExternalSemaphore(sem_id), gs::SimErrorCode::kInputNotReady);
-    ASSERT_EQ(adapter.SignalExternalSemaphore(sem_id, 1), gs::SimErrorCode::kOk);
-    EXPECT_EQ(adapter.WaitExternalSemaphore(sem_id), gs::SimErrorCode::kOk);
+    EXPECT_EQ(adapter.WaitExternalSemaphore(sem_id, 2, /*cuda_stream=*/nullptr),
+              gs::SimErrorCode::kInputNotReady);
+    ASSERT_EQ(adapter.SignalExternalSemaphore(sem_id, 2, /*cuda_stream=*/nullptr),
+              gs::SimErrorCode::kOk);
+    EXPECT_EQ(adapter.WaitExternalSemaphore(sem_id, 2, /*cuda_stream=*/nullptr),
+              gs::SimErrorCode::kOk);
     ASSERT_EQ(adapter.ReleaseExternalSemaphore(sem_id), gs::SimErrorCode::kOk);
     ::close(ev_fd);
+
+    // 4. End-to-end UDS SCM_RIGHTS FD passing -> CudaExternalInteropAdapter optimal-image import
+    const std::string sock_path =
+        "/tmp/gs_sim_vk_cuda_scm_" + std::to_string(::getpid()) + ".sock";
+    gs::UnixDomainSocketServer uds_srv;
+    ASSERT_EQ(uds_srv.Listen(sock_path), gs::SimErrorCode::kOk);
+
+    gs::WriteSlotHandle wh2;
+    ASSERT_EQ(pool.AcquireForWrite(&wh2), gs::SimErrorCode::kOk);
+    ASSERT_EQ(pool.CommitWrite(wh2, kBufSize, false), gs::SimErrorCode::kOk);
+    gs::BufferLease lease2;
+    ASSERT_EQ(pool.GrantLease(wh2, "scm_cuda_rx", &lease2), gs::SimErrorCode::kOk);
+    ASSERT_EQ(pool.FinishPublishing(wh2), gs::SimErrorCode::kOk);
+
+    std::vector<uint8_t> rx_bytes(kBufSize, 0);
+    bool rx_optimal = false;
+    bool rx_ok = false;
+    std::thread rx_thr([&]() {
+        auto srv_conn = uds_srv.Accept(5000);
+        if (!srv_conn) return;
+        gs::WireFrame wf{};
+        std::vector<int> fds;
+        if (srv_conn->RecvFrameWithFds(&wf, &fds, 5000) != gs::SimErrorCode::kOk ||
+            fds.size() != 1u) {
+            for (int fd : fds) ::close(fd);
+            return;
+        }
+        gs::WireExternalMemoryFdMsg msg{};
+        if (!gs::DecodeExternalMemoryFdMsg(wf.payload, &msg)) {
+            ::close(fds[0]);
+            return;
+        }
+        ExternalMemoryFdHandle rx_h{};
+        rx_h.fd = fds[0];
+        rx_h.size_bytes = msg.size_bytes;
+        rx_h.offset_bytes = msg.offset_bytes;
+        rx_h.lease = msg.lease;
+        rx_h.holder_id = "scm_cuda_rx";
+        rx_h.dedicated_allocation = msg.dedicated_allocation;
+        rx_h.is_optimal_image = msg.is_optimal_image;
+        rx_h.mip_levels = 1;
+        rx_h.width = msg.width;
+        rx_h.height = msg.height;
+        rx_h.stride_bytes = msg.stride_bytes;
+        rx_h.pixel_format = msg.pixel_format;
+
+        uint64_t rx_imp = 0;
+        if (adapter.ImportExternalMemory(rx_h, &rx_imp) == gs::SimErrorCode::kOk) {
+            ImportedMemoryInfo rinfo{};
+            if (adapter.GetImportedMemoryInfo(rx_imp, &rinfo) == gs::SimErrorCode::kOk &&
+                adapter.ReadbackMemory(rx_imp, rx_bytes.data(), rx_bytes.size()) ==
+                    gs::SimErrorCode::kOk) {
+                rx_optimal = rinfo.is_optimal_image;
+                rx_ok = true;
+            }
+            (void)adapter.ReleaseExternalMemory(rx_imp, msg.lease);
+        }
+        ::close(fds[0]);
+    });
+
+    auto cli_conn = gs::ConnectUnixDomainSocket(sock_path);
+    ASSERT_NE(cli_conn, nullptr);
+    int tx_fd = CudaExternalInteropAdapter::CreateMemfdBacking(kBufSize, "gs_scm_tx_img");
+    ASSERT_GE(tx_fd, 0);
+    ASSERT_EQ(::pwrite(tx_fd, pattern.data(), pattern.size(), 0),
+              static_cast<ssize_t>(pattern.size()));
+
+    gs::WireExternalMemoryFdMsg tx_msg{};
+    tx_msg.sensor_id = "front_cam";
+    tx_msg.stream_id = 1;
+    tx_msg.sample_id = 77;
+    tx_msg.size_bytes = kBufSize;
+    tx_msg.width = 32;
+    tx_msg.height = 32;
+    tx_msg.stride_bytes = 128;
+    tx_msg.pixel_format = gs::PixelFormat::kRGBA32;
+    tx_msg.dedicated_allocation = true;
+    tx_msg.is_optimal_image = true;
+    tx_msg.lease = lease2;
+
+    gs::WireFrame tx_wf{};
+    tx_wf.header.msg_type = gs::WireMessageType::kExternalMemoryFd;
+    tx_wf.header.request_id = 1;
+    tx_wf.header.run_id = lease2.run_batch;
+    tx_wf.payload = gs::EncodeExternalMemoryFdMsg(tx_msg);
+    ASSERT_EQ(cli_conn->SendFrameWithFds(tx_wf, {tx_fd}), gs::SimErrorCode::kOk);
+    ::close(tx_fd);
+
+    rx_thr.join();
+    uds_srv.Close();
+    EXPECT_TRUE(rx_ok);
+    EXPECT_TRUE(rx_optimal);
+    EXPECT_EQ(rx_bytes, pattern);
+    EXPECT_EQ(pool.FreeSlotCount(), 2u);
 }
 
 // ===========================================================================

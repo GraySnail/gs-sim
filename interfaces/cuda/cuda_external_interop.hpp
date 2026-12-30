@@ -20,6 +20,8 @@ struct ExternalMemoryFdHandle {
     BufferLease lease{};
     std::string holder_id;
     bool dedicated_allocation = false;
+    bool is_optimal_image = false;
+    uint32_t mip_levels = 1;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t stride_bytes = 0;
@@ -49,6 +51,10 @@ struct CudaInteropConfig {
     bool require_physical_cuda = false;
     bool allow_host_mmap_fallback = true;
     int cuda_device_ordinal = 0;
+    // Optional caller-provided CUcontext (opaque void* to keep zero CUDA header dependency).
+    // When null, CudaExternalInteropAdapter retains the device primary context via
+    // cuDevicePrimaryCtxRetain (compatible with PyTorch / TensorRT / CUDA Runtime).
+    void* external_cuda_context = nullptr;
     BufferLeasePoolManager* lease_pool = nullptr;
     bool mark_hw_done_on_release = false;
     bool release_pool_lease_on_release = false;
@@ -62,6 +68,9 @@ struct ImportedMemoryInfo {
     size_t offset_bytes = 0;
     CudaInteropBackend backend = CudaInteropBackend::kUninitialized;
     uint64_t cuda_device_ptr = 0;
+    void* cuda_mipmapped_array = nullptr;
+    void* cuda_array_level0 = nullptr;
+    bool is_optimal_image = false;
     const void* host_mapped_ptr = nullptr;
     bool fd_valid = false;
 };
@@ -69,6 +78,9 @@ struct ImportedMemoryInfo {
 struct CudaInteropDiagnostics {
     CudaInteropBackend active_backend = CudaInteropBackend::kUninitialized;
     bool libcuda_loaded = false;
+    bool uses_primary_context = false;
+    bool uses_external_context = false;
+    bool supports_mipmapped_array_import = false;
     int cuda_device_count = 0;
     size_t active_memory_imports = 0;
     size_t active_semaphore_imports = 0;
@@ -128,10 +140,15 @@ public:
     SimErrorCode ReleaseExternalMemory(uint64_t import_id, const BufferLease& expected_lease);
 
     // External semaphore FD import / signal / wait / release.
+    // cuda_stream is an opaque CUstream (void*, defaulting to nullptr / legacy default stream).
     SimErrorCode ImportExternalSemaphore(const ExternalSemaphoreFdHandle& handle,
                                          uint64_t* sem_id_out);
-    SimErrorCode SignalExternalSemaphore(uint64_t sem_id, uint64_t value = 1);
-    SimErrorCode WaitExternalSemaphore(uint64_t sem_id, uint64_t expected_value = 1);
+    SimErrorCode SignalExternalSemaphore(uint64_t sem_id,
+                                         uint64_t value = 1,
+                                         void* cuda_stream = nullptr);
+    SimErrorCode WaitExternalSemaphore(uint64_t sem_id,
+                                       uint64_t expected_value = 1,
+                                       void* cuda_stream = nullptr);
     SimErrorCode ReleaseExternalSemaphore(uint64_t sem_id);
 
     // Linux utility helpers for staging tests (memfd_create + ftruncate, eventfd).
@@ -152,6 +169,9 @@ private:
         void* host_ptr = nullptr;
         void* cuda_ext_mem = nullptr;
         uint64_t cuda_dev_ptr = 0;
+        void* cuda_mipmapped_array = nullptr;
+        void* cuda_array_level0 = nullptr;
+        bool is_optimal_image = false;
     };
 
     struct SemaphoreRecord {
@@ -177,6 +197,8 @@ private:
     void* libcuda_handle_ = nullptr;
     CudaDriverSymbols* cuda_syms_ = nullptr;
     void* cuda_context_ = nullptr;
+    int cuda_device_ = 0;
+    bool owns_primary_ctx_ = false;
     int cuda_device_count_ = 0;
 
     uint64_t next_import_id_ = 1;

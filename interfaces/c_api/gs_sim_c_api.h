@@ -260,6 +260,17 @@ GS_SIM_API uint32_t gs_sim_client_acquire_control(gs_sim_client_t* client,
 GS_SIM_API uint32_t gs_sim_client_submit_control(gs_sim_client_t* client,
                                                  const gs_sim_vehicle_cmd_t* cmd);
 
+/* Asynchronous/observer sample polling & checkpoint RPC */
+GS_SIM_API uint32_t gs_sim_client_poll_samples(gs_sim_client_t* client,
+                                               uint32_t timeout_ms,
+                                               uint32_t* out_sample_count);
+GS_SIM_API uint32_t gs_sim_client_checkpoint(gs_sim_client_t* client,
+                                             uint8_t** out_data,
+                                             uint32_t* out_size);
+GS_SIM_API uint32_t gs_sim_client_restore_checkpoint(gs_sim_client_t* client,
+                                                     const uint8_t* data,
+                                                     uint32_t size);
+
 #ifdef __cplusplus
 }
 #endif

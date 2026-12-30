@@ -8,6 +8,7 @@
 
 #include "app/ipc_protocol.hpp"
 #include "interfaces/hil/hil_pipeline.hpp"
+#include "interfaces/shared_memory/buffer_lease_pool.hpp"
 
 namespace {
 
@@ -21,8 +22,47 @@ void PrintUsage(const char* prog) {
               << "  --config <path>              Load run.yaml on server before streaming\n"
               << "  --steps <N>                  Number of simulation steps to stream (default: 3)\n"
               << "  --realtime                   Use server-pushed HIL streaming mode\n"
+              << "  --prefer-shm                 Use local POSIX SHM zero-copy ring over UDS\n"
               << "  --connect-timeout-ms <ms>    Connection retry timeout (default: 5000)\n"
               << "  --help                       Show this help message\n";
+}
+
+bool DecodeHilShmFrame(const std::vector<uint8_t>& buf,
+                       gs::HilFrameFragment* meta_out,
+                       uint64_t* shm_seq_out) {
+    if (!meta_out || !shm_seq_out) return false;
+    gs::ByteReader r(buf);
+    uint8_t kind = 0;
+    uint8_t pf = 0;
+    uint8_t valid = 0;
+    if (!r.ReadU8(&kind) || kind != gs::kWireSampleKindHilShmFrame) return false;
+    if (!r.ReadU64(&meta_out->key.run_batch) ||
+        !r.ReadU32(&meta_out->key.sync_group_id) ||
+        !r.ReadU64(&meta_out->key.frame_group_id) ||
+        !r.ReadRationalTime(&meta_out->key.sample_time) ||
+        !r.ReadString(&meta_out->camera_id) ||
+        !r.ReadU32(&meta_out->stream_id) ||
+        !r.ReadU64(&meta_out->sample_id) ||
+        !r.ReadU64(&meta_out->stream_seq) ||
+        !r.ReadU32(&meta_out->pacing_version) ||
+        !r.ReadU32(&meta_out->config_version) ||
+        !r.ReadU32(&meta_out->calibration_version) ||
+        !r.ReadU64(&meta_out->snapshot_id) ||
+        !r.ReadU8(&pf) ||
+        !r.ReadU32(&meta_out->width) ||
+        !r.ReadU32(&meta_out->height) ||
+        !r.ReadU32(&meta_out->stride_bytes) ||
+        !r.ReadU32(&meta_out->total_bytes) ||
+        !r.ReadU32(&meta_out->stream_checksum) ||
+        !r.ReadU8(&valid) ||
+        !r.ReadU64(shm_seq_out)) {
+        return false;
+    }
+    meta_out->pixel_format = static_cast<gs::PixelFormat>(pf);
+    meta_out->fragment_offset = 0;
+    meta_out->fragment_length = meta_out->total_bytes;
+    meta_out->sample_valid = (valid != 0u);
+    return true;
 }
 
 }  // namespace
@@ -33,6 +73,7 @@ int main(int argc, char** argv) {
     std::string config_path;
     uint32_t num_steps = 3;
     bool realtime_stream = false;
+    bool prefer_shm = false;
     int connect_timeout_ms = 5000;
 
     for (int i = 1; i < argc; ++i) {
@@ -71,6 +112,8 @@ int main(int argc, char** argv) {
             num_steps = static_cast<uint32_t>(n);
         } else if (arg == "--realtime") {
             realtime_stream = true;
+        } else if (arg == "--prefer-shm") {
+            prefer_shm = true;
         } else if (arg == "--connect-timeout-ms") {
             const char* v = require_val(arg);
             if (!v) return 2;
@@ -115,7 +158,7 @@ int main(int argc, char** argv) {
     creq.client_name = "gs_sim_hil_receiver";
     creq.protocol_version = gs::kWireProtocolVersion;
     creq.requested_roles = static_cast<uint32_t>(gs::ClientRole::kAdvancingClient);
-    creq.prefer_shm = false;
+    creq.prefer_shm = using_uds && prefer_shm;
     creq.hil_mode = true;
 
     if (conn->SendFrame(gs::ipc::MakeFrame(gs::WireMessageType::kConnect,
@@ -135,6 +178,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     gs::RunBatchId run_id = cack.run_id;
+
+    gs::ShmRingChannel shm_ring;
+    bool shm_attached = false;
+    if (cack.supports_shm && !cack.shm_name.empty()) {
+        if (shm_ring.Open(cack.shm_name) == gs::SimErrorCode::kOk) {
+            shm_attached = true;
+        } else {
+            std::cerr << "[gs_sim_hil_receiver] Failed to open SHM ring " << cack.shm_name << "\n";
+            return 1;
+        }
+    }
 
     // 2. Optional LoadConfig
     if (!config_path.empty()) {
@@ -224,7 +278,7 @@ int main(int argc, char** argv) {
               << " cameras=" << catalog.Streams().size()
               << " strict=" << (catalog.strict_mode ? "true" : "false")
               << " ptp=" << ptp_mode_str
-              << " transport=" << (using_uds ? "UDS" : "TCP") << "\n";
+              << " transport=" << (using_uds ? (shm_attached ? "UDS+SHM" : "UDS") : "TCP") << "\n";
 
     // 4. Start Simulation
     if (conn->SendFrame(gs::ipc::MakeControlFrame(
@@ -252,15 +306,41 @@ int main(int argc, char** argv) {
     uint64_t multi_cam_groups = 0;
     uint64_t torn_or_mixed_groups = 0;
     uint64_t fragments_ingested = 0;
+    uint64_t shm_frames_ingested = 0;
     uint64_t delivery_acks_sent = 0;
     uint64_t delivery_acks_confirmed = 0;
+    uint64_t pending_ack_confirms = 0;
     uint64_t server_deadline_misses = 0;
     std::vector<double> e2e_latencies_ms;
-    std::vector<gs::DeliveryAck> acks_to_send;
+    std::unordered_map<uint64_t, gs::DeliveryAck> inflight_acks;
 
-    auto drain_assembler = [&]() {
+    auto handle_ack_confirm = [&](const std::vector<uint8_t>& cbody) -> bool {
+        gs::ipc::DeliveryAckConfirmMsg conf{};
+        if (!gs::ipc::DecodeDeliveryAckConfirm(cbody, &conf)) {
+            std::cerr << "[gs_sim_hil_receiver] Failed to decode DeliveryAckConfirm\n";
+            return false;
+        }
+        auto it = inflight_acks.find(conf.frame_group_id);
+        if (it != inflight_acks.end()) {
+            monitor.RecordDeliveryAck(it->second, gs::MonotonicNowNs());
+            inflight_acks.erase(it);
+        }
+        if (pending_ack_confirms > 0) {
+            --pending_ack_confirms;
+        }
+        if (conf.status == gs::SimErrorCode::kOk && conf.delivery_ok && conf.ack_ok) {
+            ++delivery_acks_confirmed;
+        } else {
+            ++server_deadline_misses;
+        }
+        return true;
+    };
+
+    // Immediately dispatch DeliveryAck upon FrameGroup completion (without blocking mid-step)
+    // and recycle completed group buffers back to the slab pool.
+    auto drain_assembler = [&]() -> bool {
         auto groups = assembler.TakeDeliveredGroups();
-        for (const auto& g : groups) {
+        for (auto& g : groups) {
             ++assembled_groups;
             const uint32_t expected_streams = gs::ipc::PopCount64(g.due_stream_bitmap);
             bool torn = (g.key.run_batch != run_id) ||
@@ -294,48 +374,56 @@ int main(int argc, char** argv) {
                       << " bitmap=0x" << std::hex << g.due_stream_bitmap << std::dec
                       << " e2e_latency=" << std::fixed << std::setprecision(3) << lat_ms << " ms"
                       << " torn=" << (torn ? "YES" : "no") << "\n";
+
+            // Return stream buffers to the assembler's pre-allocated slab pool for reuse.
+            assembler.RecycleFrameGroup(std::move(g));
         }
 
         auto new_acks = assembler.TakeDeliveryAcks();
         for (auto& ack : new_acks) {
-            acks_to_send.push_back(std::move(ack));
-        }
-    };
-
-    auto flush_delivery_acks = [&]() -> bool {
-        for (const auto& ack : acks_to_send) {
             if (conn->SendFrame(gs::ipc::MakeFrame(gs::WireMessageType::kDeliveryAck,
                                                    gs::ipc::EncodeDeliveryAck(ack),
                                                    next_req_id++, run_id,
                                                    ack.key.sample_time)) != gs::SimErrorCode::kOk) {
-                std::cerr << "[gs_sim_hil_receiver] Failed to send DeliveryAck\n";
+                std::cerr << "[gs_sim_hil_receiver] Failed to send immediate DeliveryAck\n";
                 return false;
             }
             ++delivery_acks_sent;
+            ++pending_ack_confirms;
+            inflight_acks[ack.key.frame_group_id] = std::move(ack);
+        }
+        return true;
+    };
 
+    auto drain_ack_confirms = [&]() -> bool {
+        while (pending_ack_confirms > 0) {
             gs::WireFrame cframe{};
             gs::ipc::ControlOp cop = gs::ipc::ControlOp::kInvalid;
             std::vector<uint8_t> cbody;
-            gs::ipc::DeliveryAckConfirmMsg conf{};
             if (conn->RecvFrame(&cframe, 5000) != gs::SimErrorCode::kOk ||
                 !gs::ipc::ParseControlFrame(cframe, &cop, &cbody) ||
-                cop != gs::ipc::ControlOp::kDeliveryAckConfirm ||
-                !gs::ipc::DecodeDeliveryAckConfirm(cbody, &conf)) {
+                cop != gs::ipc::ControlOp::kDeliveryAckConfirm) {
                 std::cerr << "[gs_sim_hil_receiver] Failed to receive DeliveryAckConfirm\n";
                 return false;
             }
-            monitor.RecordDeliveryAck(ack, gs::MonotonicNowNs());
-            if (conf.status == gs::SimErrorCode::kOk && conf.delivery_ok && conf.ack_ok) {
-                ++delivery_acks_confirmed;
-            } else {
-                ++server_deadline_misses;
-            }
+            if (!handle_ack_confirm(cbody)) return false;
         }
-        acks_to_send.clear();
         return true;
     };
 
     auto process_incoming_hil_frame = [&](const gs::WireFrame& frame) -> bool {
+        if (frame.header.msg_type == gs::WireMessageType::kPacingUpdate) {
+            gs::WirePacingUpdateMsg pmsg{};
+            if (!gs::DecodePacingUpdateMsg(frame.payload, &pmsg)) return false;
+            gs::PacingUpdate upd{};
+            upd.run_batch = pmsg.run_batch;
+            upd.pacing_version = pmsg.pacing_version;
+            upd.first_affected_unreleased_group_id = pmsg.first_affected_unreleased_group_id;
+            upd.cumulative_offset_ns = pmsg.cumulative_offset_ns;
+            assembler.ApplyPacingUpdate(upd);
+            monitor.ApplyPacingUpdate(upd);
+            return true;
+        }
         if (frame.header.msg_type == gs::WireMessageType::kEventNotice) {
             gs::ipc::ControlOp op = gs::ipc::ControlOp::kInvalid;
             std::vector<uint8_t> body;
@@ -350,9 +438,37 @@ int main(int argc, char** argv) {
                 ++expected_groups;
                 return true;
             }
+            if (op == gs::ipc::ControlOp::kDeliveryAckConfirm) {
+                return handle_ack_confirm(body);
+            }
             return true;
         }
         if (frame.header.msg_type == gs::WireMessageType::kSensorSample) {
+            if (!frame.payload.empty() && frame.payload[0] == gs::kWireSampleKindHilShmFrame) {
+                gs::HilFrameFragment meta{};
+                uint64_t shm_seq = 0;
+                if (!DecodeHilShmFrame(frame.payload, &meta, &shm_seq) || !shm_attached) {
+                    std::cerr << "[gs_sim_hil_receiver] Invalid SHM HIL frame or SHM not open\n";
+                    return false;
+                }
+                gs::ShmSpan span{};
+                if (shm_ring.Peek(&span) != gs::SimErrorCode::kOk) {
+                    std::cerr << "[gs_sim_hil_receiver] SHM Peek failed for seq " << shm_seq << "\n";
+                    return false;
+                }
+                gs::SimErrorCode irc = assembler.IngestFragmentView(
+                    meta, span.data, span.size, gs::MonotonicNowNs());
+                shm_ring.Release(span);
+                if (irc != gs::SimErrorCode::kOk) {
+                    std::cerr << "[gs_sim_hil_receiver] IngestFragmentView(SHM) failed: "
+                              << gs::SimErrorCodeToString(irc) << "\n";
+                    return false;
+                }
+                ++fragments_ingested;
+                ++shm_frames_ingested;
+                return drain_assembler();
+            }
+
             gs::ipc::WireSampleKind kind{};
             if (gs::ipc::PeekWireSampleKind(frame.payload, &kind) &&
                 kind == gs::ipc::WireSampleKind::kHilFragment) {
@@ -365,7 +481,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 ++fragments_ingested;
-                drain_assembler();
+                return drain_assembler();
             }
             return true;
         }
@@ -407,14 +523,14 @@ int main(int argc, char** argv) {
                 }
             }
             if (frame.header.msg_type == gs::WireMessageType::kStepResponse) {
-                if (!flush_delivery_acks()) return 1;
+                if (!drain_ack_confirms()) return 1;
                 continue;
             }
             if (!process_incoming_hil_frame(frame)) {
                 return 1;
             }
         }
-        if (!flush_delivery_acks()) return 1;
+        if (!drain_ack_confirms()) return 1;
     } else {
         for (uint32_t step = 1; step <= num_steps; ++step) {
             const uint64_t step_req_id = next_req_id++;
@@ -457,14 +573,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
-            // Round-trip DeliveryAck for every group assembled during this step.
-            if (!flush_delivery_acks()) return 1;
+            // Collect DeliveryAckConfirm frames for the DeliveryAcks already dispatched immediately.
+            if (!drain_ack_confirms()) return 1;
         }
     }
 
     assembler.CheckTimeouts(gs::MonotonicNowNs());
-    drain_assembler();
-    if (!flush_delivery_acks()) return 1;
+    if (!drain_assembler()) return 1;
+    if (!drain_ack_confirms()) return 1;
 
     // 6. Stop & Disconnect cleanly
     conn->SendFrame(gs::ipc::MakeControlFrame(
@@ -474,6 +590,7 @@ int main(int argc, char** argv) {
     conn->SendFrame(gs::ipc::MakeControlFrame(
         gs::ipc::ControlOp::kDisconnectReq, {}, next_req_id++, run_id));
     conn->RecvFrame(&resp_frame, 5000);
+    shm_ring.Close();
     conn->Close();
 
     const gs::HilDeadlineSummary dsum = monitor.GetSummary();
@@ -489,7 +606,9 @@ int main(int argc, char** argv) {
               << "  expected_groups=" << expected_groups
               << " assembled_groups=" << assembled_groups
               << " multi_cam_groups=" << multi_cam_groups
-              << " fragments=" << fragments_ingested << "\n"
+              << " fragments=" << fragments_ingested
+              << " shm_frames=" << shm_frames_ingested
+              << " pool_hits=" << assembler.BufferPoolHits() << "\n"
               << std::fixed << std::setprecision(1)
               << "  completeness=" << completeness_pct << "%"
               << " torn_groups=" << torn_or_mixed_groups

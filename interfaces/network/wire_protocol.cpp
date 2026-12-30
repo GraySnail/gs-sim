@@ -436,6 +436,163 @@ SimErrorCode SocketWireTransport::ReadExactUntil(uint8_t* data,
     return SimErrorCode::kOk;
 }
 
+SimErrorCode SocketWireTransport::WriteFirstChunkWithFds(const uint8_t* data,
+                                                         size_t len,
+                                                         const std::vector<int>& fds,
+                                                         size_t* bytes_sent_out) {
+    if (!data || len == 0 || fds.empty() || fds.size() > kMaxScmRightsFds || !bytes_sent_out) {
+        return SimErrorCode::kInvalidArgument;
+    }
+    for (int f : fds) {
+        if (f < 0) return SimErrorCode::kInvalidArgument;
+    }
+
+    const bool has_deadline = (send_timeout_ms_ > 0);
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(has_deadline ? send_timeout_ms_ : 0);
+
+    alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int) * kMaxScmRightsFds)];
+    std::memset(cmsg_buf, 0, sizeof(cmsg_buf));
+
+    struct iovec iov {};
+    iov.iov_base = const_cast<uint8_t*>(data);
+    iov.iov_len = len;
+
+    struct msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf;
+    msg.msg_controllen = CMSG_SPACE(fds.size() * sizeof(int));
+
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg) return SimErrorCode::kInvalidState;
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
+    std::memcpy(CMSG_DATA(cmsg), fds.data(), fds.size() * sizeof(int));
+
+    bool polled_once = false;
+    while (true) {
+        int remaining_ms = -1;
+        if (has_deadline) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                if (polled_once) return SimErrorCode::kDeliveryAckTimeout;
+                remaining_ms = 0;
+            } else {
+                remaining_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                if (remaining_ms <= 0) remaining_ms = 1;
+            }
+        }
+        struct pollfd pfd {};
+        pfd.fd = fd_;
+        pfd.events = POLLOUT;
+        int pr = ::poll(&pfd, 1, remaining_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return SimErrorCode::kInvalidState;
+        }
+        polled_once = true;
+        if (pr == 0) return SimErrorCode::kDeliveryAckTimeout;
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLOUT) == 0) {
+            return SimErrorCode::kInvalidState;
+        }
+        ssize_t n = ::sendmsg(fd_, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return SimErrorCode::kInvalidState;
+        }
+        if (n == 0) return SimErrorCode::kInvalidState;
+        *bytes_sent_out = static_cast<size_t>(n);
+        return SimErrorCode::kOk;
+    }
+}
+
+SimErrorCode SocketWireTransport::ReadExactWithFdsUntil(
+    uint8_t* data,
+    size_t len,
+    std::vector<int>* fds_out,
+    bool has_deadline,
+    std::chrono::steady_clock::time_point deadline) {
+    size_t received = 0;
+    bool polled_once = false;
+    alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int) * kMaxScmRightsFds)];
+
+    while (received < len) {
+        int remaining_ms = -1;
+        if (has_deadline) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                if (polled_once) return SimErrorCode::kDeliveryAckTimeout;
+                remaining_ms = 0;
+            } else {
+                remaining_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                if (remaining_ms <= 0) remaining_ms = 1;
+            }
+        }
+        struct pollfd pfd {};
+        pfd.fd = fd_;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, remaining_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return SimErrorCode::kInvalidState;
+        }
+        polled_once = true;
+        if (pr == 0) {
+            return SimErrorCode::kDeliveryAckTimeout;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+            return SimErrorCode::kInvalidState;
+        }
+
+        struct iovec iov {};
+        iov.iov_base = data + received;
+        iov.iov_len = len - received;
+
+        std::memset(cmsg_buf, 0, sizeof(cmsg_buf));
+        struct msghdr msg {};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf;
+        msg.msg_controllen = sizeof(cmsg_buf);
+
+        ssize_t n = ::recvmsg(fd_, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return SimErrorCode::kInvalidState;
+        }
+        if (n == 0) {
+            return SimErrorCode::kInvalidState;
+        }
+
+        for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                const size_t data_len =
+                    cmsg->cmsg_len >= CMSG_LEN(0) ? (cmsg->cmsg_len - CMSG_LEN(0)) : 0u;
+                const size_t num_fds = data_len / sizeof(int);
+                for (size_t i = 0; i < num_fds; ++i) {
+                    int rx_fd = -1;
+                    std::memcpy(&rx_fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+                    if (rx_fd >= 0) {
+                        if (fds_out) {
+                            fds_out->push_back(rx_fd);
+                        } else {
+                            ::close(rx_fd);
+                        }
+                    }
+                }
+            }
+        }
+        received += static_cast<size_t>(n);
+    }
+    return SimErrorCode::kOk;
+}
+
 SimErrorCode SocketWireTransport::SendFrame(const WireFrame& frame) {
     std::lock_guard<std::mutex> lock(send_mu_);
     if (fd_ < 0) return SimErrorCode::kInvalidState;
@@ -444,6 +601,29 @@ SimErrorCode SocketWireTransport::SendFrame(const WireFrame& frame) {
         return SimErrorCode::kInvalidArgument;
     }
     return WriteAll(raw.data(), raw.size());
+}
+
+SimErrorCode SocketWireTransport::SendFrameWithFds(const WireFrame& frame,
+                                                   const std::vector<int>& fds) {
+    if (fds.size() > kMaxScmRightsFds) {
+        return SimErrorCode::kInvalidArgument;
+    }
+    std::lock_guard<std::mutex> lock(send_mu_);
+    if (fd_ < 0) return SimErrorCode::kInvalidState;
+    std::vector<uint8_t> raw;
+    if (!WireCodec::EncodeFrame(frame, &raw)) {
+        return SimErrorCode::kInvalidArgument;
+    }
+    if (fds.empty()) {
+        return WriteAll(raw.data(), raw.size());
+    }
+    size_t sent = 0;
+    SimErrorCode err = WriteFirstChunkWithFds(raw.data(), raw.size(), fds, &sent);
+    if (err != SimErrorCode::kOk) return err;
+    if (sent < raw.size()) {
+        return WriteAll(raw.data() + sent, raw.size() - sent);
+    }
+    return SimErrorCode::kOk;
 }
 
 SimErrorCode SocketWireTransport::RecvFrame(WireFrame* frame_out, int timeout_ms) {
@@ -470,6 +650,58 @@ SimErrorCode SocketWireTransport::RecvFrame(WireFrame* frame_out, int timeout_ms
     }
     frame_out->header = hdr;
     frame_out->payload = std::move(payload);
+    return SimErrorCode::kOk;
+}
+
+SimErrorCode SocketWireTransport::RecvFrameWithFds(WireFrame* frame_out,
+                                                   std::vector<int>* fds_out,
+                                                   int timeout_ms) {
+    if (!frame_out) return SimErrorCode::kInvalidArgument;
+    if (fds_out) fds_out->clear();
+    std::lock_guard<std::mutex> lock(recv_mu_);
+    if (fd_ < 0) return SimErrorCode::kInvalidState;
+
+    const bool has_deadline = (timeout_ms >= 0);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(has_deadline ? timeout_ms : 0);
+
+    std::vector<int> collected_fds;
+    auto close_collected = [&]() {
+        for (int f : collected_fds) {
+            if (f >= 0) ::close(f);
+        }
+        collected_fds.clear();
+    };
+
+    uint8_t hdr_buf[kWireHeaderSize];
+    SimErrorCode err =
+        ReadExactWithFdsUntil(hdr_buf, kWireHeaderSize, &collected_fds, has_deadline, deadline);
+    if (err != SimErrorCode::kOk) {
+        close_collected();
+        return err;
+    }
+
+    WireHeader hdr;
+    if (!WireCodec::DecodeHeader(hdr_buf, &hdr)) {
+        close_collected();
+        return SimErrorCode::kUnsupportedSchemaVersion;
+    }
+    std::vector<uint8_t> payload(hdr.payload_len);
+    if (hdr.payload_len > 0) {
+        err = ReadExactWithFdsUntil(payload.data(), hdr.payload_len, &collected_fds, has_deadline,
+                                    deadline);
+        if (err != SimErrorCode::kOk) {
+            close_collected();
+            return err;
+        }
+    }
+    frame_out->header = hdr;
+    frame_out->payload = std::move(payload);
+    if (fds_out) {
+        *fds_out = std::move(collected_fds);
+    } else {
+        close_collected();
+    }
     return SimErrorCode::kOk;
 }
 
@@ -709,6 +941,250 @@ std::unique_ptr<SocketWireTransport> ConnectTcp(const std::string& host,
 
 std::unique_ptr<SocketWireTransport> ConnectTcpLoopback(uint16_t port, const std::string& host) {
     return ConnectTcp(host.empty() ? "127.0.0.1" : host, port);
+}
+
+// ============================================================================
+// Shared Wire Payload Codecs (Checkpoint, Pacing, External FD, Complete Sensors)
+// ============================================================================
+
+std::vector<uint8_t> EncodeCheckpointReq(const WireCheckpointReq& m) {
+    ByteWriter w;
+    w.WriteU8(m.binary_format ? 1u : 0u);
+    return w.TakeBuffer();
+}
+
+bool DecodeCheckpointReq(const std::vector<uint8_t>& buf, WireCheckpointReq* out) {
+    if (!out) return false;
+    *out = WireCheckpointReq{};
+    if (buf.empty()) {
+        out->binary_format = true;
+        return true;
+    }
+    ByteReader r(buf);
+    uint8_t bin = 1;
+    if (!r.ReadU8(&bin)) return false;
+    out->binary_format = (bin != 0u);
+    return true;
+}
+
+std::vector<uint8_t> EncodeCheckpointResp(const WireCheckpointResp& m) {
+    ByteWriter w;
+    w.WriteU32(static_cast<uint32_t>(m.status));
+    w.WriteU64(m.run_id);
+    w.WriteU64(m.step_index);
+    w.WriteRationalTime(m.logical_time);
+    w.WriteU8(m.is_binary ? 1u : 0u);
+    w.WriteBytes(m.checkpoint_bytes);
+    w.WriteString(m.error_message);
+    return w.TakeBuffer();
+}
+
+bool DecodeCheckpointResp(const std::vector<uint8_t>& buf, WireCheckpointResp* out) {
+    if (!out) return false;
+    *out = WireCheckpointResp{};
+    ByteReader r(buf);
+    uint32_t st = 0;
+    uint8_t bin = 0;
+    if (!r.ReadU32(&st) || !r.ReadU64(&out->run_id) || !r.ReadU64(&out->step_index) ||
+        !r.ReadRationalTime(&out->logical_time) || !r.ReadU8(&bin) ||
+        !r.ReadBytes(&out->checkpoint_bytes) || !r.ReadString(&out->error_message)) {
+        return false;
+    }
+    out->status = static_cast<SimErrorCode>(st);
+    out->is_binary = (bin != 0u);
+    return true;
+}
+
+std::vector<uint8_t> EncodeRestoreCheckpointReq(const WireRestoreCheckpointReq& m) {
+    ByteWriter w;
+    w.WriteU8(m.is_binary ? 1u : 0u);
+    w.WriteBytes(m.checkpoint_bytes);
+    return w.TakeBuffer();
+}
+
+bool DecodeRestoreCheckpointReq(const std::vector<uint8_t>& buf, WireRestoreCheckpointReq* out) {
+    if (!out) return false;
+    *out = WireRestoreCheckpointReq{};
+    ByteReader r(buf);
+    uint8_t bin = 0;
+    if (!r.ReadU8(&bin) || !r.ReadBytes(&out->checkpoint_bytes)) {
+        return false;
+    }
+    out->is_binary = (bin != 0u);
+    return true;
+}
+
+std::vector<uint8_t> EncodeRestoreCheckpointResp(const WireRestoreCheckpointResp& m) {
+    ByteWriter w;
+    w.WriteU32(static_cast<uint32_t>(m.status));
+    w.WriteU64(m.run_id);
+    w.WriteU64(m.step_index);
+    w.WriteRationalTime(m.logical_time);
+    w.WriteU8(static_cast<uint8_t>(m.lifecycle_state));
+    w.WriteString(m.error_message);
+    return w.TakeBuffer();
+}
+
+bool DecodeRestoreCheckpointResp(const std::vector<uint8_t>& buf, WireRestoreCheckpointResp* out) {
+    if (!out) return false;
+    *out = WireRestoreCheckpointResp{};
+    ByteReader r(buf);
+    uint32_t st = 0;
+    uint8_t lc = 0;
+    if (!r.ReadU32(&st) || !r.ReadU64(&out->run_id) || !r.ReadU64(&out->step_index) ||
+        !r.ReadRationalTime(&out->logical_time) || !r.ReadU8(&lc) ||
+        !r.ReadString(&out->error_message)) {
+        return false;
+    }
+    out->status = static_cast<SimErrorCode>(st);
+    out->lifecycle_state = static_cast<LifecycleState>(lc);
+    return true;
+}
+
+std::vector<uint8_t> EncodePacingUpdateMsg(const WirePacingUpdateMsg& m) {
+    ByteWriter w;
+    w.WriteU64(m.run_batch);
+    w.WriteU32(m.pacing_version);
+    w.WriteU64(m.first_affected_unreleased_group_id);
+    w.WriteI64(m.cumulative_offset_ns);
+    return w.TakeBuffer();
+}
+
+bool DecodePacingUpdateMsg(const std::vector<uint8_t>& buf, WirePacingUpdateMsg* out) {
+    if (!out) return false;
+    *out = WirePacingUpdateMsg{};
+    ByteReader r(buf);
+    return r.ReadU64(&out->run_batch) && r.ReadU32(&out->pacing_version) &&
+           r.ReadU64(&out->first_affected_unreleased_group_id) &&
+           r.ReadI64(&out->cumulative_offset_ns);
+}
+
+std::vector<uint8_t> EncodeExternalMemoryFdMsg(const WireExternalMemoryFdMsg& m) {
+    ByteWriter w;
+    w.WriteString(m.sensor_id);
+    w.WriteU32(m.stream_id);
+    w.WriteU64(m.sample_id);
+    w.WriteU64(m.size_bytes);
+    w.WriteU64(m.offset_bytes);
+    w.WriteU32(m.width);
+    w.WriteU32(m.height);
+    w.WriteU32(m.stride_bytes);
+    w.WriteU8(static_cast<uint8_t>(m.pixel_format));
+    uint8_t flags = 0u;
+    if (m.dedicated_allocation) flags |= 0x01u;
+    if (m.is_optimal_image) flags |= 0x02u;
+    if (m.has_semaphore_fd) flags |= 0x04u;
+    if (m.semaphore_is_timeline) flags |= 0x08u;
+    w.WriteU8(flags);
+    w.WriteU64(m.semaphore_value);
+    w.WriteBufferLease(m.lease);
+    return w.TakeBuffer();
+}
+
+bool DecodeExternalMemoryFdMsg(const std::vector<uint8_t>& buf, WireExternalMemoryFdMsg* out) {
+    if (!out) return false;
+    *out = WireExternalMemoryFdMsg{};
+    ByteReader r(buf);
+    uint8_t pf = 0, flags = 0;
+    if (!r.ReadString(&out->sensor_id) || !r.ReadU32(&out->stream_id) ||
+        !r.ReadU64(&out->sample_id) || !r.ReadU64(&out->size_bytes) ||
+        !r.ReadU64(&out->offset_bytes) || !r.ReadU32(&out->width) ||
+        !r.ReadU32(&out->height) || !r.ReadU32(&out->stride_bytes) ||
+        !r.ReadU8(&pf) || !r.ReadU8(&flags) || !r.ReadU64(&out->semaphore_value) ||
+        !r.ReadBufferLease(&out->lease)) {
+        return false;
+    }
+    out->pixel_format = static_cast<PixelFormat>(pf);
+    out->dedicated_allocation = (flags & 0x01u) != 0u;
+    out->is_optimal_image = (flags & 0x02u) != 0u;
+    out->has_semaphore_fd = (flags & 0x04u) != 0u;
+    out->semaphore_is_timeline = (flags & 0x08u) != 0u;
+    return true;
+}
+
+bool DecodeWireImuPayload(const uint8_t* data, size_t size, WireImuPayload* out) {
+    if (!data || !out) return false;
+    *out = WireImuPayload{};
+    ByteReader r(data, size);
+    if (!r.ReadU64(&out->run_batch) || !r.ReadU32(&out->stream_id) ||
+        !r.ReadU64(&out->sample_id) || !r.ReadU64(&out->sequence) ||
+        !r.ReadRationalTime(&out->sample_time_end) || !r.ReadF32(&out->accel_x) ||
+        !r.ReadF32(&out->accel_y) || !r.ReadF32(&out->accel_z)) {
+        return false;
+    }
+    if (r.Remaining() >= 12u) {
+        if (r.ReadF32(&out->gyro_x) && r.ReadF32(&out->gyro_y) && r.ReadF32(&out->gyro_z)) {
+            out->has_gyro = true;
+        }
+    }
+    return true;
+}
+
+bool DecodeWireImuPayload(const std::vector<uint8_t>& buf, WireImuPayload* out) {
+    return DecodeWireImuPayload(buf.data(), buf.size(), out);
+}
+
+bool DecodeWireGnssPayload(const uint8_t* data, size_t size, WireGnssPayload* out) {
+    if (!data || !out) return false;
+    *out = WireGnssPayload{};
+    ByteReader r(data, size);
+    if (!r.ReadU64(&out->run_batch) || !r.ReadU32(&out->stream_id) ||
+        !r.ReadU64(&out->sample_id) || !r.ReadU64(&out->sequence) ||
+        !r.ReadRationalTime(&out->sample_time_end) || !r.ReadF64(&out->lat_deg) ||
+        !r.ReadF64(&out->lon_deg) || !r.ReadF64(&out->height_m)) {
+        return false;
+    }
+    if (r.Remaining() >= 14u) {
+        uint8_t fix = 0, valid = 0;
+        if (r.ReadF32(&out->vel_east_mps) && r.ReadF32(&out->vel_north_mps) &&
+            r.ReadF32(&out->vel_up_mps) && r.ReadU8(&fix) && r.ReadU8(&valid)) {
+            out->has_velocity_and_fix = true;
+            out->fix_status = fix;
+            out->valid = (valid != 0u);
+        }
+    }
+    return true;
+}
+
+bool DecodeWireGnssPayload(const std::vector<uint8_t>& buf, WireGnssPayload* out) {
+    return DecodeWireGnssPayload(buf.data(), buf.size(), out);
+}
+
+bool DecodeWireGroundTruthPayload(const uint8_t* data, size_t size, WireGroundTruthPayload* out) {
+    if (!data || !out) return false;
+    *out = WireGroundTruthPayload{};
+    ByteReader r(data, size);
+    uint32_t box_count = 0;
+    if (!r.ReadU64(&out->run_batch) || !r.ReadU32(&out->stream_id) ||
+        !r.ReadU64(&out->sample_id) || !r.ReadU64(&out->sequence) ||
+        !r.ReadRationalTime(&out->sample_time_end) || !r.ReadU64(&out->snapshot_id) ||
+        !r.ReadU64(&out->state_version) || !r.ReadU32(&out->origin_version) ||
+        !r.ReadU32(&box_count) || box_count > 65536u) {
+        return false;
+    }
+    out->boxes.resize(box_count);
+    for (uint32_t i = 0; i < box_count; ++i) {
+        auto& b = out->boxes[i];
+        uint8_t flags = 0;
+        if (!r.ReadU32(&b.entity.id) || !r.ReadU32(&b.entity.generation) ||
+            !r.ReadString(&b.name) || !r.ReadU32(&b.semantic_class_id) ||
+            !r.ReadF32(&b.pos_x) || !r.ReadF32(&b.pos_y) || !r.ReadF32(&b.pos_z) ||
+            !r.ReadF32(&b.rot_x) || !r.ReadF32(&b.rot_y) || !r.ReadF32(&b.rot_z) ||
+            !r.ReadF32(&b.rot_w) || !r.ReadF32(&b.half_extent_x) ||
+            !r.ReadF32(&b.half_extent_y) || !r.ReadF32(&b.half_extent_z) ||
+            !r.ReadF32(&b.vel_x) || !r.ReadF32(&b.vel_y) || !r.ReadF32(&b.vel_z) ||
+            !r.ReadU8(&flags)) {
+            return false;
+        }
+        b.is_ego = (flags & 0x01u) != 0u;
+        b.is_static = (flags & 0x02u) != 0u;
+        b.occluded = (flags & 0x04u) != 0u;
+    }
+    return true;
+}
+
+bool DecodeWireGroundTruthPayload(const std::vector<uint8_t>& buf, WireGroundTruthPayload* out) {
+    return DecodeWireGroundTruthPayload(buf.data(), buf.size(), out);
 }
 
 }  // namespace gs

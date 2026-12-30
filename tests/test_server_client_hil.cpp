@@ -1312,3 +1312,284 @@ TEST(SyncBarrierTest, DisconnectReleasesControlAndLeasesAndSdkSurvivesSeqGapAndP
     }
     par_cv.notify_all();
 }
+
+// ============================================================================
+// T3-2 / T3-3 / T3-4: Zero-Copy SHM Peek/Release, SCM_RIGHTS FD Passing,
+//                     Persistent HilEdfSender & Slab-Pooled HilFrameAssembler
+// ============================================================================
+
+TEST(BufferLeasePoolTest, ShmZeroCopyPeekReleaseAndBackpressure) {
+    const std::string shm_name = "/gs_sim_zc_peek_" + std::to_string(::getpid());
+    ShmRingChannel producer;
+    ASSERT_EQ(producer.Create(shm_name, /*slot_count=*/2, /*slot_payload_bytes=*/1024),
+              SimErrorCode::kOk);
+    ShmRingChannel consumer;
+    ASSERT_EQ(consumer.Open(shm_name), SimErrorCode::kOk);
+
+    EXPECT_EQ(producer.PendingCount(), 0u);
+    EXPECT_EQ(producer.FreeCount(), 2u);
+
+    std::vector<uint8_t> p1(512, 0x3Au);
+    std::vector<uint8_t> p2(256, 0x7Cu);
+    std::vector<uint8_t> p3(128, 0xC5u);
+
+    ASSERT_EQ(producer.Push(p1.data(), static_cast<uint32_t>(p1.size()), 10), SimErrorCode::kOk);
+    ASSERT_EQ(producer.Push(p2.data(), static_cast<uint32_t>(p2.size()), 11), SimErrorCode::kOk);
+    EXPECT_EQ(producer.PendingCount(), 2u);
+    EXPECT_EQ(producer.FreeCount(), 0u);
+
+    // Explicit backpressure when ring is full.
+    EXPECT_EQ(producer.Push(p3.data(), static_cast<uint32_t>(p3.size()), 12),
+              SimErrorCode::kBufferPoolExhausted);
+
+    // Zero-copy Peek pins the slot until Release is called.
+    ShmSpan span1{};
+    ASSERT_EQ(consumer.Peek(&span1), SimErrorCode::kOk);
+    ASSERT_NE(span1.data, nullptr);
+    EXPECT_EQ(span1.size, p1.size());
+    EXPECT_EQ(span1.seq, 10u);
+    EXPECT_EQ(std::memcmp(span1.data, p1.data(), p1.size()), 0);
+
+    // Slot remains pinned before Release -> producer STILL sees backpressure!
+    EXPECT_EQ(producer.Push(p3.data(), static_cast<uint32_t>(p3.size()), 12),
+              SimErrorCode::kBufferPoolExhausted);
+
+    consumer.Release(span1);
+    EXPECT_EQ(producer.FreeCount(), 1u);
+
+    // Now producer can push p3 cleanly.
+    ASSERT_EQ(producer.Push(p3.data(), static_cast<uint32_t>(p3.size()), 12), SimErrorCode::kOk);
+
+    ShmSpan span2{};
+    ASSERT_EQ(consumer.Peek(&span2), SimErrorCode::kOk);
+    EXPECT_EQ(span2.seq, 11u);
+    EXPECT_EQ(span2.size, p2.size());
+    EXPECT_EQ(std::memcmp(span2.data, p2.data(), p2.size()), 0);
+    consumer.Release(span2);
+
+    ShmSpan span3{};
+    ASSERT_EQ(consumer.Peek(&span3), SimErrorCode::kOk);
+    EXPECT_EQ(span3.seq, 12u);
+    EXPECT_EQ(span3.size, p3.size());
+    EXPECT_EQ(std::memcmp(span3.data, p3.data(), p3.size()), 0);
+    consumer.Release(span3);
+
+    EXPECT_EQ(consumer.PendingCount(), 0u);
+    EXPECT_EQ(consumer.Peek(&span3), SimErrorCode::kNotFound);
+
+    consumer.Close();
+    producer.Close();
+}
+
+TEST(WireProtocolTest, UdsScmRightsFdPassingRoundTrip) {
+    const std::string sock_path = "/tmp/gs_sim_scm_test_" + std::to_string(::getpid()) + ".sock";
+    UnixDomainSocketServer srv;
+    ASSERT_EQ(srv.Listen(sock_path), SimErrorCode::kOk);
+
+    std::atomic<bool> srv_ok{false};
+    std::string received_mem_text;
+    uint64_t received_ev_val = 0;
+    WireExternalMemoryFdMsg received_meta{};
+
+    std::thread srv_thread([&]() {
+        auto conn = srv.Accept(5000);
+        if (!conn) return;
+        WireFrame rf{};
+        std::vector<int> fds;
+        if (conn->RecvFrameWithFds(&rf, &fds, 5000) != SimErrorCode::kOk) return;
+        if (rf.header.msg_type != WireMessageType::kExternalMemoryFd) {
+            for (int fd : fds) ::close(fd);
+            return;
+        }
+        if (!DecodeExternalMemoryFdMsg(rf.payload, &received_meta) || fds.size() != 2u) {
+            for (int fd : fds) ::close(fd);
+            return;
+        }
+        char buf[64] = {};
+        const ssize_t n = ::pread(fds[0], buf, sizeof(buf) - 1, 0);
+        if (n > 0) {
+            received_mem_text.assign(buf, static_cast<size_t>(n));
+        }
+        const ssize_t er = ::read(fds[1], &received_ev_val, sizeof(received_ev_val));
+        for (int fd : fds) ::close(fd);
+        srv_ok.store(n > 0 && er == static_cast<ssize_t>(sizeof(received_ev_val)));
+    });
+
+    auto cli = ConnectUnixDomainSocket(sock_path);
+    ASSERT_NE(cli, nullptr);
+
+    // Create POSIX memfd + eventfd via pipe/shm fallback (using shm_open + pipe so no extra headers needed).
+    const std::string tmp_shm = "/gs_sim_scm_mem_" + std::to_string(::getpid());
+    ::shm_unlink(tmp_shm.c_str());
+    int mem_fd = ::shm_open(tmp_shm.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    ASSERT_GE(mem_fd, 0);
+    ::shm_unlink(tmp_shm.c_str());
+    const char kPayload[] = "GS_SIM_SCM_RIGHTS_OPAQUE_FD_OK";
+    ASSERT_EQ(::ftruncate(mem_fd, 4096), 0);
+    ASSERT_EQ(::pwrite(mem_fd, kPayload, sizeof(kPayload) - 1, 0),
+              static_cast<ssize_t>(sizeof(kPayload) - 1));
+
+    int pipe_fds[2] = {-1, -1};
+    ASSERT_EQ(::pipe(pipe_fds), 0);
+    const uint64_t sem_token = 0xCAFEBABE12345678ULL;
+    ASSERT_EQ(::write(pipe_fds[1], &sem_token, sizeof(sem_token)),
+              static_cast<ssize_t>(sizeof(sem_token)));
+
+    WireExternalMemoryFdMsg meta{};
+    meta.sensor_id = "front";
+    meta.stream_id = 7;
+    meta.sample_id = 42;
+    meta.size_bytes = 4096;
+    meta.width = 64;
+    meta.height = 64;
+    meta.stride_bytes = 256;
+    meta.pixel_format = PixelFormat::kRGBA32;
+    meta.dedicated_allocation = true;
+    meta.is_optimal_image = true;
+    meta.has_semaphore_fd = true;
+    meta.semaphore_is_timeline = true;
+    meta.semaphore_value = 99;
+
+    WireFrame wf{};
+    wf.header.msg_type = WireMessageType::kExternalMemoryFd;
+    wf.header.request_id = 1;
+    wf.header.run_id = 1;
+    wf.payload = EncodeExternalMemoryFdMsg(meta);
+
+    ASSERT_EQ(cli->SendFrameWithFds(wf, {mem_fd, pipe_fds[0]}), SimErrorCode::kOk);
+    ::close(mem_fd);
+    ::close(pipe_fds[0]);
+    ::close(pipe_fds[1]);
+
+    srv_thread.join();
+    EXPECT_TRUE(srv_ok.load());
+    EXPECT_EQ(received_mem_text.substr(0, sizeof(kPayload) - 1), std::string(kPayload));
+    EXPECT_EQ(received_ev_val, sem_token);
+    EXPECT_EQ(received_meta.sensor_id, "front");
+    EXPECT_TRUE(received_meta.dedicated_allocation);
+    EXPECT_TRUE(received_meta.is_optimal_image);
+    EXPECT_TRUE(received_meta.semaphore_is_timeline);
+    EXPECT_EQ(received_meta.semaphore_value, 99u);
+}
+
+TEST(HilPipelineTest, PersistentEdfSenderAndSlabPoolAssemblerAndInvalidSample) {
+    // 1. Persistent HilEdfSender preserves link_free_ns_ across steps & tracks high watermark.
+    HilEdfSender sender(/*max_queue_size=*/8, /*high_watermark=*/2);
+    for (uint32_t i = 0; i < 3; ++i) {
+        HilSendTask t{};
+        t.frame_group_id = 1;
+        t.stream_id = 100 + i;
+        t.camera_id = "cam" + std::to_string(i);
+        t.sample_id = i + 1;
+        t.stream_seq = i + 1;
+        t.deadline_ns = 1000000000LL;
+        t.priority = i;
+        t.ready_wall_ns = 1000LL;
+        t.effective_bit_rate_bps = 1000000000ULL;  // 1 Gbps
+        t.payload.assign(10000, static_cast<uint8_t>(i + 1));
+        ASSERT_EQ(sender.Enqueue(std::move(t), 1000LL), SimErrorCode::kOk);
+    }
+    EXPECT_TRUE(sender.HighWatermarkReached());
+    EXPECT_GE(sender.HighWatermarkHitCount(), 1u);
+
+    HilSendRecord r1{}, r2{}, r3{};
+    ASSERT_TRUE(sender.DispatchNext(1000LL, &r1));
+    const int64_t free_after_1 = sender.LinkFreeNs();
+    EXPECT_GT(free_after_1, 1000LL);
+    ASSERT_TRUE(sender.DispatchNext(1000LL, &r2));
+    EXPECT_GT(sender.LinkFreeNs(), free_after_1);
+    EXPECT_GE(r2.send_start_ns, free_after_1);
+    ASSERT_TRUE(sender.DispatchNext(1000LL, &r3));
+    EXPECT_GT(sender.LinkFreeNs(), r2.send_finish_ns);
+
+    // 2. Slab-pooled HilFrameAssembler reuses pre-allocated buffers across groups & handles invalid sample.
+    HilStreamCatalog cat;
+    cat.run_batch = 1;
+    cat.sync_group_id = 1;
+    cat.strict_mode = false;
+    HilStreamSpec sp{};
+    sp.camera_id = "front";
+    sp.stream_id = 101;
+    sp.bit_index = 0;
+    sp.rate_num = 30;
+    sp.rate_den = 1;
+    sp.width = 64;
+    sp.height = 64;
+    sp.pixel_format = PixelFormat::kRGB24;
+    sp.stride_bytes = 64 * 3;
+    sp.frame_bytes = 64 * 64 * 3;
+    ASSERT_EQ(cat.AddStream(sp), SimErrorCode::kOk);
+    ASSERT_EQ(cat.Freeze(), SimErrorCode::kOk);
+
+    HilFrameAssembler assembler(cat, 8);
+    PtpClockStatus ptp{};
+    ptp.locked = true;
+    ptp.mapping_version = 1;
+    assembler.SetPtpStatus(ptp);
+
+    std::vector<uint8_t> frame_bytes(sp.frame_bytes, 0x5Au);
+    const uint32_t crc = HilEdfSender::ComputeChecksum(frame_bytes);
+
+    auto run_group = [&](uint64_t gid, bool recycle) {
+        FrameGroupManifest man{};
+        man.key = {1, 1, gid, RationalTime(static_cast<int64_t>(gid), 30)};
+        man.release_wall_ns = static_cast<int64_t>(gid) * 10000000LL;
+        man.due_stream_bitmap = 1ULL;
+        ASSERT_EQ(assembler.RegisterExpectedGroup(man), SimErrorCode::kOk);
+        assembler.MarkGroupReleased(gid, man.release_wall_ns);
+
+        HilFrameFragment meta{};
+        meta.key = man.key;
+        meta.camera_id = sp.camera_id;
+        meta.stream_id = sp.stream_id;
+        meta.sample_id = gid;
+        meta.stream_seq = gid;
+        meta.pacing_version = 1;
+        meta.config_version = 1;
+        meta.calibration_version = 1;
+        meta.pixel_format = sp.pixel_format;
+        meta.width = sp.width;
+        meta.height = sp.height;
+        meta.stride_bytes = sp.stride_bytes;
+        meta.total_bytes = sp.frame_bytes;
+        meta.fragment_offset = 0;
+        meta.fragment_length = sp.frame_bytes;
+        meta.stream_checksum = crc;
+        meta.sample_valid = true;
+
+        ASSERT_EQ(assembler.IngestFragmentView(meta, frame_bytes.data(), frame_bytes.size(),
+                                               man.release_wall_ns + 1000000LL),
+                  SimErrorCode::kOk);
+        auto groups = assembler.TakeDeliveredGroups();
+        ASSERT_EQ(groups.size(), 1u);
+        EXPECT_EQ(groups[0].streams.at(sp.stream_id).data, frame_bytes);
+        if (recycle) {
+            assembler.RecycleFrameGroup(std::move(groups[0]));
+        }
+        auto acks = assembler.TakeDeliveryAcks();
+        ASSERT_EQ(acks.size(), 1u);
+        EXPECT_EQ(acks[0].status, SimErrorCode::kOk);
+    };
+
+    run_group(1, /*recycle=*/true);
+    EXPECT_GE(assembler.BufferPoolAvailable(), 1u);
+    run_group(2, /*recycle=*/true);
+    EXPECT_GE(assembler.BufferPoolHits(), 1u);
+
+    // 3. Explicit sample_valid = false fragment (no fake 4096B pattern!) fails group cleanly.
+    FrameGroupManifest man3{};
+    man3.key = {1, 1, 3, RationalTime(3, 30)};
+    man3.release_wall_ns = 30000000LL;
+    man3.due_stream_bitmap = 1ULL;
+    ASSERT_EQ(assembler.RegisterExpectedGroup(man3), SimErrorCode::kOk);
+    assembler.MarkGroupReleased(3, man3.release_wall_ns);
+    HilFrameFragment inv = HilEdfSender::MakeInvalidFragment(man3, sp, 3, 3, 3);
+    EXPECT_FALSE(inv.sample_valid);
+    EXPECT_TRUE(inv.data.empty());
+    EXPECT_EQ(assembler.IngestFragment(inv, man3.release_wall_ns + 1000000LL),
+              SimErrorCode::kInvalidState);
+    EXPECT_TRUE(assembler.TakeDeliveredGroups().empty());
+    auto inv_acks = assembler.TakeDeliveryAcks();
+    ASSERT_EQ(inv_acks.size(), 1u);
+    EXPECT_NE(inv_acks[0].status, SimErrorCode::kOk);
+}
