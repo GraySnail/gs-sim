@@ -109,6 +109,11 @@ uint64_t ComputeSolveResultDigest(const SolveResult& result) {
     return h;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
 GsNativePhysicsBackend::GsNativePhysicsBackend(const SolverConfig& config,
                                                IMaterialDatabase* material_db)
     : config_(config), material_db_(material_db), system_(config, material_db) {}
@@ -387,5 +392,9 @@ std::unique_ptr<IPhysicsBackend> CreatePhysicsBackend(BackendKind kind,
     if (err_out) *err_out = SimErrorCode::kHardwareCapabilityMissing;
     return nullptr;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 }  // namespace gs

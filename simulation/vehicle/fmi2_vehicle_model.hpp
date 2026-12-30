@@ -12,6 +12,7 @@
 #include "engine/core/math/math_types.hpp"
 #include "engine/core/time/rational_time.hpp"
 #include "engine/core/types/common_types.hpp"
+#include "simulation/vehicle/four_wheel_dynamics.hpp"
 #include "simulation/vehicle/vehicle_dynamics.hpp"
 
 // ---------------------------------------------------------------------------
@@ -225,6 +226,13 @@ struct Fmi2VehicleVariableMap {
     fmi2ValueReference vr_steer_rad = 2;
     fmi2ValueReference vr_road_mu = 3;
 
+    // Optional terrain/road inputs (populated from modelDescription.xml when declared)
+    fmi2ValueReference vr_ground_z = 4;
+    fmi2ValueReference vr_ground_slope_x = 5;
+    fmi2ValueReference vr_ground_slope_y = 6;
+    fmi2ValueReference vr_ground_pitch = 7;
+    fmi2ValueReference vr_ground_roll = 8;
+
     // Outputs
     fmi2ValueReference vr_x = 10;
     fmi2ValueReference vr_y = 11;
@@ -266,6 +274,24 @@ struct Fmi2VehicleConfig {
     double start_time_s = 0.0;
 };
 
+// Complete checkpoint state for FMI 2.0 Co-Simulation vehicle model (cached chassis + optional binary FMU state).
+struct Fmi2CheckpointState {
+    bool initialized = false;
+    float road_mu = 0.95f;
+    bool has_last_ground_contact = false;
+    WheelGroundContact last_ground_contact{};
+    float last_ground_slope_x = 0.0f;
+    float last_ground_slope_y = 0.0f;
+    double last_fmu_raw_z = 0.0;
+    bool fmu_faulted = false;
+    bool fmu_fatal = false;
+    fmi2Status last_status = fmi2OK;
+    std::string last_error;
+    VehicleChassisState chassis_state{};
+    bool has_fmu_state_blob = false;
+    std::vector<uint8_t> fmu_state_blob;
+};
+
 // Standard FMI 2.0 Co-Simulation vehicle model adapter implementing IVehicleDynamicsModel.
 // Dynamically loads Linux x86_64 FMU shared libraries via dlopen() with zero external deps.
 class Fmi2VehicleDynamicsModel final : public IVehicleDynamicsModel {
@@ -299,6 +325,13 @@ public:
     void SetRoadFriction(float mu) { road_mu_ = mu; }
     float RoadFriction() const { return road_mu_; }
 
+    // Optional terrain/road contact query hook (feeds elevation, slope, and friction into FMU).
+    void SetGroundQueryCallback(GroundContactQueryFn cb);
+    const WheelGroundContact& LastGroundContact() const { return last_ground_contact_; }
+    bool HasLastGroundContact() const { return has_last_ground_contact_; }
+    float LastGroundSlopeX() const { return last_ground_slope_x_; }
+    float LastGroundSlopeY() const { return last_ground_slope_y_; }
+
     std::string ModelName() const override {
         return model_name_.empty() ? "fmi2/co_simulation" : ("fmi2/" + model_name_);
     }
@@ -311,8 +344,16 @@ public:
 
     const VehicleChassisState& State() const override { return state_; }
     void SetWheelFault(size_t wheel_index, bool fault) override;
+    void CommitSolvedState(const Transform3f& pose,
+                           const Vec3f& vel,
+                           const Vec3f& ang_vel) override;
 
     const Fmi2VehicleVariableMap& VariableMap() const { return config_.vr_map; }
+
+    // Checkpoint export/import (captures cached chassis state + native FMU binary blob when supported).
+    bool SupportsNativeFmuStateSerialization() const;
+    Fmi2CheckpointState ExportCheckpointState() const;
+    bool ImportCheckpointState(const Fmi2CheckpointState& cp, std::string* err_out = nullptr);
 
 private:
     void InitializeChassisState();
@@ -333,9 +374,21 @@ private:
     std::string resource_uri_;
     std::string temp_extract_dir_;
 
+    GroundContactQueryFn ground_query_cb_;
+    WheelGroundContact last_ground_contact_{};
+    bool has_last_ground_contact_ = false;
+    float last_ground_slope_x_ = 0.0f;
+    float last_ground_slope_y_ = 0.0f;
+    double last_fmu_raw_z_ = 0.0;
+
     // Optional variable presence & mutability flags (all true for direct .so; refined from XML)
     bool has_road_mu_ = true;
     bool road_mu_settable_in_step_ = true;
+    bool has_ground_z_ = false;
+    bool has_ground_slope_x_ = false;
+    bool has_ground_slope_y_ = false;
+    bool has_ground_pitch_ = false;
+    bool has_ground_roll_ = false;
     bool has_z_ = true;
     bool has_pitch_ = true;
     bool has_roll_ = true;
@@ -370,6 +423,12 @@ private:
     fmi2TerminateTYPE* fn_terminate_ = nullptr;
     fmi2FreeInstanceTYPE* fn_free_instance_ = nullptr;
     fmi2ResetTYPE* fn_reset_ = nullptr;
+    fmi2GetFMUstateTYPE* fn_get_fmu_state_ = nullptr;
+    fmi2SetFMUstateTYPE* fn_set_fmu_state_ = nullptr;
+    fmi2FreeFMUstateTYPE* fn_free_fmu_state_ = nullptr;
+    fmi2SerializedFMUstateSizeTYPE* fn_serialized_fmu_state_size_ = nullptr;
+    fmi2SerializeFMUstateTYPE* fn_serialize_fmu_state_ = nullptr;
+    fmi2DeSerializeFMUstateTYPE* fn_deserialize_fmu_state_ = nullptr;
 
     VehicleChassisState state_{};
 };

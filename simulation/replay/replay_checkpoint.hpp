@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
@@ -8,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "engine/core/math/math_types.hpp"
 #include "engine/core/time/rational_time.hpp"
 #include "engine/core/types/common_types.hpp"
 #include "simulation/scheduler/master_scheduler.hpp"
@@ -16,7 +18,7 @@ namespace gs {
 
 // Safe-boundary checkpoint payload (docs/simulation-runtime.md & docs/operations.md).
 // Persists logical time, run_batch, periodic task seqs, cross-step acquisition state,
-// per-stream next seqs, RNG seeds, serialized world/actor state blob, and config hash.
+// per-stream next seqs, RNG seeds, serialized world/actor state blob, config hash, and digest.
 struct CheckpointData {
     uint32_t schema_version = 1;
     RunBatchId run_batch = 0;
@@ -37,6 +39,9 @@ struct CheckpointData {
 
     bool recoverable = true;
     std::string non_recoverable_reason;
+    uint64_t state_digest = 0;
+
+    uint64_t ComputeStateDigest() const;
 
     nlohmann::json ToJsonObject() const;
     std::string ToJson() const;
@@ -80,6 +85,28 @@ struct ReplayRecord {
     std::map<std::string, double> continuous_fields;
 };
 
+// Per-actor pose sample inside a ReplayStepFrame.
+struct ReplayActorPose {
+    EntityId entity{};
+    std::string name;
+    Transform3f pose = Transform3f::Identity();
+    Vec3f velocity{};
+    double speed_mps = 0.0;
+};
+
+// Complete deterministic per-step replay frame capturing commands, ego/NPC poses,
+// traffic signal phases, and a canonical state digest.
+struct ReplayStepFrame {
+    uint64_t step_index = 0;
+    RationalTime sim_time{0, 1};
+    uint64_t state_digest = 0;
+    std::vector<ReplayActorPose> actor_poses;
+    std::map<std::string, uint8_t> signal_phases;
+    std::vector<ReplayInputEvent> step_commands;
+
+    uint64_t ComputeDigest() const;
+};
+
 struct ReplayDivergence {
     size_t record_index = 0;
     RationalTime event_time{0, 1};
@@ -97,8 +124,8 @@ struct ReplayDiffResult {
     std::vector<ReplayDivergence> divergences;
 };
 
-// Records timestamped inputs & authoritative outputs and diffs trajectories/events
-// by (event_time, actor, field), locating the exact first divergence.
+// Records timestamped inputs, per-step world frames (poses/signals/commands/digests),
+// and authoritative events; supports optional bounded ring mode and exact playback/diffing.
 class ReplayLog {
 public:
     uint64_t scenario_seed = 0;
@@ -108,10 +135,28 @@ public:
 
     std::vector<ReplayInputEvent> inputs;
     std::vector<ReplayRecord> records;
+    std::deque<ReplayStepFrame> frames;
+
+    // Optional bounded ring caps (0 = unbounded; >0 evicts oldest entries to bound RAM).
+    void SetMaxFrames(size_t max_frames);
+    size_t MaxFrames() const { return max_frames_; }
+    void SetMaxRecords(size_t max_records);
+    size_t MaxRecords() const { return max_records_; }
+    uint64_t DroppedFrameCount() const { return dropped_frames_; }
+    uint64_t TotalRecordedFrames() const { return total_recorded_frames_; }
 
     void RecordInput(ReplayInputEvent ev);
     void RecordEvent(ReplayRecord rec);
+    void RecordStepFrame(ReplayStepFrame frame);
     void Clear();
+
+    // Deterministic frame playback queries.
+    std::optional<ReplayStepFrame> ReplayFrameAt(RationalTime t) const;
+    std::optional<ReplayStepFrame> ReplayFrameAtOrBefore(RationalTime t) const;
+
+    // Verify this log against another log (checks both per-step frames and legacy records).
+    ReplayDiffResult VerifyAgainst(const ReplayLog& other,
+                                   double continuous_tolerance = 1e-6) const;
 
     nlohmann::json ToJsonObject() const;
     std::string ToJson() const;
@@ -123,6 +168,12 @@ public:
     static ReplayDiffResult Diff(const ReplayLog& expected,
                                  const ReplayLog& actual,
                                  double continuous_tolerance = 1e-6);
+
+private:
+    size_t max_frames_ = 0;
+    size_t max_records_ = 0;
+    uint64_t dropped_frames_ = 0;
+    uint64_t total_recorded_frames_ = 0;
 };
 
 // Manages per-stream deterministic RNG derivation from (scenario_seed, stream_id, sample_seq, sample_index)

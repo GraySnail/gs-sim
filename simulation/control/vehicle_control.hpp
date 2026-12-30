@@ -212,6 +212,37 @@ struct LatchStageResult {
     std::vector<uint64_t> rejected_audit_ids;
 };
 
+struct QueuedCommandCheckpoint {
+    uint64_t audit_id = 0;
+    uint64_t ingress_seq = 0;
+    int64_t receive_monotonic_ns = 0;
+    bool has_valid_until = true;
+    VehicleCommand cmd{};
+};
+
+struct VehicleControlCheckpointState {
+    RunBatchId run_batch = 1;
+    EntityId vehicle_id{};
+    bool vehicle_destroyed = false;
+
+    std::array<DomainAuthorityState, 5> authorities{};
+    LatchedDomainValues latched{};
+
+    uint64_t next_audit_id = 1;
+    uint64_t next_ingress_seq = 1;
+    uint64_t sync_frozen_ingress_seq = 0;
+    bool sync_step_active = false;
+
+    std::vector<std::pair<std::string, uint64_t>> seen_source_seq;
+    std::vector<QueuedCommandCheckpoint> pending_queue;
+    std::vector<QueuedCommandCheckpoint> stage01_candidates;
+    RationalTime stage01_boundary_time{};
+    bool stage01_prepared = false;
+
+    std::vector<IntraStepFeedbackSpec> intra_step_registrations;
+    std::vector<CommandAuditRecord> audit_log;
+};
+
 // Manages control command ingestion, deduplication, atomic validation, per-domain
 // authority handover, link-loss policy, Stage 01/06/07 cross-mode latching, and audit logs.
 class VehicleControlManager {
@@ -276,6 +307,11 @@ public:
 
     // Clear queues, dedup sets, and start a fresh run batch (Reset).
     void Reset(RunBatchId new_run_batch, EntityId new_vehicle_id = {});
+
+    // Complete deterministic checkpoint export/import (authorities, latched commands, queues, dedup, audits).
+    VehicleControlCheckpointState ExportCheckpointState() const;
+    bool ImportCheckpointState(const VehicleControlCheckpointState& cp,
+                               std::optional<RunBatchId> override_run_batch = std::nullopt);
 
     const LatchedDomainValues& Latched() const { return latched_; }
     const std::vector<CommandAuditRecord>& AuditLog() const { return audit_log_; }

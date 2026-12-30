@@ -841,4 +841,88 @@ CommandAuditRecord* VehicleControlManager::FindAuditRecordMutable(uint64_t audit
     return &audit_log_[it->second];
 }
 
+VehicleControlCheckpointState VehicleControlManager::ExportCheckpointState() const {
+    VehicleControlCheckpointState cp;
+    cp.run_batch = run_batch_;
+    cp.vehicle_id = vehicle_id_;
+    cp.vehicle_destroyed = vehicle_destroyed_;
+    for (size_t i = 0; i < 5; ++i) {
+        cp.authorities[i] = authorities_[i];
+    }
+    cp.latched = latched_;
+    cp.next_audit_id = next_audit_id_;
+    cp.next_ingress_seq = next_ingress_seq_;
+    cp.sync_frozen_ingress_seq = sync_frozen_ingress_seq_;
+    cp.sync_step_active = sync_step_active_;
+    cp.seen_source_seq.assign(seen_source_seq_.begin(), seen_source_seq_.end());
+
+    cp.pending_queue.reserve(pending_queue_.size());
+    for (const auto& q : pending_queue_) {
+        cp.pending_queue.push_back(QueuedCommandCheckpoint{
+            q.audit_id, q.ingress_seq, q.receive_monotonic_ns, q.has_valid_until, q.cmd});
+    }
+    cp.stage01_candidates.reserve(stage01_candidates_.size());
+    for (const auto& q : stage01_candidates_) {
+        cp.stage01_candidates.push_back(QueuedCommandCheckpoint{
+            q.audit_id, q.ingress_seq, q.receive_monotonic_ns, q.has_valid_until, q.cmd});
+    }
+    cp.stage01_boundary_time = stage01_boundary_time_;
+    cp.stage01_prepared = stage01_prepared_;
+    cp.intra_step_registrations = intra_step_registrations_;
+    cp.audit_log = audit_log_;
+    return cp;
+}
+
+bool VehicleControlManager::ImportCheckpointState(const VehicleControlCheckpointState& cp,
+                                                  std::optional<RunBatchId> override_run_batch) {
+    run_batch_ = override_run_batch.value_or(cp.run_batch);
+    if (cp.vehicle_id.IsValid()) {
+        vehicle_id_ = cp.vehicle_id;
+    }
+    vehicle_destroyed_ = cp.vehicle_destroyed;
+    for (size_t i = 0; i < 5; ++i) {
+        authorities_[i] = cp.authorities[i];
+        authorities_[i].domain = static_cast<ControlDomain>(i);
+    }
+    latched_ = cp.latched;
+    next_audit_id_ = std::max<uint64_t>(1, cp.next_audit_id);
+    next_ingress_seq_ = std::max<uint64_t>(1, cp.next_ingress_seq);
+    sync_frozen_ingress_seq_ = cp.sync_frozen_ingress_seq;
+    sync_step_active_ = cp.sync_step_active;
+
+    seen_source_seq_.clear();
+    seen_source_seq_.insert(cp.seen_source_seq.begin(), cp.seen_source_seq.end());
+
+    pending_queue_.clear();
+    pending_queue_.reserve(cp.pending_queue.size());
+    for (const auto& q : cp.pending_queue) {
+        QueuedCommand qc{q.audit_id, q.ingress_seq, q.receive_monotonic_ns, q.has_valid_until, q.cmd};
+        if (override_run_batch.has_value()) {
+            qc.cmd.run_batch = *override_run_batch;
+        }
+        pending_queue_.push_back(std::move(qc));
+    }
+
+    stage01_candidates_.clear();
+    stage01_candidates_.reserve(cp.stage01_candidates.size());
+    for (const auto& q : cp.stage01_candidates) {
+        QueuedCommand qc{q.audit_id, q.ingress_seq, q.receive_monotonic_ns, q.has_valid_until, q.cmd};
+        if (override_run_batch.has_value()) {
+            qc.cmd.run_batch = *override_run_batch;
+        }
+        stage01_candidates_.push_back(std::move(qc));
+    }
+    stage01_boundary_time_ = cp.stage01_boundary_time;
+    stage01_prepared_ = cp.stage01_prepared;
+    intra_step_registrations_ = cp.intra_step_registrations;
+
+    audit_log_ = cp.audit_log;
+    audit_index_.clear();
+    audit_index_.reserve(audit_log_.size() + 64);
+    for (size_t i = 0; i < audit_log_.size(); ++i) {
+        audit_index_[audit_log_[i].audit_id] = i;
+    }
+    return true;
+}
+
 }  // namespace gs

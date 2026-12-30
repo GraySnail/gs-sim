@@ -13,6 +13,7 @@
 #include "engine/core/time/rational_time.hpp"
 #include "engine/core/types/common_types.hpp"
 #include "simulation/sampling/state_sampling_service.hpp"
+#include "simulation/snapshot/world_checkpoint.hpp"
 
 namespace gs {
 

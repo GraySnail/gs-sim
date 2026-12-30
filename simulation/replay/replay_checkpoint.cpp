@@ -58,9 +58,11 @@ std::string FormatDouble(double v) {
 
 }  // namespace
 
-nlohmann::json CheckpointData::ToJsonObject() const {
+namespace {
+
+nlohmann::json BuildCheckpointPayloadJson(const CheckpointData& cp) {
     nlohmann::json tasks_json = nlohmann::json::array();
-    for (const auto& t : periodic_tasks) {
+    for (const auto& t : cp.periodic_tasks) {
         tasks_json.push_back({
             {"handle_id", t.handle_id},
             {"generation", t.generation},
@@ -75,11 +77,13 @@ nlohmann::json CheckpointData::ToJsonObject() const {
             {"occurrence_count", t.occurrence_count},
             {"active", t.active},
             {"label", t.label},
+            {"next_fire_num", t.next_fire_time.num},
+            {"next_fire_den", t.next_fire_time.den},
         });
     }
 
     nlohmann::json oneshots_json = nlohmann::json::array();
-    for (const auto& os : pending_oneshot_events) {
+    for (const auto& os : cp.pending_oneshot_events) {
         oneshots_json.push_back({
             {"handle_id", os.handle_id},
             {"generation", os.generation},
@@ -89,30 +93,144 @@ nlohmann::json CheckpointData::ToJsonObject() const {
             {"stable_task_id", os.stable_task_id},
             {"intra_task_seq", os.intra_task_seq},
             {"label", os.label},
+            {"callback_key", os.callback_key.empty() ? os.label : os.callback_key},
         });
     }
 
     return nlohmann::json{
-        {"schema_version", schema_version},
-        {"run_batch", run_batch},
-        {"logical_time_num", logical_time.num},
-        {"logical_time_den", logical_time.den},
-        {"logical_origin_num", logical_origin.num},
-        {"logical_origin_den", logical_origin.den},
-        {"step_index", step_index},
-        {"auto_interval_index", auto_interval_index},
-        {"config_hash", config_hash},
-        {"config_version", config_version},
-        {"scenario_seed", scenario_seed},
-        {"rng_stream_seeds", rng_stream_seeds},
+        {"schema_version", cp.schema_version},
+        {"run_batch", cp.run_batch},
+        {"logical_time_num", cp.logical_time.num},
+        {"logical_time_den", cp.logical_time.den},
+        {"logical_origin_num", cp.logical_origin.num},
+        {"logical_origin_den", cp.logical_origin.den},
+        {"step_index", cp.step_index},
+        {"auto_interval_index", cp.auto_interval_index},
+        {"config_hash", cp.config_hash},
+        {"config_version", cp.config_version},
+        {"scenario_seed", cp.scenario_seed},
+        {"rng_stream_seeds", cp.rng_stream_seeds},
         {"periodic_tasks", std::move(tasks_json)},
         {"pending_oneshot_events", std::move(oneshots_json)},
-        {"cross_step_acquisitions", cross_step_acquisitions},
-        {"stream_next_seqs", stream_next_seqs},
-        {"world_state_blob", world_state_blob},
-        {"recoverable", recoverable},
-        {"non_recoverable_reason", non_recoverable_reason},
+        {"cross_step_acquisitions", cp.cross_step_acquisitions},
+        {"stream_next_seqs", cp.stream_next_seqs},
+        {"world_state_blob", cp.world_state_blob},
+        {"recoverable", cp.recoverable},
+        {"non_recoverable_reason", cp.non_recoverable_reason},
     };
+}
+
+nlohmann::json ReplayInputToJson(const ReplayInputEvent& in) {
+    return {
+        {"logical_time_num", in.logical_time.num},
+        {"logical_time_den", in.logical_time.den},
+        {"arrival_order", in.arrival_order},
+        {"effective_time_num", in.effective_time.num},
+        {"effective_time_den", in.effective_time.den},
+        {"source", in.source},
+        {"seq", in.seq},
+        {"event_type", in.event_type},
+        {"payload", in.payload},
+        {"timed_out", in.timed_out},
+    };
+}
+
+ReplayInputEvent ReplayInputFromJson(const nlohmann::json& ji) {
+    ReplayInputEvent ev;
+    ev.logical_time = RationalTime(ji.at("logical_time_num").get<int64_t>(),
+                                   ji.at("logical_time_den").get<int64_t>());
+    ev.arrival_order = ji.at("arrival_order").get<uint64_t>();
+    ev.effective_time = RationalTime(ji.at("effective_time_num").get<int64_t>(),
+                                     ji.at("effective_time_den").get<int64_t>());
+    ev.source = ji.at("source").get<std::string>();
+    ev.seq = ji.at("seq").get<uint64_t>();
+    ev.event_type = ji.at("event_type").get<std::string>();
+    ev.payload = ji.at("payload").get<std::string>();
+    ev.timed_out = ji.at("timed_out").get<bool>();
+    return ev;
+}
+
+nlohmann::json ReplayFramePayloadToJson(const ReplayStepFrame& f) {
+    nlohmann::json poses = nlohmann::json::array();
+    for (const auto& p : f.actor_poses) {
+        poses.push_back({
+            {"id", p.entity.id},
+            {"gen", p.entity.generation},
+            {"name", p.name},
+            {"pos", {p.pose.translation.x, p.pose.translation.y, p.pose.translation.z}},
+            {"rot", {p.pose.rotation.x, p.pose.rotation.y, p.pose.rotation.z, p.pose.rotation.w}},
+            {"vel", {p.velocity.x, p.velocity.y, p.velocity.z}},
+            {"speed", p.speed_mps},
+        });
+    }
+    nlohmann::json cmds = nlohmann::json::array();
+    for (const auto& c : f.step_commands) {
+        cmds.push_back(ReplayInputToJson(c));
+    }
+    return {
+        {"step_index", f.step_index},
+        {"sim_time_num", f.sim_time.num},
+        {"sim_time_den", f.sim_time.den},
+        {"actor_poses", std::move(poses)},
+        {"signal_phases", f.signal_phases},
+        {"step_commands", std::move(cmds)},
+    };
+}
+
+ReplayStepFrame ReplayFrameFromJson(const nlohmann::json& jf) {
+    ReplayStepFrame f;
+    f.step_index = jf.value("step_index", uint64_t{0});
+    f.sim_time = RationalTime(jf.at("sim_time_num").get<int64_t>(),
+                              jf.at("sim_time_den").get<int64_t>());
+    f.state_digest = jf.value("state_digest", uint64_t{0});
+    if (jf.contains("actor_poses") && jf["actor_poses"].is_array()) {
+        for (const auto& jp : jf["actor_poses"]) {
+            ReplayActorPose ap;
+            ap.entity = EntityId{jp.value("id", uint32_t{0}), jp.value("gen", uint32_t{0})};
+            ap.name = jp.value("name", std::string());
+            if (jp.contains("pos") && jp["pos"].size() == 3) {
+                ap.pose.translation = {jp["pos"][0].get<float>(), jp["pos"][1].get<float>(),
+                                       jp["pos"][2].get<float>()};
+            }
+            if (jp.contains("rot") && jp["rot"].size() == 4) {
+                ap.pose.rotation = Quatf{jp["rot"][0].get<float>(), jp["rot"][1].get<float>(),
+                                         jp["rot"][2].get<float>(), jp["rot"][3].get<float>()};
+            }
+            if (jp.contains("vel") && jp["vel"].size() == 3) {
+                ap.velocity = {jp["vel"][0].get<float>(), jp["vel"][1].get<float>(),
+                               jp["vel"][2].get<float>()};
+            }
+            ap.speed_mps = jp.value("speed", 0.0);
+            f.actor_poses.push_back(std::move(ap));
+        }
+    }
+    if (jf.contains("signal_phases") && jf["signal_phases"].is_object()) {
+        f.signal_phases = jf["signal_phases"].get<std::map<std::string, uint8_t>>();
+    }
+    if (jf.contains("step_commands") && jf["step_commands"].is_array()) {
+        for (const auto& jc : jf["step_commands"]) {
+            f.step_commands.push_back(ReplayInputFromJson(jc));
+        }
+    }
+    if (f.state_digest == 0) {
+        f.state_digest = f.ComputeDigest();
+    }
+    return f;
+}
+
+}  // namespace
+
+uint64_t CheckpointData::ComputeStateDigest() const {
+    const std::string canonical = BuildCheckpointPayloadJson(*this).dump();
+    return Fnv1a64(reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size());
+}
+
+nlohmann::json CheckpointData::ToJsonObject() const {
+    nlohmann::json j = BuildCheckpointPayloadJson(*this);
+    const std::string canonical = j.dump();
+    const uint64_t digest = Fnv1a64(reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size());
+    j["state_digest"] = digest;
+    return j;
 }
 
 std::string CheckpointData::ToJson() const {
@@ -165,6 +283,8 @@ std::optional<CheckpointData> CheckpointData::FromJsonObject(const nlohmann::jso
             t.occurrence_count = jt.at("occurrence_count").get<uint64_t>();
             t.active = jt.at("active").get<bool>();
             t.label = jt.value("label", std::string());
+            t.next_fire_time = RationalTime(jt.value("next_fire_num", int64_t{0}),
+                                            std::max<int64_t>(1, jt.value("next_fire_den", int64_t{1})));
             cp.periodic_tasks.push_back(std::move(t));
         }
 
@@ -180,8 +300,20 @@ std::optional<CheckpointData> CheckpointData::FromJsonObject(const nlohmann::jso
                 os.stable_task_id = jo.at("stable_task_id").get<uint64_t>();
                 os.intra_task_seq = jo.value("intra_task_seq", uint64_t{0});
                 os.label = jo.value("label", std::string());
+                os.callback_key = jo.value("callback_key", os.label);
                 cp.pending_oneshot_events.push_back(std::move(os));
             }
+        }
+        const uint64_t computed_digest = cp.ComputeStateDigest();
+        if (j.contains("state_digest") && j["state_digest"].is_number_unsigned()) {
+            const uint64_t stored_digest = j["state_digest"].get<uint64_t>();
+            if (stored_digest != 0 && stored_digest != computed_digest) {
+                if (error_out) *error_out = "CheckpointData state_digest mismatch";
+                return std::nullopt;
+            }
+            cp.state_digest = stored_digest;
+        } else {
+            cp.state_digest = computed_digest;
         }
         return cp;
     } catch (const std::exception& e) {
@@ -287,34 +419,105 @@ std::optional<CheckpointData> CheckpointData::LoadFromFile(const std::string& pa
     return FromJson(oss.str(), error_out);
 }
 
+uint64_t ReplayStepFrame::ComputeDigest() const {
+    const std::string canonical = ReplayFramePayloadToJson(*this).dump();
+    return Fnv1a64(reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size());
+}
+
+void ReplayLog::SetMaxFrames(size_t max_frames) {
+    max_frames_ = max_frames;
+    if (max_frames_ > 0) {
+        while (frames.size() > max_frames_) {
+            frames.pop_front();
+            ++dropped_frames_;
+        }
+    }
+}
+
+void ReplayLog::SetMaxRecords(size_t max_records) {
+    max_records_ = max_records;
+    if (max_records_ > 0) {
+        if (records.size() > max_records_) {
+            const size_t drop = records.size() - max_records_;
+            records.erase(records.begin(), records.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+        if (inputs.size() > max_records_) {
+            const size_t drop = inputs.size() - max_records_;
+            inputs.erase(inputs.begin(), inputs.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+    }
+}
+
 void ReplayLog::RecordInput(ReplayInputEvent ev) {
+    if (max_records_ > 0 && inputs.size() >= max_records_) {
+        inputs.erase(inputs.begin());
+    }
     inputs.push_back(std::move(ev));
 }
 
 void ReplayLog::RecordEvent(ReplayRecord rec) {
+    if (max_records_ > 0 && records.size() >= max_records_) {
+        records.erase(records.begin());
+    }
     records.push_back(std::move(rec));
+}
+
+void ReplayLog::RecordStepFrame(ReplayStepFrame frame) {
+    std::sort(frame.actor_poses.begin(), frame.actor_poses.end(),
+              [](const ReplayActorPose& a, const ReplayActorPose& b) {
+                  if (a.entity != b.entity) return a.entity < b.entity;
+                  return a.name < b.name;
+              });
+    if (frame.state_digest == 0) {
+        frame.state_digest = frame.ComputeDigest();
+    }
+    if (max_frames_ > 0 && frames.size() >= max_frames_) {
+        frames.pop_front();
+        ++dropped_frames_;
+    }
+    frames.push_back(std::move(frame));
+    ++total_recorded_frames_;
 }
 
 void ReplayLog::Clear() {
     inputs.clear();
     records.clear();
+    frames.clear();
+    dropped_frames_ = 0;
+    total_recorded_frames_ = 0;
+}
+
+std::optional<ReplayStepFrame> ReplayLog::ReplayFrameAt(RationalTime t) const {
+    if (frames.empty()) return std::nullopt;
+    auto it = std::lower_bound(
+        frames.begin(), frames.end(), t,
+        [](const ReplayStepFrame& f, const RationalTime& target) { return f.sim_time < target; });
+    if (it != frames.end() && it->sim_time == t) {
+        return *it;
+    }
+    // Linear fallback in case frames were appended out of strict order.
+    for (const auto& f : frames) {
+        if (f.sim_time == t) return f;
+    }
+    return std::nullopt;
+}
+
+std::optional<ReplayStepFrame> ReplayLog::ReplayFrameAtOrBefore(RationalTime t) const {
+    if (frames.empty()) return std::nullopt;
+    auto it = std::upper_bound(
+        frames.begin(), frames.end(), t,
+        [](const RationalTime& target, const ReplayStepFrame& f) { return target < f.sim_time; });
+    if (it == frames.begin()) {
+        return std::nullopt;
+    }
+    --it;
+    return *it;
 }
 
 nlohmann::json ReplayLog::ToJsonObject() const {
     nlohmann::json j_inputs = nlohmann::json::array();
     for (const auto& in : inputs) {
-        j_inputs.push_back({
-            {"logical_time_num", in.logical_time.num},
-            {"logical_time_den", in.logical_time.den},
-            {"arrival_order", in.arrival_order},
-            {"effective_time_num", in.effective_time.num},
-            {"effective_time_den", in.effective_time.den},
-            {"source", in.source},
-            {"seq", in.seq},
-            {"event_type", in.event_type},
-            {"payload", in.payload},
-            {"timed_out", in.timed_out},
-        });
+        j_inputs.push_back(ReplayInputToJson(in));
     }
 
     nlohmann::json j_records = nlohmann::json::array();
@@ -330,13 +533,25 @@ nlohmann::json ReplayLog::ToJsonObject() const {
         });
     }
 
+    nlohmann::json j_frames = nlohmann::json::array();
+    for (const auto& f : frames) {
+        nlohmann::json jf = ReplayFramePayloadToJson(f);
+        jf["state_digest"] = f.state_digest;
+        j_frames.push_back(std::move(jf));
+    }
+
     return nlohmann::json{
         {"scenario_seed", scenario_seed},
         {"config_hash", config_hash},
         {"run_batch", run_batch},
         {"stepping_mode", static_cast<uint8_t>(stepping_mode)},
+        {"max_frames", max_frames_},
+        {"max_records", max_records_},
+        {"dropped_frames", dropped_frames_},
+        {"total_recorded_frames", total_recorded_frames_},
         {"inputs", std::move(j_inputs)},
         {"records", std::move(j_records)},
+        {"frames", std::move(j_frames)},
     };
 }
 
@@ -353,20 +568,13 @@ std::optional<ReplayLog> ReplayLog::FromJson(const std::string& json_str,
         log.config_hash = j.at("config_hash").get<std::string>();
         log.run_batch = j.at("run_batch").get<RunBatchId>();
         log.stepping_mode = static_cast<SteppingMode>(j.at("stepping_mode").get<uint8_t>());
+        log.max_frames_ = j.value("max_frames", size_t{0});
+        log.max_records_ = j.value("max_records", size_t{0});
+        log.dropped_frames_ = j.value("dropped_frames", uint64_t{0});
+        log.total_recorded_frames_ = j.value("total_recorded_frames", uint64_t{0});
 
         for (const auto& ji : j.at("inputs")) {
-            ReplayInputEvent ev;
-            ev.logical_time = RationalTime(ji.at("logical_time_num").get<int64_t>(),
-                                           ji.at("logical_time_den").get<int64_t>());
-            ev.arrival_order = ji.at("arrival_order").get<uint64_t>();
-            ev.effective_time = RationalTime(ji.at("effective_time_num").get<int64_t>(),
-                                             ji.at("effective_time_den").get<int64_t>());
-            ev.source = ji.at("source").get<std::string>();
-            ev.seq = ji.at("seq").get<uint64_t>();
-            ev.event_type = ji.at("event_type").get<std::string>();
-            ev.payload = ji.at("payload").get<std::string>();
-            ev.timed_out = ji.at("timed_out").get<bool>();
-            log.inputs.push_back(std::move(ev));
+            log.inputs.push_back(ReplayInputFromJson(ji));
         }
         for (const auto& jr : j.at("records")) {
             ReplayRecord rec;
@@ -381,11 +589,126 @@ std::optional<ReplayLog> ReplayLog::FromJson(const std::string& json_str,
                 jr.at("continuous_fields").get<std::map<std::string, double>>();
             log.records.push_back(std::move(rec));
         }
+        if (j.contains("frames") && j["frames"].is_array()) {
+            for (const auto& jf : j["frames"]) {
+                log.frames.push_back(ReplayFrameFromJson(jf));
+            }
+            if (log.total_recorded_frames_ < log.frames.size()) {
+                log.total_recorded_frames_ = log.frames.size();
+            }
+        }
         return log;
     } catch (const std::exception& e) {
         if (error_out) *error_out = e.what();
         return std::nullopt;
     }
+}
+
+ReplayDiffResult ReplayLog::VerifyAgainst(const ReplayLog& other,
+                                          double continuous_tolerance) const {
+    ReplayDiffResult res = Diff(*this, other, continuous_tolerance);
+
+    auto record_div = [&](ReplayDivergence div) {
+        res.identical = false;
+        if (!res.first_divergence.has_value()) {
+            res.first_divergence = div;
+        }
+        res.divergences.push_back(std::move(div));
+    };
+
+    const size_t min_frames = std::min(frames.size(), other.frames.size());
+    res.records_compared += min_frames;
+
+    for (size_t i = 0; i < min_frames; ++i) {
+        const ReplayStepFrame& e = frames[i];
+        const ReplayStepFrame& a = other.frames[i];
+
+        if (e.sim_time != a.sim_time) {
+            record_div({i, e.sim_time, "frame", "sim_time",
+                        e.sim_time.ToString(), a.sim_time.ToString(),
+                        "frame timestamp mismatch"});
+            continue;
+        }
+        if (continuous_tolerance == 0.0 && e.state_digest != a.state_digest) {
+            record_div({i, e.sim_time, "frame", "state_digest",
+                        std::to_string(e.state_digest), std::to_string(a.state_digest),
+                        "exact state_digest mismatch"});
+        }
+        if (e.signal_phases != a.signal_phases) {
+            record_div({i, e.sim_time, "signals", "signal_phases",
+                        std::to_string(e.signal_phases.size()),
+                        std::to_string(a.signal_phases.size()),
+                        "traffic signal phase map mismatch"});
+        }
+        if (e.step_commands.size() != a.step_commands.size()) {
+            record_div({i, e.sim_time, "commands", "step_commands.size",
+                        std::to_string(e.step_commands.size()),
+                        std::to_string(a.step_commands.size()),
+                        "step command count mismatch"});
+        } else {
+            for (size_t ci = 0; ci < e.step_commands.size(); ++ci) {
+                const auto& ec = e.step_commands[ci];
+                const auto& ac = a.step_commands[ci];
+                if (ec.source != ac.source || ec.seq != ac.seq ||
+                    ec.event_type != ac.event_type || ec.payload != ac.payload) {
+                    record_div({i, e.sim_time, ec.source, "step_command",
+                                ec.event_type + ":" + ec.payload,
+                                ac.event_type + ":" + ac.payload,
+                                "step command mismatch"});
+                }
+            }
+        }
+        if (e.actor_poses.size() != a.actor_poses.size()) {
+            record_div({i, e.sim_time, "actors", "actor_poses.size",
+                        std::to_string(e.actor_poses.size()),
+                        std::to_string(a.actor_poses.size()),
+                        "actor count mismatch in replay frame"});
+            continue;
+        }
+        for (size_t pi = 0; pi < e.actor_poses.size(); ++pi) {
+            const auto& ep = e.actor_poses[pi];
+            const auto& ap = a.actor_poses[pi];
+            const std::string actor_label = ep.name.empty()
+                                                ? ("entity_" + std::to_string(ep.entity.id))
+                                                : ep.name;
+            if (ep.entity != ap.entity) {
+                record_div({i, e.sim_time, actor_label, "entity_id",
+                            std::to_string(ep.entity.id), std::to_string(ap.entity.id),
+                            "actor entity id mismatch"});
+                continue;
+            }
+            auto check_val = [&](const char* field_name, double ev, double av) {
+                if (std::isnan(ev) != std::isnan(av) ||
+                    std::abs(ev - av) > continuous_tolerance) {
+                    record_div({i, e.sim_time, actor_label, field_name,
+                                FormatDouble(ev), FormatDouble(av),
+                                "actor continuous state exceeded tolerance"});
+                }
+            };
+            check_val("pos.x", ep.pose.translation.x, ap.pose.translation.x);
+            check_val("pos.y", ep.pose.translation.y, ap.pose.translation.y);
+            check_val("pos.z", ep.pose.translation.z, ap.pose.translation.z);
+            check_val("rot.x", ep.pose.rotation.x, ap.pose.rotation.x);
+            check_val("rot.y", ep.pose.rotation.y, ap.pose.rotation.y);
+            check_val("rot.z", ep.pose.rotation.z, ap.pose.rotation.z);
+            check_val("rot.w", ep.pose.rotation.w, ap.pose.rotation.w);
+            check_val("vel.x", ep.velocity.x, ap.velocity.x);
+            check_val("vel.y", ep.velocity.y, ap.velocity.y);
+            check_val("vel.z", ep.velocity.z, ap.velocity.z);
+            check_val("speed_mps", ep.speed_mps, ap.speed_mps);
+        }
+    }
+
+    if (frames.size() != other.frames.size()) {
+        const RationalTime t = (frames.size() > min_frames)
+                                   ? frames[min_frames].sim_time
+                                   : other.frames[min_frames].sim_time;
+        record_div({min_frames, t, "frame", "frame_count",
+                    std::to_string(frames.size()), std::to_string(other.frames.size()),
+                    "replay frame count mismatch"});
+    }
+
+    return res;
 }
 
 ReplayDiffResult ReplayLog::Diff(const ReplayLog& expected,

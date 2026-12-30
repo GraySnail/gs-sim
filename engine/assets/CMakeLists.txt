@@ -5,6 +5,7 @@ add_library(sim_assets
     bc_codec.cpp
     ../materials/material_database.cpp
     ../streaming/chunk_streamer.cpp
+    ../streaming/collision_chunk_streamer.cpp
 )
 
 target_include_directories(sim_assets PUBLIC

@@ -22,6 +22,61 @@ double ClampFiniteD(double v, double lo, double hi) {
     return std::clamp(v, lo, hi);
 }
 
+// Double-precision 3D rotation matrix R = Rz(yaw) * Ry(pitch) * Rx(roll) mapping body -> world ENU.
+struct Rotation3d {
+    double r00 = 1.0, r01 = 0.0, r02 = 0.0;
+    double r10 = 0.0, r11 = 1.0, r12 = 0.0;
+    double r20 = 0.0, r21 = 0.0, r22 = 1.0;
+
+    static Rotation3d FromEulerZYX(double roll, double pitch, double yaw) {
+        const double cr = std::cos(roll), sr = std::sin(roll);
+        const double cp = std::cos(pitch), sp = std::sin(pitch);
+        const double cy = std::cos(yaw), sy = std::sin(yaw);
+        Rotation3d m;
+        m.r00 = cy * cp;
+        m.r01 = cy * sp * sr - sy * cr;
+        m.r02 = cy * sp * cr + sy * sr;
+        m.r10 = sy * cp;
+        m.r11 = sy * sp * sr + cy * cr;
+        m.r12 = sy * sp * cr - cy * sr;
+        m.r20 = -sp;
+        m.r21 = cp * sr;
+        m.r22 = cp * cr;
+        return m;
+    }
+
+    Vec3d BodyToWorld(double x, double y, double z) const {
+        return {
+            r00 * x + r01 * y + r02 * z,
+            r10 * x + r11 * y + r12 * z,
+            r20 * x + r21 * y + r22 * z,
+        };
+    }
+
+    Vec3d WorldToBody(double x, double y, double z) const {
+        return {
+            r00 * x + r10 * y + r20 * z,
+            r01 * x + r11 * y + r21 * z,
+            r02 * x + r12 * y + r22 * z,
+        };
+    }
+};
+
+void ExtractEulerZYX(const Quatf& q_in, double& roll_out, double& pitch_out, double& yaw_out) {
+    const Quatf q = q_in.Normalized();
+    const double sinr_cosp = 2.0 * (static_cast<double>(q.w) * q.x + static_cast<double>(q.y) * q.z);
+    const double cosr_cosp = 1.0 - 2.0 * (static_cast<double>(q.x) * q.x + static_cast<double>(q.y) * q.y);
+    roll_out = std::atan2(sinr_cosp, cosr_cosp);
+
+    const double sinp = std::clamp(
+        2.0 * (static_cast<double>(q.w) * q.y - static_cast<double>(q.z) * q.x), -1.0, 1.0);
+    pitch_out = std::asin(sinp);
+
+    const double siny_cosp = 2.0 * (static_cast<double>(q.w) * q.z + static_cast<double>(q.x) * q.y);
+    const double cosy_cosp = 1.0 - 2.0 * (static_cast<double>(q.y) * q.y + static_cast<double>(q.z) * q.z);
+    yaw_out = std::atan2(siny_cosp, cosy_cosp);
+}
+
 bool IsStrictlyIncreasing(const std::vector<float>& axis) {
     if (axis.empty()) return false;
     if (!std::isfinite(axis.front())) return false;
@@ -507,15 +562,14 @@ std::unique_ptr<CalibratedFourWheelModel> CalibratedFourWheelModel::CreateFromYa
 
 void CalibratedFourWheelModel::InitializeEquilibrium(const Transform3f& initial_pose,
                                                      float initial_speed_mps) {
-    x_m_ = initial_pose.translation.x;
-    y_m_ = initial_pose.translation.y;
-    base_z_m_ = initial_pose.translation.z;
+    x_m_ = static_cast<double>(initial_pose.translation.x);
+    y_m_ = static_cast<double>(initial_pose.translation.y);
+    z_m_ = static_cast<double>(initial_pose.translation.z);
+    base_z_m_ = z_m_;
     z_heave_m_ = 0.0;
-    roll_rad_ = 0.0;
-    pitch_rad_ = 0.0;
 
-    Vec3f fwd = initial_pose.TransformDirection({1.0f, 0.0f, 0.0f});
-    yaw_rad_ = std::atan2(static_cast<double>(fwd.y), static_cast<double>(fwd.x));
+    ExtractEulerZYX(initial_pose.rotation, roll_rad_, pitch_rad_, yaw_rad_);
+    const Rotation3d rot_init = Rotation3d::FromEulerZYX(roll_rad_, pitch_rad_, yaw_rad_);
 
     vx_mps_ = static_cast<double>(initial_speed_mps);
     vy_mps_ = 0.0;
@@ -530,6 +584,8 @@ void CalibratedFourWheelModel::InitializeEquilibrium(const Transform3f& initial_
     const double L = std::max(0.5, static_cast<double>(profile_.WheelbaseM()));
     const double a = static_cast<double>(profile_.cg_to_front_axle_m);
     const double b = static_cast<double>(profile_.cg_to_rear_axle_m);
+    const double tf_half = 0.5 * static_cast<double>(profile_.track_front_m);
+    const double tr_half = 0.5 * static_cast<double>(profile_.track_rear_m);
     const double m_s = static_cast<double>(profile_.sprung_mass_kg);
 
     // Static per-corner vertical loads (sprung share + unsprung corner weight).
@@ -540,22 +596,27 @@ void CalibratedFourWheelModel::InitializeEquilibrium(const Transform3f& initial_
     static_corner_load_n_ = {fz_front, fz_front, fz_rear, fz_rear};
     wheel_fz_n_ = static_corner_load_n_;
 
+    const std::array<double, 4> wx = {a, a, -b, -b};
+    const std::array<double, 4> wy = {tf_half, -tf_half, tr_half, -tr_half};
+    const Vec3d v_world_init = rot_init.BodyToWorld(vx_mps_, vy_mps_, vz_mps_);
+
     for (int i = 0; i < 4; ++i) {
         double r_eff = std::max(
             0.1, static_cast<double>(ComputeEffectiveRollingRadiusM(tir_, static_corner_load_n_[i])));
         omega_radps_[i] = vx_mps_ / r_eff;
+        const Vec3d corner_off = rot_init.BodyToWorld(wx[i], wy[i], 0.0);
+        z_unsprung_m_[i] = z_m_ + corner_off.z;
+        vz_unsprung_mps_[i] = v_world_init.z;
     }
-    z_unsprung_m_ = {0.0, 0.0, 0.0, 0.0};
-    vz_unsprung_mps_ = {0.0, 0.0, 0.0, 0.0};
     susp_travel_m_ = {0.0f, 0.0f, 0.0f, 0.0f};
     abs_pressure_scale_ = {1.0f, 1.0f, 1.0f, 1.0f};
     wheel_grounded_ = {true, true, true, true};
 
     state_.pose_enu = initial_pose;
     state_.velocity_enu = {
-        static_cast<float>(vx_mps_ * std::cos(yaw_rad_)),
-        static_cast<float>(vx_mps_ * std::sin(yaw_rad_)),
-        0.0f,
+        static_cast<float>(v_world_init.x),
+        static_cast<float>(v_world_init.y),
+        static_cast<float>(v_world_init.z),
     };
     state_.body_velocity_mps = {static_cast<float>(vx_mps_), 0.0f, 0.0f};
     state_.speed_mps = static_cast<float>(std::abs(vx_mps_));
@@ -584,38 +645,51 @@ void CalibratedFourWheelModel::CommitSolvedState(const Transform3f& pose,
                                                  const Vec3f& ang_vel) {
     x_m_ = static_cast<double>(pose.translation.x);
     y_m_ = static_cast<double>(pose.translation.y);
-    base_z_m_ = static_cast<double>(pose.translation.z) - z_heave_m_;
+    z_m_ = static_cast<double>(pose.translation.z);
+    base_z_m_ = z_m_ - z_heave_m_;
 
-    Quatf q = pose.rotation.Normalized();
-    double sinr_cosp = 2.0 * (static_cast<double>(q.w) * q.x + static_cast<double>(q.y) * q.z);
-    double cosr_cosp = 1.0 - 2.0 * (static_cast<double>(q.x) * q.x + static_cast<double>(q.y) * q.y);
-    roll_rad_ = std::atan2(sinr_cosp, cosr_cosp);
+    const Quatf q = pose.rotation.Normalized();
+    ExtractEulerZYX(q, roll_rad_, pitch_rad_, yaw_rad_);
+    const Rotation3d rot = Rotation3d::FromEulerZYX(roll_rad_, pitch_rad_, yaw_rad_);
 
-    double sinp = std::clamp(
-        2.0 * (static_cast<double>(q.w) * q.y - static_cast<double>(q.z) * q.x), -1.0, 1.0);
-    pitch_rad_ = std::asin(sinp);
+    // Transform world-frame linear velocity and angular velocity into vehicle body frame (full 3D).
+    const Vec3d v_body = rot.WorldToBody(vel.x, vel.y, vel.z);
+    vx_mps_ = v_body.x;
+    vy_mps_ = v_body.y;
+    vz_mps_ = v_body.z;
 
-    double siny_cosp = 2.0 * (static_cast<double>(q.w) * q.z + static_cast<double>(q.x) * q.y);
-    double cosy_cosp = 1.0 - 2.0 * (static_cast<double>(q.y) * q.y + static_cast<double>(q.z) * q.z);
-    yaw_rad_ = std::atan2(siny_cosp, cosy_cosp);
+    const Vec3d w_body = rot.WorldToBody(ang_vel.x, ang_vel.y, ang_vel.z);
+    p_radps_ = w_body.x;
+    q_radps_ = w_body.y;
+    r_radps_ = w_body.z;
 
-    const double cy = std::cos(yaw_rad_);
-    const double sy = std::sin(yaw_rad_);
-    vx_mps_ = static_cast<double>(vel.x) * cy + static_cast<double>(vel.y) * sy;
-    vy_mps_ = -static_cast<double>(vel.x) * sy + static_cast<double>(vel.y) * cy;
-    vz_mps_ = static_cast<double>(vel.z);
-
-    p_radps_ = static_cast<double>(ang_vel.x);
-    q_radps_ = static_cast<double>(ang_vel.y);
-    r_radps_ = static_cast<double>(ang_vel.z);
+    // Re-anchor wheel unsprung world Z to match committed chassis pose + current suspension travel
+    // so collision corrections do not induce artificial spring compression spikes.
+    const double a = static_cast<double>(profile_.cg_to_front_axle_m);
+    const double b = static_cast<double>(profile_.cg_to_rear_axle_m);
+    const double tf_half = 0.5 * static_cast<double>(profile_.track_front_m);
+    const double tr_half = 0.5 * static_cast<double>(profile_.track_rear_m);
+    const std::array<double, 4> wx = {a, a, -b, -b};
+    const std::array<double, 4> wy = {tf_half, -tf_half, tr_half, -tr_half};
+    for (int i = 0; i < 4; ++i) {
+        const Vec3d corner_off = rot.BodyToWorld(wx[i], wy[i], 0.0);
+        z_unsprung_m_[i] = z_m_ + corner_off.z + static_cast<double>(susp_travel_m_[i]);
+        const double vz_corner =
+            static_cast<double>(vel.z) +
+            (static_cast<double>(ang_vel.x) * corner_off.y -
+             static_cast<double>(ang_vel.y) * corner_off.x);
+        vz_unsprung_mps_[i] = vz_corner;
+    }
 
     state_.pose_enu = pose;
+    state_.pose_enu.rotation = q;
     state_.velocity_enu = vel;
     state_.body_velocity_mps = {
         static_cast<float>(vx_mps_), static_cast<float>(vy_mps_), static_cast<float>(vz_mps_)
     };
     state_.angular_velocity_radps = ang_vel;
-    state_.speed_mps = static_cast<float>(std::hypot(vx_mps_, vy_mps_));
+    state_.speed_mps = static_cast<float>(
+        std::sqrt(vx_mps_ * vx_mps_ + vy_mps_ * vy_mps_ + vz_mps_ * vz_mps_));
     state_.is_stationary = state_.speed_mps < 1e-2f;
 }
 
@@ -693,29 +767,40 @@ void CalibratedFourWheelModel::IntegrateSubstep(double dt,
     wheel_steer_rad_ = {delta_fl, delta_fr, 0.0f, 0.0f};
     const float delta_avg = 0.5f * (delta_fl + delta_fr);
 
-    // 1b. Query 3D ground height, surface normal, and surface friction per wheel (defaults flat z=base_z_m_).
-    const double cy_now = std::cos(yaw_rad_);
-    const double sy_now = std::sin(yaw_rad_);
-    std::array<double, 4> z_ground_rel{0.0, 0.0, 0.0, 0.0};
+    // 1b. Query 3D ground height, surface normal, and surface friction per wheel using full 3D pose.
+    const Rotation3d rot_now = Rotation3d::FromEulerZYX(roll_rad_, pitch_rad_, yaw_rad_);
+    const Vec3d v_world_now = rot_now.BodyToWorld(vx_mps_, vy_mps_, vz_mps_);
+    const Vec3d w_world_now = rot_now.BodyToWorld(p_radps_, q_radps_, r_radps_);
+
+    std::array<Vec3d, 4> corner_off_world{};
+    std::array<double, 4> z_ground_world{base_z_m_, base_z_m_, base_z_m_, base_z_m_};
+    std::array<Vec3f, 4> wheel_ground_normal{
+        Vec3f{0.0f, 0.0f, 1.0f}, Vec3f{0.0f, 0.0f, 1.0f},
+        Vec3f{0.0f, 0.0f, 1.0f}, Vec3f{0.0f, 0.0f, 1.0f},
+    };
     std::array<float, 4> wheel_mu{road_mu_scale_, road_mu_scale_, road_mu_scale_, road_mu_scale_};
     std::array<bool, 4> wheel_has_ground{true, true, true, true};
     Vec3f avg_ground_normal{0.0f, 0.0f, 0.0f};
+    double ground_z_sum = 0.0;
     int grounded_normal_count = 0;
 
-    if (ground_query_cb_) {
-        for (int i = 0; i < 4; ++i) {
-            const float w_world_x = static_cast<float>(x_m_ + wx[i] * cy_now - wy[i] * sy_now);
-            const float w_world_y = static_cast<float>(y_m_ + wx[i] * sy_now + wy[i] * cy_now);
-            const float w_world_z = static_cast<float>(base_z_m_ + z_heave_m_);
+    for (int i = 0; i < 4; ++i) {
+        corner_off_world[i] = rot_now.BodyToWorld(wx[i], wy[i], 0.0);
+        if (ground_query_cb_) {
+            const float w_world_x = static_cast<float>(x_m_ + corner_off_world[i].x);
+            const float w_world_y = static_cast<float>(y_m_ + corner_off_world[i].y);
+            const float w_world_z = static_cast<float>(z_m_ + corner_off_world[i].z);
             WheelGroundContact gc = ground_query_cb_({w_world_x, w_world_y, w_world_z});
             wheel_has_ground[i] = gc.hit;
             if (gc.hit) {
-                z_ground_rel[i] = static_cast<double>(gc.height_m) - base_z_m_;
+                z_ground_world[i] = static_cast<double>(gc.height_m);
+                ground_z_sum += z_ground_world[i];
                 if (gc.friction_scale >= 0.0f) {
                     wheel_mu[i] = std::clamp(gc.friction_scale, 0.05f, 2.0f);
                 }
                 Vec3f n = gc.normal_enu.Normalized();
                 if (n.LengthSq() > 0.25f) {
+                    wheel_ground_normal[i] = n;
                     avg_ground_normal = avg_ground_normal + n;
                     ++grounded_normal_count;
                 }
@@ -724,20 +809,24 @@ void CalibratedFourWheelModel::IntegrateSubstep(double dt,
     }
     if (grounded_normal_count > 0) {
         avg_ground_normal = avg_ground_normal.Normalized();
+        base_z_m_ = ground_z_sum / static_cast<double>(grounded_normal_count);
     } else {
         avg_ground_normal = {0.0f, 0.0f, 1.0f};
     }
 
     // 2. Suspension & 4-wheel unsprung vertical DOFs -> exact dynamic Fz[i].
     // Positive compression s_i means wheel moves UP relative to sprung body corner.
+    std::array<double, 4> z_corner_world{};
+    std::array<double, 4> s_raw{};
     std::array<double, 4> s_comp{};
     std::array<double, 4> s_dot{};
     for (int i = 0; i < 4; ++i) {
-        // Right-handed ENU body corner vertical displacement:
-        //   z_corner = z_heave + y_i * roll - x_i * pitch
-        double z_corner = z_heave_m_ + wy[i] * roll_rad_ - wx[i] * pitch_rad_;
-        double vz_corner = vz_mps_ + wy[i] * p_radps_ - wx[i] * q_radps_;
-        s_comp[i] = std::clamp(z_unsprung_m_[i] - z_corner,
+        z_corner_world[i] = z_m_ + corner_off_world[i].z;
+        const double vz_corner =
+            v_world_now.z +
+            (w_world_now.x * corner_off_world[i].y - w_world_now.y * corner_off_world[i].x);
+        s_raw[i] = z_unsprung_m_[i] - z_corner_world[i];
+        s_comp[i] = std::clamp(s_raw[i],
                                -static_cast<double>(profile_.max_suspension_droop_m),
                                static_cast<double>(profile_.max_suspension_compression_m));
         s_dot[i] = vz_unsprung_mps_[i] - vz_corner;
@@ -781,19 +870,30 @@ void CalibratedFourWheelModel::IntegrateSubstep(double dt,
     const double c_tire = std::max(100.0, static_cast<double>(tir_.vertical_damping_nspm));
 
     for (int i = 0; i < 4; ++i) {
-        // Bump-stop progressive stiffness near travel limits.
+        // Bump-stop progressive stiffness near/beyond travel limits (uses unclamped s_raw).
         double f_bump = 0.0;
-        if (s_comp[i] > 0.85 * profile_.max_suspension_compression_m) {
-            f_bump = 5.0 * k_spring[i] * (s_comp[i] - 0.85 * profile_.max_suspension_compression_m);
-        } else if (s_comp[i] < -0.85 * profile_.max_suspension_droop_m) {
-            f_bump = 5.0 * k_spring[i] * (s_comp[i] + 0.85 * profile_.max_suspension_droop_m);
+        if (s_raw[i] > 0.85 * profile_.max_suspension_compression_m) {
+            f_bump = 5.0 * k_spring[i] * (s_raw[i] - 0.85 * profile_.max_suspension_compression_m);
+        } else if (s_raw[i] < -0.85 * profile_.max_suspension_droop_m) {
+            f_bump = 5.0 * k_spring[i] * (s_raw[i] + 0.85 * profile_.max_suspension_droop_m);
         }
         f_susp_delta[i] = k_spring[i] * s_comp[i] + c_damper[i] * s_dot[i] + f_arb[i] + f_bump;
 
-        // Tire vertical contact load Fz_i (static equilibrium + geometric link transfer + tire deflection).
-        const double tire_deflection_m = z_ground_rel[i] - z_unsprung_m_[i];
+        // Slope-aware tire contact load Fz_i: damp vertical velocity relative to the local
+        // ground surface plane so climbing smooth hills/ramps does not induce spurious tire drag.
+        const double tire_deflection_m = z_ground_world[i] - z_unsprung_m_[i];
+        const double vwx_world =
+            v_world_now.x + (w_world_now.y * corner_off_world[i].z - w_world_now.z * corner_off_world[i].y);
+        const double vwy_world =
+            v_world_now.y + (w_world_now.z * corner_off_world[i].x - w_world_now.x * corner_off_world[i].z);
+        const double nz_safe = std::max(0.25, static_cast<double>(wheel_ground_normal[i].z));
+        const double vz_ground_surface =
+            -(static_cast<double>(wheel_ground_normal[i].x) * vwx_world +
+              static_cast<double>(wheel_ground_normal[i].y) * vwy_world) / nz_safe;
+        const double vz_tire_rel = vz_unsprung_mps_[i] - vz_ground_surface;
+
         double fz_raw = static_cast<double>(static_corner_load_n_[i]) + dfz_geom[i] +
-                        k_tire * tire_deflection_m - c_tire * vz_unsprung_mps_[i];
+                        k_tire * tire_deflection_m - c_tire * vz_tire_rel;
         if (wheel_has_ground[i] && fz_raw > 1.0) {
             wheel_grounded_[i] = true;
             wheel_fz_n_[i] = static_cast<float>(std::min(fz_raw, 30000.0));
@@ -802,16 +902,17 @@ void CalibratedFourWheelModel::IntegrateSubstep(double dt,
             wheel_fz_n_[i] = 0.0f;
         }
 
-        // Integrate unsprung mass vertical DOF:
-        // Geometric link load transfer dfz_geom[i] bypasses the suspension spring, so the
-        // compliant contact delta driving the unsprung mass is (Fz - Fz_static - dfz_geom_eff).
+        // Integrate unsprung mass vertical DOF in absolute world Z, bounded only by physical
+        // suspension travel relative to the sprung body corner (no +-0.5m world-altitude clip!).
         const double dfz_geom_eff = wheel_grounded_[i] ? dfz_geom[i] : 0.0;
         double f_net_u = (static_cast<double>(wheel_fz_n_[i]) -
                           static_cast<double>(static_corner_load_n_[i]) - dfz_geom_eff) -
                          f_susp_delta[i];
         double az_u = f_net_u / std::max(5.0, m_unsprung[i]);
-        vz_unsprung_mps_[i] = ClampFiniteD(vz_unsprung_mps_[i] + az_u * dt, -5.0, 5.0);
-        z_unsprung_m_[i] = ClampFiniteD(z_unsprung_m_[i] + vz_unsprung_mps_[i] * dt, -0.5, 0.5);
+        vz_unsprung_mps_[i] = ClampFiniteD(vz_unsprung_mps_[i] + az_u * dt, -50.0, 50.0);
+        const double z_u_min = z_corner_world[i] - static_cast<double>(profile_.max_suspension_droop_m) - 0.25;
+        const double z_u_max = z_corner_world[i] + static_cast<double>(profile_.max_suspension_compression_m) + 0.25;
+        z_unsprung_m_[i] = ClampFiniteD(z_unsprung_m_[i] + vz_unsprung_mps_[i] * dt, z_u_min, z_u_max);
     }
 
     // 3. Compute drivetrain motor torque from 2D LUT (throttle x motor RPM) + TCS.
@@ -1076,43 +1177,19 @@ void CalibratedFourWheelModel::IntegrateSubstep(double dt,
         fy_body_sum -= f_aero_drag * (vy_mps_ / v_speed);
     }
 
-    // Slope gravity force projected onto ground plane (zero on flat normal {0,0,1})
-    const double g_tan_x_enu = kGravity * static_cast<double>(avg_ground_normal.z) *
-                               static_cast<double>(avg_ground_normal.x);
-    const double g_tan_y_enu = kGravity * static_cast<double>(avg_ground_normal.z) *
-                               static_cast<double>(avg_ground_normal.y);
-    const double g_body_x = g_tan_x_enu * cy_now + g_tan_y_enu * sy_now;
-    const double g_body_y = -g_tan_x_enu * sy_now + g_tan_y_enu * cy_now;
-    fx_body_sum += m_total * g_body_x;
-    fy_body_sum += m_total * g_body_y;
+    // Slope gravity force projected onto ground plane and transformed into full 3D body frame.
+    const double gn_x = static_cast<double>(avg_ground_normal.x);
+    const double gn_y = static_cast<double>(avg_ground_normal.y);
+    const double gn_z = static_cast<double>(avg_ground_normal.z);
+    const double g_tan_x_enu = kGravity * gn_z * gn_x;
+    const double g_tan_y_enu = kGravity * gn_z * gn_y;
+    const double g_tan_z_enu = -kGravity * (1.0 - gn_z * gn_z);
+    const Vec3d g_tan_body = rot_now.WorldToBody(g_tan_x_enu, g_tan_y_enu, g_tan_z_enu);
+    fx_body_sum += m_total * g_tan_body.x;
+    fy_body_sum += m_total * g_tan_body.y;
 
     // 8. Integrate 6-DOF Sprung Body Equations
-    // Planar (vx, vy, yaw rate r) with body-frame Coriolis terms
-    const double ax_lin = fx_body_sum / m_total;
-    const double ay_lin = fy_body_sum / m_total;
-    ax_body_mps2_ = ax_lin;
-    ay_body_mps2_ = ay_lin;
-
-    const double vx_dot = ax_lin + r_radps_ * vy_mps_;
-    const double vy_dot = ay_lin - r_radps_ * vx_mps_;
-    const double r_dot = mz_yaw_sum / Izz;
-
-    vx_mps_ += vx_dot * dt;
-    vy_mps_ += vy_dot * dt;
-    r_radps_ += r_dot * dt;
-
-    // Clean full-stop hold when braking or in Park at near-zero velocity
-    if ((braking_requested || state_.parking_brake_engaged ||
-         state_.actual_gear == GearRequest::kPark) &&
-        std::abs(vx_mps_) < 0.08 && std::abs(vy_mps_) < 0.08 && throttle_eff < 0.01f) {
-        vx_mps_ = 0.0;
-        vy_mps_ = 0.0;
-        r_radps_ = 0.0;
-        omega_radps_ = {0.0, 0.0, 0.0, 0.0};
-    }
-
     // Heave, Roll (phi), Pitch (theta) coupled to dynamic longitudinal & lateral tire forces!
-    // Suspension forces acting upward on sprung body:
     double fz_susp_sum = 0.0;
     double mx_susp_sum = 0.0;
     double my_susp_sum = 0.0;
@@ -1142,31 +1219,64 @@ void CalibratedFourWheelModel::IntegrateSubstep(double dt,
     const double my_total = my_susp_sum - h_pitch_arm * prev_fx_total_n_ +
                             m_s * kGravity * h_pitch_arm * std::sin(pitch_rad_);
 
+    // Full 3D body-frame Newton-Euler linear & angular equations with Coriolis terms.
+    const double ax_lin = fx_body_sum / m_total;
+    const double ay_lin = fy_body_sum / m_total;
     const double az_heave = (fz_susp_sum - f_aero_down) / m_s;
+    ax_body_mps2_ = ax_lin;
+    ay_body_mps2_ = ay_lin;
     az_body_mps2_ = az_heave;
+
+    const double vx_dot = ax_lin + r_radps_ * vy_mps_ - q_radps_ * vz_mps_;
+    const double vy_dot = ay_lin + p_radps_ * vz_mps_ - r_radps_ * vx_mps_;
+    const double vz_dot = az_heave + q_radps_ * vx_mps_ - p_radps_ * vy_mps_;
     const double p_dot = mx_total / Ixx;
     const double q_dot = my_total / Iyy;
+    const double r_dot = mz_yaw_sum / Izz;
 
-    vz_mps_ = ClampFiniteD(vz_mps_ + az_heave * dt, -4.0, 4.0);
-    z_heave_m_ = ClampFiniteD(z_heave_m_ + vz_mps_ * dt, -0.5, 0.5);
+    vx_mps_ = ClampFiniteD(vx_mps_ + vx_dot * dt, -200.0, 200.0);
+    vy_mps_ = ClampFiniteD(vy_mps_ + vy_dot * dt, -100.0, 100.0);
+    vz_mps_ = ClampFiniteD(vz_mps_ + vz_dot * dt, -50.0, 50.0);
+    p_radps_ = ClampFiniteD(p_radps_ + p_dot * dt, -8.0, 8.0);
+    q_radps_ = ClampFiniteD(q_radps_ + q_dot * dt, -8.0, 8.0);
+    r_radps_ = ClampFiniteD(r_radps_ + r_dot * dt, -8.0, 8.0);
 
-    p_radps_ = ClampFiniteD(p_radps_ + p_dot * dt, -4.0, 4.0);
-    roll_rad_ = ClampFiniteD(roll_rad_ + p_radps_ * dt, -0.35, 0.35);
+    // Clean full-stop hold when braking or in Park at near-zero velocity
+    if ((braking_requested || state_.parking_brake_engaged ||
+         state_.actual_gear == GearRequest::kPark) &&
+        std::abs(vx_mps_) < 0.08 && std::abs(vy_mps_) < 0.08 && throttle_eff < 0.01f) {
+        vx_mps_ = 0.0;
+        vy_mps_ = 0.0;
+        r_radps_ = 0.0;
+        omega_radps_ = {0.0, 0.0, 0.0, 0.0};
+    }
 
-    q_radps_ = ClampFiniteD(q_radps_ + q_dot * dt, -4.0, 4.0);
-    pitch_rad_ = ClampFiniteD(pitch_rad_ + q_radps_ * dt, -0.25, 0.25);
+    // Exact ZYX Euler kinematic rates from body-frame (p, q, r), allowing steep ramps/banks up to +-45 deg.
+    const double s_phi = std::sin(roll_rad_);
+    const double c_phi = std::cos(roll_rad_);
+    const double c_theta = std::max(0.25, std::cos(pitch_rad_));
+    const double t_theta = std::sin(pitch_rad_) / c_theta;
+    const double roll_dot = p_radps_ + (q_radps_ * s_phi + r_radps_ * c_phi) * t_theta;
+    const double pitch_dot = q_radps_ * c_phi - r_radps_ * s_phi;
+    const double yaw_dot = (q_radps_ * s_phi + r_radps_ * c_phi) / c_theta;
 
-    // World ENU pose integration (midpoint yaw)
-    const double yaw_mid = yaw_rad_ + 0.5 * r_radps_ * dt;
-    const double cy = std::cos(yaw_mid);
-    const double sy = std::sin(yaw_mid);
-    const double vx_enu = vx_mps_ * cy - vy_mps_ * sy;
-    const double vy_enu = vx_mps_ * sy + vy_mps_ * cy;
+    const double roll_mid = ClampFiniteD(roll_rad_ + 0.5 * roll_dot * dt, -0.78, 0.78);
+    const double pitch_mid = ClampFiniteD(pitch_rad_ + 0.5 * pitch_dot * dt, -0.78, 0.78);
+    const double yaw_mid = yaw_rad_ + 0.5 * yaw_dot * dt;
 
-    x_m_ += vx_enu * dt;
-    y_m_ += vy_enu * dt;
-    yaw_rad_ += r_radps_ * dt;
-    state_.odometer_m += std::hypot(vx_enu, vy_enu) * dt;
+    // Full 3D world ENU pose integration (supports arbitrary hills, ramps, overpasses).
+    const Rotation3d rot_mid = Rotation3d::FromEulerZYX(roll_mid, pitch_mid, yaw_mid);
+    const Vec3d v_enu = rot_mid.BodyToWorld(vx_mps_, vy_mps_, vz_mps_);
+
+    x_m_ += v_enu.x * dt;
+    y_m_ += v_enu.y * dt;
+    z_m_ = ClampFiniteD(z_m_ + v_enu.z * dt, -1e5, 1e5);
+    z_heave_m_ = z_m_ - base_z_m_;
+
+    roll_rad_ = ClampFiniteD(roll_rad_ + roll_dot * dt, -0.78, 0.78);
+    pitch_rad_ = ClampFiniteD(pitch_rad_ + pitch_dot * dt, -0.78, 0.78);
+    yaw_rad_ += yaw_dot * dt;
+    state_.odometer_m += std::sqrt(v_enu.x * v_enu.x + v_enu.y * v_enu.y + v_enu.z * v_enu.z) * dt;
 }
 
 MotionSegment CalibratedFourWheelModel::Step(RationalTime t_start,
@@ -1238,12 +1348,17 @@ MotionSegment CalibratedFourWheelModel::Step(RationalTime t_start,
         }
         steer_actuator_.SetCommand(target_sw_rad, latched.lateral_latch_time,
                                    latched.lateral_audit_id, sw_rate_limit);
+        steer_shadow_.RecordSetCommand(steer_actuator_.Config(), target_sw_rad,
+                                       latched.lateral_latch_time, latched.lateral_audit_id,
+                                       sw_rate_limit);
     }
 
     // 4. Longitudinal command latching -> throttle [0,1] & brake [0,1]
     if (latched.link_loss_stop_active) {
         throttle_actuator_.SetCommand(0.0f, t_start, 0);
+        throttle_shadow_.RecordSetCommand(throttle_actuator_.Config(), 0.0f, t_start, 0, 0.0f);
         brake_actuator_.SetCommand(0.75f, t_start, 0);
+        brake_shadow_.RecordSetCommand(brake_actuator_.Config(), 0.75f, t_start, 0, 0.0f);
     } else if (latched.has_longitudinal && latched.longitudinal_audit_id != last_long_audit_id_) {
         last_long_audit_id_ = latched.longitudinal_audit_id;
         float cmd_throttle = 0.0f;
@@ -1260,14 +1375,23 @@ MotionSegment CalibratedFourWheelModel::Step(RationalTime t_start,
         }
         throttle_actuator_.SetCommand(cmd_throttle, latched.longitudinal_latch_time,
                                       latched.longitudinal_audit_id);
+        throttle_shadow_.RecordSetCommand(throttle_actuator_.Config(), cmd_throttle,
+                                          latched.longitudinal_latch_time,
+                                          latched.longitudinal_audit_id, 0.0f);
         brake_actuator_.SetCommand(cmd_brake, latched.longitudinal_latch_time,
                                    latched.longitudinal_audit_id);
+        brake_shadow_.RecordSetCommand(brake_actuator_.Config(), cmd_brake,
+                                       latched.longitudinal_latch_time,
+                                       latched.longitudinal_audit_id, 0.0f);
     }
 
     // Advance actuator channels to t_end
     const float sw_angle = steer_actuator_.Advance(t_end, dt, control_mgr);
     const float throttle_eff = std::clamp(throttle_actuator_.Advance(t_end, dt, control_mgr), 0.0f, 1.0f);
     const float brake_eff = std::clamp(brake_actuator_.Advance(t_end, dt, control_mgr), 0.0f, 1.0f);
+    steer_shadow_.RecordAdvance(t_end);
+    throttle_shadow_.RecordAdvance(t_end);
+    brake_shadow_.RecordAdvance(t_end);
     const bool braking_requested =
         (brake_eff > 0.02f) || latched.link_loss_stop_active || state_.parking_brake_engaged;
 
@@ -1289,24 +1413,28 @@ MotionSegment CalibratedFourWheelModel::Step(RationalTime t_start,
     pose_end.translation = {
         static_cast<float>(x_m_),
         static_cast<float>(y_m_),
-        static_cast<float>(base_z_m_ + z_heave_m_),
+        static_cast<float>(z_m_),
     };
     pose_end.rotation = Quatf::FromEulerZYX(
         static_cast<float>(roll_rad_),
         static_cast<float>(pitch_rad_),
         static_cast<float>(yaw_rad_));
 
-    const double cy = std::cos(yaw_rad_);
-    const double sy = std::sin(yaw_rad_);
+    // Full 3D body -> world ENU transforms for velocity, acceleration, and angular velocity.
+    const Rotation3d rot_end = Rotation3d::FromEulerZYX(roll_rad_, pitch_rad_, yaw_rad_);
+    const Vec3d v_enu_d = rot_end.BodyToWorld(vx_mps_, vy_mps_, vz_mps_);
+    const Vec3d a_enu_d = rot_end.BodyToWorld(ax_body_mps2_, ay_body_mps2_, az_body_mps2_);
+    const Vec3d w_enu_d = rot_end.BodyToWorld(p_radps_, q_radps_, r_radps_);
+
     Vec3f vel_end{
-        static_cast<float>(vx_mps_ * cy - vy_mps_ * sy),
-        static_cast<float>(vx_mps_ * sy + vy_mps_ * cy),
-        static_cast<float>(vz_mps_),
+        static_cast<float>(v_enu_d.x),
+        static_cast<float>(v_enu_d.y),
+        static_cast<float>(v_enu_d.z),
     };
     Vec3f accel_enu{
-        static_cast<float>(ax_body_mps2_ * cy - ay_body_mps2_ * sy),
-        static_cast<float>(ax_body_mps2_ * sy + ay_body_mps2_ * cy),
-        static_cast<float>(az_body_mps2_),
+        static_cast<float>(a_enu_d.x),
+        static_cast<float>(a_enu_d.y),
+        static_cast<float>(a_enu_d.z),
     };
 
     // Group 1: BodyMotion
@@ -1323,11 +1451,12 @@ MotionSegment CalibratedFourWheelModel::Step(RationalTime t_start,
         static_cast<float>(az_body_mps2_),
     };
     state_.angular_velocity_radps = {
-        static_cast<float>(p_radps_),
-        static_cast<float>(q_radps_),
-        static_cast<float>(r_radps_),
+        static_cast<float>(w_enu_d.x),
+        static_cast<float>(w_enu_d.y),
+        static_cast<float>(w_enu_d.z),
     };
-    state_.speed_mps = static_cast<float>(std::hypot(vx_mps_, vy_mps_));
+    state_.speed_mps = static_cast<float>(
+        std::sqrt(vx_mps_ * vx_mps_ + vy_mps_ * vy_mps_ + vz_mps_ * vz_mps_));
     state_.is_stationary = state_.speed_mps < 1e-2f;
 
     // Group 2: Steering
@@ -1412,6 +1541,340 @@ MotionSegment CalibratedFourWheelModel::Step(RationalTime t_start,
     seg.has_analytic_eval = false;
     seg.is_breakpoint = false;
     return seg;
+}
+
+// ---------------------------------------------------------------------------
+// Complete Deterministic Checkpoint Export / Import (14-DOF + Actuators)
+// ---------------------------------------------------------------------------
+
+void CalibratedFourWheelModel::ActuatorShadow::RecordSetCommand(const ActuatorConfig& cfg,
+                                                                float value,
+                                                                RationalTime latch_time,
+                                                                uint64_t audit_id,
+                                                                float rate_limit_override) {
+    if (cfg.bypass_for_external_dynamics) {
+        delay_line.clear();
+        has_active_cmd = true;
+        active_cmd_value = value;
+        active_cmd_rate_limit = 0.0f;
+        return;
+    }
+    const int64_t delay_us = static_cast<int64_t>(std::llround(std::max(0.0, cfg.pure_delay_s) * 1e6));
+    const RationalTime ready_t = latch_time + RationalTime::FromMicroseconds(delay_us);
+    const float eff_override =
+        (std::isfinite(rate_limit_override) && rate_limit_override > 0.0f) ? rate_limit_override : 0.0f;
+    delay_line.push_back(ActuatorDelayedCmdSnapshot{
+        latch_time, ready_t, value, audit_id, eff_override});
+}
+
+void CalibratedFourWheelModel::ActuatorShadow::RecordAdvance(RationalTime t_end) {
+    size_t consumed = 0;
+    while (consumed < delay_line.size() && delay_line[consumed].ready_time <= t_end) {
+        has_active_cmd = true;
+        active_cmd_value = delay_line[consumed].commanded_value;
+        active_cmd_rate_limit = delay_line[consumed].rate_limit_override;
+        ++consumed;
+    }
+    if (consumed > 0) {
+        delay_line.erase(delay_line.begin(),
+                         delay_line.begin() + static_cast<std::ptrdiff_t>(consumed));
+    }
+    has_last_advance_time = true;
+    last_advance_time = t_end;
+}
+
+ActuatorChannelCheckpointState CalibratedFourWheelModel::ActuatorShadow::Export(
+    const ActuatorChannel& ch) const {
+    ActuatorChannelCheckpointState cp;
+    cp.output = ch.Output();
+    cp.output_rate = ch.OutputRate();
+    cp.latest_command = ch.CommandedValue();
+    cp.saturated = ch.IsSaturated();
+    cp.has_active_cmd = has_active_cmd;
+    cp.active_cmd_value = active_cmd_value;
+    cp.active_cmd_rate_limit = active_cmd_rate_limit;
+    cp.has_last_advance_time = has_last_advance_time;
+    cp.last_advance_time = last_advance_time;
+    cp.pending_delay_line = delay_line;
+    return cp;
+}
+
+void CalibratedFourWheelModel::ActuatorShadow::Import(const ActuatorChannelCheckpointState& cp,
+                                                      ActuatorChannel& ch,
+                                                      RationalTime fallback_time) {
+    ch.Reset(cp.output);
+    const ActuatorConfig& cfg = ch.Config();
+    const RationalTime anchor_t = cp.has_last_advance_time ? cp.last_advance_time : fallback_time;
+
+    if (cp.has_active_cmd) {
+        const int64_t delay_us =
+            static_cast<int64_t>(std::llround(std::max(0.0, cfg.pure_delay_s) * 1e6));
+        ch.SetCommand(cp.active_cmd_value,
+                      anchor_t - RationalTime::FromMicroseconds(delay_us),
+                      0,
+                      cp.active_cmd_rate_limit);
+        ch.Advance(anchor_t, 0.0, nullptr);
+    } else if (cp.has_last_advance_time) {
+        ch.Advance(anchor_t, 0.0, nullptr);
+    }
+
+    for (const auto& d : cp.pending_delay_line) {
+        ch.SetCommand(d.commanded_value, d.latch_time, d.audit_id, d.rate_limit_override);
+    }
+
+    has_active_cmd = cp.has_active_cmd;
+    active_cmd_value = cp.active_cmd_value;
+    active_cmd_rate_limit = cp.active_cmd_rate_limit;
+    has_last_advance_time = cp.has_last_advance_time;
+    last_advance_time = cp.last_advance_time;
+    delay_line = cp.pending_delay_line;
+}
+
+FourWheelCheckpointState CalibratedFourWheelModel::ExportCheckpointState() const {
+    FourWheelCheckpointState cp;
+    cp.vehicle_id = state_.vehicle_id;
+    cp.sim_time = state_.sim_time;
+
+    cp.x_m = x_m_;
+    cp.y_m = y_m_;
+    cp.z_m = z_m_;
+    cp.base_z_m = base_z_m_;
+    cp.z_heave_m = z_heave_m_;
+    cp.roll_rad = roll_rad_;
+    cp.pitch_rad = pitch_rad_;
+    cp.yaw_rad = yaw_rad_;
+
+    cp.vx_mps = vx_mps_;
+    cp.vy_mps = vy_mps_;
+    cp.vz_mps = vz_mps_;
+    cp.p_radps = p_radps_;
+    cp.q_radps = q_radps_;
+    cp.r_radps = r_radps_;
+
+    cp.ax_body_mps2 = ax_body_mps2_;
+    cp.ay_body_mps2 = ay_body_mps2_;
+    cp.az_body_mps2 = az_body_mps2_;
+
+    cp.prev_fx_total_n = prev_fx_total_n_;
+    cp.prev_fy_front_n = prev_fy_front_n_;
+    cp.prev_fy_rear_n = prev_fy_rear_n_;
+
+    cp.z_unsprung_m = z_unsprung_m_;
+    cp.vz_unsprung_mps = vz_unsprung_mps_;
+    cp.omega_radps = omega_radps_;
+    cp.wheel_cum_angle_rad = wheel_cum_angle_rad_;
+
+    cp.static_corner_load_n = static_corner_load_n_;
+    cp.wheel_fz_n = wheel_fz_n_;
+    cp.susp_travel_m = susp_travel_m_;
+    cp.slip_ratio = slip_ratio_;
+    cp.slip_angle_rad = slip_angle_rad_;
+    cp.wheel_steer_rad = wheel_steer_rad_;
+    cp.wheel_brake_torque_nm = wheel_brake_torque_nm_;
+    cp.abs_pressure_scale = abs_pressure_scale_;
+    cp.wheel_grounded = wheel_grounded_;
+    cp.wheel_aligning_mz_nm = wheel_aligning_mz_nm_;
+    for (size_t i = 0; i < 4 && i < state_.wheels.size(); ++i) {
+        cp.wheel_fault[i] = state_.wheels[i].fault;
+    }
+
+    cp.road_mu_scale = road_mu_scale_;
+    cp.substep_hz = substep_hz_;
+    cp.last_drive_torque_nm = last_drive_torque_nm_;
+    cp.last_brake_torque_nm = last_brake_torque_nm_;
+    cp.step_abs_active = step_abs_active_;
+    cp.step_esc_active = step_esc_active_;
+    cp.step_tcs_active = step_tcs_active_;
+
+    cp.last_lat_audit_id = last_lat_audit_id_;
+    cp.last_long_audit_id = last_long_audit_id_;
+    cp.last_gear_audit_id = last_gear_audit_id_;
+
+    cp.steer_actuator = steer_shadow_.Export(steer_actuator_);
+    cp.throttle_actuator = throttle_shadow_.Export(throttle_actuator_);
+    cp.brake_actuator = brake_shadow_.Export(brake_actuator_);
+
+    cp.odometer_m = state_.odometer_m;
+    cp.actual_gear = state_.actual_gear;
+    cp.shift_state = state_.shift_state;
+    cp.parking_brake_engaged = state_.parking_brake_engaged;
+    cp.commanded_lighting_mask = state_.commanded_lighting_mask;
+    cp.actual_lighting_mask = state_.actual_lighting_mask;
+    cp.fault_codes = state_.fault_codes;
+    return cp;
+}
+
+bool CalibratedFourWheelModel::ImportCheckpointState(const FourWheelCheckpointState& cp) {
+    if (!std::isfinite(cp.x_m) || !std::isfinite(cp.y_m) || !std::isfinite(cp.z_m) ||
+        !std::isfinite(cp.vx_mps) || !std::isfinite(cp.vy_mps) || !std::isfinite(cp.vz_mps)) {
+        return false;
+    }
+
+    x_m_ = cp.x_m;
+    y_m_ = cp.y_m;
+    z_m_ = cp.z_m;
+    base_z_m_ = cp.base_z_m;
+    z_heave_m_ = cp.z_heave_m;
+    roll_rad_ = cp.roll_rad;
+    pitch_rad_ = cp.pitch_rad;
+    yaw_rad_ = cp.yaw_rad;
+
+    vx_mps_ = cp.vx_mps;
+    vy_mps_ = cp.vy_mps;
+    vz_mps_ = cp.vz_mps;
+    p_radps_ = cp.p_radps;
+    q_radps_ = cp.q_radps;
+    r_radps_ = cp.r_radps;
+
+    ax_body_mps2_ = cp.ax_body_mps2;
+    ay_body_mps2_ = cp.ay_body_mps2;
+    az_body_mps2_ = cp.az_body_mps2;
+
+    prev_fx_total_n_ = cp.prev_fx_total_n;
+    prev_fy_front_n_ = cp.prev_fy_front_n;
+    prev_fy_rear_n_ = cp.prev_fy_rear_n;
+
+    z_unsprung_m_ = cp.z_unsprung_m;
+    vz_unsprung_mps_ = cp.vz_unsprung_mps;
+    omega_radps_ = cp.omega_radps;
+    wheel_cum_angle_rad_ = cp.wheel_cum_angle_rad;
+
+    static_corner_load_n_ = cp.static_corner_load_n;
+    wheel_fz_n_ = cp.wheel_fz_n;
+    susp_travel_m_ = cp.susp_travel_m;
+    slip_ratio_ = cp.slip_ratio;
+    slip_angle_rad_ = cp.slip_angle_rad;
+    wheel_steer_rad_ = cp.wheel_steer_rad;
+    wheel_brake_torque_nm_ = cp.wheel_brake_torque_nm;
+    abs_pressure_scale_ = cp.abs_pressure_scale;
+    wheel_grounded_ = cp.wheel_grounded;
+    wheel_aligning_mz_nm_ = cp.wheel_aligning_mz_nm;
+
+    road_mu_scale_ = std::clamp(cp.road_mu_scale, 0.05f, 1.5f);
+    substep_hz_ = std::clamp(cp.substep_hz, 100.0, 2000.0);
+    last_drive_torque_nm_ = cp.last_drive_torque_nm;
+    last_brake_torque_nm_ = cp.last_brake_torque_nm;
+    step_abs_active_ = cp.step_abs_active;
+    step_esc_active_ = cp.step_esc_active;
+    step_tcs_active_ = cp.step_tcs_active;
+
+    last_lat_audit_id_ = cp.last_lat_audit_id;
+    last_long_audit_id_ = cp.last_long_audit_id;
+    last_gear_audit_id_ = cp.last_gear_audit_id;
+
+    steer_shadow_.Import(cp.steer_actuator, steer_actuator_, cp.sim_time);
+    throttle_shadow_.Import(cp.throttle_actuator, throttle_actuator_, cp.sim_time);
+    brake_shadow_.Import(cp.brake_actuator, brake_actuator_, cp.sim_time);
+
+    // Rebuild VehicleChassisState deterministically from restored internal states.
+    if (cp.vehicle_id.IsValid()) {
+        state_.vehicle_id = cp.vehicle_id;
+    }
+    state_.sim_time = cp.sim_time;
+    state_.pose_enu.translation = {
+        static_cast<float>(x_m_),
+        static_cast<float>(y_m_),
+        static_cast<float>(z_m_),
+    };
+    state_.pose_enu.rotation = Quatf::FromEulerZYX(
+        static_cast<float>(roll_rad_),
+        static_cast<float>(pitch_rad_),
+        static_cast<float>(yaw_rad_));
+
+    const Rotation3d rot_end = Rotation3d::FromEulerZYX(roll_rad_, pitch_rad_, yaw_rad_);
+    const Vec3d v_enu_d = rot_end.BodyToWorld(vx_mps_, vy_mps_, vz_mps_);
+    const Vec3d a_enu_d = rot_end.BodyToWorld(ax_body_mps2_, ay_body_mps2_, az_body_mps2_);
+    const Vec3d w_enu_d = rot_end.BodyToWorld(p_radps_, q_radps_, r_radps_);
+
+    state_.velocity_enu = {
+        static_cast<float>(v_enu_d.x),
+        static_cast<float>(v_enu_d.y),
+        static_cast<float>(v_enu_d.z),
+    };
+    state_.acceleration_enu = {
+        static_cast<float>(a_enu_d.x),
+        static_cast<float>(a_enu_d.y),
+        static_cast<float>(a_enu_d.z),
+    };
+    state_.body_velocity_mps = {
+        static_cast<float>(vx_mps_), static_cast<float>(vy_mps_), static_cast<float>(vz_mps_)
+    };
+    state_.body_accel_mps2 = {
+        static_cast<float>(ax_body_mps2_),
+        static_cast<float>(ay_body_mps2_),
+        static_cast<float>(az_body_mps2_),
+    };
+    state_.angular_velocity_radps = {
+        static_cast<float>(w_enu_d.x),
+        static_cast<float>(w_enu_d.y),
+        static_cast<float>(w_enu_d.z),
+    };
+    state_.speed_mps = static_cast<float>(
+        std::sqrt(vx_mps_ * vx_mps_ + vy_mps_ * vy_mps_ + vz_mps_ * vz_mps_));
+    state_.is_stationary = state_.speed_mps < 1e-2f;
+    state_.odometer_m = cp.odometer_m;
+
+    state_.steering_wheel_angle_rad = cp.steer_actuator.output;
+    state_.steering_wheel_rate_radps = cp.steer_actuator.output_rate;
+    state_.front_axle_angle_rad = 0.5f * (wheel_steer_rad_[0] + wheel_steer_rad_[1]);
+    state_.rear_axle_angle_rad = 0.0f;
+    state_.hand_torque_nm =
+        -(wheel_aligning_mz_nm_[0] + wheel_aligning_mz_nm_[1]) /
+        std::max(1.0f, profile_.steering_ratio);
+
+    state_.wheels.resize(4);
+    float max_front_torque =
+        std::max(1.0f, profile_.brake_pedal_to_front_torque_nm.IsValid()
+                           ? profile_.brake_pedal_to_front_torque_nm.Evaluate(1.0f)
+                           : 2900.0f);
+    double cum_avg = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        auto& w = state_.wheels[i];
+        w.axle_index = (i < 2) ? 0 : 1;
+        w.side = (i % 2 == 0) ? WheelSide::kLeft : WheelSide::kRight;
+        const float r_eff = ComputeEffectiveRollingRadiusM(tir_, wheel_fz_n_[i]);
+        w.angular_vel_radps = static_cast<float>(omega_radps_[i]);
+        w.linear_speed_mps = static_cast<float>(omega_radps_[i] * r_eff);
+        w.cumulative_angle_rad = static_cast<float>(wheel_cum_angle_rad_[i]);
+        w.steer_angle_rad = wheel_steer_rad_[i];
+        w.tire_load_n = wheel_fz_n_[i];
+        w.slip_ratio = slip_ratio_[i];
+        w.suspension_travel_m = susp_travel_m_[i];
+        w.brake_pressure_pa =
+            std::clamp(wheel_brake_torque_nm_[i] / max_front_torque, 0.0f, 1.0f) *
+            profile_.max_brake_pressure_pa;
+        w.grounded = wheel_grounded_[i];
+        w.fault = cp.wheel_fault[i];
+        cum_avg += wheel_cum_angle_rad_[i];
+    }
+    state_.cumulative_wheel_angle_rad = static_cast<float>(0.25 * cum_avg);
+
+    state_.throttle_pedal = std::clamp(cp.throttle_actuator.output, 0.0f, 1.0f);
+    state_.drive_torque_nm = last_drive_torque_nm_;
+    state_.regen_torque_nm = 0.0f;
+    double avg_omega = 0.25 * (std::abs(omega_radps_[0]) + std::abs(omega_radps_[1]) +
+                               std::abs(omega_radps_[2]) + std::abs(omega_radps_[3]));
+    state_.motor_rpm = static_cast<float>(
+        avg_omega * profile_.final_drive_ratio * 60.0 / (2.0 * kPiD));
+
+    state_.actual_gear = cp.actual_gear;
+    state_.shift_state = cp.shift_state;
+    state_.parking_brake_engaged = cp.parking_brake_engaged;
+
+    state_.brake_pedal = std::clamp(cp.brake_actuator.output, 0.0f, 1.0f);
+    state_.master_cylinder_pressure_pa = state_.brake_pedal * profile_.max_brake_pressure_pa;
+    state_.brake_torque_nm = last_brake_torque_nm_;
+    state_.abs_active = step_abs_active_;
+    state_.esc_active = step_esc_active_;
+    state_.tcs_active = step_tcs_active_;
+
+    state_.commanded_lighting_mask = cp.commanded_lighting_mask;
+    state_.actual_lighting_mask = cp.actual_lighting_mask;
+    state_.lateral_saturated = cp.steer_actuator.saturated;
+    state_.longitudinal_saturated =
+        cp.throttle_actuator.saturated || cp.brake_actuator.saturated;
+    state_.fault_codes = cp.fault_codes;
+    return true;
 }
 
 }  // namespace gs

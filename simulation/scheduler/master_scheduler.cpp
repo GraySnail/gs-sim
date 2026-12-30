@@ -817,6 +817,87 @@ StepAdvanceResult MasterScheduler::RunUntil(RationalTime target_end) {
     return total;
 }
 
+void MasterScheduler::RegisterOneShotCallback(const std::string& callback_key,
+                                              TaskCallback callback) {
+    if (callback_key.empty()) return;
+    oneshot_callback_registry_[callback_key] = std::move(callback);
+}
+
+void MasterScheduler::UnregisterOneShotCallback(const std::string& callback_key) {
+    oneshot_callback_registry_.erase(callback_key);
+}
+
+void MasterScheduler::ClearOneShotCallbackRegistry() {
+    oneshot_callback_registry_.clear();
+}
+
+TaskHandle MasterScheduler::ScheduleNamedOneShot(RationalTime t,
+                                                 ExecutionPhase stage,
+                                                 uint64_t stable_task_id,
+                                                 const std::string& callback_key,
+                                                 uint64_t intra_task_seq,
+                                                 SimErrorCode* error_out) {
+    auto it = oneshot_callback_registry_.find(callback_key);
+    if (callback_key.empty() || it == oneshot_callback_registry_.end()) {
+        if (error_out) *error_out = SimErrorCode::kNotFound;
+        return {};
+    }
+    // Causal & non-reentrancy checks match ScheduleAt identically.
+    if (t < clock_->Now()) {
+        if (error_out) *error_out = SimErrorCode::kCausalDependency;
+        return {};
+    }
+    if (in_batch_) {
+        if (t < active_batch_time_) {
+            if (error_out) *error_out = SimErrorCode::kCausalDependency;
+            return {};
+        }
+        if (t == active_batch_time_ && static_cast<uint8_t>(stage) <= active_stage_) {
+            if (error_out) *error_out = SimErrorCode::kCausalDependency;
+            return {};
+        }
+    }
+
+    TaskHandle handle{next_handle_id_++, next_generation_++};
+    active_oneshot_generations_[handle.handle_id] = handle.generation;
+
+    QueuedEvent ev;
+    ev.key.logical_time = t;
+    ev.key.stage = stage;
+    ev.key.stable_task_id = stable_task_id;
+    ev.key.intra_task_seq = intra_task_seq;
+    ev.run_batch = clock_->RunBatch();
+    ev.handle = handle;
+    ev.is_periodic = false;
+    ev.occurrence_seq = 0;
+    ev.label = callback_key;
+    ev.callback_key = callback_key;
+    ev.callback = it->second;
+    heap_.push(std::move(ev));
+
+    if (error_out) *error_out = SimErrorCode::kOk;
+    return handle;
+}
+
+TaskCallback MasterScheduler::ResolveOneShotCallback(
+    const OneShotEventSnapshot& os,
+    const OneShotCallbackResolver& fallback_resolver) const {
+    const std::string& key = os.callback_key.empty() ? os.label : os.callback_key;
+    if (!key.empty()) {
+        auto it = oneshot_callback_registry_.find(key);
+        if (it != oneshot_callback_registry_.end()) {
+            return it->second;
+        }
+    }
+    if (fallback_resolver) {
+        return fallback_resolver(os);
+    }
+    if (oneshot_resolver_) {
+        return oneshot_resolver_(os);
+    }
+    return TaskCallback{};
+}
+
 std::vector<PeriodicTaskSnapshot> MasterScheduler::ExportPeriodicTasks() const {
     std::vector<PeriodicTaskSnapshot> out;
     out.reserve(periodic_tasks_.size());
@@ -835,6 +916,9 @@ std::vector<PeriodicTaskSnapshot> MasterScheduler::ExportPeriodicTasks() const {
         snap.occurrence_count = t.occurrence_count;
         snap.active = t.active;
         snap.label = t.label;
+        if (clock_ != nullptr) {
+            snap.next_fire_time = clock_->ReleaseAt(t.rate_p, t.rate_q, t.phase, t.next_seq);
+        }
         out.push_back(std::move(snap));
     }
     std::sort(out.begin(), out.end(),
@@ -861,6 +945,7 @@ std::vector<OneShotEventSnapshot> MasterScheduler::ExportPendingOneShotEvents() 
             snap.stable_task_id = ev.key.stable_task_id;
             snap.intra_task_seq = ev.key.intra_task_seq;
             snap.label = ev.label;
+            snap.callback_key = ev.callback_key.empty() ? ev.label : ev.callback_key;
             out.push_back(std::move(snap));
         }
         copy.pop();
@@ -948,19 +1033,66 @@ bool MasterScheduler::RestorePeriodicTaskSeqs(
         }
     }
 
-    // Re-enqueue pending one-shot events at or after restored logical time.
-    const OneShotCallbackResolver& resolver =
-        oneshot_resolver ? oneshot_resolver : oneshot_resolver_;
+    // Re-enqueue pending one-shot events at or after restored logical time,
+    // re-binding callbacks via the named callback registry or fallback resolver.
     for (const auto& os : pending_oneshots) {
         if (os.logical_time < clock_->Now()) {
             continue;
         }
-        TaskCallback cb = resolver ? resolver(os) : TaskCallback{};
-        ScheduleAt(os.logical_time, os.stage, os.stable_task_id,
-                   std::move(cb), os.intra_task_seq, os.label, nullptr);
+        TaskCallback cb = ResolveOneShotCallback(os, oneshot_resolver);
+        TaskHandle handle{next_handle_id_++, next_generation_++};
+        active_oneshot_generations_[handle.handle_id] = handle.generation;
+        QueuedEvent ev;
+        ev.key.logical_time = os.logical_time;
+        ev.key.stage = os.stage;
+        ev.key.stable_task_id = os.stable_task_id;
+        ev.key.intra_task_seq = os.intra_task_seq;
+        ev.run_batch = clock_->RunBatch();
+        ev.handle = handle;
+        ev.is_periodic = false;
+        ev.occurrence_seq = 0;
+        ev.label = os.label;
+        ev.callback_key = os.callback_key.empty() ? os.label : os.callback_key;
+        ev.callback = std::move(cb);
+        heap_.push(std::move(ev));
     }
 
     return true;
+}
+
+SchedulerCheckpointState MasterScheduler::ExportCheckpointState() const {
+    SchedulerCheckpointState cp;
+    if (clock_ != nullptr) {
+        cp.run_batch = clock_->RunBatch();
+        cp.logical_time = clock_->Now();
+        cp.logical_origin = clock_->LogicalOrigin();
+    }
+    cp.step_index = step_index_;
+    cp.auto_interval_index = auto_interval_index_;
+    cp.next_handle_id = next_handle_id_;
+    cp.next_generation = next_generation_;
+    cp.periodic_tasks = ExportPeriodicTasks();
+    cp.pending_oneshot_events = ExportPendingOneShotEvents();
+    return cp;
+}
+
+bool MasterScheduler::ImportCheckpointState(const SchedulerCheckpointState& cp,
+                                            OneShotCallbackResolver fallback_resolver,
+                                            bool restore_clock) {
+    if (!ValidatePeriodicTasksMatch(cp.periodic_tasks)) {
+        return false;
+    }
+    if (restore_clock && clock_ != nullptr) {
+        const RunBatchId batch = (cp.run_batch != 0) ? cp.run_batch : clock_->RunBatch();
+        clock_->RestoreFromCheckpoint(batch, cp.logical_time, cp.logical_origin);
+    }
+    next_handle_id_ = std::max(next_handle_id_, std::max<uint64_t>(1, cp.next_handle_id));
+    next_generation_ = std::max(next_generation_, std::max<uint64_t>(1, cp.next_generation));
+    return RestorePeriodicTaskSeqs(cp.periodic_tasks,
+                                   cp.step_index,
+                                   cp.auto_interval_index,
+                                   cp.pending_oneshot_events,
+                                   std::move(fallback_resolver));
 }
 
 void MasterScheduler::ResetForNewBatch(RunBatchId /*new_batch*/, bool keep_periodic_tasks) {

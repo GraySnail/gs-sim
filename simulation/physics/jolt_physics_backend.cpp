@@ -262,8 +262,18 @@ JPH::RefConst<JPH::Shape> BuildJoltBaseShape(const CollisionProxy& proxy) {
             if (!proxy.static_triangles.empty()) {
                 JPH::TriangleList tris;
                 tris.reserve(proxy.static_triangles.size());
+                auto is_finite_v = [](const Vec3f& v) {
+                    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+                };
                 for (uint32_t i = 0; i < proxy.static_triangles.size(); ++i) {
                     const auto& t = proxy.static_triangles[i];
+                    if (!is_finite_v(t.v0) || !is_finite_v(t.v1) || !is_finite_v(t.v2)) {
+                        continue;
+                    }
+                    const Vec3f cross = (t.v1 - t.v0).Cross(t.v2 - t.v0);
+                    if (cross.LengthSq() < 1e-12f) {
+                        continue;
+                    }
                     tris.push_back(JPH::Triangle(
                         JPH::Float3(t.v0.x, t.v0.y, t.v0.z),
                         JPH::Float3(t.v1.x, t.v1.y, t.v1.z),
@@ -271,11 +281,13 @@ JPH::RefConst<JPH::Shape> BuildJoltBaseShape(const CollisionProxy& proxy) {
                         0u,
                         i));
                 }
-                JPH::MeshShapeSettings settings(tris);
-                settings.mPerTriangleUserData = true;
-                auto res = settings.Create();
-                if (res.IsValid()) {
-                    base_shape = res.Get();
+                if (!tris.empty()) {
+                    JPH::MeshShapeSettings settings(tris);
+                    settings.mPerTriangleUserData = true;
+                    auto res = settings.Create();
+                    if (res.IsValid()) {
+                        base_shape = res.Get();
+                    }
                 }
             }
             if (!base_shape) {
@@ -410,6 +422,86 @@ Aabb3f ComputeShapeSweptWorldAabb(const JPH::Shape* shape,
         out.ExpandMargin(extra_margin);
     }
     return out;
+}
+
+struct DynamicSweptEntry {
+    size_t runtime_idx = 0;
+    const EntityBodyRecord* body = nullptr;
+    Aabb3f swept_aabb{};
+};
+
+// Deterministic O(N log N) Sweep-and-Prune (SAP) broadphase over precomputed dynamic swept AABBs.
+// Eliminates O(N^2) all-pairs loops while returning canonical (i < j) overlapping pairs.
+std::vector<std::pair<size_t, size_t>> CollectOverlappingDynamicPairs(
+    const std::vector<DynamicSweptEntry>& entries) {
+    std::vector<std::pair<size_t, size_t>> pairs;
+    const size_t n = entries.size();
+    if (n < 2u) return pairs;
+
+    // Select principal spatial axis with largest center variance for tight interval pruning.
+    double mean[3] = {0.0, 0.0, 0.0};
+    for (const auto& e : entries) {
+        Vec3f c = e.swept_aabb.Center();
+        mean[0] += c.x;
+        mean[1] += c.y;
+        mean[2] += c.z;
+    }
+    const double inv_n = 1.0 / static_cast<double>(n);
+    mean[0] *= inv_n;
+    mean[1] *= inv_n;
+    mean[2] *= inv_n;
+
+    double var[3] = {0.0, 0.0, 0.0};
+    for (const auto& e : entries) {
+        Vec3f c = e.swept_aabb.Center();
+        const double dx = c.x - mean[0];
+        const double dy = c.y - mean[1];
+        const double dz = c.z - mean[2];
+        var[0] += dx * dx;
+        var[1] += dy * dy;
+        var[2] += dz * dz;
+    }
+    int axis = 0;
+    if (var[1] > var[axis]) axis = 1;
+    if (var[2] > var[axis]) axis = 2;
+
+    auto axis_min = [axis](const Aabb3f& b) {
+        return axis == 0 ? b.min.x : (axis == 1 ? b.min.y : b.min.z);
+    };
+    auto axis_max = [axis](const Aabb3f& b) {
+        return axis == 0 ? b.max.x : (axis == 1 ? b.max.y : b.max.z);
+    };
+
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const float ma = axis_min(entries[a].swept_aabb);
+        const float mb = axis_min(entries[b].swept_aabb);
+        if (ma != mb) return ma < mb;
+        return entries[a].runtime_idx < entries[b].runtime_idx;
+    });
+
+    for (size_t si = 0; si < n; ++si) {
+        const size_t ia = order[si];
+        const Aabb3f& ba = entries[ia].swept_aabb;
+        const float max_a = axis_max(ba);
+        for (size_t sj = si + 1u; sj < n; ++sj) {
+            const size_t ib = order[sj];
+            const Aabb3f& bb = entries[ib].swept_aabb;
+            if (axis_min(bb) > max_a) {
+                break;
+            }
+            if (ba.Intersects(bb)) {
+                size_t lo = entries[ia].runtime_idx;
+                size_t hi = entries[ib].runtime_idx;
+                if (hi < lo) std::swap(lo, hi);
+                pairs.emplace_back(lo, hi);
+            }
+        }
+    }
+
+    std::sort(pairs.begin(), pairs.end());
+    return pairs;
 }
 
 }  // namespace
@@ -736,6 +828,7 @@ struct JoltPhysicsBackend::Impl {
         settings.mAllowSleeping = false;
         physics_system_->SetPhysicsSettings(settings);
         initial_sync_pending_ = true;
+        static_broadphase_dirty_ = false;
     }
 
     void DestroyAllJoltBodies() {
@@ -773,6 +866,9 @@ struct JoltPhysicsBackend::Impl {
             // 1. Remove & destroy any existing Jolt body for this entity.
             auto old_it = entity_bodies_.find(eid);
             if (old_it != entity_bodies_.end()) {
+                if (old_it->second.is_static_body) {
+                    static_broadphase_dirty_ = true;
+                }
                 JPH::BodyID old_id = old_it->second.body_id;
                 if (!old_id.IsInvalid()) {
                     body_id_to_entity_.erase(old_id.GetIndexAndSequenceNumber());
@@ -891,13 +987,17 @@ struct JoltPhysicsBackend::Impl {
                            is_static_body ? JPH::EActivation::DontActivate
                                           : JPH::EActivation::Activate);
                 body_id_to_entity_[eb.body_id.GetIndexAndSequenceNumber()] = eid;
+                if (is_static_body) {
+                    static_broadphase_dirty_ = true;
+                }
                 entity_bodies_[eid] = std::move(eb);
             }
         }
 
-        if (initial_sync_pending_ && !entity_bodies_.empty()) {
+        if ((initial_sync_pending_ || static_broadphase_dirty_) && !entity_bodies_.empty()) {
             physics_system_->OptimizeBroadPhase();
             initial_sync_pending_ = false;
+            static_broadphase_dirty_ = false;
         }
         dirty_entities_.clear();
     }
@@ -1048,6 +1148,7 @@ struct JoltPhysicsBackend::Impl {
     std::unordered_map<uint32_t, EntityId> body_id_to_entity_;
     mutable std::set<EntityId> dirty_entities_;
     bool initial_sync_pending_ = true;
+    bool static_broadphase_dirty_ = false;
 
     CollisionPairMatrix pair_matrix_;
     CollisionEventManager event_manager_;
@@ -1171,61 +1272,79 @@ ReCheckSchedule JoltPhysicsBackend::QueryEarliestRecheck(
     double earliest_toi = std::numeric_limits<double>::infinity();
     std::set<CandidatePair> candidates;
 
-    // Pass 1: Sweep each segmented dynamic body against static world & non-segmented bodies.
-    IgnoreBodySetFilter non_seg_filter(segmented_body_ids);
-    for (const auto& rt : runtimes) {
-        const double dt = rt.eff_end - rt.eff_start;
-        if (dt <= 0.0 || rt.seg->is_breakpoint) continue;
-        const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
-        if (!eb || !eb->shape) continue;
+    // Pass 1: Sweep each segmented dynamic body against static world & non-segmented bodies
+    // via Jolt's native BroadPhase + NarrowPhaseQuery.
+    const bool has_non_seg_bodies = (impl_->entity_bodies_.size() > segmented_body_ids.size());
+    if (has_non_seg_bodies) {
+        IgnoreBodySetFilter non_seg_filter(segmented_body_ids);
+        for (const auto& rt : runtimes) {
+            const double dt = rt.eff_end - rt.eff_start;
+            if (dt <= 0.0 || rt.seg->is_breakpoint) continue;
+            const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
+            if (!eb || !eb->shape) continue;
 
-        Transform3f p0 = rt.EvalPose(rt.eff_start);
-        Transform3f p1 = rt.EvalPose(rt.eff_end);
-        Vec3f disp = p1.translation - p0.translation;
-        if (disp.LengthSq() < 1e-12f) continue;
+            Transform3f p0 = rt.EvalPose(rt.eff_start);
+            Transform3f p1 = rt.EvalPose(rt.eff_end);
+            Vec3f disp = p1.translation - p0.translation;
+            if (disp.LengthSq() < 1e-12f) continue;
 
-        JPH::RMat44 start_mat = JPH::RMat44::sRotationTranslation(
-            ToJoltQuat(p0.rotation), ToJoltVec3(p0.translation));
-        JPH::RShapeCast shape_cast = JPH::RShapeCast::sFromWorldTransform(
-            eb->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat, ToJoltVec3(disp));
+            JPH::RMat44 start_mat = JPH::RMat44::sRotationTranslation(
+                ToJoltQuat(p0.rotation), ToJoltVec3(p0.translation));
+            JPH::RShapeCast shape_cast = JPH::RShapeCast::sFromWorldTransform(
+                eb->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat, ToJoltVec3(disp));
 
-        JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
-        impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
-            shape_cast, cast_settings, JPH::RVec3::sZero(), collector,
-            {}, {}, non_seg_filter);
+            JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
+            impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
+                shape_cast, cast_settings, JPH::RVec3::sZero(), collector,
+                {}, {}, non_seg_filter);
 
-        for (const auto& hit : collector.mHits) {
-            auto other_eid = impl_->FindEntityByBodyId(hit.mBodyID2);
-            if (!other_eid.has_value()) continue;
-            const EntityBodyRecord* other_eb = impl_->FindEntityBody(*other_eid);
-            if (!other_eb) continue;
-            const ProxyRecord* rec_a =
-                impl_->ResolveProxy(rt.seg->entity, eb->shape.GetPtr(), hit.mSubShapeID1);
-            const ProxyRecord* rec_b =
-                impl_->ResolveProxy(*other_eid, other_eb->shape.GetPtr(), hit.mSubShapeID2);
-            if (!rec_a || !rec_b) continue;
-            CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec_a->proxy, rec_b->proxy);
-            if (pol == CollisionPolicy::kIgnore) continue;
-            double toi = rt.eff_start +
-                         static_cast<double>(std::clamp(hit.mFraction, 0.0f, 1.0f)) * dt;
-            earliest_toi = std::min(earliest_toi, toi);
-            candidates.insert(CandidatePair::MakeCanonical(rec_a->proxy.Key(), rec_b->proxy.Key(), pol));
+            for (const auto& hit : collector.mHits) {
+                auto other_eid = impl_->FindEntityByBodyId(hit.mBodyID2);
+                if (!other_eid.has_value()) continue;
+                const EntityBodyRecord* other_eb = impl_->FindEntityBody(*other_eid);
+                if (!other_eb) continue;
+                const ProxyRecord* rec_a =
+                    impl_->ResolveProxy(rt.seg->entity, eb->shape.GetPtr(), hit.mSubShapeID1);
+                const ProxyRecord* rec_b =
+                    impl_->ResolveProxy(*other_eid, other_eb->shape.GetPtr(), hit.mSubShapeID2);
+                if (!rec_a || !rec_b) continue;
+                CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec_a->proxy, rec_b->proxy);
+                if (pol == CollisionPolicy::kIgnore) continue;
+                double toi = rt.eff_start +
+                             static_cast<double>(std::clamp(hit.mFraction, 0.0f, 1.0f)) * dt;
+                earliest_toi = std::min(earliest_toi, toi);
+                candidates.insert(CandidatePair::MakeCanonical(rec_a->proxy.Key(), rec_b->proxy.Key(), pol));
+            }
         }
     }
 
-    // Pass 2: Dynamic-vs-dynamic relative swept TOI (handles fast head-on vehicles accurately
-    // using live segment poses rather than stale cached body poses).
-    for (size_t i = 0; i < runtimes.size(); ++i) {
-        const auto& rta = runtimes[i];
-        if (rta.seg->is_breakpoint) continue;
-        const EntityBodyRecord* eba = impl_->FindEntityBody(rta.seg->entity);
-        if (!eba || !eba->shape) continue;
+    // Pass 2: Dynamic-vs-dynamic relative swept TOI using O(N log N) Sweep-and-Prune broadphase
+    // over full-interval swept AABBs (zero O(N^2) all-pairs loop).
+    if (runtimes.size() >= 2u) {
+        std::vector<DynamicSweptEntry> dyn_entries;
+        dyn_entries.reserve(runtimes.size());
+        for (size_t i = 0; i < runtimes.size(); ++i) {
+            const auto& rt = runtimes[i];
+            if (rt.seg->is_breakpoint) continue;
+            const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
+            if (!eb || !eb->shape) continue;
+            const double dt_full = std::max(0.0, rt.eff_end - rt.eff_start);
+            Transform3f p0 = rt.EvalPose(rt.eff_start);
+            Transform3f p1 = rt.EvalPose(rt.eff_end);
+            float margin = rt.has_accel ? 0.125f * rt.seg->accel.Length() *
+                                              static_cast<float>(dt_full * dt_full)
+                                        : 0.0f;
+            dyn_entries.push_back(DynamicSweptEntry{
+                i, eb, ComputeShapeSweptWorldAabb(eb->shape.GetPtr(), p0, p1, margin)});
+        }
 
-        for (size_t j = i + 1; j < runtimes.size(); ++j) {
+        const auto overlap_pairs = CollectOverlappingDynamicPairs(dyn_entries);
+        for (const auto& [i, j] : overlap_pairs) {
+            const auto& rta = runtimes[i];
             const auto& rtb = runtimes[j];
-            if (rtb.seg->is_breakpoint) continue;
+            const EntityBodyRecord* eba = impl_->FindEntityBody(rta.seg->entity);
             const EntityBodyRecord* ebb = impl_->FindEntityBody(rtb.seg->entity);
-            if (!ebb || !ebb->shape) continue;
+            if (!eba || !eba->shape || !ebb || !ebb->shape) continue;
 
             double t_ov0 = std::max(rta.eff_start, rtb.eff_start);
             double t_ov1 = std::min(rta.eff_end, rtb.eff_end);
@@ -1391,8 +1510,9 @@ SolveResult JoltPhysicsBackend::SolveContacts(RunBatchId run_batch,
         Impl::SetBodyPoseAndVelocity(bi, eb, init_pose, Vec3f{}, Vec3f{});
     }
 
-    // Precompute exact continuous swept TOIs (Pass 1: vs static/unsegmented, Pass 2: dynamic-vs-dynamic
-    // with exact relative displacement so fast head-on vehicles never miss).
+    // Precompute exact continuous swept TOIs:
+    //   Pass 1: Jolt NarrowPhaseQuery::CastShape vs static/mesh & non-segmented bodies.
+    //   Pass 2: O(N log N) SAP swept-AABB broadphase + relative Jolt CastShape for dynamic pairs.
     std::map<ProxyPairKey, double> exact_toi_map;
     std::vector<RawContactObservation> detect_only_swept_obs;
     uint32_t ccd_queries = 0;
@@ -1402,81 +1522,98 @@ SolveResult JoltPhysicsBackend::SolveContacts(RunBatchId run_batch,
     cast_settings.mBackFaceModeConvex = JPH::EBackFaceMode::CollideWithBackFaces;
     cast_settings.mReturnDeepestPoint = true;
 
-    IgnoreBodySetFilter non_seg_filter(segmented_body_ids);
-    for (const auto& rt : runtimes) {
-        const double eff_dt = rt.eff_end - rt.eff_start;
-        if (eff_dt <= 0.0 || rt.seg->is_breakpoint) continue;
-        const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
-        if (!eb || eb->is_static_body || !eb->shape || eb->body_id.IsInvalid()) continue;
+    const bool has_non_seg_bodies = (impl_->entity_bodies_.size() > segmented_body_ids.size());
+    if (has_non_seg_bodies) {
+        IgnoreBodySetFilter non_seg_filter(segmented_body_ids);
+        for (const auto& rt : runtimes) {
+            const double eff_dt = rt.eff_end - rt.eff_start;
+            if (eff_dt <= 0.0 || rt.seg->is_breakpoint) continue;
+            const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
+            if (!eb || eb->is_static_body || !eb->shape || eb->body_id.IsInvalid()) continue;
 
-        Transform3f p0 = rt.EvalPose(rt.eff_start);
-        Transform3f p1 = rt.EvalPose(rt.eff_end);
-        Vec3f disp = p1.translation - p0.translation;
-        if (disp.LengthSq() < 1e-12f) continue;
+            Transform3f p0 = rt.EvalPose(rt.eff_start);
+            Transform3f p1 = rt.EvalPose(rt.eff_end);
+            Vec3f disp = p1.translation - p0.translation;
+            if (disp.LengthSq() < 1e-12f) continue;
 
-        JPH::RMat44 start_mat = JPH::RMat44::sRotationTranslation(
-            ToJoltQuat(p0.rotation), ToJoltVec3(p0.translation));
-        JPH::RShapeCast shape_cast = JPH::RShapeCast::sFromWorldTransform(
-            eb->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat, ToJoltVec3(disp));
+            JPH::RMat44 start_mat = JPH::RMat44::sRotationTranslation(
+                ToJoltQuat(p0.rotation), ToJoltVec3(p0.translation));
+            JPH::RShapeCast shape_cast = JPH::RShapeCast::sFromWorldTransform(
+                eb->shape.GetPtr(), JPH::Vec3::sReplicate(1.0f), start_mat, ToJoltVec3(disp));
 
-        JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
-        impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
-            shape_cast, cast_settings, JPH::RVec3::sZero(), collector,
-            {}, {}, non_seg_filter);
-        ++ccd_queries;
+            JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
+            impl_->physics_system_->GetNarrowPhaseQuery().CastShape(
+                shape_cast, cast_settings, JPH::RVec3::sZero(), collector,
+                {}, {}, non_seg_filter);
+            ++ccd_queries;
 
-        Vec3f v_avg = disp / static_cast<float>(eff_dt);
-        for (const auto& hit : collector.mHits) {
-            auto other_eid = impl_->FindEntityByBodyId(hit.mBodyID2);
-            if (!other_eid.has_value()) continue;
-            const EntityBodyRecord* other_eb = impl_->FindEntityBody(*other_eid);
-            if (!other_eb) continue;
-            const ProxyRecord* rec_a =
-                impl_->ResolveProxy(rt.seg->entity, eb->shape.GetPtr(), hit.mSubShapeID1);
-            const ProxyRecord* rec_b =
-                impl_->ResolveProxy(*other_eid, other_eb->shape.GetPtr(), hit.mSubShapeID2);
-            if (!rec_a || !rec_b) continue;
-            CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec_a->proxy, rec_b->proxy);
-            if (pol == CollisionPolicy::kIgnore) continue;
+            Vec3f v_avg = disp / static_cast<float>(eff_dt);
+            for (const auto& hit : collector.mHits) {
+                auto other_eid = impl_->FindEntityByBodyId(hit.mBodyID2);
+                if (!other_eid.has_value()) continue;
+                const EntityBodyRecord* other_eb = impl_->FindEntityBody(*other_eid);
+                if (!other_eb) continue;
+                const ProxyRecord* rec_a =
+                    impl_->ResolveProxy(rt.seg->entity, eb->shape.GetPtr(), hit.mSubShapeID1);
+                const ProxyRecord* rec_b =
+                    impl_->ResolveProxy(*other_eid, other_eb->shape.GetPtr(), hit.mSubShapeID2);
+                if (!rec_a || !rec_b) continue;
+                CollisionPolicy pol = impl_->pair_matrix_.ResolvePolicy(rec_a->proxy, rec_b->proxy);
+                if (pol == CollisionPolicy::kIgnore) continue;
 
-            double toi_s = rt.eff_start +
-                           static_cast<double>(std::clamp(hit.mFraction, 0.0f, 1.0f)) * eff_dt;
-            ProxyPairKey pk = ProxyPairKey::Make(rec_a->proxy.Key(), rec_b->proxy.Key());
-            auto eit = exact_toi_map.find(pk);
-            if (eit == exact_toi_map.end() || toi_s < eit->second) {
-                exact_toi_map[pk] = toi_s;
-            }
+                double toi_s = rt.eff_start +
+                               static_cast<double>(std::clamp(hit.mFraction, 0.0f, 1.0f)) * eff_dt;
+                ProxyPairKey pk = ProxyPairKey::Make(rec_a->proxy.Key(), rec_b->proxy.Key());
+                auto eit = exact_toi_map.find(pk);
+                if (eit == exact_toi_map.end() || toi_s < eit->second) {
+                    exact_toi_map[pk] = toi_s;
+                }
 
-            if (pol == CollisionPolicy::kDetectOnly ||
-                CollisionPairMatrix::IsTriggerPair(rec_a->proxy, rec_b->proxy)) {
-                RawContactObservation obs;
-                obs.proxy_a = rec_a->proxy.Key();
-                obs.proxy_b = rec_b->proxy.Key();
-                obs.contact_point = FromJoltVec3(hit.mContactPointOn1);
-                obs.normal_a_to_b = FromJoltVec3(hit.mPenetrationAxis).Normalized();
-                obs.relative_normal_vel = (-v_avg).Dot(obs.normal_a_to_b);
-                obs.material_a = rec_a->proxy.material;
-                obs.material_b = rec_b->proxy.material;
-                obs.toi_s = toi_s;
-                obs.ccd_exact = true;
-                obs.is_pass_through = true;
-                detect_only_swept_obs.push_back(obs);
+                if (pol == CollisionPolicy::kDetectOnly ||
+                    CollisionPairMatrix::IsTriggerPair(rec_a->proxy, rec_b->proxy)) {
+                    RawContactObservation obs;
+                    obs.proxy_a = rec_a->proxy.Key();
+                    obs.proxy_b = rec_b->proxy.Key();
+                    obs.contact_point = FromJoltVec3(hit.mContactPointOn1);
+                    obs.normal_a_to_b = FromJoltVec3(hit.mPenetrationAxis).Normalized();
+                    obs.relative_normal_vel = (-v_avg).Dot(obs.normal_a_to_b);
+                    obs.material_a = rec_a->proxy.material;
+                    obs.material_b = rec_b->proxy.material;
+                    obs.toi_s = toi_s;
+                    obs.ccd_exact = true;
+                    obs.is_pass_through = true;
+                    detect_only_swept_obs.push_back(obs);
+                }
             }
         }
     }
 
-    // Pass 2: Dynamic-vs-dynamic relative cast for every overlapping pair of active segments.
-    for (size_t i = 0; i < runtimes.size(); ++i) {
-        const auto& rta = runtimes[i];
-        if (rta.seg->is_breakpoint) continue;
-        const EntityBodyRecord* eba = impl_->FindEntityBody(rta.seg->entity);
-        if (!eba || eba->is_static_body || !eba->shape || eba->body_id.IsInvalid()) continue;
+    // Pass 2: O(N log N) SAP swept-AABB broadphase + Jolt relative CastShape for overlapping dynamic pairs.
+    if (runtimes.size() >= 2u) {
+        std::vector<DynamicSweptEntry> dyn_entries;
+        dyn_entries.reserve(runtimes.size());
+        for (size_t i = 0; i < runtimes.size(); ++i) {
+            const auto& rt = runtimes[i];
+            if (rt.seg->is_breakpoint) continue;
+            const EntityBodyRecord* eb = impl_->FindEntityBody(rt.seg->entity);
+            if (!eb || eb->is_static_body || !eb->shape || eb->body_id.IsInvalid()) continue;
+            const double dt_full = std::max(0.0, rt.eff_end - rt.eff_start);
+            Transform3f p0 = rt.EvalPose(rt.eff_start);
+            Transform3f p1 = rt.EvalPose(rt.eff_end);
+            float margin = rt.has_accel ? 0.125f * rt.seg->accel.Length() *
+                                              static_cast<float>(dt_full * dt_full)
+                                        : 0.0f;
+            dyn_entries.push_back(DynamicSweptEntry{
+                i, eb, ComputeShapeSweptWorldAabb(eb->shape.GetPtr(), p0, p1, margin)});
+        }
 
-        for (size_t j = i + 1; j < runtimes.size(); ++j) {
+        const auto overlap_pairs = CollectOverlappingDynamicPairs(dyn_entries);
+        for (const auto& [i, j] : overlap_pairs) {
+            const auto& rta = runtimes[i];
             const auto& rtb = runtimes[j];
-            if (rtb.seg->is_breakpoint) continue;
+            const EntityBodyRecord* eba = impl_->FindEntityBody(rta.seg->entity);
             const EntityBodyRecord* ebb = impl_->FindEntityBody(rtb.seg->entity);
-            if (!ebb || ebb->is_static_body || !ebb->shape || ebb->body_id.IsInvalid()) continue;
+            if (!eba || !eba->shape || !ebb || !ebb->shape) continue;
 
             double t_ov0 = std::max(rta.eff_start, rtb.eff_start);
             double t_ov1 = std::min(rta.eff_end, rtb.eff_end);
@@ -1997,6 +2134,11 @@ std::vector<RayHit> JoltPhysicsBackend::TraceRayMultiHit(const RayQuery& query,
     }
 
     return out;
+}
+
+void JoltPhysicsBackend::FlushPendingChanges() {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    impl_->EnsureBodiesSyncedLocked();
 }
 
 size_t JoltPhysicsBackend::RegisteredProxyCount() const {

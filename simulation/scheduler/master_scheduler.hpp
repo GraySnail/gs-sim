@@ -130,6 +130,7 @@ struct PeriodicTaskSnapshot {
     uint64_t occurrence_count = 0;
     bool active = true;
     std::string label;
+    RationalTime next_fire_time{0, 1};
 };
 
 struct OneShotEventSnapshot {
@@ -140,6 +141,19 @@ struct OneShotEventSnapshot {
     uint64_t stable_task_id = 0;
     uint64_t intra_task_seq = 0;
     std::string label;
+    std::string callback_key;
+};
+
+struct SchedulerCheckpointState {
+    RunBatchId run_batch = 0;
+    RationalTime logical_time{0, 1};
+    RationalTime logical_origin{0, 1};
+    uint64_t step_index = 0;
+    uint64_t auto_interval_index = 0;
+    uint64_t next_handle_id = 1;
+    uint64_t next_generation = 1;
+    std::vector<PeriodicTaskSnapshot> periodic_tasks;
+    std::vector<OneShotEventSnapshot> pending_oneshot_events;
 };
 
 struct RejectedSubmissionRecord {
@@ -341,6 +355,18 @@ public:
         oneshot_resolver_ = std::move(resolver);
     }
 
+    // Re-bindable named one-shot callback registry so pending one-shot events survive
+    // checkpoint export/import deterministically by string key.
+    void RegisterOneShotCallback(const std::string& callback_key, TaskCallback callback);
+    void UnregisterOneShotCallback(const std::string& callback_key);
+    void ClearOneShotCallbackRegistry();
+    TaskHandle ScheduleNamedOneShot(RationalTime t,
+                                    ExecutionPhase stage,
+                                    uint64_t stable_task_id,
+                                    const std::string& callback_key,
+                                    uint64_t intra_task_seq = 0,
+                                    SimErrorCode* error_out = nullptr);
+
     std::vector<PeriodicTaskSnapshot> ExportPeriodicTasks() const;
     std::vector<OneShotEventSnapshot> ExportPendingOneShotEvents() const;
     bool ValidatePeriodicTasksMatch(const std::vector<PeriodicTaskSnapshot>& snapshots) const;
@@ -352,6 +378,13 @@ public:
                                  uint64_t restored_auto_interval_index = 0,
                                  const std::vector<OneShotEventSnapshot>& pending_oneshots = {},
                                  OneShotCallbackResolver oneshot_resolver = {});
+
+    // Complete deterministic checkpoint export/import (periodic schedules, next-fire RationalTimes,
+    // step counters, and pending one-shot event descriptors re-bound via callback registry).
+    SchedulerCheckpointState ExportCheckpointState() const;
+    bool ImportCheckpointState(const SchedulerCheckpointState& cp,
+                               OneShotCallbackResolver fallback_resolver = {},
+                               bool restore_clock = true);
 
     // Clear queue & reset indices for a fresh run_batch (keeps or clears registered tasks).
     void ResetForNewBatch(RunBatchId new_batch, bool keep_periodic_tasks = false);
@@ -379,6 +412,7 @@ private:
         bool is_periodic = false;
         uint64_t occurrence_seq = 0;
         std::string label;
+        std::string callback_key;
         TaskCallback callback;
 
         // std::priority_queue is a max-heap, so reverse comparison for min-heap.
@@ -399,6 +433,8 @@ private:
     bool IsEventValid(const QueuedEvent& ev) const;
     void PruneTopInvalid();
     uint64_t ComputeInitialPeriodicSeq(int64_t rate_p, int64_t rate_q, RationalTime phase) const;
+    TaskCallback ResolveOneShotCallback(const OneShotEventSnapshot& os,
+                                        const OneShotCallbackResolver& fallback_resolver) const;
 
     SimulationClock* clock_ = nullptr;
     SteppingConfig stepping_config_{};
@@ -411,6 +447,7 @@ private:
     std::priority_queue<QueuedEvent> heap_;
     std::unordered_map<uint64_t, PeriodicTaskState> periodic_tasks_;
     std::unordered_map<uint64_t, uint64_t> active_oneshot_generations_;
+    std::unordered_map<std::string, TaskCallback> oneshot_callback_registry_;
 
     // Thread-safe external submission intake queue (P0-2).
     mutable std::mutex external_mu_;

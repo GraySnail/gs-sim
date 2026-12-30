@@ -117,9 +117,10 @@ public:
 // Canonical FNV-1a 64-bit digest over a SolveResult (proposed states + collision events).
 uint64_t ComputeSolveResultDigest(const SolveResult& result);
 
-// Full native gs-sim physics backend wrapping CollisionSystem with strict external time-control
-// checks and single-owner candidate commit enforcement.
-class GsNativePhysicsBackend final : public IPhysicsBackend {
+// Deprecated legacy native gs-sim physics backend retained temporarily for Wave 2A transition.
+// Use JoltPhysicsBackend (BackendKind::kJoltAdapter) instead.
+class [[deprecated("GsNativePhysicsBackend is deprecated; use JoltPhysicsBackend (BackendKind::kJoltAdapter) instead.")]]
+GsNativePhysicsBackend final : public IPhysicsBackend {
 public:
     explicit GsNativePhysicsBackend(const SolverConfig& config = {},
                                     IMaterialDatabase* material_db = nullptr);

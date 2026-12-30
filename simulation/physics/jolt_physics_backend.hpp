@@ -75,6 +75,10 @@ public:
     std::vector<RayHit> TraceRayMultiHit(const RayQuery& query,
                                          uint32_t max_hits) const override;
 
+    // Synchronize any queued RegisterProxy/UnregisterProxy updates into Jolt and run
+    // batched OptimizeBroadPhase() when static/mesh colliders changed.
+    void FlushPendingChanges();
+
     size_t RegisteredProxyCount() const;
 
 private:

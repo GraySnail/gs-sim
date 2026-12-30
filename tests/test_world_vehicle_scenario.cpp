@@ -11,7 +11,9 @@
 #include "simulation/road/road_network.hpp"
 #include "simulation/sampling/state_sampling_service.hpp"
 #include "simulation/scenario/scenario_executor.hpp"
+#include "simulation/scenario/traffic_manager.hpp"
 #include "simulation/snapshot/world_snapshot.hpp"
+#include "simulation/vehicle/four_wheel_dynamics.hpp"
 #include "simulation/vehicle/vehicle_dynamics.hpp"
 #include "simulation/weather/weather_system.hpp"
 #include "simulation/world/ecs_world.hpp"
@@ -1681,6 +1683,709 @@ TEST(ScenarioAndNpcLodTest, MidIntervalLodPromotionNoPastTimeCrossTrafficParamet
                 0.9f, 1e-3f);
     EXPECT_NEAR(weather.QuerySurfaceStateAt({0.0f, 0.0f, 0.0f}, RationalTime::FromSeconds(5)).wetness,
                 0.5f, 1e-3f);
+}
+
+// ===========================================================================
+// 11. Autonomous OpenDRIVE Traffic Flow AI (Curved Frenet, IDM, MOBIL, Signals)
+// ===========================================================================
+
+namespace {
+
+RoadNetwork BuildCurvedTwoRoadNetwork() {
+    RoadNetwork net;
+
+    // Road 1: 120 m circular left arc (curvature = +0.012 rad/m -> ~82.5 deg turn) with 2 right lanes.
+    RoadDefinition r1;
+    r1.road_id = 1;
+    r1.name = "curved_arc_1";
+    r1.length = 120.0;
+    r1.default_speed_limit_mps = 16.0;
+    r1.successor = RoadLinkRef{"road", 2, "start"};
+
+    PlanGeometrySegment seg1;
+    seg1.kind = PlanGeometryKind::kArc;
+    seg1.s = 0.0;
+    seg1.x = 0.0;
+    seg1.y = 0.0;
+    seg1.hdg = 0.0;
+    seg1.length = 120.0;
+    seg1.curvature = 0.012;
+    r1.plan_view.push_back(seg1);
+
+    LaneSectionDef sec1;
+    sec1.s_start = 0.0;
+    sec1.s_end = 120.0;
+    sec1.center_mark = RoadMarkType::kSolid;
+
+    LaneDefinition r1_l1;
+    r1_l1.lane_id = -1;
+    r1_l1.type = LaneType::kDriving;
+    r1_l1.widths.push_back(CubicPoly{0.0, 3.5, 0.0, 0.0, 0.0});
+    r1_l1.outer_mark = RoadMarkType::kBroken;
+    r1_l1.successor_lane_id = -1;
+
+    LaneDefinition r1_l2;
+    r1_l2.lane_id = -2;
+    r1_l2.type = LaneType::kDriving;
+    r1_l2.widths.push_back(CubicPoly{0.0, 3.5, 0.0, 0.0, 0.0});
+    r1_l2.outer_mark = RoadMarkType::kSolid;
+    r1_l2.successor_lane_id = -2;
+
+    sec1.right_lanes.push_back(r1_l1);
+    sec1.right_lanes.push_back(r1_l2);
+    r1.lane_sections.push_back(sec1);
+    net.AddRoad(r1);
+
+    // Evaluate exact endpoint of Road 1 reference line so Road 2 connects C1-continuously!
+    RoadPose r1_end = net.Geometry().EvaluatePose(1, 120.0, 0.0);
+
+    // Road 2: 100 m counter-curving right arc (curvature = -0.010 rad/m -> S-curve).
+    RoadDefinition r2;
+    r2.road_id = 2;
+    r2.name = "curved_arc_2";
+    r2.length = 100.0;
+    r2.default_speed_limit_mps = 16.0;
+    r2.predecessor = RoadLinkRef{"road", 1, "end"};
+
+    PlanGeometrySegment seg2;
+    seg2.kind = PlanGeometryKind::kArc;
+    seg2.s = 0.0;
+    seg2.x = r1_end.position_enu.x;
+    seg2.y = r1_end.position_enu.y;
+    seg2.hdg = r1_end.yaw_rad;
+    seg2.length = 100.0;
+    seg2.curvature = -0.010;
+    r2.plan_view.push_back(seg2);
+
+    LaneSectionDef sec2;
+    sec2.s_start = 0.0;
+    sec2.s_end = 100.0;
+    sec2.center_mark = RoadMarkType::kSolid;
+
+    LaneDefinition r2_l1;
+    r2_l1.lane_id = -1;
+    r2_l1.type = LaneType::kDriving;
+    r2_l1.widths.push_back(CubicPoly{0.0, 3.5, 0.0, 0.0, 0.0});
+    r2_l1.outer_mark = RoadMarkType::kBroken;
+    r2_l1.predecessor_lane_id = -1;
+
+    LaneDefinition r2_l2;
+    r2_l2.lane_id = -2;
+    r2_l2.type = LaneType::kDriving;
+    r2_l2.widths.push_back(CubicPoly{0.0, 3.5, 0.0, 0.0, 0.0});
+    r2_l2.outer_mark = RoadMarkType::kSolid;
+    r2_l2.predecessor_lane_id = -2;
+
+    sec2.right_lanes.push_back(r2_l1);
+    sec2.right_lanes.push_back(r2_l2);
+    r2.lane_sections.push_back(sec2);
+    net.AddRoad(r2);
+
+    net.RebuildIndices();
+    return net;
+}
+
+}  // namespace
+
+TEST(TrafficAiTest, CurvedOpenDriveArcLaneFollowingAndRoadTransition) {
+    RoadNetwork road = BuildCurvedTwoRoadNetwork();
+    TrafficManager tm(&road, /*seed=*/12345);
+
+    const EntityId npc{101, 1};
+    TrafficActorConfig cfg;
+    cfg.entity = npc;
+    cfg.road_id = 1;
+    cfg.lane_id = -1;
+    cfg.s_m = 5.0;
+    cfg.initial_speed_mps = 12.0;
+    cfg.idm.desired_speed_mps = 12.0;
+    cfg.mobil.enabled = false;
+    ASSERT_TRUE(tm.RegisterActor(cfg, RationalTime(0, 1)));
+
+    auto model = tm.CreateMotionModel(npc, RationalTime::FromRateHz(40));
+    ASSERT_NE(model, nullptr);
+
+    double max_centerline_err_m = 0.0;
+    double total_dist_m = 0.0;
+    bool entered_road_2 = false;
+    double initial_yaw = 0.0;
+    double max_yaw_delta = 0.0;
+
+    Vec3f prev_pos = tm.FindActorState(npc)->pose.translation;
+    {
+        Vec3f fwd = tm.FindActorState(npc)->pose.TransformDirection({1.0f, 0.0f, 0.0f});
+        initial_yaw = std::atan2(static_cast<double>(fwd.y), static_cast<double>(fwd.x));
+    }
+
+    // Advance 14 seconds at 40 Hz (~168 m along curved Road 1 -> Road 2).
+    for (int step = 1; step <= 560; ++step) {
+        RationalTime t(step, 40);
+        MotionSegment seg = model->AdvanceTo(t);
+        const auto* st = tm.FindActorState(npc);
+        ASSERT_NE(st, nullptr);
+
+        if (st->road_id == 2) {
+            entered_road_2 = true;
+        }
+
+        RoadPose exact_center = road.Geometry().EvaluateLaneCenter(st->road_id, st->lane_id, st->s_m);
+        ASSERT_TRUE(exact_center.valid);
+
+        const double dx = static_cast<double>(st->pose.translation.x) - exact_center.position_enu.x;
+        const double dy = static_cast<double>(st->pose.translation.y) - exact_center.position_enu.y;
+        const double err_m = std::hypot(dx, dy);
+        max_centerline_err_m = std::max(max_centerline_err_m, err_m);
+
+        total_dist_m += static_cast<double>((seg.pose_end.translation - prev_pos).Length());
+        prev_pos = seg.pose_end.translation;
+
+        Vec3f fwd = st->pose.TransformDirection({1.0f, 0.0f, 0.0f});
+        double yaw = std::atan2(static_cast<double>(fwd.y), static_cast<double>(fwd.x));
+        max_yaw_delta = std::max(max_yaw_delta, std::abs(yaw - initial_yaw));
+    }
+
+    EXPECT_GT(total_dist_m, 120.0) << "NPC must traverse >120 m along the curved S-arc";
+    EXPECT_TRUE(entered_road_2) << "NPC must transition seamlessly from Road 1 to successor Road 2";
+    EXPECT_GT(max_yaw_delta, 1.0) << "NPC heading must genuinely track the curved arc geometry";
+    EXPECT_LT(max_centerline_err_m, 0.15)
+        << "Curved OpenDRIVE lane following must stay within < 0.15 m of centerline";
+}
+
+TEST(TrafficAiTest, IdmCarFollowingDeceleratesSafelyWithoutCollision) {
+    RoadNetwork road = RoadNetwork::BuildBuiltinStraightRoadV1();
+    TrafficManager tm(&road, /*seed=*/7);
+
+    const EntityId lead_npc{201, 1};
+    const EntityId trail_npc{202, 1};
+
+    TrafficActorConfig lead_cfg;
+    lead_cfg.entity = lead_npc;
+    lead_cfg.road_id = 1;
+    lead_cfg.lane_id = -1;
+    lead_cfg.s_m = 90.0;
+    lead_cfg.initial_speed_mps = 0.0;
+    lead_cfg.idm.desired_speed_mps = 0.5;
+    lead_cfg.mobil.enabled = false;
+    // Register lead as a stopped external Ego/blocker obstacle at s = 90 m.
+    TrafficObstacle stopped_ego;
+    stopped_ego.entity = lead_npc;
+    stopped_ego.road_id = 1;
+    stopped_ego.lane_id = -1;
+    stopped_ego.s_m = 90.0;
+    stopped_ego.length_m = 4.6;
+    stopped_ego.speed_mps = 0.0;
+    stopped_ego.pose = road.Geometry().EvaluateLaneCenter(1, -1, 90.0).pose_enu;
+    tm.UpsertExternalObstacle(stopped_ego);
+
+    TrafficActorConfig trail_cfg;
+    trail_cfg.entity = trail_npc;
+    trail_cfg.road_id = 1;
+    trail_cfg.lane_id = -1;
+    trail_cfg.s_m = 20.0;
+    trail_cfg.initial_speed_mps = 16.0;
+    trail_cfg.idm.desired_speed_mps = 16.0;
+    trail_cfg.idm.min_gap_m = 2.5;
+    trail_cfg.mobil.enabled = false;
+    ASSERT_TRUE(tm.RegisterActor(trail_cfg, RationalTime(0, 1)));
+
+    double min_bumper_gap_m = 1e9;
+    for (int step = 1; step <= 600; ++step) {
+        tm.StepAll(RationalTime(step, 40));  // 15 seconds at 40 Hz
+        const auto* st = tm.FindActorState(trail_npc);
+        ASSERT_NE(st, nullptr);
+        const double net_gap = (stopped_ego.s_m - st->s_m) - 4.6;
+        min_bumper_gap_m = std::min(min_bumper_gap_m, net_gap);
+    }
+
+    const auto* final_st = tm.FindActorState(trail_npc);
+    ASSERT_NE(final_st, nullptr);
+    EXPECT_GE(min_bumper_gap_m, 1.5)
+        << "IDM trailing NPC must maintain safe bumper-to-bumper clearance without collision";
+    EXPECT_LT(final_st->speed_mps, 0.1)
+        << "IDM trailing NPC must decelerate to a full stop behind the stationary leader";
+    EXPECT_GT(final_st->s_m, 75.0)
+        << "IDM trailing NPC should approach reasonably close to the stopped leader before halting";
+}
+
+TEST(TrafficAiTest, MobilTacticalLaneChangeSafePassAndUnsafeCutoffRefusal) {
+    // Subcase A: Safe pass on a 2-lane straight road (lane -1 blocked -> changes into open lane -2).
+    {
+        RoadNetwork road = RoadNetwork::BuildBuiltinStraightRoadV1();
+        TrafficManager tm(&road, /*seed=*/11);
+
+        const EntityId blocker{301, 1};
+        const EntityId passer{302, 1};
+
+        TrafficActorConfig block_cfg;
+        block_cfg.entity = blocker;
+        block_cfg.road_id = 1;
+        block_cfg.lane_id = -1;
+        block_cfg.s_m = 62.0;
+        block_cfg.initial_speed_mps = 4.0;
+        block_cfg.idm.desired_speed_mps = 4.0;
+        block_cfg.mobil.enabled = false;
+        ASSERT_TRUE(tm.RegisterActor(block_cfg, RationalTime(0, 1)));
+
+        TrafficActorConfig pass_cfg;
+        pass_cfg.entity = passer;
+        pass_cfg.road_id = 1;
+        pass_cfg.lane_id = -1;
+        pass_cfg.s_m = 30.0;
+        pass_cfg.initial_speed_mps = 14.0;
+        pass_cfg.idm.desired_speed_mps = 15.0;
+        pass_cfg.mobil.enabled = true;
+        pass_cfg.mobil.lane_change_duration_s = 2.0;
+        pass_cfg.mobil.cooldown_s = 4.0;
+        ASSERT_TRUE(tm.RegisterActor(pass_cfg, RationalTime(0, 1)));
+
+        bool saw_mid_lane_change = false;
+        int lane_switches = 0;
+        int32_t prev_lane = -1;
+
+        for (int step = 1; step <= 400; ++step) {
+            tm.StepAll(RationalTime(step, 40));  // 10 s
+            const auto* st = tm.FindActorState(passer);
+            ASSERT_NE(st, nullptr);
+            if (st->lane_changing && st->lane_change_progress > 0.1 && st->lane_change_progress < 0.9) {
+                saw_mid_lane_change = true;
+            }
+            if (st->lane_id != prev_lane) {
+                ++lane_switches;
+                prev_lane = st->lane_id;
+            }
+        }
+
+        const auto* st_passer = tm.FindActorState(passer);
+        const auto* st_blocker = tm.FindActorState(blocker);
+        ASSERT_NE(st_passer, nullptr);
+        ASSERT_NE(st_blocker, nullptr);
+        EXPECT_TRUE(saw_mid_lane_change) << "MOBIL lane change must smoothly interpolate laterally";
+        EXPECT_EQ(st_passer->lane_id, -2) << "Blocked NPC must move into open adjacent lane -2";
+        EXPECT_EQ(lane_switches, 1) << "Cooldown hysteresis must prevent lane-change oscillation";
+        EXPECT_GT(st_passer->s_m, st_blocker->s_m + 5.0) << "Passer must overtake the slow blocker";
+    }
+
+    // Subcase B: Unsafe cutoff refusal when a fast rear vehicle approaches in the target lane.
+    {
+        RoadNetwork road = RoadNetwork::BuildBuiltinStraightRoadV1();
+        TrafficManager tm(&road, /*seed=*/12);
+
+        const EntityId blocker{311, 1};
+        const EntityId trailing{312, 1};
+        const EntityId fast_rear{313, 1};
+
+        TrafficActorConfig block_cfg;
+        block_cfg.entity = blocker;
+        block_cfg.road_id = 1;
+        block_cfg.lane_id = -1;
+        block_cfg.s_m = 58.0;
+        block_cfg.initial_speed_mps = 4.0;
+        block_cfg.idm.desired_speed_mps = 4.0;
+        block_cfg.mobil.enabled = false;
+        ASSERT_TRUE(tm.RegisterActor(block_cfg, RationalTime(0, 1)));
+
+        TrafficActorConfig trail_cfg;
+        trail_cfg.entity = trailing;
+        trail_cfg.road_id = 1;
+        trail_cfg.lane_id = -1;
+        trail_cfg.s_m = 35.0;
+        trail_cfg.initial_speed_mps = 12.0;
+        trail_cfg.idm.desired_speed_mps = 15.0;
+        trail_cfg.mobil.enabled = true;
+        trail_cfg.mobil.safe_decel_mps2 = 4.0;
+        ASSERT_TRUE(tm.RegisterActor(trail_cfg, RationalTime(0, 1)));
+
+        // Fast rear vehicle in lane -2 only 12 m behind at 24 m/s -> cutting in is unsafe!
+        TrafficActorConfig rear_cfg;
+        rear_cfg.entity = fast_rear;
+        rear_cfg.road_id = 1;
+        rear_cfg.lane_id = -2;
+        rear_cfg.s_m = 23.0;
+        rear_cfg.initial_speed_mps = 24.0;
+        rear_cfg.idm.desired_speed_mps = 24.0;
+        rear_cfg.use_road_speed_limit = false;
+        rear_cfg.mobil.enabled = false;
+        ASSERT_TRUE(tm.RegisterActor(rear_cfg, RationalTime(0, 1)));
+
+        // Over the critical 1.0 s window while fast_rear closes in from behind, trailing MUST NOT cut in.
+        for (int step = 1; step <= 40; ++step) {
+            tm.StepAll(RationalTime(step, 40));
+            const auto* st_t = tm.FindActorState(trailing);
+            const auto* st_r = tm.FindActorState(fast_rear);
+            ASSERT_NE(st_t, nullptr);
+            ASSERT_NE(st_r, nullptr);
+            if (st_r->s_m < st_t->s_m + 3.0) {
+                EXPECT_EQ(st_t->lane_id, -1)
+                    << "MOBIL must refuse to cut off a fast-approaching rear vehicle";
+                EXPECT_FALSE(st_t->lane_changing)
+                    << "MOBIL must not initiate a lane change into an unsafe rear gap";
+            }
+        }
+    }
+}
+
+TEST(TrafficAiTest, TrafficSignalStopLineComplianceAndGreenRelease) {
+    RoadNetwork road = RoadNetwork::BuildBuiltinStraightRoadV1();
+
+    TrafficSignalDef sig;
+    sig.signal_id = "sig_main_stop";
+    sig.group_id = "grp_1";
+    sig.road_id = 1;
+    sig.s = 70.0;
+    sig.stop_line_s = 70.0;
+    sig.orientation = "+";
+    sig.controlled_lanes = {-1, -2};
+    road.RegisterSignal(sig);
+
+    // Override RED from t = 0 s, then GREEN at t = 9.0 s.
+    road.MutableSignals().SetScenarioOverride("sig_main_stop", SignalPhase::kRed, RationalTime(0, 1));
+    road.MutableSignals().SetScenarioOverride("sig_main_stop", SignalPhase::kGreen, RationalTime(9, 1));
+
+    TrafficManager tm(&road, /*seed=*/99);
+    const EntityId npc{401, 1};
+    TrafficActorConfig cfg;
+    cfg.entity = npc;
+    cfg.road_id = 1;
+    cfg.lane_id = -1;
+    cfg.s_m = 15.0;
+    cfg.initial_speed_mps = 12.0;
+    cfg.idm.desired_speed_mps = 13.0;
+    cfg.mobil.enabled = false;
+    cfg.respect_signals = true;
+    ASSERT_TRUE(tm.RegisterActor(cfg, RationalTime(0, 1)));
+
+    // Run through RED phase (0..8.5 s).
+    for (int step = 1; step <= 340; ++step) {
+        tm.StepAll(RationalTime(step, 40));
+        const auto* st = tm.FindActorState(npc);
+        ASSERT_NE(st, nullptr);
+        EXPECT_LE(st->s_m + 0.5 * cfg.vehicle_length_m, 70.05)
+            << "NPC front bumper must never cross a RED stop line";
+    }
+
+    const auto* st_red = tm.FindActorState(npc);
+    ASSERT_NE(st_red, nullptr);
+    EXPECT_LT(st_red->speed_mps, 0.05) << "NPC must wait stationary during RED phase";
+    EXPECT_TRUE(st_red->waiting_at_signal);
+    EXPECT_GT(st_red->s_m, 58.0) << "NPC must pull up near the stop line before halting";
+
+    // Advance past GREEN transition (8.5 s -> 16.0 s).
+    for (int step = 341; step <= 640; ++step) {
+        tm.StepAll(RationalTime(step, 40));
+    }
+
+    const auto* st_green = tm.FindActorState(npc);
+    ASSERT_NE(st_green, nullptr);
+    EXPECT_FALSE(st_green->waiting_at_signal);
+    EXPECT_GT(st_green->s_m, 95.0) << "NPC must cross the stop line cleanly after GREEN";
+    EXPECT_GT(st_green->speed_mps, 8.0) << "NPC must accelerate back to cruising speed on GREEN";
+}
+
+// ===========================================================================
+// 12. Complete Bit-Exact WorldCheckpoint (14-DOF + Control + Scenario + LOD + Traffic)
+// ===========================================================================
+
+TEST(WorldCheckpointTest, BitExactFullWorldCheckpointRestoreAndAdvance) {
+    RoadNetwork road = BuildCurvedTwoRoadNetwork();
+
+    auto make_ground_cb = []() -> GroundContactQueryFn {
+        return [](const Vec3f& wheel_pos) {
+            WheelGroundContact gc;
+            gc.hit = true;
+            // Gentle 3% grade ramp with cross-slope to exercise z_m_, base_z_m_, unsprung Z, pitch/roll!
+            gc.height_m = 0.03f * wheel_pos.x + 0.01f * wheel_pos.y;
+            gc.normal_enu = Vec3f{-0.03f, -0.01f, 1.0f}.Normalized();
+            gc.friction_scale = 0.88f;
+            return gc;
+        };
+    };
+
+    const EntityId ego_id{1, 1};
+    const EntityId npc_a{10, 1};
+    const EntityId npc_b{11, 1};
+
+    auto make_scenario = [&]() {
+        ScenarioExecutor exec;
+        ScenarioTrigger trig;
+        trig.name = "delayed_speed_event";
+        trig.single_shot = true;
+        trig.completion_element_name = "evt_slowdown";
+
+        ConditionGroup g;
+        ScenarioCondition cond;
+        cond.name = "after_0_8s";
+        cond.kind = ConditionKind::kSimulationTime;
+        cond.rule = ComparisonRule::kGreaterOrEqual;
+        cond.edge = ConditionEdge::kRising;
+        cond.threshold = 0.8;
+        cond.delay = RationalTime::FromMilliseconds(400);  // Fires at t = 1.2 s (AFTER checkpoint at 1.0 s!)
+        g.conditions.push_back(cond);
+        trig.groups.push_back(g);
+
+        ScenarioAction act;
+        act.action_id = "act_slow_npc_a";
+        act.target_entity = npc_a;
+        act.type = ScenarioActionType::kSpeedAction;
+        act.target_speed_mps = 7.5;
+        act.duration_s = 1.5;
+        trig.actions.push_back(act);
+
+        exec.AddTrigger(trig);
+        return exec;
+    };
+
+    struct SimBundle {
+        std::unique_ptr<CalibratedFourWheelModel> ego_dyn;
+        std::unique_ptr<VehicleControlManager> ego_ctrl;
+        ScenarioExecutor scenario;
+        NpcLodManager lod;
+        TrafficManager traffic;
+        std::unique_ptr<OpenDriveTrafficMotionModel> npc_a_model;
+        std::unique_ptr<OpenDriveTrafficMotionModel> npc_b_model;
+        StateSamplingService sampling;
+    };
+
+    auto build_bundle = [&](const RoadNetwork& rn) -> std::unique_ptr<SimBundle> {
+        auto bp = std::make_unique<SimBundle>();
+        auto& b = *bp;
+        b.traffic.SetRoadNetwork(&rn);
+        b.traffic.SetSeed(2026);
+        b.sampling.Reset(1);
+
+        VehicleCalibrationProfile prof = VehicleCalibrationProfile::DefaultPassengerSedan();
+        PacejkaTirParams tir = PacejkaTirParams::DefaultPassengerSedan();
+        b.ego_dyn = std::make_unique<CalibratedFourWheelModel>(
+            ego_id, prof, tir, Transform3f{{5.0f, 0.0f, 0.15f}, Quatf::Identity()}, 12.0f);
+        b.ego_dyn->SetGroundQueryCallback(make_ground_cb());
+
+        b.ego_ctrl = std::make_unique<VehicleControlManager>(1, ego_id);
+        b.ego_ctrl->GrantAllDomains("planner_ecu", RationalTime(0, 1));
+
+        b.scenario = make_scenario();
+
+        TrafficActorConfig ca;
+        ca.entity = npc_a;
+        ca.road_id = 1;
+        ca.lane_id = -1;
+        ca.s_m = 45.0;
+        ca.initial_speed_mps = 9.0;
+        ca.idm.desired_speed_mps = 11.0;
+        ca.mobil.enabled = false;
+        EXPECT_TRUE(b.traffic.RegisterActor(ca, RationalTime(0, 1)));
+
+        TrafficActorConfig cb;
+        cb.entity = npc_b;
+        cb.road_id = 1;
+        cb.lane_id = -1;
+        cb.s_m = 18.0;
+        cb.initial_speed_mps = 14.0;
+        cb.idm.desired_speed_mps = 15.0;
+        cb.mobil.enabled = true;
+        cb.mobil.lane_change_duration_s = 2.0;
+        EXPECT_TRUE(b.traffic.RegisterActor(cb, RationalTime(0, 1)));
+
+        b.npc_a_model = b.traffic.CreateMotionModel(npc_a, RationalTime::FromRateHz(40));
+        b.npc_b_model = b.traffic.CreateMotionModel(npc_b, RationalTime::FromRateHz(40));
+
+        NpcLodProfile pa;
+        pa.actor_id = npc_a;
+        pa.base_rate_hz = 40.0;
+        pa.allowed_tiers_hz = {10.0, 20.0, 40.0, 50.0, 100.0};
+        EXPECT_EQ(b.lod.RegisterActor(pa), SimErrorCode::kOk);
+
+        NpcLodProfile pb = pa;
+        pb.actor_id = npc_b;
+        EXPECT_EQ(b.lod.RegisterActor(pb), SimErrorCode::kOk);
+
+        return bp;
+    };
+
+    auto step_bundle = [&](SimBundle& b, int step_idx) {
+        const RationalTime t_prev(step_idx - 1, 40);
+        const RationalTime t_now(step_idx, 40);
+
+        // Inject control commands at specific steps (including step 39 right before checkpoint at step 40
+        // so actuator pure delay line has an in-flight delayed command crossing the checkpoint boundary!).
+        if (step_idx == 10 || step_idx == 39 || step_idx == 55) {
+            VehicleCommand cmd;
+            cmd.run_batch = 1;
+            cmd.vehicle_id = ego_id;
+            cmd.source = "planner_ecu";
+            cmd.authority_generation = 1;
+            cmd.seq = static_cast<uint64_t>(step_idx);
+            cmd.requested_effective_time = t_now;
+            cmd.valid_until = t_now + RationalTime(1, 1);
+            cmd.field_mask = ControlDomainBit(ControlDomain::kLateral) |
+                             ControlDomainBit(ControlDomain::kLongitudinal);
+            cmd.lateral_mode = LateralMode::kSteeringWheelAngleRad;
+            cmd.lateral_value = (step_idx == 39) ? 1.15f : ((step_idx == 55) ? -0.6f : 0.45f);
+            cmd.longitudinal_mode = LongitudinalMode::kThrottleBrakePedal;
+            cmd.throttle = (step_idx == 55) ? 0.0f : 0.45f;
+            cmd.brake = (step_idx == 55) ? 0.55f : 0.0f;
+            auto sr = b.ego_ctrl->SubmitCommand(cmd, t_prev);
+            EXPECT_TRUE(sr.accepted_to_queue);
+        }
+
+        b.ego_ctrl->Stage01_FilterCandidates(t_now, SteppingMode::kSynchronous);
+        b.ego_ctrl->Stage07_Latch(t_now);
+
+        MotionSegment ego_seg = b.ego_dyn->Step(t_prev, t_now, b.ego_ctrl->Latched(), b.ego_ctrl.get());
+        b.sampling.RecordPointState(
+            ego_id, t_now, ego_seg.pose_end, ego_seg.vel_end, ego_seg.accel,
+            ego_seg.angular_vel, 0.0f, 0.0f, DiscreteActorState{});
+
+        std::map<EntityId, IMotionModel*> models{
+            {npc_a, b.npc_a_model.get()},
+            {npc_b, b.npc_b_model.get()},
+        };
+        auto segs = b.traffic.StepAll(t_now);
+        for (const auto& s : segs) {
+            b.sampling.RecordPointState(
+                s.entity, t_now, s.pose_end, s.vel_end, s.accel,
+                s.angular_vel, 0.0f, 0.0f, DiscreteActorState{});
+        }
+
+        ScenarioEvalContext sctx;
+        sctx.current_time = t_now;
+        sctx.sampling = &b.sampling;
+        sctx.road = &road;
+        b.scenario.EvaluateStage06(sctx, models);
+
+        std::vector<ActorKinematicSummary> summaries;
+        summaries.push_back({ego_id, b.ego_dyn->State().pose_enu.translation,
+                             b.ego_dyn->State().velocity_enu, false, t_now});
+        for (EntityId nid : {npc_a, npc_b}) {
+            const auto* nst = b.traffic.FindActorState(nid);
+            summaries.push_back({nid, nst->pose.translation, nst->velocity, false, t_now});
+        }
+        b.lod.EvaluateRiskAndUpdate(t_now, ego_id, summaries, &models);
+    };
+
+    // 1. Run baseline continuously from step 1..80 (0.0 s -> 2.0 s), capturing WorldCheckpoint at step 40 (1.0 s).
+    auto baseline_ptr = build_bundle(road);
+    SimBundle& baseline = *baseline_ptr;
+    WorldCheckpoint captured_cp;
+    for (int step = 1; step <= 80; ++step) {
+        step_bundle(baseline, step);
+        if (step == 40) {
+            captured_cp.schema_version = 2;
+            captured_cp.run_batch = 1;
+            captured_cp.sim_time = RationalTime(40, 40);
+            captured_cp.map_id = "curved_s_arc";
+            captured_cp.ego_four_wheel = baseline.ego_dyn->ExportCheckpointState();
+            captured_cp.ego_control = baseline.ego_ctrl->ExportCheckpointState();
+            captured_cp.scenario_executor = baseline.scenario.ExportCheckpointState();
+            captured_cp.npc_lod = baseline.lod.ExportCheckpointState();
+            std::map<EntityId, const OpenDriveTrafficMotionModel*> tmods{
+                {npc_a, baseline.npc_a_model.get()},
+                {npc_b, baseline.npc_b_model.get()},
+            };
+            captured_cp.traffic_manager = baseline.traffic.ExportCheckpointState(&tmods);
+            captured_cp.state_digest = captured_cp.ComputeDigest();
+        }
+    }
+
+    // Verify JSON & Binary round-trip + tamper detection on WorldCheckpoint.
+    std::string json_err;
+    auto cp_json_rt = WorldCheckpoint::FromJson(captured_cp.ToJson(), &json_err);
+    ASSERT_TRUE(cp_json_rt.has_value()) << json_err;
+    EXPECT_EQ(cp_json_rt->ComputeDigest(), captured_cp.state_digest);
+
+    auto bin_bytes = captured_cp.ToBinary();
+    std::string bin_err;
+    auto cp_bin_rt = WorldCheckpoint::FromBinary(bin_bytes, &bin_err);
+    ASSERT_TRUE(cp_bin_rt.has_value()) << bin_err;
+    EXPECT_EQ(cp_bin_rt->ComputeDigest(), captured_cp.state_digest);
+
+    auto tampered = bin_bytes;
+    tampered[20] ^= 0x5Au;
+    EXPECT_FALSE(WorldCheckpoint::FromBinary(tampered, &bin_err).has_value());
+
+    // 2. Restore into a completely fresh SimBundle from the binary round-tripped WorldCheckpoint
+    //    and advance steps 41..80 (1.0 s -> 2.0 s).
+    auto restored_ptr = build_bundle(road);
+    SimBundle& restored = *restored_ptr;
+    ASSERT_TRUE(restored.ego_dyn->ImportCheckpointState(*cp_bin_rt->ego_four_wheel));
+    ASSERT_TRUE(restored.ego_ctrl->ImportCheckpointState(*cp_bin_rt->ego_control));
+    ASSERT_TRUE(restored.scenario.ImportCheckpointState(*cp_bin_rt->scenario_executor));
+    ASSERT_TRUE(restored.lod.ImportCheckpointState(*cp_bin_rt->npc_lod));
+    {
+        std::map<EntityId, OpenDriveTrafficMotionModel*> tmods{
+            {npc_a, restored.npc_a_model.get()},
+            {npc_b, restored.npc_b_model.get()},
+        };
+        ASSERT_TRUE(restored.traffic.ImportCheckpointState(*cp_bin_rt->traffic_manager, &tmods));
+    }
+
+    for (int step = 41; step <= 80; ++step) {
+        step_bundle(restored, step);
+    }
+
+    // 3. Assert BIT-EXACT equivalence across ALL subsystems at t = 2.0 s!
+    const auto base_fw = baseline.ego_dyn->ExportCheckpointState();
+    const auto rest_fw = restored.ego_dyn->ExportCheckpointState();
+    EXPECT_DOUBLE_EQ(base_fw.x_m, rest_fw.x_m);
+    EXPECT_DOUBLE_EQ(base_fw.y_m, rest_fw.y_m);
+    EXPECT_DOUBLE_EQ(base_fw.z_m, rest_fw.z_m);
+    EXPECT_DOUBLE_EQ(base_fw.base_z_m, rest_fw.base_z_m);
+    EXPECT_DOUBLE_EQ(base_fw.roll_rad, rest_fw.roll_rad);
+    EXPECT_DOUBLE_EQ(base_fw.pitch_rad, rest_fw.pitch_rad);
+    EXPECT_DOUBLE_EQ(base_fw.yaw_rad, rest_fw.yaw_rad);
+    EXPECT_DOUBLE_EQ(base_fw.vx_mps, rest_fw.vx_mps);
+    EXPECT_DOUBLE_EQ(base_fw.vy_mps, rest_fw.vy_mps);
+    EXPECT_DOUBLE_EQ(base_fw.vz_mps, rest_fw.vz_mps);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_DOUBLE_EQ(base_fw.omega_radps[i], rest_fw.omega_radps[i]);
+        EXPECT_DOUBLE_EQ(base_fw.z_unsprung_m[i], rest_fw.z_unsprung_m[i]);
+        EXPECT_DOUBLE_EQ(base_fw.vz_unsprung_mps[i], rest_fw.vz_unsprung_mps[i]);
+        EXPECT_FLOAT_EQ(base_fw.abs_pressure_scale[i], rest_fw.abs_pressure_scale[i]);
+    }
+    EXPECT_FLOAT_EQ(base_fw.steer_actuator.output, rest_fw.steer_actuator.output);
+    EXPECT_FLOAT_EQ(base_fw.throttle_actuator.output, rest_fw.throttle_actuator.output);
+    EXPECT_FLOAT_EQ(base_fw.brake_actuator.output, rest_fw.brake_actuator.output);
+
+    // Control authority & latched state equivalence.
+    EXPECT_EQ(baseline.ego_ctrl->GetAuthority(ControlDomain::kLateral).owner_source,
+              restored.ego_ctrl->GetAuthority(ControlDomain::kLateral).owner_source);
+    EXPECT_EQ(baseline.ego_ctrl->GetAuthority(ControlDomain::kLateral).authority_generation,
+              restored.ego_ctrl->GetAuthority(ControlDomain::kLateral).authority_generation);
+    EXPECT_FLOAT_EQ(baseline.ego_ctrl->Latched().lateral_value,
+                    restored.ego_ctrl->Latched().lateral_value);
+    EXPECT_FLOAT_EQ(baseline.ego_ctrl->Latched().brake,
+                    restored.ego_ctrl->Latched().brake);
+
+    // Scenario trigger (whose 400 ms delay spanned the checkpoint!) fired identically in both!
+    EXPECT_EQ(baseline.scenario.GetStoryboardElementState("evt_slowdown"),
+              StoryboardElementState::kRunning);
+    EXPECT_EQ(restored.scenario.GetStoryboardElementState("evt_slowdown"),
+              StoryboardElementState::kRunning);
+    EXPECT_EQ(baseline.scenario.Triggers()[0].fired_once, true);
+    EXPECT_EQ(restored.scenario.Triggers()[0].fired_once, true);
+
+    // NPC LOD rates & transition counters match.
+    EXPECT_DOUBLE_EQ(baseline.lod.CurrentRateHz(npc_a), restored.lod.CurrentRateHz(npc_a));
+    EXPECT_DOUBLE_EQ(baseline.lod.CurrentRateHz(npc_b), restored.lod.CurrentRateHz(npc_b));
+    EXPECT_EQ(baseline.lod.TotalTransitionCount(), restored.lod.TotalTransitionCount());
+
+    // TrafficManager NPC Frenet states, poses, and RNG state are bit-exact identical!
+    for (EntityId nid : {npc_a, npc_b}) {
+        const auto* bs = baseline.traffic.FindActorState(nid);
+        const auto* rs = restored.traffic.FindActorState(nid);
+        ASSERT_NE(bs, nullptr);
+        ASSERT_NE(rs, nullptr);
+        EXPECT_EQ(bs->road_id, rs->road_id);
+        EXPECT_EQ(bs->lane_id, rs->lane_id);
+        EXPECT_DOUBLE_EQ(bs->s_m, rs->s_m);
+        EXPECT_DOUBLE_EQ(bs->lateral_offset_m, rs->lateral_offset_m);
+        EXPECT_DOUBLE_EQ(bs->speed_mps, rs->speed_mps);
+        EXPECT_EQ(bs->lane_changing, rs->lane_changing);
+        EXPECT_DOUBLE_EQ(bs->lane_change_progress, rs->lane_change_progress);
+        EXPECT_FLOAT_EQ(bs->pose.translation.x, rs->pose.translation.x);
+        EXPECT_FLOAT_EQ(bs->pose.translation.y, rs->pose.translation.y);
+        EXPECT_FLOAT_EQ(bs->pose.translation.z, rs->pose.translation.z);
+    }
+    EXPECT_EQ(baseline.traffic.RngState(), restored.traffic.RngState());
+    EXPECT_EQ(baseline.traffic.RngCallCount(), restored.traffic.RngCallCount());
 }
 
 }  // namespace

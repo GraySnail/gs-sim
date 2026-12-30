@@ -1775,4 +1775,191 @@ TEST(MasterSchedulerTest, ExternalEventWakeDoesNotTriggerSpuriousStepCancelled) 
     EXPECT_EQ(next_res.code, SimErrorCode::kOk);
 }
 
+TEST(ReplayCheckpointTest, SchedulerCheckpointNamedOneShotsAndReplayLogRingVerify) {
+    struct SimCounters {
+        int periodic_ticks = 0;
+        int weather_events = 0;
+        int signal_events = 0;
+        ReplayLog replay;
+    };
+
+    auto configure_scheduler = [](MasterScheduler& sched, SimCounters& c) {
+        SteppingConfig cfg;
+        cfg.mode = SteppingMode::kSynchronous;
+        cfg.step_period = RationalTime(1, 20);  // 50 ms
+        EXPECT_EQ(sched.ConfigureStepping(cfg), SimErrorCode::kOk);
+
+        // Register re-bindable named one-shot callbacks.
+        sched.RegisterOneShotCallback("weather_rain_onset", [&](const TaskContext& ctx) {
+            ++c.weather_events;
+            ReplayRecord rec;
+            rec.event_time = ctx.logical_time;
+            rec.stage = ctx.stage;
+            rec.actor = "weather";
+            rec.event_kind = "rain_onset";
+            rec.discrete_fields["state"] = "wet";
+            c.replay.RecordEvent(rec);
+        });
+        sched.RegisterOneShotCallback("signal_turn_green", [&](const TaskContext& ctx) {
+            ++c.signal_events;
+            ReplayRecord rec;
+            rec.event_time = ctx.logical_time;
+            rec.stage = ctx.stage;
+            rec.actor = "sig_1";
+            rec.event_kind = "phase_change";
+            rec.discrete_fields["phase"] = "GREEN";
+            c.replay.RecordEvent(rec);
+        });
+
+        // Register periodic task (20 Hz).
+        sched.RegisterPeriodic(
+            20, 1, RationalTime(0, 1), ExecutionPhase::k02_MotionIntegration, 1001,
+            [&](const TaskContext& ctx) {
+                ++c.periodic_ticks;
+                ReplayStepFrame frame;
+                frame.step_index = static_cast<uint64_t>(c.periodic_ticks);
+                frame.sim_time = ctx.logical_time;
+
+                ReplayActorPose ego;
+                ego.entity = EntityId{1, 1};
+                ego.name = "ego";
+                const double t_s = ctx.logical_time.ToSecondsDouble();
+                ego.pose.translation = {static_cast<float>(10.0 * t_s), 0.0f, 0.0f};
+                ego.velocity = {10.0f, 0.0f, 0.0f};
+                ego.speed_mps = 10.0;
+                frame.actor_poses.push_back(ego);
+                frame.signal_phases["sig_1"] = (c.signal_events > 0) ? 3u : 1u;
+                c.replay.RecordStepFrame(std::move(frame));
+            },
+            PeriodicTaskCategory::kEgoDynamics, "ego_step");
+    };
+
+    // 1. Run baseline continuously for 30 steps (0 -> 1.5 s), scheduling two named one-shots
+    //    at t = 0.85 s and t = 1.25 s (both AFTER checkpoint at t = 0.50 s!).
+    VirtualWallClock wall_base(0);
+    SimulationClock clock_base(&wall_base, 1, RationalTime(0, 1));
+    MasterScheduler sched_base(&clock_base);
+    SimCounters base_c;
+    configure_scheduler(sched_base, base_c);
+
+    SimErrorCode err = SimErrorCode::kOk;
+    ASSERT_TRUE(sched_base.ScheduleNamedOneShot(
+        RationalTime(17, 20), ExecutionPhase::k05_ExternalAndEnvEvents, 5001,
+        "weather_rain_onset", 0, &err).IsValid());
+    ASSERT_EQ(err, SimErrorCode::kOk);
+    ASSERT_TRUE(sched_base.ScheduleNamedOneShot(
+        RationalTime(25, 20), ExecutionPhase::k05_ExternalAndEnvEvents, 5002,
+        "signal_turn_green", 0, &err).IsValid());
+    ASSERT_EQ(err, SimErrorCode::kOk);
+
+    SchedulerCheckpointState sched_cp;
+    CheckpointData cp_data;
+    for (int step = 1; step <= 30; ++step) {
+        ASSERT_EQ(sched_base.Step().code, SimErrorCode::kOk);
+        if (step == 10) {
+            sched_cp = sched_base.ExportCheckpointState();
+            EXPECT_EQ(sched_cp.step_index, 10u);
+            EXPECT_EQ(sched_cp.logical_time, RationalTime(10, 20));
+            ASSERT_EQ(sched_cp.periodic_tasks.size(), 1u);
+            EXPECT_EQ(sched_cp.periodic_tasks[0].next_fire_time, RationalTime(11, 20));
+            ASSERT_EQ(sched_cp.pending_oneshot_events.size(), 2u);
+
+            cp_data.run_batch = sched_cp.run_batch;
+            cp_data.logical_time = sched_cp.logical_time;
+            cp_data.logical_origin = sched_cp.logical_origin;
+            cp_data.step_index = sched_cp.step_index;
+            cp_data.auto_interval_index = sched_cp.auto_interval_index;
+            cp_data.config_hash = "sched_cp_test";
+            cp_data.periodic_tasks = sched_cp.periodic_tasks;
+            cp_data.pending_oneshot_events = sched_cp.pending_oneshot_events;
+            cp_data.state_digest = cp_data.ComputeStateDigest();
+        }
+    }
+    EXPECT_EQ(base_c.periodic_ticks, 30);
+    EXPECT_EQ(base_c.weather_events, 1);
+    EXPECT_EQ(base_c.signal_events, 1);
+
+    // Round-trip CheckpointData through JSON & Binary and verify digest integrity.
+    std::string parse_err;
+    auto cp_rt = CheckpointData::FromBinary(cp_data.ToBinary(), &parse_err);
+    ASSERT_TRUE(cp_rt.has_value()) << parse_err;
+    EXPECT_EQ(cp_rt->state_digest, cp_data.state_digest);
+
+    // 2. Restore into a completely fresh MasterScheduler at t = 0.50 s and run steps 11..30.
+    VirtualWallClock wall_rest(0);
+    SimulationClock clock_rest(&wall_rest, 1, RationalTime(0, 1));
+    MasterScheduler sched_rest(&clock_rest);
+    SimCounters rest_c;
+    configure_scheduler(sched_rest, rest_c);
+    rest_c.periodic_ticks = 10;
+
+    SchedulerCheckpointState cp_to_import;
+    cp_to_import.run_batch = cp_rt->run_batch;
+    cp_to_import.logical_time = cp_rt->logical_time;
+    cp_to_import.logical_origin = cp_rt->logical_origin;
+    cp_to_import.step_index = cp_rt->step_index;
+    cp_to_import.auto_interval_index = cp_rt->auto_interval_index;
+    cp_to_import.periodic_tasks = cp_rt->periodic_tasks;
+    cp_to_import.pending_oneshot_events = cp_rt->pending_oneshot_events;
+    ASSERT_TRUE(sched_rest.ImportCheckpointState(cp_to_import));
+
+    for (int step = 11; step <= 30; ++step) {
+        ASSERT_EQ(sched_rest.Step().code, SimErrorCode::kOk);
+    }
+
+    EXPECT_EQ(rest_c.periodic_ticks, 30);
+    EXPECT_EQ(rest_c.weather_events, 1) << "Pending named one-shot callback must survive restore";
+    EXPECT_EQ(rest_c.signal_events, 1) << "Pending named one-shot callback must survive restore";
+
+    // Build suffix of baseline replay log (t > 0.50 s) and verify BIT-EXACT match via VerifyAgainst!
+    ReplayLog base_suffix;
+    for (const auto& rec : base_c.replay.records) {
+        if (rec.event_time > RationalTime(10, 20)) base_suffix.RecordEvent(rec);
+    }
+    for (const auto& f : base_c.replay.frames) {
+        if (f.sim_time > RationalTime(10, 20)) base_suffix.RecordStepFrame(f);
+    }
+
+    auto verify_ok = base_suffix.VerifyAgainst(rest_c.replay, /*continuous_tolerance=*/0.0);
+    EXPECT_TRUE(verify_ok.identical)
+        << (verify_ok.first_divergence ? verify_ok.first_divergence->reason : "");
+
+    // Verify ReplayFrameAt exact playback (Stage 02 at t=25/20 runs before Stage 05 signal flip,
+    // so phase=1 at 25/20 and phase=3 from 26/20 onward) & JSON round-trip.
+    auto f_125 = rest_c.replay.ReplayFrameAt(RationalTime(25, 20));
+    ASSERT_TRUE(f_125.has_value());
+    EXPECT_EQ(f_125->signal_phases.at("sig_1"), 1u);
+    auto f_130 = rest_c.replay.ReplayFrameAt(RationalTime(26, 20));
+    ASSERT_TRUE(f_130.has_value());
+    EXPECT_EQ(f_130->signal_phases.at("sig_1"), 3u);
+
+    auto replay_rt = ReplayLog::FromJson(rest_c.replay.ToJson());
+    ASSERT_TRUE(replay_rt.has_value());
+    EXPECT_TRUE(rest_c.replay.VerifyAgainst(*replay_rt, 0.0).identical);
+
+    // Inject a small divergence and verify VerifyAgainst pinpoints it.
+    ReplayLog mutated = rest_c.replay;
+    mutated.frames[5].actor_poses[0].pose.translation.x += 0.25f;
+    auto verify_bad = rest_c.replay.VerifyAgainst(mutated, 1e-6);
+    EXPECT_FALSE(verify_bad.identical);
+    ASSERT_TRUE(verify_bad.first_divergence.has_value());
+    EXPECT_EQ(verify_bad.first_divergence->field, "pos.x");
+
+    // Verify bounded ring mode prevents unbounded RAM growth.
+    ReplayLog ring_log;
+    ring_log.SetMaxFrames(10);
+    for (int i = 1; i <= 50; ++i) {
+        ReplayStepFrame f;
+        f.step_index = static_cast<uint64_t>(i);
+        f.sim_time = RationalTime(i, 20);
+        ring_log.RecordStepFrame(std::move(f));
+    }
+    EXPECT_EQ(ring_log.frames.size(), 10u);
+    EXPECT_EQ(ring_log.DroppedFrameCount(), 40u);
+    EXPECT_EQ(ring_log.TotalRecordedFrames(), 50u);
+    EXPECT_FALSE(ring_log.ReplayFrameAt(RationalTime(1, 20)).has_value());
+    EXPECT_TRUE(ring_log.ReplayFrameAt(RationalTime(50, 20)).has_value());
+}
+
+
 

@@ -13,11 +13,13 @@ add_library(sim_world
     ${CMAKE_CURRENT_SOURCE_DIR}/../vehicle/four_wheel_dynamics.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../vehicle/fmi2_vehicle_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../scenario/scenario_executor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../scenario/traffic_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../scenario/xosc_parser.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../scenario/esmini_adapter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../weather/weather_system.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../sampling/state_sampling_service.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../snapshot/world_snapshot.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../snapshot/world_checkpoint.cpp
 )
 
 target_link_libraries(sim_world
@@ -25,6 +27,7 @@ target_link_libraries(sim_world
         sim_core
         sim_assets
         sim_collision
+        nlohmann_json::nlohmann_json
     PRIVATE
         ${_GS_WORLD_YAML_CPP_TARGET}
         ${CMAKE_DL_LIBS}

@@ -620,6 +620,10 @@ void Fmi2VehicleDynamicsModel::InitializeChassisState() {
     state_.is_stationary = state_.speed_mps < 1e-3f;
     state_.actual_gear = GearRequest::kDrive;
     state_.powertrain_available = true;
+    last_fmu_raw_z_ = static_cast<double>(initial_pose_.translation.z);
+    has_last_ground_contact_ = false;
+    last_ground_slope_x_ = 0.0f;
+    last_ground_slope_y_ = 0.0f;
 
     state_.wheels.resize(4);
     float load = config_.mass_kg * 9.81f * 0.25f;
@@ -660,6 +664,11 @@ bool Fmi2VehicleDynamicsModel::ResolveLibraryPath(std::string* so_path_out,
     }
 
     model_identifier_.clear();
+    has_ground_z_ = false;
+    has_ground_slope_x_ = false;
+    has_ground_slope_y_ = false;
+    has_ground_pitch_ = false;
+    has_ground_roll_ = false;
 
     // Case 1: Direct Linux .so file (preserves default VR mapping for libfmi2_test_vehicle.so)
     if (fs::is_regular_file(input_path, ec) && !ec && input_path.extension() == ".so") {
@@ -790,6 +799,25 @@ bool Fmi2VehicleDynamicsModel::ResolveLibraryPath(std::string* so_path_out,
             *present_flag = true;
         };
 
+        auto map_optional_step_input = [&](const std::vector<std::string>& aliases,
+                                           fmi2ValueReference* dst,
+                                           bool* present_flag) {
+            *present_flag = false;
+            for (const auto& alias : aliases) {
+                auto it = desc.variables.find(alias);
+                if (it == desc.variables.end()) continue;
+                if (!it->second.is_real) continue;
+                const bool writable =
+                    (it->second.causality == "input") ||
+                    (it->second.causality == "parameter" && it->second.variability == "tunable");
+                if (writable) {
+                    *dst = it->second.vr;
+                    *present_flag = true;
+                    return;
+                }
+            }
+        };
+
         map_required("throttle", "input", &config_.vr_map.vr_throttle);
         map_required("brake", "input", &config_.vr_map.vr_brake);
         map_required("steer_rad", "input", &config_.vr_map.vr_steer_rad);
@@ -812,6 +840,18 @@ bool Fmi2VehicleDynamicsModel::ResolveLibraryPath(std::string* so_path_out,
             has_road_mu_ = false;
             road_mu_settable_in_step_ = false;
         }
+
+        // Optional terrain elevation / slope inputs when declared in modelDescription.xml.
+        map_optional_step_input({"ground_z", "terrain_z", "road_z"},
+                                &config_.vr_map.vr_ground_z, &has_ground_z_);
+        map_optional_step_input({"ground_slope_x", "road_slope", "road_grade"},
+                                &config_.vr_map.vr_ground_slope_x, &has_ground_slope_x_);
+        map_optional_step_input({"ground_slope_y", "road_bank"},
+                                &config_.vr_map.vr_ground_slope_y, &has_ground_slope_y_);
+        map_optional_step_input({"ground_pitch", "road_pitch"},
+                                &config_.vr_map.vr_ground_pitch, &has_ground_pitch_);
+        map_optional_step_input({"ground_roll", "road_roll"},
+                                &config_.vr_map.vr_ground_roll, &has_ground_roll_);
 
         map_required("x", "output", &config_.vr_map.vr_x);
         map_required("y", "output", &config_.vr_map.vr_y);
@@ -1048,6 +1088,18 @@ bool Fmi2VehicleDynamicsModel::Initialize(std::string* err_out) {
         return false;
     }
     fn_reset_ = ResolveOptionalSymbol<fmi2ResetTYPE*>(dl_handle_, "fmi2Reset", prefix);
+    fn_get_fmu_state_ =
+        ResolveOptionalSymbol<fmi2GetFMUstateTYPE*>(dl_handle_, "fmi2GetFMUstate", prefix);
+    fn_set_fmu_state_ =
+        ResolveOptionalSymbol<fmi2SetFMUstateTYPE*>(dl_handle_, "fmi2SetFMUstate", prefix);
+    fn_free_fmu_state_ =
+        ResolveOptionalSymbol<fmi2FreeFMUstateTYPE*>(dl_handle_, "fmi2FreeFMUstate", prefix);
+    fn_serialized_fmu_state_size_ = ResolveOptionalSymbol<fmi2SerializedFMUstateSizeTYPE*>(
+        dl_handle_, "fmi2SerializedFMUstateSize", prefix);
+    fn_serialize_fmu_state_ = ResolveOptionalSymbol<fmi2SerializeFMUstateTYPE*>(
+        dl_handle_, "fmi2SerializeFMUstate", prefix);
+    fn_deserialize_fmu_state_ = ResolveOptionalSymbol<fmi2DeSerializeFMUstateTYPE*>(
+        dl_handle_, "fmi2DeSerializeFMUstate", prefix);
 
     callbacks_.logger = &Fmi2NoOpLogger;
     callbacks_.allocateMemory = &Fmi2Calloc;
@@ -1204,6 +1256,12 @@ void Fmi2VehicleDynamicsModel::Shutdown() {
     fn_terminate_ = nullptr;
     fn_free_instance_ = nullptr;
     fn_reset_ = nullptr;
+    fn_get_fmu_state_ = nullptr;
+    fn_set_fmu_state_ = nullptr;
+    fn_free_fmu_state_ = nullptr;
+    fn_serialized_fmu_state_size_ = nullptr;
+    fn_serialize_fmu_state_ = nullptr;
+    fn_deserialize_fmu_state_ = nullptr;
     model_identifier_.clear();
     resource_uri_.clear();
     if (dl_handle_) {
@@ -1214,6 +1272,73 @@ void Fmi2VehicleDynamicsModel::Shutdown() {
         std::error_code ec;
         fs::remove_all(temp_extract_dir_, ec);
         temp_extract_dir_.clear();
+    }
+}
+
+void Fmi2VehicleDynamicsModel::SetGroundQueryCallback(GroundContactQueryFn cb) {
+    ground_query_cb_ = std::move(cb);
+}
+
+void Fmi2VehicleDynamicsModel::CommitSolvedState(const Transform3f& pose,
+                                                 const Vec3f& vel,
+                                                 const Vec3f& ang_vel) {
+    const Quatf q = pose.rotation.Normalized();
+    const double sinr_cosp = 2.0 * (static_cast<double>(q.w) * q.x + static_cast<double>(q.y) * q.z);
+    const double cosr_cosp = 1.0 - 2.0 * (static_cast<double>(q.x) * q.x + static_cast<double>(q.y) * q.y);
+    const double roll = std::atan2(sinr_cosp, cosr_cosp);
+    const double sinp = std::clamp(
+        2.0 * (static_cast<double>(q.w) * q.y - static_cast<double>(q.z) * q.x), -1.0, 1.0);
+    const double pitch = std::asin(sinp);
+    const double siny_cosp = 2.0 * (static_cast<double>(q.w) * q.z + static_cast<double>(q.x) * q.y);
+    const double cosy_cosp = 1.0 - 2.0 * (static_cast<double>(q.y) * q.y + static_cast<double>(q.z) * q.z);
+    const double yaw = std::atan2(siny_cosp, cosy_cosp);
+
+    const Quatf q_inv = q.Conjugate();
+    const Vec3f body_vel = q_inv.Rotate(vel);
+    const Vec3f body_ang_vel = q_inv.Rotate(ang_vel);
+
+    state_.pose_enu = pose;
+    state_.pose_enu.rotation = q;
+    state_.velocity_enu = vel;
+    state_.body_velocity_mps = body_vel;
+    state_.angular_velocity_radps = ang_vel;
+    state_.speed_mps = vel.Length();
+    state_.is_stationary = state_.speed_mps < 1e-3f;
+    last_fmu_raw_z_ = static_cast<double>(pose.translation.z);
+
+    const float r_wheel = std::max(0.1f, config_.wheel_radius_m);
+    for (auto& w : state_.wheels) {
+        w.linear_speed_mps = body_vel.x;
+        w.angular_vel_radps = body_vel.x / r_wheel;
+    }
+
+    // Feed Jolt post-collision pose & velocity corrections back into the FMU instance when
+    // initialized and writable (best-effort for strict read-only-output FMUs; only fmi2Fatal faults).
+    if (initialized_ && component_ && !fmu_faulted_ && fn_set_real_) {
+        fmi2ValueReference vrs[9];
+        fmi2Real vals[9];
+        size_t n = 0;
+        auto push = [&](fmi2ValueReference vr, double val) {
+            vrs[n] = vr;
+            vals[n] = static_cast<fmi2Real>(val);
+            ++n;
+        };
+        if (can_seed_x_) push(config_.vr_map.vr_x, pose.translation.x);
+        if (can_seed_y_) push(config_.vr_map.vr_y, pose.translation.y);
+        if (has_z_ && can_seed_z_) push(config_.vr_map.vr_z, pose.translation.z);
+        if (can_seed_yaw_) push(config_.vr_map.vr_yaw, yaw);
+        if (has_pitch_ && can_seed_yaw_) push(config_.vr_map.vr_pitch, pitch);
+        if (has_roll_ && can_seed_yaw_) push(config_.vr_map.vr_roll, roll);
+        if (can_seed_vx_) push(config_.vr_map.vr_vx, body_vel.x);
+        if (has_vy_ && can_seed_vx_) push(config_.vr_map.vr_vy, body_vel.y);
+        if (has_yaw_rate_ && can_seed_yaw_) push(config_.vr_map.vr_yaw_rate, body_ang_vel.z);
+
+        if (n > 0) {
+            const fmi2Status st = fn_set_real_(component_, vrs, n, vals);
+            if (st == fmi2Fatal) {
+                RecordFmiFault("fmi2SetReal(CommitSolvedState)", st);
+            }
+        }
     }
 }
 
@@ -1280,8 +1405,46 @@ MotionSegment Fmi2VehicleDynamicsModel::Step(RationalTime t_start,
         }
     }
 
-    fmi2ValueReference in_vrs[4];
-    fmi2Real in_vals[4];
+    // 1b. Optional terrain/road contact query (feeds elevation, slope, and friction into FMU).
+    double effective_mu = static_cast<double>(road_mu_);
+    double ground_z_m = static_cast<double>(state_.pose_enu.translation.z);
+    double ground_slope_x = 0.0;
+    double ground_slope_y = 0.0;
+    double ground_pitch = 0.0;
+    double ground_roll = 0.0;
+    bool queried_ground_hit = false;
+
+    if (ground_query_cb_) {
+        WheelGroundContact gc = ground_query_cb_(state_.pose_enu.translation);
+        last_ground_contact_ = gc;
+        has_last_ground_contact_ = gc.hit;
+        if (gc.hit) {
+            queried_ground_hit = true;
+            ground_z_m = static_cast<double>(gc.height_m);
+            if (gc.friction_scale >= 0.0f) {
+                effective_mu = std::clamp(static_cast<double>(gc.friction_scale), 0.05, 2.0);
+            }
+            Vec3f n = gc.normal_enu.Normalized();
+            if (n.LengthSq() > 0.25f) {
+                const Vec3f fwd = state_.pose_enu.TransformDirection({1.0f, 0.0f, 0.0f});
+                const double yaw_cur = std::atan2(static_cast<double>(fwd.y), static_cast<double>(fwd.x));
+                const double cy_cur = std::cos(yaw_cur);
+                const double sy_cur = std::sin(yaw_cur);
+                const double nz_safe = std::max(0.25, static_cast<double>(n.z));
+                ground_slope_x = -(static_cast<double>(n.x) * cy_cur +
+                                   static_cast<double>(n.y) * sy_cur) / nz_safe;
+                ground_slope_y = -(-static_cast<double>(n.x) * sy_cur +
+                                   static_cast<double>(n.y) * cy_cur) / nz_safe;
+                ground_pitch = -std::atan(ground_slope_x);
+                ground_roll = std::atan(ground_slope_y);
+            }
+            last_ground_slope_x_ = static_cast<float>(ground_slope_x);
+            last_ground_slope_y_ = static_cast<float>(ground_slope_y);
+        }
+    }
+
+    fmi2ValueReference in_vrs[9];
+    fmi2Real in_vals[9];
     size_t n_in = 0;
     in_vrs[n_in] = config_.vr_map.vr_throttle;
     in_vals[n_in++] = throttle;
@@ -1291,7 +1454,29 @@ MotionSegment Fmi2VehicleDynamicsModel::Step(RationalTime t_start,
     in_vals[n_in++] = steer_rad;
     if (has_road_mu_ && road_mu_settable_in_step_) {
         in_vrs[n_in] = config_.vr_map.vr_road_mu;
-        in_vals[n_in++] = static_cast<double>(road_mu_);
+        in_vals[n_in++] = effective_mu;
+    }
+    if (queried_ground_hit) {
+        if (has_ground_z_) {
+            in_vrs[n_in] = config_.vr_map.vr_ground_z;
+            in_vals[n_in++] = ground_z_m;
+        }
+        if (has_ground_slope_x_) {
+            in_vrs[n_in] = config_.vr_map.vr_ground_slope_x;
+            in_vals[n_in++] = ground_slope_x;
+        }
+        if (has_ground_slope_y_) {
+            in_vrs[n_in] = config_.vr_map.vr_ground_slope_y;
+            in_vals[n_in++] = ground_slope_y;
+        }
+        if (has_ground_pitch_) {
+            in_vrs[n_in] = config_.vr_map.vr_ground_pitch;
+            in_vals[n_in++] = ground_pitch;
+        }
+        if (has_ground_roll_) {
+            in_vrs[n_in] = config_.vr_map.vr_ground_roll;
+            in_vals[n_in++] = ground_roll;
+        }
     }
 
     const fmi2Status set_st = fn_set_real_(component_, in_vrs, n_in, in_vals);
@@ -1346,42 +1531,68 @@ MotionSegment Fmi2VehicleDynamicsModel::Step(RationalTime t_start,
 
     const double x = out_vals[idx_x];
     const double y = out_vals[idx_y];
-    const double z = (idx_z < 9u) ? out_vals[idx_z] : 0.0;
+    const double raw_fmu_z = (idx_z < 9u) ? out_vals[idx_z] : 0.0;
+    double z = raw_fmu_z;
     const double yaw = out_vals[idx_yaw];
-    const double pitch = (idx_pitch < 9u) ? out_vals[idx_pitch] : 0.0;
-    const double roll = (idx_roll < 9u) ? out_vals[idx_roll] : 0.0;
+    double pitch = (idx_pitch < 9u) ? out_vals[idx_pitch] : 0.0;
+    double roll = (idx_roll < 9u) ? out_vals[idx_roll] : 0.0;
     const double vx = out_vals[idx_vx];
     const double vy = (idx_vy < 9u) ? out_vals[idx_vy] : 0.0;
     const double yaw_rate = (idx_yaw_rate < 9u) ? out_vals[idx_yaw_rate] : 0.0;
+
+    // For planar FMUs that do not consume/model terrain Z natively, project onto queried terrain.
+    if (ground_query_cb_ && queried_ground_hit && !has_ground_z_) {
+        const bool fmu_z_static = (!has_z_) || (std::abs(raw_fmu_z - last_fmu_raw_z_) < 1e-6);
+        if (fmu_z_static) {
+            WheelGroundContact gc_end = ground_query_cb_(
+                {static_cast<float>(x), static_cast<float>(y), static_cast<float>(ground_z_m)});
+            if (gc_end.hit) {
+                z = static_cast<double>(gc_end.height_m);
+                last_ground_contact_ = gc_end;
+                Vec3f n = gc_end.normal_enu.Normalized();
+                if (n.LengthSq() > 0.25f) {
+                    const double cy_e = std::cos(yaw);
+                    const double sy_e = std::sin(yaw);
+                    const double nz_safe = std::max(0.25, static_cast<double>(n.z));
+                    const double sx = -(static_cast<double>(n.x) * cy_e +
+                                        static_cast<double>(n.y) * sy_e) / nz_safe;
+                    const double sy_slope = -(-static_cast<double>(n.x) * sy_e +
+                                              static_cast<double>(n.y) * cy_e) / nz_safe;
+                    last_ground_slope_x_ = static_cast<float>(sx);
+                    last_ground_slope_y_ = static_cast<float>(sy_slope);
+                    if (!has_ground_pitch_) {
+                        pitch += -std::atan(sx);
+                    }
+                    if (!has_ground_roll_) {
+                        roll += std::atan(sy_slope);
+                    }
+                }
+            }
+        }
+    }
+    last_fmu_raw_z_ = raw_fmu_z;
 
     Transform3f pose_end;
     pose_end.translation = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
     pose_end.rotation = Quatf::FromEulerZYX(
         static_cast<float>(roll), static_cast<float>(pitch), static_cast<float>(yaw));
 
-    const double cy = std::cos(yaw);
-    const double sy = std::sin(yaw);
-    Vec3f vel_end{
-        static_cast<float>(vx * cy - vy * sy),
-        static_cast<float>(vx * sy + vy * cy),
-        0.0f,
-    };
-    Vec3f accel_enu = (dt > 1e-9) ? ((vel_end - vel_start) / static_cast<float>(dt)) : Vec3f{};
+    const Vec3f body_vel{static_cast<float>(vx), static_cast<float>(vy), 0.0f};
+    const Vec3f vel_end = pose_end.rotation.Rotate(body_vel);
+    const Vec3f accel_enu = (dt > 1e-9) ? ((vel_end - vel_start) / static_cast<float>(dt)) : Vec3f{};
+    const Vec3f body_accel = pose_end.rotation.Conjugate().Rotate(accel_enu);
+    const Vec3f ang_vel_world = pose_end.rotation.Rotate({0.0f, 0.0f, static_cast<float>(yaw_rate)});
 
     state_.sim_time = t_end;
     state_.pose_enu = pose_end;
     state_.velocity_enu = vel_end;
     state_.acceleration_enu = accel_enu;
-    state_.body_velocity_mps = {static_cast<float>(vx), static_cast<float>(vy), 0.0f};
-    state_.body_accel_mps2 = {
-        static_cast<float>(accel_enu.x * cy + accel_enu.y * sy),
-        static_cast<float>(-accel_enu.x * sy + accel_enu.y * cy),
-        0.0f,
-    };
-    state_.angular_velocity_radps = {0.0f, 0.0f, static_cast<float>(yaw_rate)};
-    state_.speed_mps = static_cast<float>(std::hypot(vx, vy));
+    state_.body_velocity_mps = body_vel;
+    state_.body_accel_mps2 = body_accel;
+    state_.angular_velocity_radps = ang_vel_world;
+    state_.speed_mps = vel_end.Length();
     state_.is_stationary = state_.speed_mps < 1e-3f;
-    state_.odometer_m += std::hypot(vx, vy) * dt;
+    state_.odometer_m += static_cast<double>(state_.speed_mps) * dt;
 
     state_.front_axle_angle_rad = static_cast<float>(steer_rad);
     state_.steering_wheel_angle_rad = static_cast<float>(steer_rad * config_.steering_ratio);
@@ -1423,6 +1634,106 @@ void Fmi2VehicleDynamicsModel::SetWheelFault(size_t wheel_index, bool fault) {
     if (wheel_index < state_.wheels.size()) {
         state_.wheels[wheel_index].fault = fault;
     }
+}
+
+bool Fmi2VehicleDynamicsModel::SupportsNativeFmuStateSerialization() const {
+    return initialized_ && component_ != nullptr && !fmu_faulted_ &&
+           fn_get_fmu_state_ != nullptr &&
+           fn_set_fmu_state_ != nullptr &&
+           fn_free_fmu_state_ != nullptr &&
+           fn_serialized_fmu_state_size_ != nullptr &&
+           fn_serialize_fmu_state_ != nullptr &&
+           fn_deserialize_fmu_state_ != nullptr;
+}
+
+Fmi2CheckpointState Fmi2VehicleDynamicsModel::ExportCheckpointState() const {
+    Fmi2CheckpointState cp;
+    cp.initialized = initialized_;
+    cp.road_mu = road_mu_;
+    cp.has_last_ground_contact = has_last_ground_contact_;
+    cp.last_ground_contact = last_ground_contact_;
+    cp.last_ground_slope_x = last_ground_slope_x_;
+    cp.last_ground_slope_y = last_ground_slope_y_;
+    cp.last_fmu_raw_z = last_fmu_raw_z_;
+    cp.fmu_faulted = fmu_faulted_;
+    cp.fmu_fatal = fmu_fatal_;
+    cp.last_status = last_status_;
+    cp.last_error = last_error_;
+    cp.chassis_state = state_;
+
+    if (SupportsNativeFmuStateSerialization()) {
+        fmi2FMUstate fmu_state = nullptr;
+        if (IsFmi2Success(fn_get_fmu_state_(component_, &fmu_state)) && fmu_state != nullptr) {
+            size_t state_size = 0;
+            if (IsFmi2Success(fn_serialized_fmu_state_size_(component_, fmu_state, &state_size)) &&
+                state_size > 0) {
+                std::vector<uint8_t> blob(state_size);
+                if (IsFmi2Success(fn_serialize_fmu_state_(
+                        component_,
+                        fmu_state,
+                        reinterpret_cast<fmi2Byte*>(blob.data()),
+                        state_size))) {
+                    cp.has_fmu_state_blob = true;
+                    cp.fmu_state_blob = std::move(blob);
+                }
+            }
+            (void)fn_free_fmu_state_(component_, &fmu_state);
+        }
+    }
+    return cp;
+}
+
+bool Fmi2VehicleDynamicsModel::ImportCheckpointState(const Fmi2CheckpointState& cp,
+                                                     std::string* err_out) {
+    road_mu_ = cp.road_mu;
+    has_last_ground_contact_ = cp.has_last_ground_contact;
+    last_ground_contact_ = cp.last_ground_contact;
+    last_ground_slope_x_ = cp.last_ground_slope_x;
+    last_ground_slope_y_ = cp.last_ground_slope_y;
+    last_fmu_raw_z_ = cp.last_fmu_raw_z;
+    fmu_faulted_ = cp.fmu_faulted;
+    fmu_fatal_ = cp.fmu_fatal;
+    last_status_ = cp.last_status;
+    last_error_ = cp.last_error;
+    state_ = cp.chassis_state;
+
+    if (cp.has_fmu_state_blob && !cp.fmu_state_blob.empty()) {
+        if (!SupportsNativeFmuStateSerialization()) {
+            if (err_out) {
+                *err_out = "FMU instance does not support fmi2DeSerializeFMUstate/fmi2SetFMUstate";
+            }
+            return false;
+        }
+        fmi2FMUstate fmu_state = nullptr;
+        const fmi2Status deser_st = fn_deserialize_fmu_state_(
+            component_,
+            reinterpret_cast<const fmi2Byte*>(cp.fmu_state_blob.data()),
+            cp.fmu_state_blob.size(),
+            &fmu_state);
+        if (!IsFmi2Success(deser_st) || fmu_state == nullptr) {
+            RecordFmiFault("fmi2DeSerializeFMUstate", deser_st);
+            if (err_out) *err_out = last_error_;
+            return false;
+        }
+        const fmi2Status set_st = fn_set_fmu_state_(component_, fmu_state);
+        (void)fn_free_fmu_state_(component_, &fmu_state);
+        if (!IsFmi2Success(set_st)) {
+            RecordFmiFault("fmi2SetFMUstate", set_st);
+            if (err_out) *err_out = last_error_;
+            return false;
+        }
+        last_status_ = set_st;
+        return true;
+    }
+
+    // Best-effort state re-seeding when FMU does not export native FMU state serialization.
+    if (initialized_ && component_ != nullptr && !fmu_faulted_) {
+        CommitSolvedState(state_.pose_enu, state_.velocity_enu, state_.angular_velocity_radps);
+        // Restore exact cached telemetry overwritten by CommitSolvedState (e.g. odometer, wheel angles).
+        state_ = cp.chassis_state;
+        last_fmu_raw_z_ = cp.last_fmu_raw_z;
+    }
+    return true;
 }
 
 }  // namespace gs

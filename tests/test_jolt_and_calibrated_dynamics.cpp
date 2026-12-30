@@ -3,16 +3,20 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "engine/streaming/collision_chunk_streamer.hpp"
 #include "simulation/physics/jolt_physics_backend.hpp"
 #include "simulation/physics/physics_backend_adapter.hpp"
+#include "simulation/scenario/scenario_executor.hpp"
 #include "simulation/vehicle/fmi2_vehicle_model.hpp"
 #include "simulation/vehicle/four_wheel_dynamics.hpp"
 #include "simulation/vehicle/tir_parser.hpp"
@@ -1620,4 +1624,554 @@ vehicle:
     EXPECT_EQ(bad_model, nullptr);
     EXPECT_FALSE(tir_err.empty());
 }
+
+// ===========================================================================
+// 5. Wave 1A Optimization & Physics Regression Tests
+// ===========================================================================
+
+namespace {
+
+// Minimal valid glTF 2.0 binary (.glb) writer for a horizontal quad at ENU elevation z_enu
+// spanning x in [x0, x1], y in [y0, y1] (stored in glTF Y-up coordinates).
+bool WriteSimpleRoadQuadGlb(const fs::path& out_path,
+                            float x0,
+                            float x1,
+                            float y0,
+                            float y1,
+                            float z_enu) {
+    // glTF Y-up -> ENU Z-up: (x_enu, y_enu, z_enu) = (x_gltf, -z_gltf, y_gltf)
+    const float verts[12] = {
+        x0, z_enu, -y0,
+        x1, z_enu, -y0,
+        x1, z_enu, -y1,
+        x0, z_enu, -y1,
+    };
+    const uint16_t indices[6] = {0, 1, 2, 0, 2, 3};
+
+    std::string bin_buf;
+    bin_buf.resize(sizeof(verts) + sizeof(indices));
+    std::memcpy(bin_buf.data(), verts, sizeof(verts));
+    std::memcpy(bin_buf.data() + sizeof(verts), indices, sizeof(indices));
+    while (bin_buf.size() % 4u != 0u) bin_buf.push_back('\0');
+
+    std::string json_str =
+        std::string(R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],)") +
+        R"("nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],)" +
+        R"("buffers":[{"byteLength":)" + std::to_string(bin_buf.size()) + R"(}],)" +
+        R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48,"target":34962},)" +
+        R"({"buffer":0,"byteOffset":48,"byteLength":12,"target":34963}],)" +
+        R"("accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[)" +
+        std::to_string(x0) + "," + std::to_string(z_enu) + "," + std::to_string(-y1) +
+        R"(],"max":[)" +
+        std::to_string(x1) + "," + std::to_string(z_enu) + "," + std::to_string(-y0) +
+        R"(]},{"bufferView":1,"componentType":5123,"count":6,"type":"SCALAR"}]})";
+    while (json_str.size() % 4u != 0u) json_str.push_back(' ');
+
+    const uint32_t total_len =
+        12u + 8u + static_cast<uint32_t>(json_str.size()) + 8u + static_cast<uint32_t>(bin_buf.size());
+
+    std::string glb;
+    glb.reserve(total_len);
+    AppendLe32(&glb, 0x46546C67u);  // "glTF"
+    AppendLe32(&glb, 2u);           // version 2
+    AppendLe32(&glb, total_len);
+    AppendLe32(&glb, static_cast<uint32_t>(json_str.size()));
+    AppendLe32(&glb, 0x4E4F534Au);  // "JSON"
+    glb.append(json_str);
+    AppendLe32(&glb, static_cast<uint32_t>(bin_buf.size()));
+    AppendLe32(&glb, 0x004E4942u);  // "BIN\0"
+    glb.append(bin_buf);
+
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs.write(glb.data(), static_cast<std::streamsize>(glb.size()));
+    return ofs.good();
+}
+
+}  // namespace
+
+TEST(CalibratedVehicleDynamicsTest, FourteenDofClimbsTenMeterRampWithoutElevationClipping) {
+    fs::path yaml_path =
+        fs::path(SourceDir()) / "examples" / "calibration" / "sedan_calibration.yaml";
+    ASSERT_TRUE(fs::exists(yaml_path));
+
+    std::string err;
+    auto model = gs::CalibratedFourWheelModel::CreateFromYaml(
+        gs::EntityId{301, 1}, yaml_path.string(),
+        gs::Transform3f{{0.0f, 0.0f, 0.0f}, gs::Quatf::Identity()}, 16.0f, &err);
+    ASSERT_NE(model, nullptr) << err;
+
+    // 10 m tall highway overpass ramp:
+    //   x <= 5 m       : flat z = 0 m
+    //   5 < x < 105 m  : 10% uphill grade (z = 0.10 * (x - 5), rises smoothly from 0 m to 10 m)
+    //   x >= 105 m     : flat overpass deck z = 10 m
+    constexpr float kSlope = 0.10f;
+    const gs::Vec3f ramp_normal = gs::Vec3f{-kSlope, 0.0f, 1.0f}.Normalized();
+    model->SetGroundQueryCallback([&](const gs::Vec3f& wheel_pos) {
+        gs::WheelGroundContact gc;
+        gc.hit = true;
+        gc.friction_scale = 0.95f;
+        if (wheel_pos.x <= 5.0f) {
+            gc.height_m = 0.0f;
+            gc.normal_enu = {0.0f, 0.0f, 1.0f};
+        } else if (wheel_pos.x < 105.0f) {
+            gc.height_m = kSlope * (wheel_pos.x - 5.0f);
+            gc.normal_enu = ramp_normal;
+        } else {
+            gc.height_m = 10.0f;
+            gc.normal_enu = {0.0f, 0.0f, 1.0f};
+        }
+        return gc;
+    });
+
+    gs::RationalTime t(0, 1);
+    const gs::RationalTime dt = gs::RationalTime::FromMilliseconds(20);
+    bool observed_mid_ramp_pitch_and_vz = false;
+    float max_z_m = 0.0f;
+
+    for (int step = 0; step < 360; ++step) {  // 7.2 s steady climb up and onto 10 m overpass
+        auto lv = MakePedalControl(0.45f, 0.0f, 0.0f, 100, gs::RationalTime(0, 1));
+        model->Step(t, t + dt, lv);
+        t = t + dt;
+
+        const auto& st = model->State();
+        max_z_m = std::max(max_z_m, st.pose_enu.translation.z);
+
+        // On mid-ramp (x in [35, 85]): verify nose-up pitch, positive world vz, and grounded wheels.
+        if (st.pose_enu.translation.x > 35.0f && st.pose_enu.translation.x < 85.0f) {
+            const float expected_pitch = -std::atan(kSlope);
+            if (model->BodyPitchRad() < -0.05f &&
+                std::abs(model->BodyPitchRad() - expected_pitch) < 0.04f &&
+                st.velocity_enu.z > 0.8f) {
+                observed_mid_ramp_pitch_and_vz = true;
+            }
+            EXPECT_LT(std::abs(model->BodyHeaveM()), 0.25f)
+                << "Local heave relative to road must remain small while climbing high ramp";
+            for (const auto& w : st.wheels) {
+                EXPECT_TRUE(w.grounded);
+                EXPECT_GT(w.tire_load_n, 1000.0f);
+            }
+        }
+    }
+
+    EXPECT_TRUE(observed_mid_ramp_pitch_and_vz)
+        << "Climbing 10% ramp must exhibit nose-up pitch (~-0.10 rad) and matching positive world vz";
+    EXPECT_GT(max_z_m, 9.0f)
+        << "14-DOF Ego must climb smoothly onto 10 m overpass without +-0.5 m altitude clipping";
+    EXPECT_NEAR(model->State().pose_enu.translation.z, 10.0f, 0.25f);
+}
+
+TEST(CalibratedVehicleDynamicsTest, CommitSolvedStateBodyWorldAngularAndLinearVelocityRoundtrip) {
+    fs::path yaml_path =
+        fs::path(SourceDir()) / "examples" / "calibration" / "sedan_calibration.yaml";
+    ASSERT_TRUE(fs::exists(yaml_path));
+
+    std::string err;
+    auto model = gs::CalibratedFourWheelModel::CreateFromYaml(
+        gs::EntityId{302, 1}, yaml_path.string(), gs::Transform3f::Identity(), 0.0f, &err);
+    ASSERT_NE(model, nullptr) << err;
+
+    // Non-trivial 3D orientation (roll + pitch + yaw)
+    gs::Transform3f pose;
+    pose.translation = {12.0f, -8.0f, 15.5f};
+    pose.rotation = gs::Quatf::FromEulerZYX(0.18f, -0.22f, 1.15f);
+
+    const gs::Vec3f vel_world{10.5f, -4.2f, 2.3f};
+    const gs::Vec3f ang_vel_world{0.35f, -0.45f, 0.80f};
+
+    model->CommitSolvedState(pose, vel_world, ang_vel_world);
+
+    // Body-frame velocities must equal R^T * world_velocities (NOT raw world values!).
+    const gs::Quatf q_inv = pose.rotation.Normalized().Conjugate();
+    const gs::Vec3f expected_v_body = q_inv.Rotate(vel_world);
+    const gs::Vec3f expected_w_body = q_inv.Rotate(ang_vel_world);
+    const gs::Vec3f actual_w_body = model->BodyAngularVelocityRadps();
+
+    EXPECT_NEAR(model->State().body_velocity_mps.x, expected_v_body.x, 1e-3f);
+    EXPECT_NEAR(model->State().body_velocity_mps.y, expected_v_body.y, 1e-3f);
+    EXPECT_NEAR(model->State().body_velocity_mps.z, expected_v_body.z, 1e-3f);
+
+    EXPECT_NEAR(actual_w_body.x, expected_w_body.x, 1e-3f);
+    EXPECT_NEAR(actual_w_body.y, expected_w_body.y, 1e-3f);
+    EXPECT_NEAR(actual_w_body.z, expected_w_body.z, 1e-3f);
+
+    // Zero-dt Step() must transform internal body-frame rates back to world frame identically.
+    gs::LatchedDomainValues idle{};
+    gs::MotionSegment seg = model->Step(gs::RationalTime(0, 1), gs::RationalTime(0, 1), idle);
+    EXPECT_NEAR(model->State().velocity_enu.x, vel_world.x, 1e-3f);
+    EXPECT_NEAR(model->State().velocity_enu.y, vel_world.y, 1e-3f);
+    EXPECT_NEAR(model->State().velocity_enu.z, vel_world.z, 1e-3f);
+    EXPECT_NEAR(model->State().angular_velocity_radps.x, ang_vel_world.x, 1e-3f);
+    EXPECT_NEAR(model->State().angular_velocity_radps.y, ang_vel_world.y, 1e-3f);
+    EXPECT_NEAR(model->State().angular_velocity_radps.z, ang_vel_world.z, 1e-3f);
+    EXPECT_NEAR(seg.angular_vel.x, ang_vel_world.x, 1e-3f);
+    EXPECT_NEAR(seg.angular_vel.y, ang_vel_world.y, 1e-3f);
+    EXPECT_NEAR(seg.angular_vel.z, ang_vel_world.z, 1e-3f);
+}
+
+TEST(JoltPhysicsBackendTest, StaticMeshAddRemoveTraceRayGroundAndDynamicContact) {
+    gs::JoltPhysicsBackend jolt;
+
+    // 1. Register a sloped road kStaticMesh (z = 2.0 + 0.1 * x over x in [0, 40], y in [-10, 10])
+    gs::CollisionProxy road_mesh;
+    road_mesh.entity = {401, 1};
+    road_mesh.part_id = 1;
+    road_mesh.shape_type = gs::ShapeType::kStaticMesh;
+    road_mesh.collision_layer = gs::CollisionLayer::kRoadSurface | gs::CollisionLayer::kStaticWorld;
+    road_mesh.collision_mask = gs::CollisionLayer::kAll;
+    road_mesh.SetStatic(true);
+    road_mesh.static_triangles = {
+        {{0.0f, -10.0f, 2.0f}, {40.0f, -10.0f, 6.0f}, {40.0f, 10.0f, 6.0f}},
+        {{0.0f, -10.0f, 2.0f}, {40.0f, 10.0f, 6.0f}, {0.0f, 10.0f, 2.0f}},
+    };
+
+    // Also register a vertical kStaticMesh barrier at x = 20.0 m facing -X (toward oncoming car)
+    gs::CollisionProxy barrier_mesh;
+    barrier_mesh.entity = {402, 1};
+    barrier_mesh.part_id = 1;
+    barrier_mesh.shape_type = gs::ShapeType::kStaticMesh;
+    barrier_mesh.collision_layer = gs::CollisionLayer::kStaticWorld;
+    barrier_mesh.collision_mask = gs::CollisionLayer::kAll;
+    barrier_mesh.SetStatic(true);
+    barrier_mesh.static_triangles = {
+        {{20.0f, -6.0f, 0.0f}, {20.0f, 6.0f, 10.0f}, {20.0f, 6.0f, 0.0f}},
+        {{20.0f, -6.0f, 0.0f}, {20.0f, -6.0f, 10.0f}, {20.0f, 6.0f, 10.0f}},
+    };
+
+    gs::CollisionProxy car;
+    car.entity = {403, 1};
+    car.part_id = 1;
+    car.shape_type = gs::ShapeType::kObb;
+    car.half_extents = {1.0f, 0.9f, 0.7f};
+    car.collision_layer = gs::CollisionLayer::kVehicleBody;
+    car.collision_mask = gs::CollisionLayer::kAll;
+    car.SetStatic(false);
+    car.SetMass(1500.0f);
+
+    ASSERT_EQ(jolt.RegisterProxy(road_mesh), gs::SimErrorCode::kOk);
+    ASSERT_EQ(jolt.RegisterProxy(barrier_mesh), gs::SimErrorCode::kOk);
+    ASSERT_EQ(jolt.RegisterProxy(car), gs::SimErrorCode::kOk);
+    jolt.FlushPendingChanges();
+
+    // 2. Verify TraceRay ground hit on sloped kStaticMesh at x = 15 m -> expected z = 3.5 m
+    gs::RayQuery ground_ray;
+    ground_ray.origin = {15.0f, 0.0f, 20.0f};
+    ground_ray.direction = {0.0f, 0.0f, -1.0f};
+    ground_ray.t_min = 0.01f;
+    ground_ray.t_max = 50.0f;
+    ground_ray.instance_mask = gs::CollisionLayer::kRoadSurface;
+
+    gs::RayHit hit = jolt.TraceRay(ground_ray);
+    ASSERT_TRUE(hit.hit);
+    EXPECT_EQ(hit.entity, road_mesh.entity);
+    EXPECT_NEAR(hit.position.z, 3.5f, 0.02f);
+    EXPECT_GT(hit.normal.z, 0.98f);
+    EXPECT_LT(hit.normal.x, -0.08f);
+
+    // 3. Dynamic body contact against kStaticMesh barrier at x = 20 m
+    gs::MotionSegment seg;
+    seg.entity = car.entity;
+    seg.t_start = gs::RationalTime(0, 1);
+    seg.t_end = gs::RationalTime(1, 5);
+    seg.pose_start.translation = {17.0f, 0.0f, 5.0f};
+    seg.pose_end.translation = {22.0f, 0.0f, 5.0f};
+    seg.vel_start = {25.0f, 0.0f, 0.0f};
+    seg.vel_end = {25.0f, 0.0f, 0.0f};
+
+    gs::SolveResult res = jolt.StepInterval(1, {seg}, gs::RationalTime(1, 5));
+    ASSERT_EQ(res.status, gs::SimErrorCode::kOk) << res.error;
+    ASSERT_FALSE(res.events.empty()) << "Dynamic OBB must collide with kStaticMesh barrier";
+    ASSERT_EQ(res.proposed_states.size(), 1u);
+    EXPECT_LT(res.proposed_states[0].pose.translation.x, 20.0f);
+    EXPECT_LE(res.proposed_states[0].velocity.x, 0.0f);
+
+    // 4. Unregister kStaticMesh road chunk & flush batched OptimizeBroadPhase -> TraceRay misses
+    EXPECT_TRUE(jolt.UnregisterProxy(road_mesh.Key()));
+    jolt.FlushPendingChanges();
+    gs::RayHit after_remove = jolt.TraceRay(ground_ray);
+    EXPECT_FALSE(after_remove.hit) << "Unregistered kStaticMesh chunk must no longer intercept rays";
+}
+
+TEST(CollisionChunkStreamerTest, AsyncBackgroundLoadJoltRegisterAndEvictionWithoutBlocking) {
+    ScopedTempDir tmp("gs_col_streamer");
+    ASSERT_FALSE(tmp.path.empty());
+
+    const fs::path col_dir = tmp.path / "chunks";
+    fs::create_directories(col_dir);
+    const fs::path tile0_glb = col_dir / "tile_0_0_col.glb";
+    const fs::path tile1_glb = col_dir / "tile_1_0_col.glb";
+    ASSERT_TRUE(WriteSimpleRoadQuadGlb(tile0_glb, 0.0f, 100.0f, -10.0f, 10.0f, 3.5f));
+    ASSERT_TRUE(WriteSimpleRoadQuadGlb(tile1_glb, 100.0f, 200.0f, -10.0f, 10.0f, 3.5f));
+
+    gs::MapPackageManifest manifest;
+    manifest.map_id = "test_stream_col_map";
+    manifest.map_version = "1.0.0";
+    manifest.root_directory = tmp.path.string();
+    manifest.tile_size_m = 100.0f;
+
+    gs::MapChunkManifestEntry c0;
+    c0.tile_x = 0;
+    c0.tile_y = 0;
+    c0.chunk_id = "tile_0_0";
+    c0.collision_path = "chunks/tile_0_0_col.glb";
+    c0.bounds = {{0.0f, -10.0f, 0.0f}, {100.0f, 10.0f, 10.0f}};
+    manifest.chunks.push_back(c0);
+
+    gs::MapChunkManifestEntry c1;
+    c1.tile_x = 1;
+    c1.tile_y = 0;
+    c1.chunk_id = "tile_1_0";
+    c1.collision_path = "chunks/tile_1_0_col.glb";
+    c1.bounds = {{100.0f, -10.0f, 0.0f}, {200.0f, 10.0f, 10.0f}};
+    manifest.chunks.push_back(c1);
+
+    gs::CollisionStreamingConfig cfg;
+    cfg.streaming.core_radius_m = 80.0f;
+    cfg.streaming.active_radius_m = 120.0f;
+    cfg.streaming.preload_radius_m = 180.0f;
+    cfg.streaming.far_hlod_radius_m = 250.0f;
+    cfg.streaming.hysteresis_m = 20.0f;
+
+    gs::CollisionChunkStreamer streamer(cfg);
+    ASSERT_TRUE(streamer.LoadManifest(manifest));
+
+    // Request chunks near origin non-blockingly on main thread.
+    auto rep1 = streamer.UpdateForEgo({20.0, 0.0, 0.0}, {10.0f, 0.0f, 0.0f}, /*snapshot=*/1);
+    EXPECT_FALSE(rep1.newly_requested.empty());
+
+    // Wait for background worker thread to finish loading GLB meshes off-thread.
+    ASSERT_TRUE(streamer.WaitForPendingLoads(5000));
+    EXPECT_GE(streamer.PollReady(/*snapshot=*/2), 1u);
+
+    auto ops = streamer.DrainPendingColliderOps();
+    ASSERT_GE(ops.size(), 1u);
+
+    // Wire streamed StaticMeshData directly into JoltPhysicsBackend and verify TraceRay hit!
+    gs::JoltPhysicsBackend jolt;
+    bool registered_tile0 = false;
+    for (const auto& op : ops) {
+        ASSERT_EQ(op.kind, gs::ColliderOpKind::kRegister);
+        ASSERT_FALSE(op.mesh.Empty());
+        EXPECT_GE(op.mesh.TriangleCount(), 2u);
+        if (op.chunk_id == (gs::ChunkId{0, 0})) {
+            registered_tile0 = true;
+            gs::CollisionProxy proxy;
+            proxy.entity = {op.proxy_id, 1};
+            proxy.part_id = 0;
+            proxy.shape_type = gs::ShapeType::kStaticMesh;
+            proxy.collision_layer = gs::CollisionLayer::kRoadSurface | gs::CollisionLayer::kStaticWorld;
+            proxy.SetStatic(true);
+            for (size_t i = 0; i + 2 < op.mesh.indices.size(); i += 3) {
+                proxy.static_triangles.push_back({
+                    op.mesh.vertices[op.mesh.indices[i]],
+                    op.mesh.vertices[op.mesh.indices[i + 1]],
+                    op.mesh.vertices[op.mesh.indices[i + 2]],
+                });
+            }
+            ASSERT_EQ(jolt.RegisterProxy(proxy), gs::SimErrorCode::kOk);
+        }
+    }
+    EXPECT_TRUE(registered_tile0);
+    EXPECT_TRUE(streamer.HasActiveCollider({0, 0}));
+
+    jolt.FlushPendingChanges();
+    gs::RayQuery rq;
+    rq.origin = {50.0f, 0.0f, 20.0f};
+    rq.direction = {0.0f, 0.0f, -1.0f};
+    rq.t_min = 0.01f;
+    rq.t_max = 50.0f;
+    rq.instance_mask = gs::CollisionLayer::kRoadSurface;
+    gs::RayHit hit = jolt.TraceRay(rq);
+    ASSERT_TRUE(hit.hit) << "Streamed GLB collision chunk must be hittable via Jolt TraceRay";
+    EXPECT_NEAR(hit.position.z, 3.5f, 0.05f);
+
+    // Move Ego far outside far_hlod_radius_m + hysteresis_m -> chunks evict & emit kUnregister ops!
+    streamer.UpdateForEgo({5000.0, 0.0, 0.0}, {0.0f, 0.0f, 0.0f}, /*snapshot=*/3);
+    auto evict_ops = streamer.DrainPendingColliderOps();
+    bool evicted_tile0 = false;
+    for (const auto& op : evict_ops) {
+        if (op.kind == gs::ColliderOpKind::kUnregister && op.chunk_id == (gs::ChunkId{0, 0})) {
+            evicted_tile0 = true;
+        }
+    }
+    EXPECT_TRUE(evicted_tile0);
+    EXPECT_FALSE(streamer.HasActiveCollider({0, 0}));
+}
+
+TEST(Fmi2VehicleModelTest, CommitSolvedStateAndGroundQueryCallback) {
+    std::string lib_path = Fmi2TestLibraryPath();
+    ASSERT_TRUE(fs::exists(lib_path)) << "Missing compiled FMU test library: " << lib_path;
+
+    // 1. Ground query callback passes terrain friction & elevation/slope into FMU stepping.
+    gs::Fmi2VehicleConfig cfg_icy;
+    cfg_icy.fmu_or_so_path = lib_path;
+    cfg_icy.instance_name = "fmi2_ground_icy";
+
+    gs::Fmi2VehicleConfig cfg_dry;
+    cfg_dry.fmu_or_so_path = lib_path;
+    cfg_dry.instance_name = "fmi2_ground_dry";
+
+    gs::Fmi2VehicleDynamicsModel fmu_icy(gs::EntityId{501, 1}, cfg_icy, gs::Transform3f::Identity(), 0.0f);
+    gs::Fmi2VehicleDynamicsModel fmu_dry(gs::EntityId{502, 1}, cfg_dry, gs::Transform3f::Identity(), 0.0f);
+    std::string err;
+    ASSERT_TRUE(fmu_icy.Initialize(&err)) << err;
+    ASSERT_TRUE(fmu_dry.Initialize(&err)) << err;
+
+    int ground_queries = 0;
+    const gs::Vec3f slope_normal = gs::Vec3f{-0.10f, 0.0f, 1.0f}.Normalized();
+    fmu_icy.SetGroundQueryCallback([&](const gs::Vec3f& p) {
+        ++ground_queries;
+        gs::WheelGroundContact gc;
+        gc.hit = true;
+        gc.height_m = 6.0f + 0.10f * p.x;
+        gc.normal_enu = slope_normal;
+        gc.friction_scale = 0.20f;  // Icy low-mu surface limits FMU acceleration
+        return gc;
+    });
+    fmu_dry.SetRoadFriction(0.95f);
+
+    gs::LatchedDomainValues accel_lv;
+    accel_lv.has_longitudinal = true;
+    accel_lv.longitudinal_mode = gs::LongitudinalMode::kThrottleBrakePedal;
+    accel_lv.throttle = 1.0f;
+
+    gs::RationalTime t(0, 1);
+    const gs::RationalTime dt = gs::RationalTime::FromMilliseconds(20);
+    for (int i = 0; i < 50; ++i) {  // 1.0 s full throttle
+        fmu_icy.Step(t, t + dt, accel_lv);
+        fmu_dry.Step(t, t + dt, accel_lv);
+        t = t + dt;
+    }
+
+    EXPECT_GT(ground_queries, 0);
+    EXPECT_TRUE(fmu_icy.HasLastGroundContact());
+    EXPECT_NEAR(fmu_icy.LastGroundSlopeX(), 0.10f, 0.02f);
+    EXPECT_GT(fmu_icy.State().pose_enu.translation.z, 6.0f);
+    EXPECT_LT(fmu_icy.State().speed_mps, fmu_dry.State().speed_mps * 0.7f)
+        << "Low terrain friction from SetGroundQueryCallback must limit FMU acceleration";
+
+    // 2. CommitSolvedState updates FMU internal state so subsequent Step() continues from solved state.
+    gs::Transform3f corrected_pose;
+    corrected_pose.translation = {50.0f, -4.0f, 12.0f};
+    corrected_pose.rotation = gs::Quatf::FromEulerZYX(0.0f, 0.0f, 0.0f);
+    fmu_dry.CommitSolvedState(corrected_pose, {2.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+
+    EXPECT_NEAR(fmu_dry.State().pose_enu.translation.x, 50.0f, 1e-3f);
+    EXPECT_NEAR(fmu_dry.State().pose_enu.translation.y, -4.0f, 1e-3f);
+    EXPECT_NEAR(fmu_dry.State().pose_enu.translation.z, 12.0f, 1e-3f);
+    EXPECT_NEAR(fmu_dry.State().speed_mps, 2.0f, 1e-3f);
+
+    gs::LatchedDomainValues coast_lv;
+    coast_lv.has_longitudinal = true;
+    coast_lv.longitudinal_mode = gs::LongitudinalMode::kThrottleBrakePedal;
+    coast_lv.throttle = 0.0f;
+    fmu_dry.Step(t, t + dt, coast_lv);
+    EXPECT_GE(fmu_dry.State().pose_enu.translation.x, 50.0f)
+        << "Subsequent FMU Step() must continue from CommitSolvedState pose rather than reverting";
+    EXPECT_NEAR(fmu_dry.State().pose_enu.translation.y, -4.0f, 0.05f);
+    EXPECT_LE(fmu_dry.State().speed_mps, 2.1f);
+}
+
+TEST(ScenarioAndNpcLodTest, SpatialHash250NpcsPerformanceTieredFarFieldAndBoundedTransitions) {
+    // Distance-tiered NpcLodManager (close <40m: 40Hz, mid 40-120m: 20Hz, far >120m: 10Hz)
+    // with bounded transition log cap = 64.
+    gs::NpcLodDistanceTiers tiers;
+    tiers.enabled = true;
+    tiers.close_range_m = 40.0;
+    tiers.mid_range_m = 120.0;
+    tiers.close_min_hz = 40.0;
+    tiers.mid_min_hz = 20.0;
+    tiers.far_min_hz = 10.0;
+    tiers.hysteresis_m = 10.0;
+
+    constexpr size_t kHistoryCap = 64u;
+    gs::NpcLodManager lod(tiers, kHistoryCap);
+    EXPECT_DOUBLE_EQ(lod.FMinHz(), 10.0);
+
+    const gs::EntityId ego{1, 1};
+    constexpr uint32_t kNumNpcs = 250u;
+    std::vector<gs::ActorKinematicSummary> actors;
+    actors.reserve(kNumNpcs + 1u);
+    actors.push_back({ego, {0.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}, false, gs::RationalTime(0, 1)});
+
+    gs::EntityId close_npc{};
+    gs::EntityId mid_npc{};
+    gs::EntityId far_npc{};
+
+    for (uint32_t i = 0; i < kNumNpcs; ++i) {
+        gs::EntityId nid{100u + i, 1};
+        gs::NpcLodProfile prof;
+        prof.actor_id = nid;
+        prof.base_rate_hz = 40.0;
+        prof.allowed_tiers_hz = {10.0, 20.0, 40.0, 100.0};
+        prof.min_dwell_time = gs::RationalTime::FromMilliseconds(200);
+        ASSERT_EQ(lod.RegisterActor(prof), gs::SimErrorCode::kOk);
+
+        // Spread 250 NPCs along a multi-lane corridor from 20 m to 600 m (well separated laterally).
+        float x = 20.0f + static_cast<float>(i) * 2.5f;
+        float y = static_cast<float>((i % 5u)) * 60.0f - 120.0f;
+        if (i == 0u) {
+            x = 20.0f;
+            y = 0.0f;
+            close_npc = nid;
+        } else if (i == 1u) {
+            x = 80.0f;
+            y = 0.0f;
+            mid_npc = nid;
+        } else if (i == 2u) {
+            x = 250.0f;
+            y = 0.0f;
+            far_npc = nid;
+        }
+        actors.push_back({nid, {x, y, 0.0f}, {10.0f, 0.0f, 0.0f}, false, gs::RationalTime(0, 1)});
+    }
+
+    // Warm up & evaluate via per-tick cache over 20 ticks, verifying < 1.0 ms/tick latency.
+    constexpr int kBenchTicks = 20;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int tick = 0; tick < kBenchTicks; ++tick) {
+        const gs::RationalTime sim_t = gs::RationalTime::FromMilliseconds(100 + tick * 250);
+        lod.BeginTickCache(sim_t);
+        for (auto& a : actors) {
+            a.last_commit_time = sim_t;
+            lod.CacheActorState(a);
+        }
+        (void)lod.EvaluateRiskAndUpdateFromCache(sim_t, ego, nullptr);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double avg_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(kBenchTicks);
+
+    EXPECT_LT(avg_ms, 1.0)
+        << "O(N) spatial-hash NpcLodManager evaluation for 250 NPCs must stay < 1.0 ms/tick (got "
+        << avg_ms << " ms)";
+
+    // Verify distance-tiered frequencies: close >= 40 Hz, mid = 20 Hz (< 40 Hz), far = 10 Hz (< 40 Hz).
+    EXPECT_GE(lod.CurrentRateHz(close_npc), 40.0);
+    EXPECT_DOUBLE_EQ(lod.CurrentRateHz(mid_npc), 20.0);
+    EXPECT_DOUBLE_EQ(lod.CurrentRateHz(far_npc), 10.0);
+    EXPECT_LT(lod.CurrentRateHz(far_npc), 40.0);
+
+    // Verify bounded transitions_ retention cap (total recorded > 64, stored <= 64).
+    EXPECT_GT(lod.TotalTransitionCount(), kHistoryCap);
+    EXPECT_LE(lod.TransitionLog().size(), kHistoryCap);
+
+    // Verify immediate risk escalation when far_npc approaches Ego rapidly (low TTC).
+    const gs::RationalTime t_risk = gs::RationalTime::FromMilliseconds(6000);
+    lod.BeginTickCache(t_risk);
+    for (auto& a : actors) {
+        a.last_commit_time = t_risk;
+        if (a.actor_id == far_npc) {
+            a.position = {50.0f, 0.0f, 0.0f};
+            a.velocity = {-25.0f, 0.0f, 0.0f};  // Closing at 35 m/s -> TTC ~ 1.4 s!
+        }
+        lod.CacheActorState(a);
+    }
+    auto risk_tr = lod.EvaluateRiskAndUpdateFromCache(t_risk, ego, nullptr);
+    EXPECT_DOUBLE_EQ(lod.CurrentRateHz(far_npc), 100.0)
+        << "Far-field NPC must escalate immediately to 100 Hz when TTC drops";
+    EXPECT_FALSE(risk_tr.empty());
+    EXPECT_LE(lod.TransitionLog().size(), kHistoryCap);
+}
+
 

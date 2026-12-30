@@ -6,6 +6,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/core/math/math_types.hpp"
@@ -216,6 +217,34 @@ private:
     uint64_t split_steps_ = 0;
 };
 
+struct ParametricLongSegmentCheckpoint {
+    RationalTime t0{};
+    double s0 = 0.0;
+    double v0 = 0.0;
+    double v_target = 0.0;
+    double duration_s = 0.0;
+};
+
+struct ParametricLatSegmentCheckpoint {
+    RationalTime t0{};
+    double d0 = 0.0;
+    double delta_m = 0.0;
+    double duration_s = 0.0;
+};
+
+struct ParametricMotionModelCheckpoint {
+    EntityId entity{};
+    Vec3d base_pos{};
+    double base_yaw = 0.0;
+    std::vector<ParametricLongSegmentCheckpoint> long_segments;
+    std::vector<ParametricLatSegmentCheckpoint> lat_segments;
+    RationalTime period{};
+    RationalTime last_commit_time{};
+    RationalTime next_update_time{};
+    uint64_t periodic_updates = 0;
+    uint64_t split_steps = 0;
+};
+
 // 3. ParametricMotionModel (analytic SpeedAction / LaneChangeAction / LaneOffsetAction)
 // Longitudinal and lateral axes maintain independent segment timelines so simultaneous
 // SpeedAction and LaneChangeAction/LaneOffsetAction never clobber each other.
@@ -241,6 +270,9 @@ public:
     bool SetUpdatePeriod(RationalTime new_period, RationalTime handoff_time, double f_min_hz) override;
     uint64_t PeriodicUpdateCount() const override { return periodic_updates_; }
     uint64_t SplitStepCount() const override { return split_steps_; }
+
+    ParametricMotionModelCheckpoint ExportCheckpointState() const;
+    bool ImportCheckpointState(const ParametricMotionModelCheckpoint& cp);
 
 private:
     struct LongSegment {
@@ -274,6 +306,27 @@ private:
     uint64_t split_steps_ = 0;
 };
 
+struct KinematicMotionModelCheckpoint {
+    EntityId entity{};
+    Transform3f pose = Transform3f::Identity();
+    double yaw_rad = 0.0;
+    double speed_mps = 0.0;
+    double target_speed_mps = 0.0;
+    double lateral_remaining_m = 0.0;
+    double lateral_speed_mps = 0.0;
+    Vec3f velocity{};
+    Vec3f accel{};
+    std::optional<ScenarioAction> pending_action;
+    RationalTime pending_effective_time{};
+    RationalTime period{};
+    RationalTime last_commit_time{};
+    RationalTime next_update_time{};
+    RationalTime next_regular_grid_time{};
+    bool allow_split_step = true;
+    uint64_t periodic_updates = 0;
+    uint64_t split_steps = 0;
+};
+
 // 4. KinematicMotionModel (simplified kinematic follower / lane-change; supports split-step)
 class KinematicMotionModel final : public IMotionModel {
 public:
@@ -298,6 +351,9 @@ public:
     bool SetUpdatePeriod(RationalTime new_period, RationalTime handoff_time, double f_min_hz) override;
     uint64_t PeriodicUpdateCount() const override { return periodic_updates_; }
     uint64_t SplitStepCount() const override { return split_steps_; }
+
+    KinematicMotionModelCheckpoint ExportCheckpointState() const;
+    bool ImportCheckpointState(const KinematicMotionModelCheckpoint& cp);
 
 private:
     bool ApplyActionPayload(const ScenarioAction& action, std::string* err_out = nullptr);
@@ -448,12 +504,57 @@ struct StateGapAlert {
     double max_allowed_gap_ms = 0.0;
 };
 
+struct NpcLodDistanceTiers {
+    bool enabled = true;
+    double close_range_m = 40.0;    // < close_range_m -> close_min_hz (default 40 Hz)
+    double mid_range_m = 120.0;     // [close_range_m, mid_range_m) -> mid_min_hz (default 20 Hz)
+    double close_min_hz = 40.0;
+    double mid_min_hz = 20.0;
+    double far_min_hz = 10.0;       // >= mid_range_m -> far_min_hz (default 10 Hz)
+    double hysteresis_m = 10.0;     // Outward demotion hysteresis around tier boundaries
+};
+
+struct NpcLodActorCheckpoint {
+    NpcLodProfile profile{};
+    double current_rate_hz = 40.0;
+    RationalTime last_transition_time{};
+    bool has_transitioned = false;
+};
+
+struct NpcLodCheckpointState {
+    double f_min_hz = 10.0;
+    NpcLodDistanceTiers distance_tiers{};
+    float spatial_cell_size_m = 45.0f;
+    size_t max_transition_history = 4096u;
+    uint64_t total_transitions_recorded = 0u;
+    std::vector<NpcLodActorCheckpoint> actors;  // Sorted by actor_id
+    std::vector<LodTransitionRecord> transitions;
+    std::vector<StateGapAlert> gap_alerts;
+};
+
 class NpcLodManager {
 public:
-    explicit NpcLodManager(double f_min_hz = 40.0);
+    // Default constructor enables distance-tiered minimum frequencies (40 / 20 / 10 Hz).
+    NpcLodManager();
+    // Explicit flat minimum frequency floor (backward compatible with legacy f_min_hz=40 Hz).
+    explicit NpcLodManager(double f_min_hz, size_t max_transition_history = 4096);
+    // Explicit distance-tiered configuration constructor.
+    explicit NpcLodManager(const NpcLodDistanceTiers& tiers,
+                           size_t max_transition_history = 4096);
 
     double FMinHz() const { return f_min_hz_; }
     double MaxAllowedGapMs() const { return 1000.0 / f_min_hz_; }
+
+    void SetDistanceTiers(const NpcLodDistanceTiers& tiers);
+    const NpcLodDistanceTiers& DistanceTiers() const { return distance_tiers_; }
+    double MinRateHzForDistance(double distance_to_ego_m) const;
+
+    void SetSpatialCellSizeM(float cell_size_m);
+    float SpatialCellSizeM() const { return spatial_cell_size_m_; }
+
+    void SetMaxTransitionHistory(size_t max_entries);
+    size_t MaxTransitionHistory() const { return max_transition_history_; }
+    uint64_t TotalTransitionCount() const { return total_transitions_recorded_; }
 
     // Load-time validation: rejects if ANY dynamic tier has rate_hz < f_min_hz_.
     SimErrorCode RegisterActor(const NpcLodProfile& profile, std::string* error_out = nullptr);
@@ -462,8 +563,25 @@ public:
     bool ActivateStaticActor(EntityId actor_id, RationalTime activation_time,
                              double initial_rate_hz = 0.0);
 
-    // Evaluate TTC / CPA cross-traffic / NPC-NPC / closing speed / proximity risk,
-    // apply promotions & hysteresis+dwell demotions, and enforce handoff gap <= 1/f_min.
+    // Per-tick reusable actor kinematic cache so callers sample each actor at most once per tick
+    // without building temporary std::map containers.
+    void BeginTickCache(RationalTime tick_time);
+    void CacheActorState(const ActorKinematicSummary& summary);
+    const ActorKinematicSummary* FindCachedActorState(EntityId actor_id) const;
+    RationalTime CachedTickTime() const { return cached_tick_time_; }
+    std::vector<LodTransitionRecord> EvaluateRiskAndUpdateFromCache(
+        RationalTime current_time,
+        EntityId ego_id,
+        std::map<EntityId, IMotionModel*>* models = nullptr);
+
+    // Flat zero-map-allocation overload using reusable O(N) spatial hash grid.
+    std::vector<LodTransitionRecord> EvaluateRiskAndUpdate(
+        RationalTime current_time,
+        EntityId ego_id,
+        const std::vector<ActorKinematicSummary>& actors,
+        std::map<EntityId, IMotionModel*>* models = nullptr);
+
+    // Backward-compatible map overload forwarding directly into the flat O(N) spatial hash path.
     std::vector<LodTransitionRecord> EvaluateRiskAndUpdate(
         RationalTime current_time,
         EntityId ego_id,
@@ -479,6 +597,10 @@ public:
     const std::vector<LodTransitionRecord>& TransitionLog() const { return transitions_; }
     const std::vector<StateGapAlert>& GapAlerts() const { return gap_alerts_; }
 
+    // Complete deterministic checkpoint export/import.
+    NpcLodCheckpointState ExportCheckpointState() const;
+    bool ImportCheckpointState(const NpcLodCheckpointState& cp);
+
 private:
     struct ActorLodState {
         NpcLodProfile profile{};
@@ -487,10 +609,49 @@ private:
         bool has_transitioned = false;
     };
 
-    double f_min_hz_ = 40.0;
-    std::map<EntityId, ActorLodState> actors_;
+    static constexpr uint32_t kSpatialHashTableSize = 4096u;
+    static constexpr uint32_t kSpatialHashMask = kSpatialHashTableSize - 1u;
+    static constexpr uint32_t kInvalidIndex = 0xFFFFFFFFu;
+
+    void AppendTransition(const LodTransitionRecord& rec);
+    void AppendGapAlert(const StateGapAlert& alert);
+    std::vector<LodTransitionRecord> EvaluateRiskFlat(
+        RationalTime current_time,
+        EntityId ego_id,
+        const std::vector<ActorKinematicSummary>& actors,
+        std::map<EntityId, IMotionModel*>* models);
+
+    double f_min_hz_ = 10.0;
+    NpcLodDistanceTiers distance_tiers_{};
+    float spatial_cell_size_m_ = 45.0f;
+    size_t max_transition_history_ = 4096u;
+    uint64_t total_transitions_recorded_ = 0u;
+
+    struct ActorIdHash {
+        size_t operator()(const EntityId& id) const noexcept {
+            uint64_t h = (static_cast<uint64_t>(id.id) << 32) | static_cast<uint64_t>(id.generation);
+            h ^= (h >> 33);
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= (h >> 33);
+            return static_cast<size_t>(h);
+        }
+    };
+
+    std::unordered_map<EntityId, ActorLodState, ActorIdHash> actors_;
     std::vector<LodTransitionRecord> transitions_;
     std::vector<StateGapAlert> gap_alerts_;
+
+    // Reusable per-tick flat buffers & O(1)-clear stamped spatial hash grid (zero per-tick allocs).
+    RationalTime cached_tick_time_{};
+    bool has_cached_tick_ = false;
+    std::vector<ActorKinematicSummary> cached_actors_;
+    std::vector<ActorKinematicSummary> scratch_actors_;
+    std::vector<uint32_t> cell_heads_;
+    std::vector<uint32_t> cell_stamps_;
+    std::vector<uint32_t> actor_next_;
+    std::vector<int32_t> actor_cell_x_;
+    std::vector<int32_t> actor_cell_y_;
+    uint32_t grid_stamp_ = 1u;
 };
 
 // ---------------------------------------------------------------------------
@@ -605,6 +766,36 @@ struct ScenarioStepReport {
     std::vector<TriggerFireLogEntry> fired_triggers;
 };
 
+struct ScenarioConditionCheckpoint {
+    bool first_eval_flag = true;
+    bool last_raw_value = false;
+    bool delay_pending = false;
+    RationalTime delay_expire_time{};
+    uint64_t eval_count = 0;
+    bool has_cached_eval_time = false;
+    RationalTime cached_eval_time{};
+    bool cached_eval_result = false;
+};
+
+struct ScenarioTriggerCheckpoint {
+    std::string name;
+    bool fired_once = false;
+    std::vector<std::vector<ScenarioConditionCheckpoint>> group_conditions;
+};
+
+struct PendingEventCompletionCheckpoint {
+    std::string element_name;
+    RationalTime complete_time{};
+};
+
+struct ScenarioExecutorCheckpointState {
+    uint32_t max_cascade_depth = 32;
+    std::vector<ScenarioTriggerCheckpoint> trigger_states;
+    std::map<std::string, StoryboardElementState> storyboard_states;
+    std::vector<PendingEventCompletionCheckpoint> pending_completions;
+    std::vector<TriggerFireLogEntry> fire_history;
+};
+
 class ScenarioExecutor {
 public:
     explicit ScenarioExecutor(uint32_t max_cascade_depth = 32);
@@ -627,6 +818,11 @@ public:
 
     const std::vector<ScenarioTrigger>& Triggers() const { return triggers_; }
     const std::vector<TriggerFireLogEntry>& FireHistory() const { return fire_history_; }
+
+    // Complete deterministic checkpoint export/import (trigger states, edge/delay histories,
+    // storyboard states, pending multi-second completions, and fire history).
+    ScenarioExecutorCheckpointState ExportCheckpointState() const;
+    bool ImportCheckpointState(const ScenarioExecutorCheckpointState& cp);
 
 private:
     struct PendingEventCompletion {

@@ -1105,8 +1105,114 @@ bool ExternalMotionModel::SetUpdatePeriod(RationalTime new_period,
 // Multi-Rate NPC LOD Manager
 // ---------------------------------------------------------------------------
 
-NpcLodManager::NpcLodManager(double f_min_hz)
-    : f_min_hz_(std::max(1.0, f_min_hz)) {}
+namespace {
+
+inline uint32_t HashNpcGridCell(int32_t cx, int32_t cy) {
+    return (static_cast<uint32_t>(cx) * 73856093u) ^ (static_cast<uint32_t>(cy) * 19349663u);
+}
+
+}  // namespace
+
+NpcLodManager::NpcLodManager() {
+    distance_tiers_ = NpcLodDistanceTiers{};
+    distance_tiers_.enabled = true;
+    f_min_hz_ = std::max(1.0, std::min({distance_tiers_.close_min_hz,
+                                        distance_tiers_.mid_min_hz,
+                                        distance_tiers_.far_min_hz}));
+    cell_heads_.assign(kSpatialHashTableSize, kInvalidIndex);
+    cell_stamps_.assign(kSpatialHashTableSize, 0u);
+}
+
+NpcLodManager::NpcLodManager(double f_min_hz, size_t max_transition_history)
+    : f_min_hz_(std::max(1.0, f_min_hz)),
+      max_transition_history_(max_transition_history) {
+    distance_tiers_.enabled = false;
+    distance_tiers_.close_min_hz = f_min_hz_;
+    distance_tiers_.mid_min_hz = f_min_hz_;
+    distance_tiers_.far_min_hz = f_min_hz_;
+    cell_heads_.assign(kSpatialHashTableSize, kInvalidIndex);
+    cell_stamps_.assign(kSpatialHashTableSize, 0u);
+}
+
+NpcLodManager::NpcLodManager(const NpcLodDistanceTiers& tiers, size_t max_transition_history)
+    : max_transition_history_(max_transition_history) {
+    cell_heads_.assign(kSpatialHashTableSize, kInvalidIndex);
+    cell_stamps_.assign(kSpatialHashTableSize, 0u);
+    SetDistanceTiers(tiers);
+}
+
+void NpcLodManager::SetDistanceTiers(const NpcLodDistanceTiers& tiers) {
+    distance_tiers_ = tiers;
+    distance_tiers_.close_range_m = std::max(1.0, distance_tiers_.close_range_m);
+    distance_tiers_.mid_range_m = std::max(distance_tiers_.close_range_m, distance_tiers_.mid_range_m);
+    distance_tiers_.close_min_hz = std::max(1.0, distance_tiers_.close_min_hz);
+    distance_tiers_.mid_min_hz = std::max(1.0, distance_tiers_.mid_min_hz);
+    distance_tiers_.far_min_hz = std::max(1.0, distance_tiers_.far_min_hz);
+    distance_tiers_.hysteresis_m = std::max(0.0, distance_tiers_.hysteresis_m);
+    if (distance_tiers_.enabled) {
+        f_min_hz_ = std::min({distance_tiers_.close_min_hz,
+                              distance_tiers_.mid_min_hz,
+                              distance_tiers_.far_min_hz});
+    } else {
+        f_min_hz_ = distance_tiers_.close_min_hz;
+    }
+}
+
+double NpcLodManager::MinRateHzForDistance(double distance_to_ego_m) const {
+    if (!distance_tiers_.enabled) {
+        return f_min_hz_;
+    }
+    if (distance_to_ego_m < distance_tiers_.close_range_m) {
+        return distance_tiers_.close_min_hz;
+    }
+    if (distance_to_ego_m < distance_tiers_.mid_range_m) {
+        return distance_tiers_.mid_min_hz;
+    }
+    return distance_tiers_.far_min_hz;
+}
+
+void NpcLodManager::SetSpatialCellSizeM(float cell_size_m) {
+    spatial_cell_size_m_ = std::clamp(cell_size_m, 10.0f, 200.0f);
+}
+
+void NpcLodManager::SetMaxTransitionHistory(size_t max_entries) {
+    max_transition_history_ = max_entries;
+    if (max_transition_history_ > 0u && transitions_.size() > max_transition_history_) {
+        const size_t drop = transitions_.size() - max_transition_history_;
+        transitions_.erase(transitions_.begin(),
+                           transitions_.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    if (max_transition_history_ > 0u && gap_alerts_.size() > max_transition_history_) {
+        const size_t drop = gap_alerts_.size() - max_transition_history_;
+        gap_alerts_.erase(gap_alerts_.begin(),
+                          gap_alerts_.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+}
+
+void NpcLodManager::AppendTransition(const LodTransitionRecord& rec) {
+    ++total_transitions_recorded_;
+    if (max_transition_history_ == 0u) {
+        return;
+    }
+    if (transitions_.size() >= max_transition_history_) {
+        const size_t drop = transitions_.size() - max_transition_history_ + 1u;
+        transitions_.erase(transitions_.begin(),
+                           transitions_.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    transitions_.push_back(rec);
+}
+
+void NpcLodManager::AppendGapAlert(const StateGapAlert& alert) {
+    if (max_transition_history_ == 0u) {
+        return;
+    }
+    if (gap_alerts_.size() >= max_transition_history_) {
+        const size_t drop = gap_alerts_.size() - max_transition_history_ + 1u;
+        gap_alerts_.erase(gap_alerts_.begin(),
+                          gap_alerts_.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    gap_alerts_.push_back(alert);
+}
 
 SimErrorCode NpcLodManager::RegisterActor(const NpcLodProfile& profile, std::string* error_out) {
     if (!profile.actor_id.IsValid()) {
@@ -1159,10 +1265,48 @@ bool NpcLodManager::ActivateStaticActor(EntityId actor_id,
     st.current_rate_hz = target_hz;
     st.last_transition_time = activation_time;
     st.has_transitioned = true;
-    transitions_.push_back(LodTransitionRecord{
+    AppendTransition(LodTransitionRecord{
         actor_id, prev_hz, target_hz, activation_time,
         activation_time + PeriodFromHz(target_hz), "static_actor_activated"});
     return true;
+}
+
+void NpcLodManager::BeginTickCache(RationalTime tick_time) {
+    cached_tick_time_ = tick_time;
+    has_cached_tick_ = true;
+    cached_actors_.clear();
+}
+
+void NpcLodManager::CacheActorState(const ActorKinematicSummary& summary) {
+    cached_actors_.push_back(summary);
+}
+
+const ActorKinematicSummary* NpcLodManager::FindCachedActorState(EntityId actor_id) const {
+    if (!has_cached_tick_) return nullptr;
+    for (const auto& a : cached_actors_) {
+        if (a.actor_id == actor_id) {
+            return &a;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdateFromCache(
+    RationalTime current_time,
+    EntityId ego_id,
+    std::map<EntityId, IMotionModel*>* models) {
+    if (!has_cached_tick_ || cached_actors_.empty()) {
+        return {};
+    }
+    return EvaluateRiskFlat(current_time, ego_id, cached_actors_, models);
+}
+
+std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
+    RationalTime current_time,
+    EntityId ego_id,
+    const std::vector<ActorKinematicSummary>& actors,
+    std::map<EntityId, IMotionModel*>* models) {
+    return EvaluateRiskFlat(current_time, ego_id, actors, models);
 }
 
 std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
@@ -1170,78 +1314,221 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
     EntityId ego_id,
     const std::map<EntityId, ActorKinematicSummary>& actors,
     std::map<EntityId, IMotionModel*>* models) {
+    scratch_actors_.clear();
+    if (scratch_actors_.capacity() < actors.size()) {
+        scratch_actors_.reserve(actors.size());
+    }
+    for (const auto& kv : actors) {
+        scratch_actors_.push_back(kv.second);
+    }
+    return EvaluateRiskFlat(current_time, ego_id, scratch_actors_, models);
+}
+
+std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskFlat(
+    RationalTime current_time,
+    EntityId ego_id,
+    const std::vector<ActorKinematicSummary>& actors,
+    std::map<EntityId, IMotionModel*>* models) {
     std::vector<LodTransitionRecord> step_transitions;
+    const size_t n = actors.size();
+    if (n == 0u || actors_.empty()) return step_transitions;
 
-    if (actors.empty()) return step_transitions;
+    if (cell_heads_.size() != kSpatialHashTableSize) {
+        cell_heads_.assign(kSpatialHashTableSize, kInvalidIndex);
+        cell_stamps_.assign(kSpatialHashTableSize, 0u);
+    }
 
-    for (auto& kv : actors_) {
-        EntityId aid = kv.first;
-        if (aid == ego_id) continue;
-        auto& st = kv.second;
+    // O(1) spatial hash grid reset using monotonic stamp counter.
+    ++grid_stamp_;
+    if (grid_stamp_ == 0u) {
+        std::fill(cell_stamps_.begin(), cell_stamps_.end(), 0u);
+        grid_stamp_ = 1u;
+    }
+
+    actor_next_.resize(n);
+    actor_cell_x_.resize(n);
+    actor_cell_y_.resize(n);
+
+    const float inv_cell = 1.0f / std::max(10.0f, spatial_cell_size_m_);
+    uint32_t ego_index = kInvalidIndex;
+
+    // 1. Insert all non-static actors into flat spatial hash grid (O(N), zero heap allocs).
+    for (size_t i = 0; i < n; ++i) {
+        const auto& a = actors[i];
+        if (a.actor_id == ego_id) {
+            ego_index = static_cast<uint32_t>(i);
+        }
+        if (a.is_static) {
+            actor_next_[i] = kInvalidIndex;
+            actor_cell_x_[i] = 0;
+            actor_cell_y_[i] = 0;
+            continue;
+        }
+        const int32_t cx = static_cast<int32_t>(std::floor(a.position.x * inv_cell));
+        const int32_t cy = static_cast<int32_t>(std::floor(a.position.y * inv_cell));
+        actor_cell_x_[i] = cx;
+        actor_cell_y_[i] = cy;
+
+        const uint32_t bucket = HashNpcGridCell(cx, cy) & kSpatialHashMask;
+        if (cell_stamps_[bucket] != grid_stamp_) {
+            cell_stamps_[bucket] = grid_stamp_;
+            cell_heads_[bucket] = kInvalidIndex;
+        }
+        actor_next_[i] = cell_heads_[bucket];
+        cell_heads_[bucket] = static_cast<uint32_t>(i);
+    }
+
+    // 2. Evaluate risk & distance-tiered frequency per dynamic NPC using O(1) local neighborhood.
+    for (size_t idx = 0; idx < n; ++idx) {
+        const auto& npc = actors[idx];
+        const EntityId aid = npc.actor_id;
+        if (aid == ego_id || npc.is_static) continue;
+
+        auto st_it = actors_.find(aid);
+        if (st_it == actors_.end()) continue;
+        auto& st = st_it->second;
         if (st.profile.locked_tier || st.profile.is_static_parked) continue;
 
-        auto ait = actors.find(aid);
-        if (ait == actors.end() || ait->second.is_static) continue;
-        const auto& npc = ait->second;
-
-        double dist = std::numeric_limits<double>::infinity();
+        double dist_sq = std::numeric_limits<double>::infinity();
+        double ego_dist = std::numeric_limits<double>::infinity();
         double closing_speed = -std::numeric_limits<double>::infinity();
         double ttc = std::numeric_limits<double>::infinity();
         bool cross_traffic_risk = false;
         bool npc_npc_risk = false;
 
-        // Evaluate risk against Ego AND all other non-static NPCs (including CPA cross-traffic!).
-        for (const auto& okv : actors) {
-            EntityId oid = okv.first;
-            if (oid == aid) continue;
-            const auto& other = okv.second;
-            if (other.is_static) continue;
+        const double promote_dist_sq =
+            st.profile.distance_promote_m * st.profile.distance_promote_m;
 
-            Vec3f dp = npc.position - other.position;
-            double pair_dist = dp.Length();
-            Vec3f dv = npc.velocity - other.velocity;
-            // Closing speed: positive when distance between actors is shrinking.
-            double pair_closing = (pair_dist > 1e-4) ? (-dp.Dot(dv) / pair_dist) : 0.0;
+        auto eval_other = [&](uint32_t o_idx, bool is_ego) {
+            if (o_idx == static_cast<uint32_t>(idx)) return;
+            const auto& other = actors[o_idx];
+            if (other.is_static) return;
+            const EntityId oid = other.actor_id;
+            if (oid == aid) return;
+
+            const double dpx = static_cast<double>(npc.position.x - other.position.x);
+            const double dpy = static_cast<double>(npc.position.y - other.position.y);
+            const double dpz = static_cast<double>(npc.position.z - other.position.z);
+            const double pair_dist_sq = dpx * dpx + dpy * dpy + dpz * dpz;
+
+            if (pair_dist_sq < dist_sq) {
+                dist_sq = pair_dist_sq;
+            }
+            if (!is_ego && pair_dist_sq <= promote_dist_sq) {
+                npc_npc_risk = true;
+            }
+
+            const double dvx = static_cast<double>(npc.velocity.x - other.velocity.x);
+            const double dvy = static_cast<double>(npc.velocity.y - other.velocity.y);
+            const double dvz = static_cast<double>(npc.velocity.z - other.velocity.z);
+            const double dv2 = dvx * dvx + dvy * dvy + dvz * dvz;
+
+            // Fast path: when relative velocity is negligible (e.g. steady-speed traffic convoy),
+            // skip sqrt and CPA division unless Ego distance itself is needed.
+            if (dv2 <= 1e-4) {
+                if (is_ego) {
+                    ego_dist = std::sqrt(pair_dist_sq);
+                }
+                if (0.0 > closing_speed) closing_speed = 0.0;
+                return;
+            }
+
+            const double pair_dist = std::sqrt(pair_dist_sq);
+            if (is_ego) {
+                ego_dist = pair_dist;
+            }
+            const double dp_dot_dv = dpx * dvx + dpy * dvy + dpz * dvz;
+            const double pair_closing = (pair_dist > 1e-4) ? (-dp_dot_dv / pair_dist) : 0.0;
             double pair_ttc = (pair_closing > 1e-3)
                                   ? (pair_dist / pair_closing)
                                   : std::numeric_limits<double>::infinity();
 
-            // 3D Closest Point of Approach (CPA) detects perpendicular / cross-traffic conflicts
-            // even when radial TTC overestimates time to impact.
-            double dv2 = dv.Dot(dv);
-            if (dv2 > 1e-4) {
-                double t_cpa = -dp.Dot(dv) / dv2;
-                if (t_cpa > 0.0 && t_cpa <= st.profile.ttc_demote_s) {
-                    Vec3f cpa_sep = dp + dv * static_cast<float>(t_cpa);
-                    double d_cpa = cpa_sep.Length();
-                    if (d_cpa <= 4.5 && t_cpa < pair_ttc) {
-                        pair_ttc = t_cpa;
-                        if (t_cpa <= st.profile.ttc_promote_s) {
-                            cross_traffic_risk = true;
-                        }
+            // 3D Closest Point of Approach (CPA) detects perpendicular / cross-traffic conflicts.
+            const double t_cpa = -dp_dot_dv / dv2;
+            if (t_cpa > 0.0 && t_cpa <= st.profile.ttc_demote_s) {
+                const double sx = dpx + dvx * t_cpa;
+                const double sy = dpy + dvy * t_cpa;
+                const double sz = dpz + dvz * t_cpa;
+                if ((sx * sx + sy * sy + sz * sz) <= (4.5 * 4.5) && t_cpa < pair_ttc) {
+                    pair_ttc = t_cpa;
+                    if (t_cpa <= st.profile.ttc_promote_s) {
+                        cross_traffic_risk = true;
                     }
                 }
             }
 
-            if (pair_dist < dist) dist = pair_dist;
             if (pair_closing > closing_speed) closing_speed = pair_closing;
             if (pair_ttc < ttc) {
                 ttc = pair_ttc;
-                if (oid != ego_id && pair_ttc <= st.profile.ttc_promote_s) {
+                if (!is_ego && pair_ttc <= st.profile.ttc_promote_s) {
                     npc_npc_risk = true;
                 }
             }
-            if (oid != ego_id && pair_dist <= st.profile.distance_promote_m) {
-                npc_npc_risk = true;
+        };
+
+        // Always evaluate Ego directly (exact ego_dist even beyond grid search radius).
+        if (ego_index != kInvalidIndex) {
+            eval_other(ego_index, /*is_ego=*/true);
+        }
+
+        // Query 3x3 Moore neighborhood around this NPC (9 buckets, >= 45 m guaranteed radius).
+        const int32_t cx = actor_cell_x_[idx];
+        const int32_t cy = actor_cell_y_[idx];
+
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                const int32_t nx = cx + dx;
+                const int32_t ny = cy + dy;
+                const uint32_t bucket = HashNpcGridCell(nx, ny) & kSpatialHashMask;
+                if (cell_stamps_[bucket] != grid_stamp_) {
+                    continue;
+                }
+                for (uint32_t o_idx = cell_heads_[bucket];
+                     o_idx != kInvalidIndex;
+                     o_idx = actor_next_[o_idx]) {
+                    if (o_idx == ego_index) continue;
+                    if (actor_cell_x_[o_idx] != nx || actor_cell_y_[o_idx] != ny) continue;
+                    eval_other(o_idx, /*is_ego=*/false);
+                }
             }
         }
 
-        if (!std::isfinite(dist)) continue;
+        const double dist = std::isfinite(dist_sq) ? std::sqrt(dist_sq)
+                                                   : std::numeric_limits<double>::infinity();
         if (!std::isfinite(closing_speed)) closing_speed = 0.0;
 
-        double min_tier = st.profile.allowed_tiers_hz.front();
-        double max_tier = st.profile.allowed_tiers_hz.back();
-        double mid_tier = st.profile.allowed_tiers_hz[st.profile.allowed_tiers_hz.size() / 2];
+        const double min_tier = st.profile.allowed_tiers_hz.front();
+        const double max_tier = st.profile.allowed_tiers_hz.back();
+        const double mid_tier = st.profile.allowed_tiers_hz[st.profile.allowed_tiers_hz.size() / 2];
+
+        auto resolve_tier_for_floor = [&](double floor_hz) -> double {
+            if (!distance_tiers_.enabled) {
+                return min_tier;
+            }
+            if (min_tier > floor_hz + 1e-6) {
+                // Allow distance-tiered demotion below profile default base (e.g. 40 -> 20 / 10 Hz).
+                return floor_hz;
+            }
+            for (double tier_hz : st.profile.allowed_tiers_hz) {
+                if (tier_hz >= floor_hz - 1e-6) {
+                    return tier_hz;
+                }
+            }
+            return max_tier;
+        };
+
+        const double promote_floor_hz = resolve_tier_for_floor(MinRateHzForDistance(ego_dist));
+        double demote_dist_floor_hz = f_min_hz_;
+        if (distance_tiers_.enabled) {
+            if (ego_dist < distance_tiers_.close_range_m + distance_tiers_.hysteresis_m) {
+                demote_dist_floor_hz = distance_tiers_.close_min_hz;
+            } else if (ego_dist < distance_tiers_.mid_range_m + distance_tiers_.hysteresis_m) {
+                demote_dist_floor_hz = distance_tiers_.mid_min_hz;
+            } else {
+                demote_dist_floor_hz = distance_tiers_.far_min_hz;
+            }
+        }
+        const double demote_floor_hz = resolve_tier_for_floor(demote_dist_floor_hz);
 
         double desired_hz = st.current_rate_hz;
         std::string reason;
@@ -1249,7 +1536,13 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
         // Risk-based promotion (TTC / cross-traffic CPA / NPC-NPC / closing speed / proximity).
         bool high_risk = (ttc <= st.profile.ttc_promote_s) ||
                          (closing_speed >= st.profile.closing_speed_promote_mps && dist <= 120.0);
-        bool med_risk = (dist <= st.profile.distance_promote_m);
+        // In distance-tiered mode, peaceful mid/far-field platoon spacing (no TTC or closing risk)
+        // uses ego proximity for med_risk so distant steady traffic can demote to 20 Hz / 10 Hz.
+        const bool outside_close_band =
+            distance_tiers_.enabled &&
+            (ego_dist >= distance_tiers_.close_range_m + distance_tiers_.hysteresis_m);
+        const double proximity_eval_dist = outside_close_band ? ego_dist : dist;
+        bool med_risk = (proximity_eval_dist <= st.profile.distance_promote_m);
 
         if (high_risk && max_tier > st.current_rate_hz + 1e-6) {
             desired_hz = max_tier;
@@ -1261,26 +1554,31 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
                 reason = (ttc <= st.profile.ttc_promote_s) ? "ttc_risk_promotion"
                                                            : "closing_speed_promotion";
             }
-        } else if (med_risk && mid_tier > st.current_rate_hz + 1e-6) {
-            desired_hz = mid_tier;
+        } else if (med_risk && std::max(mid_tier, promote_floor_hz) > st.current_rate_hz + 1e-6) {
+            desired_hz = std::max(mid_tier, promote_floor_hz);
             reason = npc_npc_risk ? "npc_npc_proximity_promotion" : "proximity_promotion";
-        } else if (!high_risk && st.current_rate_hz > min_tier + 1e-6) {
+        } else if (distance_tiers_.enabled && promote_floor_hz > st.current_rate_hz + 1e-6) {
+            desired_hz = promote_floor_hz;
+            reason = "distance_tier_promotion";
+        } else if (!high_risk && !med_risk && st.current_rate_hz > demote_floor_hz + 1e-6) {
             // Hysteresis + minimum dwell time before demotion!
             bool safe_to_demote = (ttc >= st.profile.ttc_demote_s) &&
-                                  (dist >= st.profile.distance_demote_m) &&
+                                  (proximity_eval_dist >= st.profile.distance_demote_m) &&
                                   (closing_speed < st.profile.closing_speed_promote_mps * 0.5);
             bool dwell_elapsed =
                 !st.has_transitioned ||
                 ((current_time - st.last_transition_time) >= st.profile.min_dwell_time);
             if (safe_to_demote && dwell_elapsed) {
-                desired_hz = min_tier;
+                desired_hz = demote_floor_hz;
                 reason = "hysteresis_dwell_demotion";
             }
         }
 
         if (std::abs(desired_hz - st.current_rate_hz) > 1e-6) {
+            const double effective_min_hz =
+                distance_tiers_.enabled ? std::min(f_min_hz_, desired_hz) : f_min_hz_;
             RationalTime new_period = PeriodFromHz(desired_hz);
-            RationalTime max_gap_period = PeriodFromHz(f_min_hz_);
+            RationalTime max_gap_period = PeriodFromHz(effective_min_hz);
             RationalTime guaranteed_next = current_time + new_period;
             if ((guaranteed_next - npc.last_commit_time) > max_gap_period) {
                 if (!st.profile.supports_handoff_reanchor) {
@@ -1295,7 +1593,7 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
             if (models) {
                 auto mit = models->find(aid);
                 if (mit != models->end() && mit->second) {
-                    if (!mit->second->SetUpdatePeriod(new_period, current_time, f_min_hz_)) {
+                    if (!mit->second->SetUpdatePeriod(new_period, current_time, effective_min_hz)) {
                         continue;  // Model rejected transition.
                     }
                     if (auto nt = mit->second->NextUpdateTime()) {
@@ -1309,7 +1607,7 @@ std::vector<LodTransitionRecord> NpcLodManager::EvaluateRiskAndUpdate(
             st.current_rate_hz = desired_hz;
             st.last_transition_time = current_time;
             st.has_transitioned = true;
-            transitions_.push_back(rec);
+            AppendTransition(rec);
             step_transitions.push_back(rec);
         }
     }
@@ -1324,7 +1622,7 @@ std::optional<StateGapAlert> NpcLodManager::CheckCommitGap(EntityId actor_id,
     double max_ms = MaxAllowedGapMs();
     if (gap_ms > max_ms + 1e-6) {
         StateGapAlert alert{actor_id, prev_commit, next_commit, gap_ms, max_ms};
-        gap_alerts_.push_back(alert);
+        AppendGapAlert(alert);
         return alert;
     }
     return std::nullopt;
@@ -1822,6 +2120,241 @@ ScenarioStepReport ScenarioExecutor::EvaluateStage06(const ScenarioEvalContext& 
     }
 
     return report;
+}
+
+// ---------------------------------------------------------------------------
+// Complete Deterministic Checkpoint Export / Import
+// ---------------------------------------------------------------------------
+
+ParametricMotionModelCheckpoint ParametricMotionModel::ExportCheckpointState() const {
+    ParametricMotionModelCheckpoint cp;
+    cp.entity = entity_;
+    cp.base_pos = base_pos_;
+    cp.base_yaw = base_yaw_;
+    cp.long_segments.reserve(long_segments_.size());
+    for (const auto& s : long_segments_) {
+        cp.long_segments.push_back(ParametricLongSegmentCheckpoint{
+            s.t0, s.s0, s.v0, s.v_target, s.duration_s});
+    }
+    cp.lat_segments.reserve(lat_segments_.size());
+    for (const auto& s : lat_segments_) {
+        cp.lat_segments.push_back(ParametricLatSegmentCheckpoint{
+            s.t0, s.d0, s.delta_m, s.duration_s});
+    }
+    cp.period = period_;
+    cp.last_commit_time = last_commit_time_;
+    cp.next_update_time = next_update_time_;
+    cp.periodic_updates = periodic_updates_;
+    cp.split_steps = split_steps_;
+    return cp;
+}
+
+bool ParametricMotionModel::ImportCheckpointState(const ParametricMotionModelCheckpoint& cp) {
+    if (cp.entity.IsValid()) {
+        entity_ = cp.entity;
+    }
+    base_pos_ = cp.base_pos;
+    base_yaw_ = cp.base_yaw;
+    long_segments_.clear();
+    long_segments_.reserve(cp.long_segments.size());
+    for (const auto& s : cp.long_segments) {
+        long_segments_.push_back(LongSegment{s.t0, s.s0, s.v0, s.v_target, s.duration_s});
+    }
+    lat_segments_.clear();
+    lat_segments_.reserve(cp.lat_segments.size());
+    for (const auto& s : cp.lat_segments) {
+        lat_segments_.push_back(LatSegment{s.t0, s.d0, s.delta_m, s.duration_s});
+    }
+    period_ = cp.period;
+    last_commit_time_ = cp.last_commit_time;
+    next_update_time_ = cp.next_update_time;
+    periodic_updates_ = cp.periodic_updates;
+    split_steps_ = cp.split_steps;
+    return true;
+}
+
+KinematicMotionModelCheckpoint KinematicMotionModel::ExportCheckpointState() const {
+    KinematicMotionModelCheckpoint cp;
+    cp.entity = entity_;
+    cp.pose = pose_;
+    cp.yaw_rad = yaw_rad_;
+    cp.speed_mps = speed_mps_;
+    cp.target_speed_mps = target_speed_mps_;
+    cp.lateral_remaining_m = lateral_remaining_m_;
+    cp.lateral_speed_mps = lateral_speed_mps_;
+    cp.velocity = velocity_;
+    cp.accel = accel_;
+    cp.pending_action = pending_action_;
+    cp.pending_effective_time = pending_effective_time_;
+    cp.period = period_;
+    cp.last_commit_time = last_commit_time_;
+    cp.next_update_time = next_update_time_;
+    cp.next_regular_grid_time = next_regular_grid_time_;
+    cp.allow_split_step = allow_split_step_;
+    cp.periodic_updates = periodic_updates_;
+    cp.split_steps = split_steps_;
+    return cp;
+}
+
+bool KinematicMotionModel::ImportCheckpointState(const KinematicMotionModelCheckpoint& cp) {
+    if (cp.entity.IsValid()) {
+        entity_ = cp.entity;
+    }
+    pose_ = cp.pose;
+    yaw_rad_ = cp.yaw_rad;
+    speed_mps_ = cp.speed_mps;
+    target_speed_mps_ = cp.target_speed_mps;
+    lateral_remaining_m_ = cp.lateral_remaining_m;
+    lateral_speed_mps_ = cp.lateral_speed_mps;
+    velocity_ = cp.velocity;
+    accel_ = cp.accel;
+    pending_action_ = cp.pending_action;
+    pending_effective_time_ = cp.pending_effective_time;
+    period_ = cp.period;
+    last_commit_time_ = cp.last_commit_time;
+    next_update_time_ = cp.next_update_time;
+    next_regular_grid_time_ = cp.next_regular_grid_time;
+    allow_split_step_ = cp.allow_split_step;
+    periodic_updates_ = cp.periodic_updates;
+    split_steps_ = cp.split_steps;
+    return true;
+}
+
+NpcLodCheckpointState NpcLodManager::ExportCheckpointState() const {
+    NpcLodCheckpointState cp;
+    cp.f_min_hz = f_min_hz_;
+    cp.distance_tiers = distance_tiers_;
+    cp.spatial_cell_size_m = spatial_cell_size_m_;
+    cp.max_transition_history = max_transition_history_;
+    cp.total_transitions_recorded = total_transitions_recorded_;
+    cp.actors.reserve(actors_.size());
+    for (const auto& kv : actors_) {
+        cp.actors.push_back(NpcLodActorCheckpoint{
+            kv.second.profile,
+            kv.second.current_rate_hz,
+            kv.second.last_transition_time,
+            kv.second.has_transitioned});
+    }
+    std::sort(cp.actors.begin(), cp.actors.end(),
+              [](const NpcLodActorCheckpoint& a, const NpcLodActorCheckpoint& b) {
+                  return a.profile.actor_id < b.profile.actor_id;
+              });
+    cp.transitions = transitions_;
+    cp.gap_alerts = gap_alerts_;
+    return cp;
+}
+
+bool NpcLodManager::ImportCheckpointState(const NpcLodCheckpointState& cp) {
+    SetDistanceTiers(cp.distance_tiers);
+    if (!cp.distance_tiers.enabled) {
+        f_min_hz_ = std::max(1.0, cp.f_min_hz);
+    }
+    SetSpatialCellSizeM(cp.spatial_cell_size_m);
+    max_transition_history_ = cp.max_transition_history;
+    total_transitions_recorded_ = cp.total_transitions_recorded;
+
+    actors_.clear();
+    for (const auto& a : cp.actors) {
+        if (!a.profile.actor_id.IsValid()) continue;
+        ActorLodState st;
+        st.profile = a.profile;
+        std::sort(st.profile.allowed_tiers_hz.begin(), st.profile.allowed_tiers_hz.end());
+        st.current_rate_hz = a.current_rate_hz;
+        st.last_transition_time = a.last_transition_time;
+        st.has_transitioned = a.has_transitioned;
+        actors_[a.profile.actor_id] = std::move(st);
+    }
+    transitions_ = cp.transitions;
+    gap_alerts_ = cp.gap_alerts;
+    has_cached_tick_ = false;
+    cached_actors_.clear();
+    return true;
+}
+
+ScenarioExecutorCheckpointState ScenarioExecutor::ExportCheckpointState() const {
+    ScenarioExecutorCheckpointState cp;
+    cp.max_cascade_depth = max_cascade_depth_;
+    cp.trigger_states.reserve(triggers_.size());
+    for (const auto& trig : triggers_) {
+        ScenarioTriggerCheckpoint tc;
+        tc.name = trig.name;
+        tc.fired_once = trig.fired_once;
+        tc.group_conditions.reserve(trig.groups.size());
+        for (const auto& g : trig.groups) {
+            std::vector<ScenarioConditionCheckpoint> g_conds;
+            g_conds.reserve(g.conditions.size());
+            for (const auto& c : g.conditions) {
+                g_conds.push_back(ScenarioConditionCheckpoint{
+                    c.first_eval_flag,
+                    c.last_raw_value,
+                    c.delay_pending,
+                    c.delay_expire_time,
+                    c.eval_count,
+                    c.has_cached_eval_time,
+                    c.cached_eval_time,
+                    c.cached_eval_result,
+                });
+            }
+            tc.group_conditions.push_back(std::move(g_conds));
+        }
+        cp.trigger_states.push_back(std::move(tc));
+    }
+    cp.storyboard_states = storyboard_states_;
+    cp.pending_completions.reserve(pending_completions_.size());
+    for (const auto& pc : pending_completions_) {
+        cp.pending_completions.push_back(PendingEventCompletionCheckpoint{
+            pc.element_name, pc.complete_time});
+    }
+    cp.fire_history = fire_history_;
+    return cp;
+}
+
+bool ScenarioExecutor::ImportCheckpointState(const ScenarioExecutorCheckpointState& cp) {
+    // Validate trigger topology matches BEFORE mutating any executor state.
+    if (cp.trigger_states.size() != triggers_.size()) {
+        return false;
+    }
+    for (size_t ti = 0; ti < triggers_.size(); ++ti) {
+        const auto& tc = cp.trigger_states[ti];
+        const auto& trig = triggers_[ti];
+        if (tc.name != trig.name || tc.group_conditions.size() != trig.groups.size()) {
+            return false;
+        }
+        for (size_t gi = 0; gi < trig.groups.size(); ++gi) {
+            if (tc.group_conditions[gi].size() != trig.groups[gi].conditions.size()) {
+                return false;
+            }
+        }
+    }
+
+    max_cascade_depth_ = std::max<uint32_t>(2, cp.max_cascade_depth);
+    for (size_t ti = 0; ti < triggers_.size(); ++ti) {
+        const auto& tc = cp.trigger_states[ti];
+        auto& trig = triggers_[ti];
+        trig.fired_once = tc.fired_once;
+        for (size_t gi = 0; gi < trig.groups.size(); ++gi) {
+            for (size_t ci = 0; ci < trig.groups[gi].conditions.size(); ++ci) {
+                const auto& cc = tc.group_conditions[gi][ci];
+                auto& c = trig.groups[gi].conditions[ci];
+                c.first_eval_flag = cc.first_eval_flag;
+                c.last_raw_value = cc.last_raw_value;
+                c.delay_pending = cc.delay_pending;
+                c.delay_expire_time = cc.delay_expire_time;
+                c.eval_count = cc.eval_count;
+                c.has_cached_eval_time = cc.has_cached_eval_time;
+                c.cached_eval_time = cc.cached_eval_time;
+                c.cached_eval_result = cc.cached_eval_result;
+            }
+        }
+    }
+    storyboard_states_ = cp.storyboard_states;
+    pending_completions_.clear();
+    pending_completions_.reserve(cp.pending_completions.size());
+    for (const auto& pc : cp.pending_completions) {
+        pending_completions_.push_back(PendingEventCompletion{pc.element_name, pc.complete_time});
+    }
+    fire_history_ = cp.fire_history;
+    return true;
 }
 
 }  // namespace gs
