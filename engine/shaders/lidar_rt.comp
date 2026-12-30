@@ -17,11 +17,19 @@ const uint ECHO_MODE_STRONGEST = 1u;
 const uint ECHO_MODE_LAST = 2u;
 const uint ECHO_MODE_DUAL_STRONGEST_LAST = 3u;
 
-const int MAX_CLUSTERS = 10;
+const int MAX_CLUSTERS = 12;
 const int MAX_MARCH_STEPS = 8;
 
 const uint MAT_FLAG_TRANSPARENT = 1u;
 const uint MAT_FLAG_THIN_GLASS = 2u;
+const uint MAT_FLAG_ALPHA_MASKED = 4u;
+const uint MAT_FLAG_RETROREFLECTIVE = 8u;
+
+const uint ECHO_FLAG_BLOOM_HALO = 4u;     // bit 2 of packed meta.y
+const uint ECHO_FLAG_RAIN_CLUTTER = 8u;   // bit 3 of packed meta.y
+
+const uint SEMANTIC_VEHICLE = 7u;
+const uint SEMANTIC_PEDESTRIAN = 8u;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
 
@@ -34,9 +42,12 @@ layout(set = 0, binding = 1, std140) uniform LidarUbo {
     vec4 noise_params;   // x = range_noise_std, y = intensity_noise_std, z = beam_divergence_rad, w = scan_period_s
     uvec4 flags0;        // x = beam_count, y = max_echoes, z = sub_rays_per_beam, w = realistic_mode
     uvec4 flags1;        // x = enable_motion_distortion, y = deskew, z = wavelength_nm_code (0=905, 1=1550), w = rng_seed
-    uvec4 flags2;        // x = ranging_cull_mask, y = material_count, z = echo_selection_mode, w = reserved
+    uvec4 flags2;        // x = ranging_cull_mask, y = material_count, z = echo_selection_mode, w = max_compact_echoes
     vec4 quat_start;     // (x, y, z, w) unit quaternion of t_sensor_start
     vec4 quat_end;       // (x, y, z, w) unit quaternion of t_sensor_end
+    vec4 env_params;     // x = rain_rate_mmph, y = wetness [0,1], z = ambient_solar_irradiance, w = rain_extinction_inv_m
+    vec4 motion_params;  // x = t_tlas_offset_s, y = retro_walk_scale_m, z = retro_bloom_max_angle_rad, w = reserved
+    uvec4 flags3;        // x = inst_vel_count, y = enable_bloom_halo, z = reserved, w = reserved
 } ubo;
 
 struct GpuPhotorealVertex {
@@ -86,12 +97,26 @@ layout(set = 0, binding = 7, std430) readonly buffer LidarBeamTable {
 struct GpuLidarEcho {
     vec4 pos_range;                   // xyz = position_sensor, w = range_m
     vec4 intensity_energy_time_ring;  // x = intensity (clamped), y = rx_energy, z = relative_time_s, w = uintBitsToFloat(ring_id)
-    uvec4 meta;                       // x = valid_reason, y = echo_index, z = instance_id, w = material_id
+    uvec4 meta;                       // x = valid_reason, y = (beam_idx<<4)|flags|echo_idx, z = instance_id, w = material_id
 };
 
-layout(set = 0, binding = 8, std430) writeonly buffer LidarEchoBuffer {
+layout(set = 0, binding = 8, std430) buffer LidarEchoBuffer {
+    uint valid_count;
+    uint bloom_count;
+    uint rain_clutter_count;
+    uint max_capacity;
     GpuLidarEcho echoes[];
 } echo_buf;
+
+struct GpuInstanceVelocity {
+    vec4 vel_world_xyz;  // xyz = linear velocity in world ENU (m/s)
+    vec4 ang_vel_xyz;    // xyz = angular velocity in world ENU (rad/s)
+    vec4 com_world_xyz;  // xyz = explicit CoM/AABB center in world ENU, w = has_explicit_com
+};
+
+layout(set = 0, binding = 9, std430) readonly buffer InstanceVelocityBuffer {
+    GpuInstanceVelocity vels[];
+} vel_buf;
 
 // ============================================================================
 // PRNG & Math Helpers
@@ -152,6 +177,7 @@ struct EchoCluster {
     float range_m;
     uint instance_id;
     uint material_id;
+    uint extra_flags;     // bit 0 = retroreflective, bit 1 = rain_clutter
 };
 
 GpuLidarMaterial LookupMaterial(uint mat_id) {
@@ -166,8 +192,63 @@ GpuLidarMaterial LookupMaterial(uint mat_id) {
     return mat_buf.mats[slot];
 }
 
+GpuInstanceVelocity LookupInstanceVelocity(uint inst_idx) {
+    uint count = ubo.flags3.x;
+    if (inst_idx < count) {
+        return vel_buf.vels[inst_idx];
+    }
+    GpuInstanceVelocity z;
+    z.vel_world_xyz = vec4(0.0);
+    z.ang_vel_xyz = vec4(0.0);
+    z.com_world_xyz = vec4(0.0);
+    return z;
+}
+
+// Candidate alpha-test helper for non-opaque BLAS geometries (foliage, chain-link fences).
+// Opaque BLASes carry VK_GEOMETRY_OPAQUE_BIT_KHR and bypass this check automatically in HW/Lavapipe.
+bool TestCandidateAlpha(rayQueryEXT rq, uint beam_idx, uint wavelength_code) {
+    uint c_inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+    uint c_prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+    GpuInstanceDesc c_inst = inst_buf.insts[c_inst_idx];
+    uvec4 c_tri = tbuf.tris[c_inst.offsets_ids.z + c_prim_id];
+    uint c_mat_id = (c_inst.mat_info.x != 0u) ? c_inst.mat_info.x : c_tri.x;
+    GpuLidarMaterial c_mat = LookupMaterial(c_mat_id);
+    uint c_flags = floatBitsToUint(c_mat.trans1550_rough_half_flags.w);
+    if ((c_flags & MAT_FLAG_ALPHA_MASKED) == 0u) {
+        return true;
+    }
+    float c_trans = (wavelength_code == 1u)
+                        ? c_mat.trans1550_rough_half_flags.x
+                        : c_mat.refl_retro_trans.w;
+    float opacity = clamp(1.0 - c_trans, 0.05, 1.0);
+    vec2 c_bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+    uint cell_x = uint(clamp(floor(c_bary.x * 16.0), 0.0, 15.0));
+    uint cell_y = uint(clamp(floor(c_bary.y * 16.0), 0.0, 15.0));
+    uint h = PcgHash(c_prim_id * 747796405u ^
+                     cell_x * 2654435761u ^
+                     cell_y * 2246822519u ^
+                     beam_idx * 1664525u ^
+                     ubo.flags1.w);
+    float u_alpha = float(h) * (1.0 / 4294967296.0);
+    return u_alpha <= opacity;
+}
+
+void EmitCompactEcho(vec3 pos_sensor, float range_m, float intensity, float rx_energy,
+                     float rel_time_s, uint ring_id, uint beam_idx, uint echo_idx,
+                     uint extra_meta_flags, uint inst_id, uint mat_id) {
+    uint cap = ubo.flags2.w;
+    uint slot = atomicAdd(echo_buf.valid_count, 1u);
+    if (slot < cap) {
+        uint packed_meta_y = (beam_idx << 4u) | (extra_meta_flags & 0xCu) | (echo_idx & 0x3u);
+        echo_buf.echoes[slot].pos_range = vec4(pos_sensor, range_m);
+        echo_buf.echoes[slot].intensity_energy_time_ring =
+            vec4(intensity, rx_energy, rel_time_s, uintBitsToFloat(ring_id));
+        echo_buf.echoes[slot].meta = uvec4(REASON_VALID, packed_meta_y, inst_id, mat_id);
+    }
+}
+
 // ============================================================================
-// Main Unified GPU Ray-Traced LiDAR Kernel
+// Main Unified GPU Ray-Traced LiDAR Kernel (Sim2Real + Atomic Stream Compaction)
 // ============================================================================
 
 void main() {
@@ -192,15 +273,6 @@ void main() {
     float time_offset_s = beam.z;
     uint ring_id = floatBitsToUint(beam.w);
 
-    // Clear all echo output slots for this beam before tracing.
-    uint out_base = beam_idx * max_echoes;
-    for (uint e = 0u; e < max_echoes; ++e) {
-        echo_buf.echoes[out_base + e].pos_range = vec4(0.0);
-        echo_buf.echoes[out_base + e].intensity_energy_time_ring =
-            vec4(0.0, 0.0, time_offset_s, uintBitsToFloat(ring_id));
-        echo_buf.echoes[out_base + e].meta = uvec4(REASON_NO_HIT, e, 0u, 0u);
-    }
-
     // Per-beam pose interpolation between t_sensor_start and t_sensor_end.
     float scan_period = max(ubo.noise_params.w, 1e-6);
     float alpha = enable_motion ? clamp(time_offset_s / scan_period, 0.0, 1.0) : 0.0;
@@ -208,6 +280,9 @@ void main() {
     vec3 pos_end = ubo.t_sensor_end[3].xyz;
     vec3 ro = mix(pos_start, pos_end, alpha);
     vec4 q_beam = enable_motion ? QuatSlerp(ubo.quat_start, ubo.quat_end, alpha) : ubo.quat_start;
+
+    // Intra-scan time delta relative to TLAS build timestamp (t_tlas_offset_s).
+    float dt_tlas = enable_motion ? (time_offset_s - ubo.motion_params.x) : 0.0;
 
     float cos_el = cos(el_rad);
     vec3 dir_sensor = normalize(vec3(
@@ -226,9 +301,17 @@ void main() {
     float fog_ext = max(ubo.range_params.z, 0.0);
     float fixed_trans = ubo.range_params.w;
 
+    float rain_mmph = max(ubo.env_params.x, 0.0);
+    float wetness = clamp(ubo.env_params.y, 0.0, 1.0);
+    float solar_irradiance = max(ubo.env_params.z, 0.0);
+    float rain_ext = max(ubo.env_params.w, 0.0);
+    float total_atm_ext = fog_ext + rain_ext;
+
+    uint seed = PcgHash(beam_idx * 747796405u ^ ubo.flags1.w ^ 0x9E3779B9u);
+
     EchoCluster clusters[MAX_CLUSTERS];
     int cluster_count = 0;
-    uint last_reason = REASON_NO_HIT;
+    float nearest_solid_range = max_range;
 
     // Trace 1 center ray or 5 cone sub-rays (center + 4 circumferential rays).
     for (uint sub = 0u; sub < num_sub_rays; ++sub) {
@@ -248,16 +331,24 @@ void main() {
         uint last_trans_inst = 0xFFFFFFFFu;
         float last_trans_t = -1e9;
 
-        // Transparent surface multi-hit ray marching.
+        // Transparent surface multi-hit ray marching with alpha-masked candidate support.
         for (int step = 0; step < MAX_MARCH_STEPS; ++step) {
             if (t_cursor >= max_range || cumulative_t <= 1e-4) {
                 break;
             }
 
             rayQueryEXT rq;
-            rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, cull_mask,
+            // gl_RayFlagsNoneEXT preserves hardware opaque fast-path on opaque BLASes while
+            // enabling candidate traversal on non-opaque alpha-masked foliage/fence BLASes.
+            rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, cull_mask,
                                   ro, t_cursor, rd, max_range);
             while (rayQueryProceedEXT(rq)) {
+                if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+                    gl_RayQueryCandidateIntersectionTriangleEXT) {
+                    if (TestCandidateAlpha(rq, beam_idx, wavelength_code)) {
+                        rayQueryConfirmIntersectionEXT(rq);
+                    }
+                }
             }
 
             if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
@@ -300,7 +391,39 @@ void main() {
 
             uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
             uint mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
+            uint sem_id = (inst.mat_info.y != 0u) ? inst.mat_info.y : tri.z;
             uint inst_id = inst.offsets_ids.w;
+
+            // Dynamic NPC intra-scan motion distortion: evaluate surface displacement at (t_beam - t_tlas).
+            float t_eff = t_hit;
+            if (enable_motion && abs(dt_tlas) > 1e-6 && inst_idx < ubo.flags3.x) {
+                GpuInstanceVelocity iv = LookupInstanceVelocity(inst_idx);
+                vec3 v_lin = iv.vel_world_xyz.xyz;
+                vec3 w_ang = iv.ang_vel_xyz.xyz;
+                if (dot(v_lin, v_lin) > 1e-8 || dot(w_ang, w_ang) > 1e-8) {
+                    vec3 hit_world_tlas = ro + rd * t_hit;
+                    vec3 local_p = v0.pos_u.xyz * b0 + v1.pos_u.xyz * bary.x + v2.pos_u.xyz * bary.y;
+                    vec3 inst_com = inst.model_mat[3].xyz;
+                    if (iv.com_world_xyz.w > 0.5) {
+                        inst_com = iv.com_world_xyz.xyz;
+                    } else if (inst_com.z < 0.25 && local_p.z > -0.05) {
+                        if (sem_id == SEMANTIC_VEHICLE) inst_com.z += 0.75;
+                        else if (sem_id == SEMANTIC_PEDESTRIAN) inst_com.z += 0.90;
+                    }
+                    vec3 v_surf = v_lin + cross(w_ang, hit_world_tlas - inst_com);
+                    vec3 delta_p = v_surf * dt_tlas;
+                    float rd_dot_n = dot(rd, geom_N);
+                    float max_shift = length(delta_p) * 1.5;
+                    float delta_t = 0.0;
+                    if (abs(rd_dot_n) > 0.2) {
+                        delta_t = dot(delta_p, geom_N) / rd_dot_n;
+                    } else {
+                        delta_t = dot(delta_p, rd);
+                    }
+                    delta_t = clamp(delta_t, -max_shift, max_shift);
+                    t_eff = max(0.05, t_hit + delta_t);
+                }
+            }
 
             GpuLidarMaterial mat = LookupMaterial(mat_id);
             float rho = (wavelength_code == 1u) ? mat.refl_retro_trans.y : mat.refl_retro_trans.x;
@@ -308,18 +431,17 @@ void main() {
             uint mat_flags = floatBitsToUint(mat.trans1550_rough_half_flags.w);
             bool is_trans = (trans > 1e-4) || ((mat_flags & MAT_FLAG_TRANSPARENT) != 0u);
             bool is_thin_glass = is_trans && ((mat_flags & MAT_FLAG_THIN_GLASS) != 0u);
+            bool is_retro = (mat.refl_retro_trans.z >= 1.5) || ((mat_flags & MAT_FLAG_RETROREFLECTIVE) != 0u);
 
-            // Avoid double-counting exit face of thin solid glass panes modeled as closed boxes.
-            // Porous foliage materials lack MAT_FLAG_THIN_GLASS so multiple leaves in one instance still return/attenuate.
             bool is_same_thin_glass_exit = is_thin_glass && (inst_id == last_trans_inst) &&
                                            ((t_hit - last_trans_t) < 0.15);
 
             if (!is_same_thin_glass_exit) {
-                if (t_hit < min_range || t_hit > max_range) {
-                    if (last_reason == REASON_NO_HIT) {
-                        last_reason = REASON_OUT_OF_RANGE;
+                if (t_eff >= min_range && t_eff <= max_range) {
+                    if (!is_trans && t_eff < nearest_solid_range) {
+                        nearest_solid_range = t_eff;
                     }
-                } else {
+
                     float cos_theta = clamp(dot(smooth_N, -rd), 0.0, 1.0);
                     float theta = acos(cos_theta);
                     float half_ang = max(mat.trans1550_rough_half_flags.z, 1e-3);
@@ -327,22 +449,41 @@ void main() {
                                   exp(-(theta * theta) / (2.0 * half_ang * half_ang));
                     float rho_eff = max(0.0, rho) + max(0.0, retro);
 
-                    if (rho_eff <= 0.0) {
-                        last_reason = REASON_ZERO_REFLECTANCE;
-                    } else {
-                        float t_atm = (fixed_trans >= 0.0) ? fixed_trans : exp(-fog_ext * t_hit);
+                    // Wet-asphalt grazing-angle Fresnel specular dropout:
+                    // Water film (IOR 1.333, F0 ~ 0.0204) on upward-facing road surfaces reflects
+                    // grazing laser energy forward specularly away from the monostatic receiver.
+                    if (wetness > 1e-3 && !is_retro && mat.refl_retro_trans.z < 0.5) {
+                        float horiz_factor = smoothstep(0.35, 0.85, abs(smooth_N.z));
+                        float w_eff = wetness * horiz_factor;
+                        if (w_eff > 1e-3) {
+                            float omc = clamp(1.0 - cos_theta, 0.0, 1.0);
+                            float omc2 = omc * omc;
+                            float fresnel_w = 0.0204 + 0.9796 * (omc2 * omc2 * omc);
+                            float wet_albedo_scale = mix(1.0, 0.55, w_eff);
+                            float grazing_trans = pow(max(1.0 - fresnel_w, 0.0), 2.0);
+                            float grazing_mask = smoothstep(0.55, 0.12, cos_theta);
+                            float wet_factor = mix(
+                                1.0,
+                                wet_albedo_scale * grazing_trans * mix(1.0, 0.12, grazing_mask),
+                                w_eff);
+                            rho_eff *= wet_factor;
+                        }
+                    }
+
+                    if (rho_eff > 0.0) {
+                        float t_atm = (fixed_trans >= 0.0) ? fixed_trans : exp(-total_atm_ext * t_eff);
                         float t_total = t_atm * cumulative_t;
                         float rx_energy = ubo.system_params.x * ubo.system_params.y * rho_eff *
-                                          cos_theta * (t_total * t_total) / max(t_hit * t_hit, 1e-6);
+                                          cos_theta * (t_total * t_total) / max(t_eff * t_eff, 1e-6);
                         rx_energy *= sub_weight;
 
                         // Merge into existing range cluster within pulse-width tolerance.
-                        float merge_tol = max(0.15, t_hit * 0.01);
+                        float merge_tol = max(0.15, t_eff * 0.01);
                         bool merged = false;
                         if (num_sub_rays > 1u) {
                             for (int c = 0; c < cluster_count; ++c) {
-                                if (abs(clusters[c].range_m - t_hit) <= merge_tol) {
-                                    clusters[c].weighted_range_sum += t_hit * rx_energy;
+                                if (abs(clusters[c].range_m - t_eff) <= merge_tol) {
+                                    clusters[c].weighted_range_sum += t_eff * rx_energy;
                                     clusters[c].total_energy += rx_energy;
                                     if (clusters[c].total_energy > 0.0) {
                                         clusters[c].range_m =
@@ -352,6 +493,7 @@ void main() {
                                         clusters[c].peak_sub_energy = rx_energy;
                                         clusters[c].instance_id = inst_id;
                                         clusters[c].material_id = mat_id;
+                                        clusters[c].extra_flags = is_retro ? 1u : 0u;
                                     }
                                     merged = true;
                                     break;
@@ -359,12 +501,13 @@ void main() {
                             }
                         }
                         if (!merged && cluster_count < MAX_CLUSTERS) {
-                            clusters[cluster_count].weighted_range_sum = t_hit * rx_energy;
+                            clusters[cluster_count].weighted_range_sum = t_eff * rx_energy;
                             clusters[cluster_count].total_energy = rx_energy;
                             clusters[cluster_count].peak_sub_energy = rx_energy;
-                            clusters[cluster_count].range_m = t_hit;
+                            clusters[cluster_count].range_m = t_eff;
                             clusters[cluster_count].instance_id = inst_id;
                             clusters[cluster_count].material_id = mat_id;
+                            clusters[cluster_count].extra_flags = is_retro ? 1u : 0u;
                             cluster_count++;
                         }
                     }
@@ -387,6 +530,48 @@ void main() {
         }
     }
 
+    vec3 dir_world_center = normalize(RotateByQuat(q_beam, dir_sensor));
+
+    // Stochastic volumetric rain / fog / road-spray backscatter clutter returns.
+    if (fixed_trans < 0.0 && (rain_mmph > 0.1 || fog_ext > 0.01) && cluster_count < MAX_CLUSTERS) {
+        float r_vol_max = min(nearest_solid_range - 0.15, min(max_range, 28.0));
+        if (r_vol_max > min_range + 0.2) {
+            float beta_vol = rain_ext + fog_ext * 0.65;
+            // Near-ground road-spray enhancement when wet road + rain.
+            float z_mid = ro.z + dir_world_center.z * min(r_vol_max * 0.4, 8.0);
+            float spray_boost = 1.0 + 1.5 * wetness * smoothstep(1.4, 0.15, z_mid);
+            float eff_beta = beta_vol * spray_boost;
+
+            // Beer-Lambert droplet interception probability over [min_range, r_vol_max].
+            float p_clutter = 1.0 - exp(-eff_beta * (r_vol_max - min_range) * 0.55);
+            if (Rand01(seed) < p_clutter) {
+                // Sample truncated exponential path distance (biased near sensor for realistic Mie clutter).
+                float u_r = clamp(Rand01(seed), 1e-4, 0.999);
+                float lambda_r = max(eff_beta * 2.2, 0.08);
+                float r_drop = min_range + (-log(1.0 - u_r * (1.0 - exp(-lambda_r * (r_vol_max - min_range)))) / lambda_r);
+                r_drop = clamp(r_drop, min_range + 0.05, r_vol_max);
+
+                // Mie droplet backscatter cross-section scales weakly with drop diameter (~R^0.21).
+                float rho_mie = (0.008 + 0.010 * pow(max(rain_mmph, 0.0), 0.21) + 0.04 * fog_ext) *
+                                (0.5 + Rand01(seed));
+                float t_atm_drop = exp(-total_atm_ext * r_drop);
+                float e_drop = ubo.system_params.x * ubo.system_params.y * rho_mie *
+                               (t_atm_drop * t_atm_drop) / max(r_drop * r_drop, 1e-6);
+
+                if (e_drop >= ubo.system_params.z) {
+                    clusters[cluster_count].weighted_range_sum = r_drop * e_drop;
+                    clusters[cluster_count].total_energy = e_drop;
+                    clusters[cluster_count].peak_sub_energy = e_drop;
+                    clusters[cluster_count].range_m = r_drop;
+                    clusters[cluster_count].instance_id = 0u;
+                    clusters[cluster_count].material_id = 0u;
+                    clusters[cluster_count].extra_flags = 2u;  // rain/fog clutter
+                    cluster_count++;
+                }
+            }
+        }
+    }
+
     // Sort clusters by ascending range (insertion sort on small fixed array).
     for (int i = 1; i < cluster_count; ++i) {
         EchoCluster key = clusters[i];
@@ -398,21 +583,33 @@ void main() {
         clusters[j + 1] = key;
     }
 
-    // Apply optional Gaussian noise & detection threshold filtering.
-    uint seed = PcgHash(beam_idx * 747796405u ^ ubo.flags1.w ^ 0x9E3779B9u);
+    // Ambient solar background shot-noise scaling (1550 nm sees ~6x lower solar irradiance than 905 nm).
+    float solar_scale = (wavelength_code == 1u) ? 0.15 : 1.0;
+    float solar_noise_floor = ubo.system_params.z * (solar_irradiance * solar_scale * 0.0005);
+    float sat_energy = ubo.system_params.w;
+
     EchoCluster valid_clusters[MAX_CLUSTERS];
     int valid_count = 0;
 
     for (int i = 0; i < cluster_count; ++i) {
         float measured_range = clusters[i].range_m;
         float measured_energy = clusters[i].total_energy;
+        bool is_retro_cl = ((clusters[i].extra_flags & 1u) != 0u);
+
+        // Retroreflective detector saturation range-walk bias (leading-edge CFD triggers early).
+        if (is_retro_cl && sat_energy > 1e-6 && measured_energy > sat_energy) {
+            float overdrive = log2(measured_energy / sat_energy);
+            float walk_scale = max(ubo.motion_params.y, 0.045);
+            float range_walk_m = -min(0.25, walk_scale * overdrive);
+            measured_range = max(min_range, measured_range + range_walk_m);
+        }
 
         if (realistic) {
             if (ubo.noise_params.x > 0.0) {
                 measured_range += RandGaussian(seed) * ubo.noise_params.x;
             }
-            if (ubo.noise_params.y > 0.0) {
-                float noise_floor = ubo.system_params.z * 0.1;
+            if (ubo.noise_params.y > 0.0 || solar_noise_floor > 0.0) {
+                float noise_floor = ubo.system_params.z * 0.1 + solar_noise_floor;
                 float sigma_energy = max(noise_floor, ubo.noise_params.y * measured_energy);
                 measured_energy += RandGaussian(seed) * sigma_energy;
             }
@@ -420,8 +617,8 @@ void main() {
             measured_energy = max(0.0, measured_energy);
         }
 
-        if (measured_energy < ubo.system_params.z) {
-            last_reason = REASON_BELOW_THRESHOLD;
+        float eff_thresh = ubo.system_params.z + (realistic ? solar_noise_floor * 2.0 : 0.0);
+        if (measured_energy < eff_thresh) {
             continue;
         }
 
@@ -432,7 +629,6 @@ void main() {
     }
 
     if (valid_count == 0) {
-        echo_buf.echoes[out_base + 0u].meta.x = last_reason;
         return;
     }
 
@@ -469,15 +665,11 @@ void main() {
             sel_count = 2;
         }
     } else {
-        // ECHO_MODE_ALL_ORDERED
         sel_count = min(valid_count, int(max_echoes));
         for (int i = 0; i < sel_count; ++i) {
             sel_indices[i] = i;
         }
     }
-
-    vec3 dir_world_center = normalize(RotateByQuat(q_beam, dir_sensor));
-    float sat_energy = ubo.system_params.w;
 
     for (int s = 0; s < sel_count; ++s) {
         EchoCluster cl = valid_clusters[sel_indices[s]];
@@ -490,11 +682,85 @@ void main() {
         }
 
         float intensity = min(cl.total_energy, sat_energy);
-        uint slot = out_base + uint(s);
-        echo_buf.echoes[slot].pos_range = vec4(pos_sensor, cl.range_m);
-        echo_buf.echoes[slot].intensity_energy_time_ring =
-            vec4(intensity, cl.total_energy, time_offset_s, uintBitsToFloat(ring_id));
-        echo_buf.echoes[slot].meta =
-            uvec4(REASON_VALID, uint(s), cl.instance_id, cl.material_id);
+        bool is_rain_cl = ((cl.extra_flags & 2u) != 0u);
+        uint meta_flags = is_rain_cl ? ECHO_FLAG_RAIN_CLUTTER : 0u;
+        if (is_rain_cl) {
+            atomicAdd(echo_buf.rain_clutter_count, 1u);
+        }
+
+        EmitCompactEcho(pos_sensor, cl.range_m, intensity, cl.total_energy,
+                        time_offset_s, ring_id, beam_idx, uint(s),
+                        meta_flags, cl.instance_id, cl.material_id);
+
+        // Adjacent-beam retroreflective blooming / optical crosstalk halo:
+        // Only executes on saturated retroreflective hits (<0.1% of scan beams -> near-zero overhead).
+        bool is_retro_cl = ((cl.extra_flags & 1u) != 0u);
+        if (ubo.flags3.y != 0u && is_retro_cl && sat_energy > 1e-6 && cl.total_energy > sat_energy) {
+            float max_bloom_ang = max(ubo.motion_params.z, 0.05);
+            float overdrive = log2(cl.total_energy / sat_energy);
+            float bloom_energy = clamp(sat_energy * (0.18 + 0.12 * overdrive),
+                                       ubo.system_params.z * 2.0, sat_energy * 0.95);
+
+            for (int dn = -1; dn <= 1; dn += 2) {
+                int nb_signed = int(beam_idx) + dn;
+                if (nb_signed < 0 || uint(nb_signed) >= beam_count) {
+                    continue;
+                }
+                uint nb_idx = uint(nb_signed);
+                vec4 nb_beam = beam_buf.beams[nb_idx];
+                float nb_az = nb_beam.x;
+                float nb_el = nb_beam.y;
+                float d_az = abs(nb_az - az_rad);
+                if (d_az > PI) d_az = TWO_PI - d_az;
+                float d_el = abs(nb_el - el_rad);
+                if (d_az > max_bloom_ang || d_el > max_bloom_ang) {
+                    continue;
+                }
+
+                float nb_cos_el = cos(nb_el);
+                vec3 nb_dir_sensor = normalize(vec3(
+                    nb_cos_el * cos(nb_az),
+                    nb_cos_el * sin(nb_az),
+                    sin(nb_el)
+                ));
+                float nb_time = nb_beam.z;
+                float nb_alpha = enable_motion ? clamp(nb_time / scan_period, 0.0, 1.0) : 0.0;
+                vec3 nb_ro = mix(pos_start, pos_end, nb_alpha);
+                vec4 nb_q = enable_motion ? QuatSlerp(ubo.quat_start, ubo.quat_end, nb_alpha) : ubo.quat_start;
+                vec3 nb_rd = normalize(RotateByQuat(nb_q, nb_dir_sensor));
+
+                // Check if neighbor beam already directly hits the same retroreflective instance at similar range.
+                rayQueryEXT rq_nb;
+                rayQueryInitializeEXT(rq_nb, topLevelAS, gl_RayFlagsOpaqueEXT, cull_mask,
+                                      nb_ro, min_range, nb_rd, max_range);
+                while (rayQueryProceedEXT(rq_nb)) {
+                }
+                bool nb_hit_same_retro = false;
+                if (rayQueryGetIntersectionTypeEXT(rq_nb, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+                    float nb_t = rayQueryGetIntersectionTEXT(rq_nb, true);
+                    uint nb_inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq_nb, true);
+                    uint nb_inst_id = inst_buf.insts[nb_inst_idx].offsets_ids.w;
+                    if (nb_inst_id == cl.instance_id && abs(nb_t - cl.range_m) < 0.75) {
+                        nb_hit_same_retro = true;
+                    }
+                }
+
+                if (!nb_hit_same_retro) {
+                    float halo_range = max(min_range, cl.range_m + 0.02);
+                    vec3 halo_pos_sensor;
+                    if (enable_motion && deskew) {
+                        vec3 halo_world = nb_ro + nb_rd * halo_range;
+                        halo_pos_sensor = (ubo.t_ref_inv * vec4(halo_world, 1.0)).xyz;
+                    } else {
+                        halo_pos_sensor = nb_dir_sensor * halo_range;
+                    }
+                    uint nb_ring = floatBitsToUint(nb_beam.w);
+                    atomicAdd(echo_buf.bloom_count, 1u);
+                    EmitCompactEcho(halo_pos_sensor, halo_range, min(bloom_energy, sat_energy),
+                                    bloom_energy, nb_time, nb_ring, nb_idx, 1u,
+                                    ECHO_FLAG_BLOOM_HALO, cl.instance_id, cl.material_id);
+                }
+            }
+        }
     }
 }

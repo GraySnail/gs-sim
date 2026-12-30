@@ -3,8 +3,20 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
 const float INV_LN10 = 0.4342944819;
+
+const uint RADAR_FEAT_THREE_BOUNCE = 1u;
+const uint RADAR_FEAT_RCS_SPECKLE = 2u;
+const uint RADAR_FEAT_CFAR_GATING = 4u;
+const uint RADAR_FEAT_MIMO_SIDELOBES = 8u;
+const uint RADAR_FEAT_RAIN_CLUTTER = 16u;
+const uint RADAR_FEAT_DOPPLER_WRAP = 32u;
+const uint RADAR_FEAT_MICRO_DOPPLER = 64u;
+
+const uint SEMANTIC_VEHICLE = 7u;
+const uint SEMANTIC_PEDESTRIAN = 8u;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
 
@@ -15,9 +27,12 @@ layout(set = 0, binding = 1, std140) uniform RadarUbo {
     vec4 fov_range;         // x = half_hfov_rad, y = half_vfov_rad, z = min_range_m, w = max_range_m
     vec4 gain_params;       // x = reference_tx_gain_db, y = default_rcs_dbm2, z = min_intensity_db, w = specular_threshold
     vec4 noise_params;      // x = range_std_m, y = az_std_rad, z = vel_std_mps, w = intensity_std_db
-    vec4 env_params;        // x = rain_rate_mmph, y = fog_extinction_inv_m, z = wetness, w = reserved
+    vec4 env_params;        // x = rain_rate_mmph, y = fog_extinction_inv_m, z = wetness, w = sim_time_s
     uvec4 grid_flags;       // x = az_bins, y = el_bins, z = realistic_mode, w = rng_seed
     uvec4 scene_flags;      // x = ranging_cull_mask, y = material_count, z = instance_count, w = ego_instance_id
+    vec4 sim2real0;         // x = thermal_noise_floor_db, y = cfar_snr_thresh_db, z = cfar_pfa, w = weibull_shape_k
+    vec4 sim2real1;         // x = sidelobe_level_db, y = sidelobe_offset_rad, z = v_max_unambiguous_mps, w = el_noise_std_rad
+    uvec4 sim2real_flags;   // x = feature_bitmask, y = max_compact_hits, z = reserved, w = reserved
 } ubo;
 
 struct GpuPhotorealVertex {
@@ -62,6 +77,7 @@ layout(set = 0, binding = 6, std430) readonly buffer RadarMaterialTable {
 struct GpuInstanceVelocity {
     vec4 vel_world_xyz;  // xyz = linear velocity in world ENU (m/s)
     vec4 ang_vel_xyz;    // xyz = angular velocity in world ENU (rad/s)
+    vec4 com_world_xyz;  // xyz = explicit CoM/AABB center in world ENU, w = has_explicit_com
 };
 
 layout(set = 0, binding = 7, std430) readonly buffer InstanceVelocityBuffer {
@@ -71,10 +87,14 @@ layout(set = 0, binding = 7, std430) readonly buffer InstanceVelocityBuffer {
 struct GpuRadarHit {
     vec4 range_az_el_vel;       // x = range_m, y = azimuth_rad, z = elevation_rad, w = radial_velocity_mps
     vec4 intensity_d1_d2_rcs;   // x = intensity_db, y = d1_m, z = d2_m (0 for direct), w = rcs_dbm2
-    uvec4 meta;                 // x = valid (0/1), y = is_multipath (0/1), z = target_instance_id, w = reflector_instance_id
+    uvec4 meta;                 // x = valid (1), y = bounce_flag (0=direct, 1=2-bounce, 2=3-bounce, 3=sidelobe, 4=clutter), z = target_instance_id, w = reflector_instance_id
 };
 
-layout(set = 0, binding = 8, std430) writeonly buffer RadarHitBuffer {
+layout(set = 0, binding = 8, std430) buffer RadarHitBuffer {
+    uint valid_count;
+    uint multipath_count;
+    uint clutter_count;
+    uint max_capacity;
     GpuRadarHit hits[];
 } hit_buf;
 
@@ -83,7 +103,11 @@ layout(set = 0, binding = 8, std430) writeonly buffer RadarHitBuffer {
 // ============================================================================
 
 float Log10(float x) {
-    return log(max(x, 1e-6)) * INV_LN10;
+    return log(max(x, 1e-12)) * INV_LN10;
+}
+
+float DbToLin(float db) {
+    return pow(10.0, clamp(db, -180.0, 120.0) * 0.1);
 }
 
 uint PcgHash(uint v) {
@@ -103,11 +127,30 @@ float RandGaussian(inout uint seed) {
     return sqrt(-2.0 * log(u1)) * cos(TWO_PI * u2);
 }
 
+// Rayleigh / Weibull RCS speckle modulation in dB (unit-mean power distribution for k=1).
+float SampleRcsSpeckleDb(inout uint seed, float weibull_k) {
+    float u = clamp(Rand01(seed), 1e-4, 0.9999);
+    float k = max(weibull_k, 0.35);
+    // Exponential power (Rayleigh amplitude) when k == 1.0: -ln(u) has mean 1.0.
+    // For general Weibull shape k, normalize approximately by Gamma(1 + 1/k).
+    float inv_k = 1.0 / k;
+    float gamma_approx = (abs(k - 1.0) < 0.05) ? 1.0 : exp(0.5 * (inv_k - 1.0) * (inv_k - 0.2));
+    float lin = pow(-log(u), inv_k) / max(gamma_approx, 0.25);
+    return clamp(10.0 * Log10(lin), -15.0, 9.0);
+}
+
+float WrapDopplerVelocity(float v, float v_max) {
+    if (v_max <= 1e-3) return v;
+    float span = 2.0 * v_max;
+    float wrapped = mod(v + v_max, span) - v_max;
+    return wrapped;
+}
+
 GpuRadarMaterial LookupRadarMaterial(uint mat_id) {
     uint count = ubo.scene_flags.y;
     if (count == 0u) {
         GpuRadarMaterial def_m;
-        def_m.rcs_spec_atten_refl = vec4(ubo.gain_params.y, 0.15, 8.0, 0.4);
+        def_m.rcs_spec_atten_refl = vec4(ubo.gain_params.y, 0.20, 8.0, 0.4);
         return def_m;
     }
     uint slot = (mat_id < count) ? mat_id : 0u;
@@ -122,11 +165,20 @@ GpuInstanceVelocity LookupInstanceVelocity(uint inst_idx) {
     GpuInstanceVelocity z;
     z.vel_world_xyz = vec4(0.0);
     z.ang_vel_xyz = vec4(0.0);
+    z.com_world_xyz = vec4(0.0);
     return z;
 }
 
-void UnpackHitGeometry(uint inst_idx, uint prim_id, vec2 bary, vec3 rd,
-                       out vec3 normal_world, out uint mat_id, out uint inst_id, out vec3 inst_origin) {
+struct HitGeom {
+    vec3 normal_world;
+    vec3 inst_origin;
+    vec3 local_pos;
+    uint mat_id;
+    uint sem_id;
+    uint inst_id;
+};
+
+HitGeom UnpackHitGeometry(uint inst_idx, uint prim_id, vec2 bary, vec3 rd) {
     float b0 = 1.0 - bary.x - bary.y;
     GpuInstanceDesc inst = inst_buf.insts[inst_idx];
     uint base_v = inst.offsets_ids.x;
@@ -157,16 +209,90 @@ void UnpackHitGeometry(uint inst_idx, uint prim_id, vec2 bary, vec3 rd,
     }
 
     uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
-    mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
-    inst_id = inst.offsets_ids.w;
-    inst_origin = inst.model_mat[3].xyz;
-    normal_world = smooth_N;
+    HitGeom hg;
+    hg.normal_world = smooth_N;
+    hg.inst_origin = inst.model_mat[3].xyz;
+    hg.local_pos = v0.pos_u.xyz * b0 + v1.pos_u.xyz * bary.x + v2.pos_u.xyz * bary.y;
+    hg.mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
+    hg.sem_id = (inst.mat_info.y != 0u) ? inst.mat_info.y : tri.z;
+    hg.inst_id = inst.offsets_ids.w;
+    return hg;
 }
 
-void ClearHit(uint slot) {
-    hit_buf.hits[slot].range_az_el_vel = vec4(0.0);
-    hit_buf.hits[slot].intensity_d1_d2_rcs = vec4(0.0);
-    hit_buf.hits[slot].meta = uvec4(0u);
+// Computes world surface velocity at hit_pos including CoM-referenced rigid-body rotation
+// plus physically motivated wheel-rotation (vehicles) and limb-swing (pedestrians) micro-Doppler.
+vec3 ComputeSurfaceVelocity(HitGeom hg, vec3 hit_pos, GpuInstanceVelocity vel,
+                            bool enable_micro_doppler, float sim_time_s) {
+    // Resolve instance Center-of-Mass / AABB center (avoid ground-origin lever-arm error).
+    vec3 inst_com = hg.inst_origin;
+    if (vel.com_world_xyz.w > 0.5) {
+        inst_com = vel.com_world_xyz.xyz;
+    } else if (hg.inst_origin.z < 0.25 && hg.local_pos.z > -0.05) {
+        if (hg.sem_id == SEMANTIC_VEHICLE) {
+            inst_com.z += 0.75;
+        } else if (hg.sem_id == SEMANTIC_PEDESTRIAN) {
+            inst_com.z += 0.90;
+        }
+    }
+
+    vec3 r_arm = hit_pos - inst_com;
+    vec3 v_surf = vel.vel_world_xyz.xyz + cross(vel.ang_vel_xyz.xyz, r_arm);
+
+    if (!enable_micro_doppler) {
+        return v_surf;
+    }
+
+    float v_horiz_sq = dot(vel.vel_world_xyz.xy, vel.vel_world_xyz.xy);
+    if (v_horiz_sq <= 0.04) {
+        return v_surf;
+    }
+
+    float v_horiz = sqrt(v_horiz_sq);
+    vec3 dir_v = vec3(vel.vel_world_xyz.xy / v_horiz, 0.0);
+
+    // Height above actor bottom (supports both ground-origin [0..H] and centered [-H/2..+H/2] meshes).
+    float hit_h = (hg.local_pos.z < -0.05) ? (hit_pos.z - (inst_com.z - 0.75)) : hg.local_pos.z;
+
+    if (hg.sem_id == SEMANTIC_VEHICLE && v_horiz > 0.5) {
+        // Rolling wheel micro-Doppler: ground contact = 0, hub = v, crown = 2*v.
+        // Applies to tire/alloy materials from any angle, or side wheel-arch faces (not flat front/rear bumpers).
+        bool is_wheel_mat = (hg.mat_id == 6u || hg.mat_id == 7u || hg.mat_id == 8u);
+        bool is_side_wheel_well = (abs(dot(hg.normal_world, dir_v)) < 0.72) &&
+                                  (hit_h >= -0.05 && hit_h <= 0.72);
+        if (is_wheel_mat || is_side_wheel_well) {
+            float u_wheel = clamp(hit_h / 0.70, 0.0, 1.0);
+            // Symmetric [-v, +v] tangential offset around hub speed => ground speed in [0, 2*v].
+            float dv_wheel = (2.0 * u_wheel - 1.0) * v_horiz;
+            v_surf += dir_v * dv_wheel;
+        }
+    } else if (hg.sem_id == SEMANTIC_PEDESTRIAN && v_horiz > 0.2) {
+        // Boulic-Thalmann walking gait micro-Doppler: antiphase leg and arm swing with
+        // hip-to-ankle knee-flexion phase lag so swing velocity never vanishes across the entire body.
+        float ped_h = (hg.local_pos.z < -0.05) ? (hit_pos.z - (inst_com.z - 0.90)) : hg.local_pos.z;
+        float side = (hg.local_pos.y >= 0.0) ? 1.0 : -1.0;
+        float gait_hz = clamp(0.8 + 0.35 * v_horiz, 0.8, 2.2);
+        float base_phase = sim_time_s * gait_hz * TWO_PI;
+        float dv_limb = 0.0;
+        if (ped_h < 0.92) {
+            float leg_frac = clamp(1.0 - ped_h / 0.92, 0.0, 1.0);
+            float leg_phase = base_phase + leg_frac * 1.15;
+            dv_limb = (0.35 + 1.25 * leg_frac) * v_horiz * sin(leg_phase) * side;
+        } else if (ped_h <= 1.48 && abs(hg.local_pos.y) > 0.10) {
+            dv_limb = -0.85 * v_horiz * cos(base_phase) * side;
+        }
+        v_surf += dir_v * dv_limb;
+    }
+
+    return v_surf;
+}
+
+// Effective 77 GHz Rayleigh grazing specularity: smooth road surfaces become strongly specular at
+// grazing incidence because lambda = 3.9 mm >> sigma_h * cos(theta).
+float EffectiveRadarSpecularity(GpuRadarMaterial m, float cos_inc) {
+    float base_spec = clamp(m.rcs_spec_atten_refl.y, 0.0, 0.98);
+    float grazing = clamp(1.0 - cos_inc, 0.0, 1.0);
+    float grazing_boost = 0.32 * grazing * grazing * grazing;
+    return clamp(base_spec + grazing_boost * (1.0 - base_spec), 0.0, 0.98);
 }
 
 // Specific atmospheric attenuation (dB/km) for automotive mmWave radar (24-81 GHz):
@@ -175,15 +301,12 @@ float ComputeAtmosphericAttenDbPerKm(float freq_hz, float rain_mmph, float fog_e
     float f_ghz = clamp(freq_hz * 1e-9, 10.0, 120.0);
     float atten_db_per_km = 0.0;
     if (rain_mmph > 0.0) {
-        // 24 GHz: k ~ 0.14, alpha ~ 1.03; 77 GHz: k ~ 1.15, alpha ~ 0.72.
         float t_f = clamp((f_ghz - 24.0) / (77.0 - 24.0), 0.0, 1.5);
         float k_rain = mix(0.14, 1.15, t_f);
         float alpha_rain = mix(1.03, 0.72, clamp(t_f, 0.0, 1.0));
         atten_db_per_km += k_rain * pow(rain_mmph, alpha_rain);
     }
     if (fog_ext_inv_m > 0.0) {
-        // Approximate liquid water content (g/m^3) from optical fog extinction sigma_opt (1/m),
-        // scaled by Rayleigh f^2 dependence normalized to 77 GHz (K_l ~ 3.2 (dB/km)/(g/m^3)).
         float lwc_g_m3 = 2.5 * fog_ext_inv_m;
         float f_ratio = f_ghz / 77.0;
         atten_db_per_km += 3.2 * (f_ratio * f_ratio) * lwc_g_m3;
@@ -191,8 +314,42 @@ float ComputeAtmosphericAttenDbPerKm(float freq_hz, float rain_mmph, float fog_e
     return atten_db_per_km;
 }
 
+float ComputeCfarThresholdDb(float range_m, float rain_mmph, float min_intensity_db,
+                             bool realistic, bool enable_cfar) {
+    if (!realistic || !enable_cfar) {
+        return min_intensity_db;
+    }
+    float n_therm = DbToLin(ubo.sim2real0.x);
+    float n_rain = 0.0;
+    if (rain_mmph > 0.5) {
+        // Volumetric rain backscatter raises the local CFAR clutter pedestal at short/medium range.
+        float rain_clutter_db = ubo.gain_params.x - 105.0 + 16.0 * Log10(rain_mmph) -
+                                20.0 * Log10(max(range_m, 2.0));
+        n_rain = DbToLin(rain_clutter_db);
+    }
+    float cfar_db = 10.0 * Log10(n_therm + n_rain) + ubo.sim2real0.y;
+    return max(min_intensity_db, cfar_db);
+}
+
+void EmitCompactHit(float range_m, float az_rad, float el_rad, float radial_vel_mps,
+                    float intensity_db, float d1_m, float d2_m, float rcs_dbm2,
+                    uint bounce_flag, uint target_inst_id, uint reflector_inst_id) {
+    uint cap = ubo.sim2real_flags.y;
+    uint slot = atomicAdd(hit_buf.valid_count, 1u);
+    if (slot < cap) {
+        hit_buf.hits[slot].range_az_el_vel = vec4(range_m, az_rad, el_rad, radial_vel_mps);
+        hit_buf.hits[slot].intensity_d1_d2_rcs = vec4(intensity_db, d1_m, d2_m, rcs_dbm2);
+        hit_buf.hits[slot].meta = uvec4(1u, bounce_flag, target_inst_id, reflector_inst_id);
+        if (bounce_flag == 1u || bounce_flag == 2u) {
+            atomicAdd(hit_buf.multipath_count, 1u);
+        } else if (bounce_flag == 4u) {
+            atomicAdd(hit_buf.clutter_count, 1u);
+        }
+    }
+}
+
 // ============================================================================
-// Main GPU SBR 2-Bounce Multipath Radar Kernel
+// Main GPU SBR 3-Bounce Multipath + Sim2Real mmWave Radar Kernel
 // ============================================================================
 
 void main() {
@@ -205,10 +362,14 @@ void main() {
     }
 
     uint ray_idx = v * az_bins + u;
-    uint slot_direct = ray_idx * 2u + 0u;
-    uint slot_mp = ray_idx * 2u + 1u;
-    ClearHit(slot_direct);
-    ClearHit(slot_mp);
+    uint feat = ubo.sim2real_flags.x;
+    bool enable_3bounce = ((feat & RADAR_FEAT_THREE_BOUNCE) != 0u);
+    bool enable_speckle = ((feat & RADAR_FEAT_RCS_SPECKLE) != 0u);
+    bool enable_cfar = ((feat & RADAR_FEAT_CFAR_GATING) != 0u);
+    bool enable_sidelobes = ((feat & RADAR_FEAT_MIMO_SIDELOBES) != 0u);
+    bool enable_rain_clutter = ((feat & RADAR_FEAT_RAIN_CLUTTER) != 0u);
+    bool enable_doppler_wrap = ((feat & RADAR_FEAT_DOPPLER_WRAP) != 0u);
+    bool enable_micro_doppler = ((feat & RADAR_FEAT_MICRO_DOPPLER) != 0u);
 
     float fx = (az_bins > 1u) ? (float(u) / float(az_bins - 1u)) * 2.0 - 1.0 : 0.0;
     float fy = (el_bins > 1u) ? (float(v) / float(el_bins - 1u)) * 2.0 - 1.0 : 0.0;
@@ -221,12 +382,14 @@ void main() {
     uint cull_mask = ubo.scene_flags.x & 0xFFu;
     uint ego_id = ubo.scene_flags.w;
     bool realistic = (ubo.grid_flags.z != 0u);
+    float sim_time_s = ubo.env_params.w;
+    float v_max_unamb = enable_doppler_wrap ? ubo.sim2real1.z : 0.0;
+    float el_noise_std = ubo.sim2real1.w;
 
     float freq_hz = (ubo.sensor_vel_world.w > 1.0e8) ? ubo.sensor_vel_world.w : 77.0e9;
     float rain_mmph = max(0.0, ubo.env_params.x);
     float fog_ext_inv_m = max(0.0, ubo.env_params.y);
     float atm_atten_db_per_km = ComputeAtmosphericAttenDbPerKm(freq_hz, rain_mmph, fog_ext_inv_m);
-    // Relative radar-equation wavelength scaling normalized to 77 GHz reference_tx_gain_db (0 dB at 77 GHz).
     float freq_gain_db = 20.0 * Log10(77.0e9 / freq_hz);
 
     vec3 dir_sensor = normalize(vec3(
@@ -241,6 +404,20 @@ void main() {
     float ant_resp = max(1e-3, cos(az) * cos(el));
     float ant_gain_db = 20.0 * Log10(ant_resp);
 
+    uint seed = PcgHash(ray_idx * 1664525u ^ ubo.grid_flags.w ^ 0xA511E9B3u);
+
+    // Realistic CFAR false-alarm thermal noise peak (configurable Pfa).
+    if (realistic && enable_cfar && ubo.sim2real0.z > 0.0) {
+        if (Rand01(seed) < ubo.sim2real0.z) {
+            float r_fa = mix(min_range + 1.0, max_range, Rand01(seed));
+            float v_span = (v_max_unamb > 1.0) ? v_max_unamb : 40.0;
+            float v_fa = (Rand01(seed) * 2.0 - 1.0) * v_span;
+            float thr_fa = ComputeCfarThresholdDb(r_fa, rain_mmph, min_intensity_db, true, true);
+            float i_fa = thr_fa + 1.5 + (-log(max(Rand01(seed), 1e-4))) * 2.0;
+            EmitCompactHit(r_fa, az, el, v_fa, i_fa, r_fa, 0.0, -25.0, 4u, 0u, 0u);
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Bounce 1: Direct Path
     // ------------------------------------------------------------------------
@@ -250,59 +427,100 @@ void main() {
     while (rayQueryProceedEXT(rq1)) {
     }
 
-    if (rayQueryGetIntersectionTypeEXT(rq1, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+    float max_rain_r = max_range;
+    bool hit1 = (rayQueryGetIntersectionTypeEXT(rq1, true) == gl_RayQueryCommittedIntersectionTriangleEXT);
+    float d1 = hit1 ? rayQueryGetIntersectionTEXT(rq1, true) : max_range;
+    if (hit1) {
+        max_rain_r = min(max_rain_r, d1);
+    }
+
+    // Volumetric raindrop backscatter clutter in realistic mode when rain_rate_mmph > 1.0.
+    if (realistic && enable_rain_clutter && rain_mmph > 1.0 && max_rain_r > min_range + 1.0) {
+        float p_rain = clamp(0.0008 * pow(rain_mmph, 1.15), 0.0, 0.25);
+        if (Rand01(seed) < p_rain) {
+            float r_cl = mix(max(min_range, 2.0), min(max_rain_r - 0.2, 45.0), Rand01(seed));
+            if (r_cl < max_rain_r) {
+                float atm_cl = (2.0 * r_cl * 1e-3) * atm_atten_db_per_km;
+                float rcs_rain_db = -26.0 + 16.0 * Log10(rain_mmph) + SampleRcsSpeckleDb(seed, 1.0);
+                float i_cl = ubo.gain_params.x + freq_gain_db + rcs_rain_db + ant_gain_db -
+                             40.0 * Log10(max(1.0, r_cl)) - atm_cl;
+                float thr_cl = ComputeCfarThresholdDb(r_cl, rain_mmph, min_intensity_db, true, enable_cfar);
+                if (i_cl >= thr_cl) {
+                    // Raindrops fall nearly vertically, so apparent Doppler tracks -ego_vel along ray.
+                    float v_rain = dot(vec3(0.0, 0.0, -5.0) - ubo.sensor_vel_world.xyz, rd);
+                    v_rain = WrapDopplerVelocity(v_rain, v_max_unamb);
+                    EmitCompactHit(r_cl, az, el, v_rain, i_cl, r_cl, 0.0, rcs_rain_db, 4u, 0u, 0u);
+                }
+            }
+        }
+    }
+
+    if (!hit1) {
         return;
     }
 
-    float d1 = rayQueryGetIntersectionTEXT(rq1, true);
     uint inst_idx1 = rayQueryGetIntersectionInstanceIdEXT(rq1, true);
     uint prim_id1 = rayQueryGetIntersectionPrimitiveIndexEXT(rq1, true);
     vec2 bary1 = rayQueryGetIntersectionBarycentricsEXT(rq1, true);
 
-    vec3 normal1, inst_origin1;
-    uint mat_id1, inst_id1;
-    UnpackHitGeometry(inst_idx1, prim_id1, bary1, rd, normal1, mat_id1, inst_id1, inst_origin1);
-
+    HitGeom hg1 = UnpackHitGeometry(inst_idx1, prim_id1, bary1, rd);
     vec3 hit_pos1 = ro + rd * d1;
-    GpuRadarMaterial m1 = LookupRadarMaterial(mat_id1);
-    GpuInstanceVelocity v1 = LookupInstanceVelocity(inst_idx1);
-
-    vec3 r_arm1 = hit_pos1 - inst_origin1;
-    vec3 v_surf1 = v1.vel_world_xyz.xyz + cross(v1.ang_vel_xyz.xyz, r_arm1);
+    GpuRadarMaterial m1 = LookupRadarMaterial(hg1.mat_id);
+    GpuInstanceVelocity vel1 = LookupInstanceVelocity(inst_idx1);
+    vec3 v_surf1 = ComputeSurfaceVelocity(hg1, hit_pos1, vel1, enable_micro_doppler, sim_time_s);
     float radial_vel1 = dot(v_surf1 - ubo.sensor_vel_world.xyz, rd);
+    radial_vel1 = WrapDopplerVelocity(radial_vel1, v_max_unamb);
 
-    float cos_inc1 = max(0.0, dot(normal1, -rd));
+    float cos_inc1 = max(0.0, dot(hg1.normal_world, -rd));
     float inc_gain_db1 = 10.0 * Log10(max(cos_inc1, 1e-3));
     float range_loss_db1 = 40.0 * Log10(max(1.0, d1));
     float atm_loss_db1 = (2.0 * d1 * 1e-3) * atm_atten_db_per_km;
     float intensity_db1 = ubo.gain_params.x + freq_gain_db + m1.rcs_spec_atten_refl.x +
                           ant_gain_db + inc_gain_db1 - range_loss_db1 - atm_loss_db1;
 
-    uint seed = PcgHash(ray_idx * 1664525u ^ ubo.grid_flags.w ^ 0xA511E9B3u);
+    float cfar_thr1 = ComputeCfarThresholdDb(d1, rain_mmph, min_intensity_db, realistic, enable_cfar);
 
-    if (d1 >= min_range && d1 <= max_range && (ego_id == 0u || inst_id1 != ego_id)) {
+    if (d1 >= min_range && d1 <= max_range && (ego_id == 0u || hg1.inst_id != ego_id)) {
         float meas_r = d1;
         float meas_az = az;
+        float meas_el = el;
         float meas_v = radial_vel1;
         float meas_i = intensity_db1;
         if (realistic) {
+            if (enable_speckle) {
+                meas_i += SampleRcsSpeckleDb(seed, ubo.sim2real0.w);
+            }
             if (ubo.noise_params.x > 0.0) meas_r = max(min_range, meas_r + RandGaussian(seed) * ubo.noise_params.x);
             if (ubo.noise_params.y > 0.0) meas_az += RandGaussian(seed) * ubo.noise_params.y;
-            if (ubo.noise_params.z > 0.0) meas_v += RandGaussian(seed) * ubo.noise_params.z;
+            if (el_noise_std > 0.0) meas_el += RandGaussian(seed) * el_noise_std;
+            if (ubo.noise_params.z > 0.0) meas_v = WrapDopplerVelocity(meas_v + RandGaussian(seed) * ubo.noise_params.z, v_max_unamb);
             if (ubo.noise_params.w > 0.0) meas_i += RandGaussian(seed) * ubo.noise_params.w;
         }
-        if (meas_i >= min_intensity_db) {
-            hit_buf.hits[slot_direct].range_az_el_vel = vec4(meas_r, meas_az, el, meas_v);
-            hit_buf.hits[slot_direct].intensity_d1_d2_rcs = vec4(meas_i, d1, 0.0, m1.rcs_spec_atten_refl.x);
-            hit_buf.hits[slot_direct].meta = uvec4(1u, 0u, inst_id1, 0u);
+        if (meas_i >= cfar_thr1) {
+            EmitCompactHit(meas_r, meas_az, meas_el, meas_v, meas_i,
+                           d1, 0.0, m1.rcs_spec_atten_refl.x, 0u, hg1.inst_id, 0u);
+
+            // MIMO antenna azimuth sidelobe / grating ambiguity lobe for strong reflectors.
+            if (realistic && enable_sidelobes && ubo.sim2real1.y > 1e-3) {
+                float sl_db = meas_i + ubo.sim2real1.x;
+                if (sl_db >= cfar_thr1 && Rand01(seed) < 0.25) {
+                    float sl_sign = (Rand01(seed) < 0.5) ? -1.0 : 1.0;
+                    float sl_az = meas_az + sl_sign * ubo.sim2real1.y;
+                    if (abs(sl_az) <= ubo.fov_range.x) {
+                        EmitCompactHit(meas_r, sl_az, meas_el, meas_v, sl_db,
+                                       d1, 0.0, m1.rcs_spec_atten_refl.x + ubo.sim2real1.x,
+                                       3u, hg1.inst_id, 0u);
+                    }
+                }
+            }
         }
     }
 
     // ------------------------------------------------------------------------
     // Bounce 2: Specular Multipath / SBR Ghost Target
     // ------------------------------------------------------------------------
-    float specularity1 = m1.rcs_spec_atten_refl.y;
-    if (specularity1 <= spec_thresh) {
+    float spec_eff1 = EffectiveRadarSpecularity(m1, cos_inc1);
+    if (spec_eff1 <= spec_thresh) {
         return;
     }
 
@@ -311,8 +529,8 @@ void main() {
         return;
     }
 
-    vec3 rd2 = normalize(reflect(rd, normal1));
-    vec3 ro2 = hit_pos1 + normal1 * 0.015;
+    vec3 rd2 = normalize(reflect(rd, hg1.normal_world));
+    vec3 ro2 = hit_pos1 + hg1.normal_world * 0.015;
 
     rayQueryEXT rq2;
     rayQueryInitializeEXT(rq2, topLevelAS, gl_RayFlagsOpaqueEXT, cull_mask,
@@ -329,52 +547,209 @@ void main() {
     uint prim_id2 = rayQueryGetIntersectionPrimitiveIndexEXT(rq2, true);
     vec2 bary2 = rayQueryGetIntersectionBarycentricsEXT(rq2, true);
 
-    vec3 normal2, inst_origin2;
-    uint mat_id2, inst_id2;
-    UnpackHitGeometry(inst_idx2, prim_id2, bary2, rd2, normal2, mat_id2, inst_id2, inst_origin2);
-
-    if (ego_id != 0u && inst_id2 == ego_id) {
+    HitGeom hg2 = UnpackHitGeometry(inst_idx2, prim_id2, bary2, rd2);
+    if (ego_id != 0u && hg2.inst_id == ego_id) {
         return;
     }
 
     vec3 hit_pos2 = ro2 + rd2 * d2;
-    GpuRadarMaterial m2 = LookupRadarMaterial(mat_id2);
-    GpuInstanceVelocity v2 = LookupInstanceVelocity(inst_idx2);
+    GpuRadarMaterial m2 = LookupRadarMaterial(hg2.mat_id);
+    GpuInstanceVelocity vel2 = LookupInstanceVelocity(inst_idx2);
+    vec3 v_surf2 = ComputeSurfaceVelocity(hg2, hit_pos2, vel2, enable_micro_doppler, sim_time_s);
 
-    vec3 r_arm2 = hit_pos2 - inst_origin2;
-    vec3 v_surf2 = v2.vel_world_xyz.xyz + cross(v2.ang_vel_xyz.xyz, r_arm2);
-
-    // Symmetric monostatic 2-way path is 2*(d1 + d2) => apparent monostatic range is d1 + d2
-    // along Bounce-1 azimuth/elevation (matching total_one_way_path = d1 + d2 and Doppler d/dt(d1 + d2)).
+    // Symmetric monostatic 2-way path: 2*(d1 + d2) => apparent range = d1 + d2 along Bounce-1 angle.
     float mp_range = d1 + d2;
-    // Two-segment Doppler radial projection (reduces to dot(v_target, rd2) for static reflector & sensor).
     float radial_vel2 = dot(v_surf2 - v_surf1, rd2) + dot(v_surf1 - ubo.sensor_vel_world.xyz, rd);
+    radial_vel2 = WrapDopplerVelocity(radial_vel2, v_max_unamb);
 
-    float cos_inc2 = max(0.0, dot(normal2, -rd2));
+    float cos_inc2 = max(0.0, dot(hg2.normal_world, -rd2));
     float inc_gain_db2 = 10.0 * Log10(max(cos_inc2, 1e-3));
-    float mp_atten_db = max(0.0, m1.rcs_spec_atten_refl.z) +
-                        max(0.0, -10.0 * Log10(max(specularity1, 1e-3)));
-    float total_one_way_path = max(1.0, d1 + d2);
-    float range_loss_db2 = 40.0 * Log10(total_one_way_path);
-    float atm_loss_db2 = (2.0 * (d1 + d2) * 1e-3) * atm_atten_db_per_km;
+    float mp_atten_db1 = max(0.0, m1.rcs_spec_atten_refl.z) +
+                         max(0.0, -10.0 * Log10(max(spec_eff1, 1e-3)));
+    float total_one_way_path2 = max(1.0, mp_range);
+    float range_loss_db2 = 40.0 * Log10(total_one_way_path2);
+    float atm_loss_db2 = (2.0 * mp_range * 1e-3) * atm_atten_db_per_km;
     float intensity_db2 = ubo.gain_params.x + freq_gain_db + m2.rcs_spec_atten_refl.x +
-                          ant_gain_db + inc_gain_db2 - range_loss_db2 - mp_atten_db - atm_loss_db2;
+                          ant_gain_db + inc_gain_db2 - range_loss_db2 - mp_atten_db1 - atm_loss_db2;
+
+    float cfar_thr2 = ComputeCfarThresholdDb(mp_range, rain_mmph, min_intensity_db, realistic, enable_cfar);
 
     if (mp_range >= min_range && mp_range <= max_range) {
         float meas_r = mp_range;
         float meas_az = az;
+        float meas_el = el;
         float meas_v = radial_vel2;
         float meas_i = intensity_db2;
         if (realistic) {
+            if (enable_speckle) {
+                meas_i += SampleRcsSpeckleDb(seed, ubo.sim2real0.w);
+            }
             if (ubo.noise_params.x > 0.0) meas_r = max(min_range, meas_r + RandGaussian(seed) * ubo.noise_params.x);
             if (ubo.noise_params.y > 0.0) meas_az += RandGaussian(seed) * ubo.noise_params.y;
-            if (ubo.noise_params.z > 0.0) meas_v += RandGaussian(seed) * ubo.noise_params.z;
+            if (el_noise_std > 0.0) meas_el += RandGaussian(seed) * el_noise_std;
+            if (ubo.noise_params.z > 0.0) meas_v = WrapDopplerVelocity(meas_v + RandGaussian(seed) * ubo.noise_params.z, v_max_unamb);
             if (ubo.noise_params.w > 0.0) meas_i += RandGaussian(seed) * ubo.noise_params.w;
         }
-        if (meas_i >= min_intensity_db) {
-            hit_buf.hits[slot_mp].range_az_el_vel = vec4(meas_r, meas_az, el, meas_v);
-            hit_buf.hits[slot_mp].intensity_d1_d2_rcs = vec4(meas_i, d1, d2, m2.rcs_spec_atten_refl.x);
-            hit_buf.hits[slot_mp].meta = uvec4(1u, 1u, inst_id2, inst_id1);
+        if (meas_i >= cfar_thr2) {
+            EmitCompactHit(meas_r, meas_az, meas_el, meas_v, meas_i,
+                           d1, d2, m2.rcs_spec_atten_refl.x, 1u, hg2.inst_id, hg1.inst_id);
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Bounce 3: Dihedral / Corner-Reflector & Ground-Underbody-Ground Multipath
+    // with Bistatic Return Visibility Verification
+    // ------------------------------------------------------------------------
+    if (!enable_3bounce) {
+        return;
+    }
+
+    float spec_eff2 = EffectiveRadarSpecularity(m2, cos_inc2);
+    if (spec_eff2 <= spec_thresh) {
+        return;
+    }
+
+    float t_max3 = max_range - (d1 + d2) * 0.5;
+    if (t_max3 <= 0.15) {
+        return;
+    }
+
+    vec3 rd3 = normalize(reflect(rd2, hg2.normal_world));
+    vec3 ro3 = hit_pos2 + hg2.normal_world * 0.015;
+
+    rayQueryEXT rq3;
+    rayQueryInitializeEXT(rq3, topLevelAS, gl_RayFlagsOpaqueEXT, cull_mask,
+                          ro3, 0.15, rd3, t_max3);
+    while (rayQueryProceedEXT(rq3)) {
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq3, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return;
+    }
+
+    float d3 = rayQueryGetIntersectionTEXT(rq3, true);
+    uint inst_idx3 = rayQueryGetIntersectionInstanceIdEXT(rq3, true);
+    uint prim_id3 = rayQueryGetIntersectionPrimitiveIndexEXT(rq3, true);
+    vec2 bary3 = rayQueryGetIntersectionBarycentricsEXT(rq3, true);
+
+    HitGeom hg3 = UnpackHitGeometry(inst_idx3, prim_id3, bary3, rd3);
+    if (ego_id != 0u && hg3.inst_id == ego_id) {
+        return;
+    }
+    // Suppress degenerate self-bounces inside one single flat object.
+    if (hg3.inst_id == hg2.inst_id && d3 < 0.35) {
+        return;
+    }
+    if (hg3.inst_id == hg1.inst_id && hg2.inst_id == hg1.inst_id) {
+        return;
+    }
+
+    vec3 hit_pos3 = ro3 + rd3 * d3;
+    GpuRadarMaterial m3 = LookupRadarMaterial(hg3.mat_id);
+    GpuInstanceVelocity vel3 = LookupInstanceVelocity(inst_idx3);
+    vec3 v_surf3 = ComputeSurfaceVelocity(hg3, hit_pos3, vel3, enable_micro_doppler, sim_time_s);
+
+    // Bistatic return visibility check from P3 directly back to sensor origin ro.
+    vec3 to_sensor = ro - hit_pos3;
+    float d_ret = length(to_sensor);
+    vec3 dir_to_sensor = (d_ret > 1e-4) ? (to_sensor / d_ret) : -rd3;
+    float cos_ret3 = dot(hg3.normal_world, dir_to_sensor);
+
+    bool bistatic_visible = false;
+    if (cos_ret3 > 0.05 && d_ret > 0.15) {
+        rayQueryEXT rq_vis;
+        rayQueryInitializeEXT(rq_vis, topLevelAS,
+                              gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                              cull_mask,
+                              hit_pos3 + hg3.normal_world * 0.02, 0.05,
+                              dir_to_sensor, max(0.06, d_ret - 0.12));
+        while (rayQueryProceedEXT(rq_vis)) {
+        }
+        bistatic_visible =
+            (rayQueryGetIntersectionTypeEXT(rq_vis, true) == gl_RayQueryCommittedIntersectionNoneEXT);
+    }
+
+    float mp3_range = 0.0;
+    float radial_vel3 = 0.0;
+    float rcs_3b = m3.rcs_spec_atten_refl.x;
+    float extra_scatter_loss_db = 0.0;
+    uint target_id3 = hg3.inst_id;
+    uint refl_id3 = hg1.inst_id;
+    bool valid_3b = false;
+
+    if (bistatic_visible) {
+        // Closed bistatic 3-bounce path S -> P1 -> P2 -> P3 -> S
+        // (e.g., ground -> underbody -> ground -> sensor, or dihedral corner reflector).
+        mp3_range = 0.5 * (d1 + d2 + d3 + d_ret);
+        radial_vel3 = 0.5 * (dot(v_surf1 - ubo.sensor_vel_world.xyz, rd) +
+                             dot(v_surf2 - v_surf1, rd2) +
+                             dot(v_surf3 - v_surf2, rd3) +
+                             dot(ubo.sensor_vel_world.xyz - v_surf3, dir_to_sensor));
+        // Specular corner-reflector alignment check: reflect(rd3, N3) aimed back toward sensor gets
+        // full specular return; otherwise diffuse roughness scatter applies.
+        vec3 refl3 = normalize(reflect(rd3, hg3.normal_world));
+        float spec_align = max(0.0, dot(refl3, dir_to_sensor));
+        float spec3 = EffectiveRadarSpecularity(m3, max(0.0, dot(hg3.normal_world, -rd3)));
+        float scatter_eff = mix(max(1.0 - spec3, 0.15) * cos_ret3, 1.0, pow(spec_align, 4.0));
+        extra_scatter_loss_db = max(0.0, -10.0 * Log10(max(scatter_eff, 1e-3)));
+
+        // If P3 returns to the first reflector (e.g., ground -> car underbody -> ground),
+        // the middle bounce P2 (car underbody) is the physical target!
+        if (hg3.inst_id == hg1.inst_id) {
+            target_id3 = hg2.inst_id;
+            refl_id3 = hg1.inst_id;
+            rcs_3b = m2.rcs_spec_atten_refl.x;
+        } else {
+            target_id3 = hg3.inst_id;
+            refl_id3 = hg2.inst_id;
+        }
+        valid_3b = true;
+    } else if (hg3.inst_id != hg1.inst_id && hg3.inst_id != hg2.inst_id) {
+        // Symmetric monostatic 3-bounce path S -> P1 -> P2 -> P3 -> P2 -> P1 -> S
+        // (under-vehicle detection of an occluded vehicle behind a lead vehicle!).
+        mp3_range = d1 + d2 + d3;
+        radial_vel3 = dot(v_surf1 - ubo.sensor_vel_world.xyz, rd) +
+                      dot(v_surf2 - v_surf1, rd2) +
+                      dot(v_surf3 - v_surf2, rd3);
+        float cos_inc3 = max(0.0, dot(hg3.normal_world, -rd3));
+        extra_scatter_loss_db = max(0.0, -10.0 * Log10(max(cos_inc3, 1e-3)));
+        target_id3 = hg3.inst_id;
+        refl_id3 = hg2.inst_id;
+        valid_3b = true;
+    }
+
+    if (!valid_3b || mp3_range < min_range || mp3_range > max_range) {
+        return;
+    }
+
+    radial_vel3 = WrapDopplerVelocity(radial_vel3, v_max_unamb);
+    float mp_atten_db2 = max(0.0, m2.rcs_spec_atten_refl.z) +
+                         max(0.0, -10.0 * Log10(max(spec_eff2, 1e-3)));
+    float range_loss_db3 = 40.0 * Log10(max(1.0, mp3_range));
+    float atm_loss_db3 = (2.0 * mp3_range * 1e-3) * atm_atten_db_per_km;
+    float intensity_db3 = ubo.gain_params.x + freq_gain_db + rcs_3b + ant_gain_db -
+                          range_loss_db3 - mp_atten_db1 - mp_atten_db2 -
+                          extra_scatter_loss_db - atm_loss_db3;
+
+    float cfar_thr3 = ComputeCfarThresholdDb(mp3_range, rain_mmph, min_intensity_db, realistic, enable_cfar);
+
+    float meas_r = mp3_range;
+    float meas_az = az;
+    float meas_el = el;
+    float meas_v = radial_vel3;
+    float meas_i = intensity_db3;
+    if (realistic) {
+        if (enable_speckle) {
+            meas_i += SampleRcsSpeckleDb(seed, ubo.sim2real0.w);
+        }
+        if (ubo.noise_params.x > 0.0) meas_r = max(min_range, meas_r + RandGaussian(seed) * ubo.noise_params.x);
+        if (ubo.noise_params.y > 0.0) meas_az += RandGaussian(seed) * ubo.noise_params.y;
+        if (el_noise_std > 0.0) meas_el += RandGaussian(seed) * el_noise_std;
+        if (ubo.noise_params.z > 0.0) meas_v = WrapDopplerVelocity(meas_v + RandGaussian(seed) * ubo.noise_params.z, v_max_unamb);
+        if (ubo.noise_params.w > 0.0) meas_i += RandGaussian(seed) * ubo.noise_params.w;
+    }
+    if (meas_i >= cfar_thr3) {
+        EmitCompactHit(meas_r, meas_az, meas_el, meas_v, meas_i,
+                       d1, d2 + d3, rcs_3b, 2u, target_id3, refl_id3);
     }
 }

@@ -307,18 +307,32 @@ TEST_F(GpuRangingTestFixture, GpuLidarMotionDistortionAndDeskew) {
         EXPECT_NEAR(distorted_scan.points[i].position_sensor.x, expected_x, 1e-3f);
     }
 
-    // Now enable deskewing: all 5 beams should reconstruct the true wall at x = 25.0 m in scan-start frame.
+    // Enable deskewing: default kWindowEnd aligns with TLAS build timestamp (ego_end.x = 2.0 => wall at x = 23.0 m).
     cfg.output_deskewed_points = true;
-    LidarScanOutput deskewed_scan;
+    LidarScanOutput deskewed_end_scan;
     ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), cfg, ego_start, ego_end, dry_env,
-                                         MakeIdealHeader("lidar_motion"), 99, deskewed_scan,
+                                         MakeIdealHeader("lidar_motion"), 99, deskewed_end_scan,
                                          nullptr, &err))
         << err;
 
-    ASSERT_EQ(deskewed_scan.points.size(), 5u);
-    for (const auto& pt : deskewed_scan.points) {
+    ASSERT_EQ(deskewed_end_scan.points.size(), 5u);
+    for (const auto& pt : deskewed_end_scan.points) {
+        EXPECT_NEAR(pt.position_sensor.x, 23.0f, 1e-3f);
+    }
+
+    // Explicit kWindowStart target reconstructs the wall at x = 25.0 m in scan-start frame.
+    pipeline_.SetLidarDeskewTarget(LidarDeskewTarget::kWindowStart);
+    LidarScanOutput deskewed_start_scan;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), cfg, ego_start, ego_end, dry_env,
+                                         MakeIdealHeader("lidar_motion"), 99, deskewed_start_scan,
+                                         nullptr, &err))
+        << err;
+
+    ASSERT_EQ(deskewed_start_scan.points.size(), 5u);
+    for (const auto& pt : deskewed_start_scan.points) {
         EXPECT_NEAR(pt.position_sensor.x, 25.0f, 1e-3f);
     }
+    pipeline_.SetLidarDeskewTarget(LidarDeskewTarget::kWindowEnd);
 
     scene.Destroy(&vk_);
 }
@@ -494,12 +508,17 @@ TEST_F(GpuRangingTestFixture, GpuRadarSbrTwoBounceMultipathAndDoppler) {
         const auto& det = frame.detections[i];
         const auto& meta = pipeline_.LastRadarClusterMeta()[i];
         if (!meta.is_multipath && meta.target_instance_id == 200u) {
-            direct_veh = &det;
-            direct_meta = &meta;
+            if (direct_veh == nullptr || det.intensity_db > direct_veh->intensity_db) {
+                direct_veh = &det;
+                direct_meta = &meta;
+            }
         }
-        if (meta.is_multipath && meta.target_instance_id == 200u && meta.reflector_instance_id == 100u) {
-            mp_veh = &det;
-            mp_meta = &meta;
+        if (meta.is_multipath && meta.bounce_count == 2u &&
+            meta.target_instance_id == 200u && meta.reflector_instance_id == 100u) {
+            if (mp_veh == nullptr || det.intensity_db > mp_veh->intensity_db) {
+                mp_veh = &det;
+                mp_meta = &meta;
+            }
         }
     }
 
@@ -744,10 +763,13 @@ TEST_F(GpuRangingTestFixture, GpuRadarAngularVelocityMicroDopplerMeasurementClus
     ASSERT_EQ(pipeline_.LastRadarClusterMeta().size(), 1u);
     const auto& cmeta = pipeline_.LastRadarClusterMeta()[0];
     EXPECT_GT(cmeta.hit_count, 1u);
-    // Verify exact incoherent power sum across raw hits.
+    // Verify exact solid-angle-normalized incoherent power sum across raw hits.
     double expected_lin_power = 0.0;
     for (const auto& h : pipeline_.LastRawRadarHits()) {
-        expected_lin_power += std::pow(10.0, static_cast<double>(h.intensity_d1_d2_rcs[0]) / 10.0);
+        const double omega_scale = GpuRangingSensorPipeline::ComputeRadarRaySolidAngleScale(
+            rcfg, 96u, 8u, h.range_az_el_vel[2]);
+        expected_lin_power +=
+            std::pow(10.0, static_cast<double>(h.intensity_d1_d2_rcs[0]) / 10.0) * omega_scale;
     }
     float expected_db = static_cast<float>(10.0 * std::log10(expected_lin_power));
     EXPECT_NEAR(cluster_frame.detections[0].intensity_db, expected_db, 1e-3f);
@@ -1120,6 +1142,669 @@ TEST(LidarCpuAndPcdExportTest, PcdFiltersNonFinitePointsAndUsesClassicLocale) {
     std::error_code ec;
     std::filesystem::remove(ascii_path, ec);
     std::filesystem::remove(bin_path, ec);
+}
+
+// ============================================================================
+// 11. [T5-1] LiDAR GPU Atomic Stream Compaction, Descriptor Cache & Dynamic NPC Distortion
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuLidarStreamCompactionDescriptorCacheAndDynamicNpcDistortion) {
+    // Narrow wall at x = 20.0 m covering only a small fraction of 360 deg FOV so >90% of beams miss.
+    std::vector<PhotorealMeshInput> meshes{
+        {1u, MakeBoxMesh({20.0f, -2.0f, -2.0f}, {20.2f, 2.0f, 2.0f},
+                         BuiltinMaterialId::kConcrete, SemanticClassId::kVehicle)},
+    };
+    std::vector<PhotorealInstanceInput> instances{
+        {1u, 601u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+
+    StandaloneRangingScene scene;
+    std::string err;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, meshes, instances, scene, &err))
+        << err;
+
+    // Part A: Stream compaction on sparse 2048-beam scan (only small fraction hits the narrow box).
+    LidarConfig cfg;
+    cfg.sensor_id = "lidar_compact";
+    cfg.max_echoes_per_beam = 3;
+    cfg.firing_table = MakeUniformLidarFiringTable(16, 128, -10.0f, 10.0f, 10.0f);  // 2048 beams
+
+    LidarScanOutput scan1;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), DynamicSurfaceState{},
+                                         MakeIdealHeader("lidar_compact", 1), 11, scan1,
+                                         nullptr, &err))
+        << err;
+
+    ASSERT_GT(scan1.points.size(), 10u);
+    ASSERT_LT(scan1.points.size(), 400u);  // Sparse hit ratio (<20% of 2048 beams)
+    EXPECT_EQ(pipeline_.LastLidarCompactCount(), scan1.points.size());
+    const VkDeviceSize expected_compact_bytes =
+        16u + static_cast<VkDeviceSize>(scan1.points.size()) * 48u;
+    EXPECT_EQ(pipeline_.LastLidarReadbackBytes(), expected_compact_bytes);
+    const VkDeviceSize full_uncompacted_bytes =
+        static_cast<VkDeviceSize>(cfg.firing_table.size()) * cfg.max_echoes_per_beam * 48u;
+    EXPECT_LT(pipeline_.LastLidarReadbackBytes() * 10u, full_uncompacted_bytes)
+        << "GPU stream compaction must eliminate empty-slot PCIe readback bloat";
+
+    for (const auto& pt : scan1.points) {
+        EXPECT_NEAR(pt.position_sensor.x, 20.0f, 0.05f);
+        EXPECT_EQ(pt.hit_entity.id, 601u);
+    }
+
+    // Descriptor & beam table caches must avoid redundant Vulkan updates on identical subsequent scan.
+    const uint64_t desc_updates_after_1 = pipeline_.LidarDescriptorUpdateCount();
+    const uint64_t beam_uploads_after_1 = pipeline_.LidarBeamTableUploadCount();
+    LidarScanOutput scan2;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), DynamicSurfaceState{},
+                                         MakeIdealHeader("lidar_compact", 2), 12, scan2,
+                                         nullptr, &err))
+        << err;
+    EXPECT_EQ(pipeline_.LidarDescriptorUpdateCount(), desc_updates_after_1);
+    EXPECT_EQ(pipeline_.LidarBeamTableUploadCount(), beam_uploads_after_1);
+    EXPECT_EQ(scan2.points.size(), scan1.points.size());
+
+    // Part B: Dynamic NPC intra-scan motion distortion evaluated at (t_beam - t_tlas).
+    // Static ego, oncoming NPC at x = 20.0 m at t_tlas = 0.1 s moving at v = (-20, 0, 0) m/s.
+    // At t_beam = 0.0 s (dt = -0.1 s), NPC was at x = 22.0 m; at t_beam = 0.05 s, x = 21.0 m; at 0.10 s, x = 20.0 m.
+    LidarConfig dyn_cfg;
+    dyn_cfg.sensor_id = "lidar_dyn_npc";
+    dyn_cfg.scan_period_s = 0.1f;
+    dyn_cfg.enable_motion_distortion = true;
+    dyn_cfg.output_deskewed_points = false;
+    dyn_cfg.max_echoes_per_beam = 1;
+    dyn_cfg.firing_table = {
+        {0, 0.0f, 0.0f, 0.00f},
+        {1, 0.0f, 0.0f, 0.05f},
+        {2, 0.0f, 0.0f, 0.10f},
+    };
+
+    std::vector<Vec3f> npc_vels{{-20.0f, 0.0f, 0.0f}};
+    std::vector<Vec3f> npc_ang_vels{{0.0f, 0.0f, 0.0f}};
+    LidarScanOutput dyn_scan;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), dyn_cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), npc_vels, npc_ang_vels,
+                                         DynamicSurfaceState{}, MakeIdealHeader("lidar_dyn_npc", 3),
+                                         13, dyn_scan, nullptr, &err))
+        << err;
+    ASSERT_EQ(dyn_scan.points.size(), 3u);
+    EXPECT_NEAR(dyn_scan.points[0].range_m, 22.0f, 0.05f);
+    EXPECT_NEAR(dyn_scan.points[1].range_m, 21.0f, 0.05f);
+    EXPECT_NEAR(dyn_scan.points[2].range_m, 20.0f, 0.05f);
+
+    scene.Destroy(&vk_);
+}
+
+// ============================================================================
+// 12. [T5-1] LiDAR Rain Volumetric Backscatter Clutter & Wet-Road Grazing Dropout
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuLidarRainBackscatterClutterAndWetRoadGrazingDropout) {
+    // Part A: Rain volumetric backscatter clutter & optical attenuation against a 25 m concrete wall.
+    std::vector<PhotorealMeshInput> wall_meshes{
+        {1u, MakeBoxMesh({25.0f, -15.0f, -8.0f}, {25.2f, 15.0f, 8.0f},
+                         BuiltinMaterialId::kConcrete, SemanticClassId::kBuilding)},
+    };
+    std::vector<PhotorealInstanceInput> wall_insts{
+        {1u, 610u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+    StandaloneRangingScene wall_scene;
+    std::string err;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, wall_meshes, wall_insts,
+                                                               wall_scene, &err))
+        << err;
+
+    LidarConfig rain_cfg;
+    rain_cfg.sensor_id = "lidar_rain";
+    rain_cfg.wavelength_nm = 905.0f;
+    rain_cfg.tx_energy_j = 10.0f;
+    rain_cfg.system_constant_k = 1.0f;
+    rain_cfg.detection_threshold = 1e-5f;
+    rain_cfg.max_echoes_per_beam = 2;
+    for (uint16_t i = 0; i < 256; ++i) {
+        float az = -0.30f + 0.60f * static_cast<float>(i) / 255.0f;
+        rain_cfg.firing_table.push_back({static_cast<uint16_t>(i % 16), az, 0.0f, 0.0f});
+    }
+
+    DynamicSurfaceState dry_env{};
+    DynamicSurfaceState rain_env{};
+    rain_env.rain_rate_mmph = 60.0f;
+    rain_env.wetness = 0.85f;
+
+    LidarScanOutput dry_scan, rain_scan;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(wall_scene.Bindings(), rain_cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), dry_env,
+                                         MakeIdealHeader("lidar_rain", 1), 101, dry_scan,
+                                         nullptr, &err))
+        << err;
+    EXPECT_EQ(pipeline_.LastLidarRainClutterCount(), 0u);
+
+    ASSERT_TRUE(pipeline_.TraceLidarScan(wall_scene.Bindings(), rain_cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), rain_env,
+                                         MakeIdealHeader("lidar_rain", 2), 101, rain_scan,
+                                         nullptr, &err))
+        << err;
+
+    EXPECT_GT(pipeline_.LastLidarRainClutterCount(), 10u)
+        << "Heavy 60 mm/h rain must generate stochastic volumetric Mie backscatter clutter returns";
+
+    double dry_wall_e = 0.0, rain_wall_e = 0.0;
+    size_t dry_wall_n = 0, rain_wall_n = 0, clutter_pts = 0;
+    for (const auto& pt : dry_scan.points) {
+        if (pt.hit_entity.id == 610u) {
+            dry_wall_e += pt.rx_energy;
+            ++dry_wall_n;
+        }
+    }
+    for (const auto& pt : rain_scan.points) {
+        if (pt.hit_entity.id == 610u) {
+            rain_wall_e += pt.rx_energy;
+            ++rain_wall_n;
+        } else if (pt.hit_entity.id == 0u && pt.range_m < 24.5f) {
+            ++clutter_pts;
+        }
+    }
+    ASSERT_GT(dry_wall_n, 200u);
+    ASSERT_GT(rain_wall_n, 200u);
+    EXPECT_GT(clutter_pts, 10u);
+    EXPECT_LT(rain_wall_e / static_cast<double>(rain_wall_n),
+              (dry_wall_e / static_cast<double>(dry_wall_n)) * 0.60)
+        << "Rain optical extinction must measurably attenuate 25 m wall returns";
+    wall_scene.Destroy(&vk_);
+
+    // Part B: Wet-asphalt grazing-angle Fresnel specular dropout.
+    // Flat horizontal asphalt road at z = 0.0, sensor mounted at z = 1.6 m.
+    std::vector<PhotorealMeshInput> road_meshes{
+        {1u, MakeBoxMesh({0.0f, -15.0f, -0.2f}, {90.0f, 15.0f, 0.0f},
+                         BuiltinMaterialId::kAsphalt, SemanticClassId::kRoad)},
+    };
+    std::vector<PhotorealInstanceInput> road_insts{
+        {1u, 611u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+    StandaloneRangingScene road_scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, road_meshes, road_insts,
+                                                               road_scene, &err))
+        << err;
+
+    LidarConfig road_cfg;
+    road_cfg.sensor_id = "lidar_wet_road";
+    road_cfg.wavelength_nm = 905.0f;
+    road_cfg.tx_energy_j = 1.0f;
+    road_cfg.system_constant_k = 1.0f;
+    road_cfg.detection_threshold = 2.0e-6f;  // Calibrated so dry grazing hits pass, wet Fresnel hits drop out
+    road_cfg.max_echoes_per_beam = 1;
+    // Grazing downward elevation angles: -2.0 deg to -6.5 deg (incidence angle 83.5 to 88.0 deg).
+    for (uint16_t i = 0; i < 64; ++i) {
+        float el_deg = -2.0f - 4.5f * static_cast<float>(i) / 63.0f;
+        road_cfg.firing_table.push_back({i, 0.0f, el_deg * kPiF / 180.0f, 0.0f});
+    }
+
+    Transform3f ego_road = Transform3f::Identity();
+    ego_road.translation = {0.0f, 0.0f, 1.6f};
+
+    DynamicSurfaceState wet_only_env{};
+    wet_only_env.wetness = 1.0f;
+    wet_only_env.rain_rate_mmph = 0.0f;
+
+    LidarScanOutput dry_road_scan, wet_road_scan;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(road_scene.Bindings(), road_cfg, ego_road, ego_road,
+                                         dry_env, MakeIdealHeader("lidar_wet_road", 1), 201,
+                                         dry_road_scan, nullptr, &err))
+        << err;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(road_scene.Bindings(), road_cfg, ego_road, ego_road,
+                                         wet_only_env, MakeIdealHeader("lidar_wet_road", 2), 201,
+                                         wet_road_scan, nullptr, &err))
+        << err;
+
+    ASSERT_GT(dry_road_scan.points.size(), 40u);
+    EXPECT_LT(wet_road_scan.points.size(), dry_road_scan.points.size() / 2u)
+        << "Wet-asphalt grazing Fresnel reflection must cause severe specular dropout at steep angles";
+
+    double dry_e_sum = 0.0, wet_e_sum = 0.0;
+    for (const auto& pt : dry_road_scan.points) dry_e_sum += pt.rx_energy;
+    for (const auto& pt : wet_road_scan.points) wet_e_sum += pt.rx_energy;
+    EXPECT_LT(wet_e_sum, dry_e_sum * 0.15)
+        << "Total wet grazing return energy must drop sharply due to water-film Fresnel reflection";
+    road_scene.Destroy(&vk_);
+}
+
+// ============================================================================
+// 13. [T5-1] Retroreflective Blooming, Saturation Range-Walk & Dynamic glTF PBR
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuLidarRetroreflectiveBloomingRangeWalkAndDynamicPbr) {
+    // Narrow retroreflective sign at x = 10.0 m, y in [-0.25, +0.25] (az in [-0.025, +0.025] rad).
+    // Also place an alpha-masked dynamic glTF fence (mat_id = 32) at x = -10 m in front of a wall at -18 m.
+    MeshMaterialPbr alpha_fence{};
+    alpha_fence.name = "chainlink_fence";
+    alpha_fence.base_color_factor = {0.6f, 0.6f, 0.6f, 1.0f};
+    alpha_fence.metallic_factor = 0.7f;
+    alpha_fence.roughness_factor = 0.4f;
+    alpha_fence.alpha_mode = AlphaMode::kMask;
+    alpha_fence.alpha_cutoff = 0.5f;
+
+    std::string err;
+    ASSERT_TRUE(pipeline_.RegisterDynamicPbrMaterial(32u, alpha_fence, DynamicSurfaceState{}, &err))
+        << err;
+
+    std::vector<PhotorealMeshInput> meshes{
+        {1u, MakeBoxMesh({10.0f, -0.25f, -1.0f}, {10.05f, 0.25f, 1.0f},
+                         BuiltinMaterialId::kRetroreflectiveSign, SemanticClassId::kTrafficSign)},
+        {2u, MakeBoxMesh({-10.05f, -3.0f, -2.0f}, {-10.0f, 3.0f, 2.0f},
+                         32u, SemanticClassId::kGuardrail), {alpha_fence}},
+        {3u, MakeBoxMesh({-18.2f, -4.0f, -3.0f}, {-18.0f, 4.0f, 3.0f},
+                         BuiltinMaterialId::kConcrete, SemanticClassId::kBuilding)},
+    };
+    std::vector<PhotorealInstanceInput> instances{
+        {1u, 621u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {2u, 622u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {3u, 623u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+
+    StandaloneRangingScene scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, meshes, instances, scene, &err))
+        << err;
+
+    // Horizontal sweep across the retroreflective sign: beams near center hit sign; adjacent beams miss sign edge.
+    LidarConfig cfg;
+    cfg.sensor_id = "lidar_retro";
+    cfg.wavelength_nm = 905.0f;
+    cfg.tx_energy_j = 100.0f;      // High pulse energy so retroreflective sign strongly saturates detector
+    cfg.system_constant_k = 1.0f;
+    cfg.saturation_energy = 1.0f;  // Overdrive ~ 6.85x => negative range-walk bias + adjacent-beam blooming
+    cfg.detection_threshold = 1e-5f;
+    cfg.max_echoes_per_beam = 2;
+    for (uint16_t i = 0; i < 15; ++i) {
+        float az = -0.105f + 0.015f * static_cast<float>(i);
+        cfg.firing_table.push_back({0, az, 0.0f, 0.0f});
+    }
+
+    LidarScanOutput retro_scan;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), DynamicSurfaceState{},
+                                         MakeIdealHeader("lidar_retro", 1), 301, retro_scan,
+                                         nullptr, &err))
+        << err;
+
+    size_t saturated_walked = 0;
+    for (const auto& pt : retro_scan.points) {
+        if (pt.hit_entity.id == 621u && pt.saturated && pt.echo_index == 0u) {
+            // Leading-edge saturation range-walk shifts measured range closer than true 10.0 m.
+            EXPECT_LT(pt.range_m, 9.96f) << "Saturated retroreflector must exhibit negative range-walk bias";
+            EXPECT_GT(pt.range_m, 9.70f);
+            ++saturated_walked;
+        }
+    }
+    EXPECT_GE(saturated_walked, 3u) << "Expected saturated beams directly on retroreflective sign";
+    EXPECT_GE(pipeline_.LastLidarBloomCount(), 2u)
+        << "Expected adjacent-beam blooming crosstalk halo points outside both edges of the retroreflective sign";
+
+    // Alpha-masked dynamic PBR fence (mat_id=32) at -X: some beams hit fence, some penetrate straight to wall at 18 m!
+    LidarConfig fence_cfg;
+    fence_cfg.sensor_id = "lidar_alpha_fence";
+    fence_cfg.tx_energy_j = 10.0f;
+    fence_cfg.saturation_energy = 100.0f;
+    fence_cfg.max_echoes_per_beam = 1;  // Single-echo mode proves candidate alpha-test penetration!
+    for (uint16_t i = 0; i < 64; ++i) {
+        float az = kPiF - 0.12f + 0.24f * static_cast<float>(i) / 63.0f;
+        fence_cfg.firing_table.push_back({i, az, 0.0f, 0.0f});
+    }
+    LidarScanOutput fence_scan;
+    ASSERT_TRUE(pipeline_.TraceLidarScan(scene.Bindings(), fence_cfg, Transform3f::Identity(),
+                                         Transform3f::Identity(), DynamicSurfaceState{},
+                                         MakeIdealHeader("lidar_alpha_fence", 2), 302, fence_scan,
+                                         nullptr, &err))
+        << err;
+    size_t fence_hits = 0, wall_penetrations = 0;
+    for (const auto& pt : fence_scan.points) {
+        if (pt.hit_entity.id == 622u) ++fence_hits;
+        if (pt.hit_entity.id == 623u) ++wall_penetrations;
+    }
+    EXPECT_GT(fence_hits, 5u) << "Expected some rays to hit alpha-masked fence";
+    EXPECT_GT(wall_penetrations, 5u) << "Expected some rays to penetrate alpha-masked fence via candidate traversal";
+
+    scene.Destroy(&vk_);
+}
+
+// ============================================================================
+// 14. [T5-2] Radar Resolution-Derived Clustering Separates Adjacent-Lane Vehicles at 30 m
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuRadarClusteringSeparatesAdjacentLaneVehiclesAt30m) {
+    // Two standard-width vehicles (width 1.8 m) at x = 30.0 m in adjacent 3.5 m lanes:
+    //   Vehicle A at (30.0, 0.0, 0.75) -> az ~ 0.000 rad
+    //   Vehicle B at (30.0, 3.5, 0.75) -> az ~ +0.116 rad (~6.65 deg)
+    // Identical range and velocity; previously merged by hardcoded kAzimuthGateRad = 0.20 (11.5 deg)!
+    std::vector<PhotorealMeshInput> meshes{
+        {1u, MakeBoxMesh({-2.2f, -0.9f, -0.75f}, {2.2f, 0.9f, 0.75f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+    };
+    Transform3f pose_a = Transform3f::Identity();
+    pose_a.translation = {30.0f, 0.0f, 0.75f};
+    Transform3f pose_b = Transform3f::Identity();
+    pose_b.translation = {30.0f, 3.5f, 0.75f};
+
+    std::vector<PhotorealInstanceInput> instances{
+        {1u, 701u, pose_a, {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {1u, 702u, pose_b, {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+
+    StandaloneRangingScene scene;
+    std::string err;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, meshes, instances, scene, &err))
+        << err;
+
+    pipeline_.SetRadarGridResolution(128, 16);
+    RadarConfig rcfg;
+    rcfg.sensor_id = "radar_adj_lane";
+    rcfg.horizontal_fov_rad = 120.0f * kPiF / 180.0f;
+    rcfg.vertical_fov_rad = 20.0f * kPiF / 180.0f;
+    rcfg.min_range_m = 0.5f;
+    rcfg.max_range_m = 150.0f;
+    rcfg.reference_tx_gain_db = 50.0f;
+    rcfg.min_intensity_db = -60.0f;
+    rcfg.azimuth_noise_stddev_rad = 0.005f;
+
+    ActorSnapshot ego{};
+    ego.entity = EntityId{1, 1};
+    ego.pose.translation = {0.0f, 0.0f, 0.5f};
+
+    std::vector<Vec3f> vels{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
+    RadarFrameOutput frame1;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(scene.Bindings(), rcfg, ego, vels,
+                                          DynamicSurfaceState{}, MakeIdealHeader("radar_adj_lane", 1),
+                                          401, frame1, nullptr, &err))
+        << err;
+
+    // Verify exact separation into 2 distinct clusters (one per adjacent lane) with zero Doppler help.
+    EXPECT_EQ(frame1.detections.size(), 2u)
+        << "Adjacent-lane vehicles at 30 m (6.65 deg apart) must NOT merge into one cluster";
+
+    bool found_lane0 = false, found_lane1 = false;
+    for (size_t i = 0; i < frame1.detections.size(); ++i) {
+        const auto& d = frame1.detections[i];
+        const auto& m = pipeline_.LastRadarClusterMeta()[i];
+        if (m.target_instance_id == 701u && std::abs(d.azimuth_rad) < 0.03f) {
+            found_lane0 = true;
+        }
+        if (m.target_instance_id == 702u && std::abs(d.azimuth_rad - std::atan2(3.5f, 27.8f)) < 0.03f) {
+            found_lane1 = true;
+        }
+    }
+    EXPECT_TRUE(found_lane0) << "Expected distinct detection for ego-lane vehicle (id=701)";
+    EXPECT_TRUE(found_lane1) << "Expected distinct detection for adjacent-lane vehicle (id=702)";
+
+    // Verify compact GPU readback & descriptor set caching across consecutive frames.
+    EXPECT_EQ(pipeline_.LastRadarCompactCount(), pipeline_.LastRawRadarHits().size());
+    EXPECT_EQ(pipeline_.LastRadarReadbackBytes(),
+              16u + static_cast<VkDeviceSize>(pipeline_.LastRadarCompactCount()) * sizeof(GpuRadarHit));
+
+    const uint64_t radar_desc_updates_1 = pipeline_.RadarDescriptorUpdateCount();
+    RadarFrameOutput frame2;
+    EXPECT_TRUE(pipeline_.TraceRadarFrame(scene.Bindings(), rcfg, ego, vels,
+                                          DynamicSurfaceState{}, MakeIdealHeader("radar_adj_lane", 2),
+                                          402, frame2, nullptr, &err))
+        << err;
+    EXPECT_EQ(pipeline_.RadarDescriptorUpdateCount(), radar_desc_updates_1);
+    EXPECT_EQ(frame2.detections.size(), 2u);
+
+    scene.Destroy(&vk_);
+}
+
+// ============================================================================
+// 15. [T5-2] Radar Power-Scaling Invariance Under Doubled Ray Grid Density
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuRadarIntensityInvariantToRayGridDensity) {
+    // Extended metallic vehicle target at x = 22.0 m.
+    std::vector<PhotorealMeshInput> meshes{
+        {1u, MakeBoxMesh({21.0f, -1.2f, -0.5f}, {23.0f, 1.2f, 1.5f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+    };
+    std::vector<PhotorealInstanceInput> instances{
+        {1u, 711u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+    StandaloneRangingScene scene;
+    std::string err;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, meshes, instances, scene, &err))
+        << err;
+
+    RadarConfig rcfg;
+    rcfg.sensor_id = "radar_density";
+    rcfg.horizontal_fov_rad = 120.0f * kPiF / 180.0f;
+    rcfg.vertical_fov_rad = 20.0f * kPiF / 180.0f;
+    rcfg.min_range_m = 0.5f;
+    rcfg.max_range_m = 150.0f;
+    rcfg.reference_tx_gain_db = 50.0f;
+    rcfg.min_intensity_db = -60.0f;
+
+    ActorSnapshot ego{};
+    ego.entity = EntityId{1, 1};
+    ego.pose.translation = {0.0f, 0.0f, 0.5f};
+
+    // Grid 1: 128 x 16
+    pipeline_.SetRadarGridResolution(128, 16);
+    RadarFrameOutput f_128x16;
+    EXPECT_TRUE(pipeline_.TraceRadarFrame(scene.Bindings(), rcfg, ego, {{0, 0, 0}},
+                                          DynamicSurfaceState{}, MakeIdealHeader("radar_density", 1),
+                                          501, f_128x16, nullptr, &err))
+        << err;
+    EXPECT_EQ(f_128x16.detections.size(), 1u);
+    const size_t hits_128x16 = pipeline_.LastRawRadarHits().size();
+    const float db_128x16 = f_128x16.detections.empty() ? -999.0f : f_128x16.detections[0].intensity_db;
+
+    // Grid 2: 256 x 16 (2x azimuth ray density -> old bug inflated +3.0 dB!)
+    pipeline_.SetRadarGridResolution(256, 16);
+    RadarFrameOutput f_256x16;
+    EXPECT_TRUE(pipeline_.TraceRadarFrame(scene.Bindings(), rcfg, ego, {{0, 0, 0}},
+                                          DynamicSurfaceState{}, MakeIdealHeader("radar_density", 2),
+                                          501, f_256x16, nullptr, &err))
+        << err;
+    EXPECT_EQ(f_256x16.detections.size(), 1u);
+    const size_t hits_256x16 = pipeline_.LastRawRadarHits().size();
+    const float db_256x16 = f_256x16.detections.empty() ? -999.0f : f_256x16.detections[0].intensity_db;
+
+    // Grid 3: 256 x 32 (4x total ray density -> old bug inflated +6.0 dB!)
+    pipeline_.SetRadarGridResolution(256, 32);
+    RadarFrameOutput f_256x32;
+    EXPECT_TRUE(pipeline_.TraceRadarFrame(scene.Bindings(), rcfg, ego, {{0, 0, 0}},
+                                          DynamicSurfaceState{}, MakeIdealHeader("radar_density", 3),
+                                          501, f_256x32, nullptr, &err))
+        << err;
+    EXPECT_EQ(f_256x32.detections.size(), 1u);
+    const size_t hits_256x32 = pipeline_.LastRawRadarHits().size();
+    const float db_256x32 = f_256x32.detections.empty() ? -999.0f : f_256x32.detections[0].intensity_db;
+
+    EXPECT_GT(hits_256x16, hits_128x16);
+    EXPECT_GT(hits_256x32, hits_256x16);
+    EXPECT_NEAR(db_256x16, db_128x16, 1.0f)
+        << "Doubling azimuth ray density must NOT inflate reported dB intensity by +3 dB";
+    EXPECT_NEAR(db_256x32, db_128x16, 1.0f)
+        << "Quadrupling ray grid density must NOT inflate reported dB intensity by +6 dB";
+    EXPECT_NEAR(db_256x32, db_256x16, 0.5f)
+        << "Doubling elevation ray density must remain tightly invariant";
+
+    scene.Destroy(&vk_);
+}
+
+// ============================================================================
+// 16. [T5-2] Dry-Road 3-Bounce Multipath, Wheel/Pedestrian Micro-Doppler & Doppler Wrapping
+// ============================================================================
+
+TEST_F(GpuRangingTestFixture, GpuRadarThreeBounceDryRoadMultipathMicroDopplerAndDynamicPbr) {
+    std::string err;
+
+    // Part A: Dry-asphalt 3-bounce ground -> underbody -> ground (and occluded rear vehicle) multipath.
+    // Dry asphalt (wetness = 0.0) MUST reflect at 77 GHz (fixing old spec = 0.20 <= 0.25 cutoff!).
+    // Road at z = 0.0; Lead car underbody raised at z in [0.45, 1.5], x in [10, 14];
+    // Occluded second car behind lead car at x in [20, 24], z in [0.1, 1.5].
+    std::vector<PhotorealMeshInput> mp3_meshes{
+        {1u, MakeBoxMesh({0.0f, -10.0f, -0.2f}, {35.0f, 10.0f, 0.0f},
+                         BuiltinMaterialId::kAsphalt, SemanticClassId::kRoad)},
+        {2u, MakeBoxMesh({10.0f, -1.5f, 0.45f}, {14.0f, 1.5f, 1.6f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+        {3u, MakeBoxMesh({20.0f, -1.5f, 0.10f}, {24.0f, 1.5f, 1.6f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+    };
+    std::vector<PhotorealInstanceInput> mp3_insts{
+        {1u, 801u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {2u, 802u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {3u, 803u, Transform3f::Identity(), {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+    StandaloneRangingScene mp3_scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, mp3_meshes, mp3_insts,
+                                                               mp3_scene, &err))
+        << err;
+
+    pipeline_.SetRadarGridResolution(96, 32);
+    pipeline_.SetRadarSpecularThreshold(0.25f);  // Even at 0.25, calibrated dry asphalt (>0.42) bounces!
+
+    RadarConfig rcfg;
+    rcfg.sensor_id = "radar_3bounce";
+    rcfg.horizontal_fov_rad = 60.0f * kPiF / 180.0f;
+    rcfg.vertical_fov_rad = 24.0f * kPiF / 180.0f;
+    rcfg.min_range_m = 0.5f;
+    rcfg.max_range_m = 120.0f;
+    rcfg.reference_tx_gain_db = 60.0f;
+    rcfg.min_intensity_db = -60.0f;
+
+    ActorSnapshot ego{};
+    ego.entity = EntityId{1, 1};
+    ego.pose.translation = {0.0f, 0.0f, 0.55f};
+
+    DynamicSurfaceState dry_env{};  // wetness = 0.0 (completely dry asphalt!)
+    RadarFrameOutput mp3_frame;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(mp3_scene.Bindings(), rcfg, ego,
+                                          {{0, 0, 0}, {-5, 0, 0}, {-8, 0, 0}},
+                                          dry_env, MakeIdealHeader("radar_3bounce", 1),
+                                          601, mp3_frame, nullptr, &err))
+        << err;
+
+    size_t three_bounce_hits = 0;
+    for (const auto& h : pipeline_.LastRawRadarHits()) {
+        if (h.meta[1] == 2u) {
+            ++three_bounce_hits;
+        }
+    }
+    EXPECT_GT(three_bounce_hits, 0u)
+        << "Expected 3-bounce dry-asphalt ground-underbody-ground multipath hits";
+    mp3_scene.Destroy(&vk_);
+
+    // Part B: Wheel-rotation micro-Doppler spread on moving vehicle & limb-swing on moving pedestrian.
+    std::vector<PhotorealMeshInput> md_meshes{
+        {1u, MakeBoxMesh({-2.0f, -1.0f, 0.0f}, {2.0f, 1.0f, 1.5f},
+                         BuiltinMaterialId::kCarPaint, SemanticClassId::kVehicle)},
+        {2u, MakeBoxMesh({-0.3f, -0.35f, 0.0f}, {0.3f, 0.35f, 1.75f},
+                         BuiltinMaterialId::kPedestrianRubber, SemanticClassId::kPedestrian)},
+    };
+    Transform3f car_tf = Transform3f::Identity();
+    car_tf.translation = {14.0f, -3.5f, 0.0f};
+    Transform3f ped_tf = Transform3f::Identity();
+    ped_tf.translation = {14.0f, 3.5f, 0.0f};
+    std::vector<PhotorealInstanceInput> md_insts{
+        {1u, 811u, car_tf, {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+        {2u, 812u, ped_tf, {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+    };
+    StandaloneRangingScene md_scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(&vk_, md_meshes, md_insts,
+                                                               md_scene, &err))
+        << err;
+
+    pipeline_.SetRadarGridResolution(128, 32);
+    RadarFrameOutput md_frame;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(md_scene.Bindings(), rcfg, ego,
+                                          {{-12.0f, 0.0f, 0.0f}, {-1.8f, 0.0f, 0.0f}},
+                                          dry_env, MakeIdealHeader("radar_micro_doppler2", 2),
+                                          602, md_frame, nullptr, &err))
+        << err;
+
+    float car_min_v = 1e9f, car_max_v = -1e9f;
+    float ped_min_v = 1e9f, ped_max_v = -1e9f;
+    for (const auto& h : pipeline_.LastRawRadarHits()) {
+        if (h.meta[1] != 0u) continue;
+        if (h.meta[2] == 811u) {
+            car_min_v = std::min(car_min_v, h.range_az_el_vel[3]);
+            car_max_v = std::max(car_max_v, h.range_az_el_vel[3]);
+        } else if (h.meta[2] == 812u) {
+            ped_min_v = std::min(ped_min_v, h.range_az_el_vel[3]);
+            ped_max_v = std::max(ped_max_v, h.range_az_el_vel[3]);
+        }
+    }
+    EXPECT_GT(car_max_v - car_min_v, 6.0f)
+        << "Moving vehicle must exhibit wheel-rotation micro-Doppler velocity spread";
+    EXPECT_GT(ped_max_v - ped_min_v, 1.5f)
+        << "Moving pedestrian must exhibit limb-swing micro-Doppler velocity spread";
+
+    // Part C: Unambiguous Doppler velocity wrapping & dynamic glTF PBR radar RCS (>= 32).
+    GpuRadarSim2RealConfig wrap_s2r = pipeline_.RadarSim2RealConfig();
+    wrap_s2r.v_max_unambiguous_mps = 25.0f;
+    wrap_s2r.enable_micro_doppler = false;
+    pipeline_.SetRadarSim2RealConfig(wrap_s2r);
+
+    RadarFrameOutput wrap_vel_frame;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(md_scene.Bindings(), rcfg, ego,
+                                          {{-40.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}},
+                                          dry_env, MakeIdealHeader("radar_wrap_vel", 3),
+                                          603, wrap_vel_frame, nullptr, &err))
+        << err;
+    bool saw_wrapped_car = false;
+    for (size_t i = 0; i < wrap_vel_frame.detections.size(); ++i) {
+        if (pipeline_.LastRadarClusterMeta()[i].target_instance_id == 811u) {
+            // -40 m/s wrapped modulo 50 m/s into [-25, +25] => +10 m/s (with cos(az) ~ 0.96 -> ~+10 m/s).
+            EXPECT_GT(wrap_vel_frame.detections[i].radial_velocity_mps, 5.0f);
+            EXPECT_LT(wrap_vel_frame.detections[i].radial_velocity_mps, 15.0f);
+            saw_wrapped_car = true;
+        }
+    }
+    EXPECT_TRUE(saw_wrapped_car) << "Expected Doppler-wrapped detection for -40 m/s target with v_max=25 m/s";
+
+    // Restore default Sim2Real config and verify dynamic glTF PBR mat_id >= 32 RCS differentiation.
+    pipeline_.SetRadarSim2RealConfig(GpuRadarSim2RealConfig{});
+    md_scene.Destroy(&vk_);
+
+    MeshMaterialPbr dyn_metal{};
+    dyn_metal.metallic_factor = 0.95f;
+    dyn_metal.roughness_factor = 0.15f;
+    MeshMaterialPbr dyn_rough_dielectric{};
+    dyn_rough_dielectric.metallic_factor = 0.0f;
+    dyn_rough_dielectric.roughness_factor = 0.95f;
+    ASSERT_TRUE(pipeline_.RegisterDynamicPbrMaterial(35u, dyn_metal, dry_env, &err)) << err;
+    ASSERT_TRUE(pipeline_.RegisterDynamicPbrMaterial(36u, dyn_rough_dielectric, dry_env, &err)) << err;
+
+    std::vector<PhotorealMeshInput> pbr_meshes{
+        {1u, MakeBoxMesh({-0.5f, -0.8f, -0.8f}, {0.5f, 0.8f, 0.8f}, 35u, SemanticClassId::kVehicle)},
+        {2u, MakeBoxMesh({-0.5f, -0.8f, -0.8f}, {0.5f, 0.8f, 0.8f}, 36u, SemanticClassId::kBuilding)},
+    };
+    Transform3f p1 = Transform3f::Identity();
+    p1.translation = {20.0f, -3.5f, 0.55f};
+    Transform3f p2 = Transform3f::Identity();
+    p2.translation = {20.0f, 3.5f, 0.55f};
+    StandaloneRangingScene pbr_scene;
+    ASSERT_TRUE(GpuRangingSensorPipeline::BuildStandaloneScene(
+        &vk_, pbr_meshes,
+        {{1u, 821u, p1, {1, 1, 1}, 0u, 0u, {}, 0xFFu},
+         {2u, 822u, p2, {1, 1, 1}, 0u, 0u, {}, 0xFFu}},
+        pbr_scene, &err))
+        << err;
+
+    RadarFrameOutput pbr_frame;
+    ASSERT_TRUE(pipeline_.TraceRadarFrame(pbr_scene.Bindings(), rcfg, ego, {{0, 0, 0}, {0, 0, 0}},
+                                          dry_env, MakeIdealHeader("radar_dyn_pbr", 4),
+                                          604, pbr_frame, nullptr, &err))
+        << err;
+    float metal_db = -999.0f, rough_db = -999.0f;
+    for (size_t i = 0; i < pbr_frame.detections.size(); ++i) {
+        if (pipeline_.LastRadarClusterMeta()[i].target_instance_id == 821u) {
+            metal_db = pbr_frame.detections[i].intensity_db;
+        }
+        if (pipeline_.LastRadarClusterMeta()[i].target_instance_id == 822u) {
+            rough_db = pbr_frame.detections[i].intensity_db;
+        }
+    }
+    EXPECT_GT(metal_db, rough_db + 12.0f)
+        << "Dynamic glTF metallic material (mat_id=35) must yield much stronger 77 GHz RCS than rough dielectric (mat_id=36)";
+    pbr_scene.Destroy(&vk_);
 }
 
 }  // namespace
