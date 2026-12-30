@@ -485,6 +485,7 @@ private:
     uint32_t photoreal_npc_sedan_mesh_id_ = 0;
     bool photoreal_scene_uploaded_ = false;
     bool photoreal_ddgi_initialized_ = false;
+    Vec3f photoreal_last_ddgi_ego_pos_{0.0f, 0.0f, 0.0f};
     std::optional<RationalTime> photoreal_last_tlas_sync_time_;
     std::optional<RationalTime> photoreal_last_ddgi_sync_time_;
 #endif

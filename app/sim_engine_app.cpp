@@ -2632,12 +2632,13 @@ void SimEngineApp::FlushPhotorealCameraBatch(RationalTime t) {
     }
 
     double ddgi_gpu_ms = 0.0;
-    if (!photoreal_ddgi_initialized_ || !photoreal_last_ddgi_sync_time_.has_value() ||
-        *photoreal_last_ddgi_sync_time_ != t) {
+    const float ddgi_move_dist = (ego_snap.pose.translation - photoreal_last_ddgi_ego_pos_).Length();
+    if (!photoreal_ddgi_initialized_ || ddgi_move_dist >= 2.5f) {
         std::string ddgi_err;
         if (photoreal_renderer_->UpdateDdgiProbes(
                 ego_snap.pose.translation, !photoreal_ddgi_initialized_, &ddgi_gpu_ms, &ddgi_err)) {
             photoreal_ddgi_initialized_ = true;
+            photoreal_last_ddgi_ego_pos_ = ego_snap.pose.translation;
             photoreal_last_ddgi_sync_time_ = t;
         }
     }
@@ -3983,12 +3984,13 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
             photoreal_last_tlas_sync_time_ = t;
         }
         double ddgi_gpu_ms = 0.0;
-        if (!photoreal_ddgi_initialized_ || !photoreal_last_ddgi_sync_time_.has_value() ||
-            *photoreal_last_ddgi_sync_time_ != t) {
+        const float ddgi_move_dist = (ego_snap.pose.translation - photoreal_last_ddgi_ego_pos_).Length();
+        if (!photoreal_ddgi_initialized_ || ddgi_move_dist >= 2.5f) {
             std::string ddgi_err;
             if (photoreal_renderer_->UpdateDdgiProbes(
                     ego_snap.pose.translation, !photoreal_ddgi_initialized_, &ddgi_gpu_ms, &ddgi_err)) {
                 photoreal_ddgi_initialized_ = true;
+                photoreal_last_ddgi_ego_pos_ = ego_snap.pose.translation;
                 photoreal_last_ddgi_sync_time_ = t;
             }
         }

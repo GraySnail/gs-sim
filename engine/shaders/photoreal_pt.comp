@@ -1141,8 +1141,9 @@ vec3 EvaluateDirectBrdf(SurfaceEval m, vec3 V, vec3 L) {
     return result;
 }
 
-// Soft area-light sun shadow ray (jittered cone around sun_dir, with Alpha-Test cutout support).
-float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backlit, inout uint seed) {
+// Soft area-light sun shadow ray (jittered cone around sun_dir, with Alpha-Test cutout on primary hits
+// and pure-hardware opaque early-exit on secondary GI bounces).
+float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backlit, bool fast_opaque, inout uint seed) {
     if (ubo.sun_dir_intensity.w <= 0.001) {
         return 0.0;
     }
@@ -1164,12 +1165,14 @@ float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backli
     vec3 ray_orig = (side > 0.0) ? (hit_pos + geom_N * 0.015) : (hit_pos + jittered_L * 2.4);
     float backlit_att = (side > 0.0) ? 1.0 : 0.65;
 
+    uint rflags = gl_RayFlagsTerminateOnFirstHitEXT | (fast_opaque ? gl_RayFlagsOpaqueEXT : 0u);
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, topLevelAS,
-                          gl_RayFlagsTerminateOnFirstHitEXT,
+                          rflags,
                           mask, ray_orig, 0.008, jittered_L, ubo.clip_planes.y);
     while (rayQueryProceedEXT(rq)) {
-        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+        if (!fast_opaque &&
+            rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             if (TestCandidateAlpha(rq)) {
                 rayQueryConfirmIntersectionEXT(rq);
             }
@@ -1573,6 +1576,7 @@ void main() {
         float primary_prev_depth = 0.0;
         bool primary_can_demod = false;
         bool valid_pixel = false;
+        float primary_contact_ao = 1.0;
 
         // Analytical primary pixel ray cone angular spread (rad / pixel).
         float cone_spread = (ubo.cam_flags.x == 1u)
@@ -1720,7 +1724,7 @@ void main() {
                     primary_can_demod = (mat.metallic < 0.65 && mat.transmission < 0.1 && em_mag < 0.04);
                 }
 
-                // Physical Rayleigh + Mie Aerial Perspective on primary AND reflected/transmitted rays.
+                // Physical Rayleigh + Mie Aerial Perspective (skip 2K HDRI horizon lookup on near/secondary hits).
                 vec3 fog_trans = vec3(1.0);
                 vec3 fog_inscatter = vec3(0.0);
                 if (fog_density > 1e-6) {
@@ -1728,18 +1732,30 @@ void main() {
                     float optical_d = fog_density * t_hit * mix(0.65, 1.0, height_atten);
                     float tr = exp(-optical_d);
                     fog_trans = vec3(tr);
-                    vec3 horizon_col = SampleHdriEnvironment(normalize(vec3(rd.x, rd.y, max(rd.z, 0.06))), false);
-                    horizon_col = ClampRadianceLuminance(horizon_col, 1.5);
-                    // Mie forward-scattering solar aureole along distant urban corridors.
-                    float sun_align = max(dot(rd, sun_dir), 0.0);
-                    vec3 mie_glow = sun_rad * (0.045 * pow(sun_align, 6.0));
-                    fog_inscatter = (mix(horizon_col, ubo.haze_color_emissive.rgb, 0.42) + mie_glow) * (1.0 - tr);
+                    float scatter_w = 1.0 - tr;
+                    if (scatter_w > 1e-4) {
+                        vec3 base_haze = ubo.haze_color_emissive.rgb;
+                        if (bounce == 0u && scatter_w > 0.005) {
+                            vec3 horizon_col = SampleHdriEnvironment(normalize(vec3(rd.x, rd.y, max(rd.z, 0.06))), false);
+                            horizon_col = ClampRadianceLuminance(horizon_col, 1.5);
+                            base_haze = mix(horizon_col, base_haze, 0.42);
+                        }
+                        float sun_align = max(dot(rd, sun_dir), 0.0);
+                        vec3 mie_glow = sun_rad * (0.045 * pow(sun_align, 6.0));
+                        fog_inscatter = (base_haze + mie_glow) * scatter_w;
+                    }
                 }
 
-                // Short-range Contact AO grounding on primary diffuse surfaces (tires, curbs, lamps, walls).
+                // Short-range Contact AO grounding on near-field (< 35m) primary diffuse surfaces:
+                // traced once per pixel (s == 0) and reused across SPP samples (SVGF smooths temporally).
                 float contact_ao = 1.0;
                 if (bounce == 0u && mat.transmission < 0.05 && dot(mat.emissive, mat.emissive) < 0.01) {
-                    contact_ao = TraceContactAo(hit_pos, geom_N, mat.normal, mask, seed);
+                    if (s == 0u) {
+                        primary_contact_ao = (t_hit < 35.0)
+                            ? TraceContactAo(hit_pos, geom_N, mat.normal, mask, seed)
+                            : 1.0;
+                    }
+                    contact_ao = primary_contact_ao;
                 }
 
                 // 1. Emissive radiance + 2. Direct Sun Next-Event Estimation (NEE) with soft area-light shadows.
@@ -1747,7 +1763,8 @@ void main() {
                 if (ubo.sun_dir_intensity.w > 0.001) {
                     vec3 brdf_sun = EvaluateDirectBrdf(mat, V, sun_dir);
                     if (dot(brdf_sun, brdf_sun) > 1e-9) {
-                        float vis = TraceSoftSunShadow(hit_pos, geom_N, mask, (mat.translucency > 0.01), seed);
+                        float vis = TraceSoftSunShadow(hit_pos, geom_N, mask, (mat.translucency > 0.01),
+                                                       (bounce >= 1u), seed);
                         local_direct += fog_trans * brdf_sun * sun_rad * vis * mix(0.82, 1.0, contact_ao);
                     }
                 }

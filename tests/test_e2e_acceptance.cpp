@@ -701,7 +701,8 @@ TEST(E2EAcceptanceTest, PhotorealVulkanMultiCameraUrbanSceneAndPreset) {
     ASSERT_TRUE(parsed.contains("windows"));
     EXPECT_GE(app.Metrics().GetCounter("gpu.frames_rendered"), 5u);
     EXPECT_GE(app.Metrics().GetCounter("gpu.photoreal.frames_rendered"), 5u);
-    EXPECT_GE(parsed["gauges"]["gpu.photoreal.ddgi_updates"].get<double>(), 1.0);
+    EXPECT_DOUBLE_EQ(parsed["gauges"]["gpu.photoreal.ddgi_updates"].get<double>(), 1.0)
+        << "DDGI must not thrash across timestamps while ego travel (1.0 m) stays below the 2.5 m scroll threshold";
     EXPECT_GE(parsed["gauges"]["gpu.photoreal.blas_builds"].get<double>(), 10.0);
     EXPECT_GE(parsed["gauges"]["gpu.photoreal.tlas_builds"].get<double>(), 1.0);
     EXPECT_GE(parsed["gauges"]["gpu.photoreal.tlas_updates"].get<double>(), 1.0);
