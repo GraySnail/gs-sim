@@ -217,6 +217,14 @@ VulkanCapabilities VulkanContext::ProbePhysicalDevice(VkPhysicalDevice phys) {
     caps.max_compute_workgroup_invocations = p.limits.maxComputeWorkGroupInvocations;
     caps.max_multiview_view_count = mv_props.maxMultiviewViewCount;
     caps.max_per_stage_sampled_images = p.limits.maxPerStageDescriptorSampledImages;
+    if (p.limits.minUniformBufferOffsetAlignment > 0) {
+        caps.min_uniform_buffer_offset_alignment =
+            static_cast<uint64_t>(p.limits.minUniformBufferOffsetAlignment);
+    }
+    if (p.limits.minStorageBufferOffsetAlignment > 0) {
+        caps.min_storage_buffer_offset_alignment =
+            static_cast<uint64_t>(p.limits.minStorageBufferOffsetAlignment);
+    }
 
     // Query queue families for timestamp query support.
     uint32_t qcount = 0;
@@ -1462,6 +1470,88 @@ bool VulkanContext::EndSingleTimeCommands(VkCommandBuffer cmd,
 
     vkDestroyFence(device_, fence, nullptr);
     vkFreeCommandBuffers(device_, command_pool_, 1, &cmd);
+    return res == VK_SUCCESS;
+}
+
+VkCommandBuffer VulkanContext::AllocateCommandBuffer() const {
+    if (!initialized_) return VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo alloc_ci{};
+    alloc_ci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    alloc_ci.commandPool = command_pool_;
+    alloc_ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc_ci.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device_, &alloc_ci, &cmd) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return cmd;
+}
+
+void VulkanContext::FreeCommandBuffer(VkCommandBuffer& cmd) const {
+    if (initialized_ && cmd != VK_NULL_HANDLE) {
+        vkFreeCommandBuffers(device_, command_pool_, 1, &cmd);
+    }
+    cmd = VK_NULL_HANDLE;
+}
+
+bool VulkanContext::BeginCommandBuffer(VkCommandBuffer cmd, bool one_time) const {
+    if (!initialized_ || cmd == VK_NULL_HANDLE) return false;
+    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo begin_ci{};
+    begin_ci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_ci.flags = one_time
+        ? static_cast<VkCommandBufferUsageFlags>(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+        : VkCommandBufferUsageFlags{0};
+    return vkBeginCommandBuffer(cmd, &begin_ci) == VK_SUCCESS;
+}
+
+VkFence VulkanContext::CreateFence(bool signaled) const {
+    if (!initialized_) return VK_NULL_HANDLE;
+    VkFenceCreateInfo fence_ci{};
+    fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fence_ci.flags = signaled
+        ? static_cast<VkFenceCreateFlags>(VK_FENCE_CREATE_SIGNALED_BIT)
+        : VkFenceCreateFlags{0};
+    VkFence fence = VK_NULL_HANDLE;
+    if (vkCreateFence(device_, &fence_ci, nullptr, &fence) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return fence;
+}
+
+void VulkanContext::DestroyFence(VkFence& fence) const {
+    if (initialized_ && fence != VK_NULL_HANDLE) {
+        vkDestroyFence(device_, fence, nullptr);
+    }
+    fence = VK_NULL_HANDLE;
+}
+
+bool VulkanContext::SubmitAndWaitFence(VkCommandBuffer cmd,
+                                       VkFence fence,
+                                       VkSemaphore signal_timeline_sem,
+                                       uint64_t signal_value) const {
+    if (!initialized_ || cmd == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) return false;
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
+    if (vkResetFences(device_, 1, &fence) != VK_SUCCESS) return false;
+
+    VkTimelineSemaphoreSubmitInfo tl_submit{};
+    tl_submit.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    tl_submit.signalSemaphoreValueCount = 1;
+    tl_submit.pSignalSemaphoreValues = &signal_value;
+
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    if (signal_timeline_sem != VK_NULL_HANDLE) {
+        submit.pNext = &tl_submit;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &signal_timeline_sem;
+    }
+
+    VkResult res = vkQueueSubmit(graphics_queue_, 1, &submit, fence);
+    if (res != VK_SUCCESS) return false;
+    res = vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
     return res == VK_SUCCESS;
 }
 

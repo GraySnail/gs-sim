@@ -117,6 +117,8 @@ struct VulkanCapabilities {
     uint32_t max_multiview_view_count = 0;
     uint32_t max_per_stage_sampled_images = 0;
     uint32_t min_as_scratch_offset_alignment = 256;
+    uint64_t min_uniform_buffer_offset_alignment = 256;
+    uint64_t min_storage_buffer_offset_alignment = 256;
     std::vector<std::string> supported_device_extensions;
 
     bool HasHardwareRayTracing() const {
@@ -155,7 +157,7 @@ struct VulkanContextConfig {
 
     std::string pipeline_cache_path;
     VramBudgetProfile vram_profile = VramBudgetProfile::kRtx5070_10GB;
-    uint32_t max_timestamp_queries = 64;
+    uint32_t max_timestamp_queries = 256;
 };
 
 struct VulkanInitResult {
@@ -317,6 +319,17 @@ public:
     bool EndSingleTimeCommands(VkCommandBuffer cmd,
                                VkSemaphore signal_timeline_sem = VK_NULL_HANDLE,
                                uint64_t signal_value = 0) const;
+
+    // Reusable command buffer & fence helpers for zero-allocation batched GPU submissions.
+    VkCommandBuffer AllocateCommandBuffer() const;
+    void FreeCommandBuffer(VkCommandBuffer& cmd) const;
+    bool BeginCommandBuffer(VkCommandBuffer cmd, bool one_time = true) const;
+    VkFence CreateFence(bool signaled = false) const;
+    void DestroyFence(VkFence& fence) const;
+    bool SubmitAndWaitFence(VkCommandBuffer cmd,
+                            VkFence fence,
+                            VkSemaphore signal_timeline_sem = VK_NULL_HANDLE,
+                            uint64_t signal_value = 0) const;
 
     VkShaderModule LoadShaderModule(const std::string& spv_path,
                                     std::string* error_out = nullptr) const;

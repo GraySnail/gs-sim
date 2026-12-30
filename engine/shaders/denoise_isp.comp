@@ -5,16 +5,16 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant) uniform DenoiseIspPush {
     uint width;
     uint height;
-    uint mode;              // 0 = A-Trous bilateral, 1 = Bloom bright+H, 2 = Bloom V, 3 = ACES ISP + sRGB
-    int step_size;          // 1, 2, 4 for A-Trous
+    uint mode;              // 0 = A-Trous bilateral, 1 = Bloom bright+H, 2 = Bloom V, 3 = ACES ISP + packed encode
+    int step_size;          // 1, 2, 4 for A-Trous; radius scale for Bloom
     float exposure;
     float bloom_threshold;
     float bloom_strength;
     float vignette_strength;
     uint use_svgf_variance; // 0 = legacy sigma_l, 1 = SVGF variance-guided sigma_l
     uint remodulate_out;    // 1 = multiply denoised irradiance by primary albedo when out_albedo.a > 0.5
-    uint pad1;
-    uint pad2;
+    uint out_format;        // 0 = RGBA32, 1 = RGB24, 2 = NV12, 3 = YUV420
+    uint color_flags;       // bit0: 1=BT.709 (0=BT.601), bit1: 1=Full (0=Limited)
 } pc;
 
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D img_in_hdr;
@@ -23,8 +23,22 @@ layout(set = 0, binding = 2, rgba32f) uniform readonly image2D img_normal_depth;
 layout(set = 0, binding = 3, rg32ui) uniform readonly uimage2D img_ids;
 layout(set = 0, binding = 4, rgba16f) uniform readonly image2D img_bloom;
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D img_out_hdr;
-layout(set = 0, binding = 6, rgba8) uniform writeonly image2D img_out_ldr;
+layout(set = 0, binding = 6, std430) writeonly buffer PackedOutBuf {
+    uint data[];
+} out_packed;
 layout(set = 0, binding = 7, rg16f) uniform readonly image2D img_variance;
+
+// Workgroup Shared Memory (LDS) caches:
+// - A-Trous step=1 12x12 tile (8x8 workgroup + 2px halo): ~9.2 KiB total
+// - Bloom 1D separable strip (up to step=3 -> radius 15 -> 8 + 30 = 38px): ~3.7 KiB
+// - ACES ISP 8x8 sRGB8/Y8 tile for coalesced RGB24/NV12/YUV420 packing: 1.0 KiB
+shared vec4 s_at_hdr[12][12];
+shared vec4 s_at_nd[12][12];
+shared vec4 s_at_alb[12][12];
+shared uvec2 s_at_id[12][12];
+shared vec2 s_at_vh[12][12];
+shared vec3 s_bloom_strip[8][40];
+shared uvec4 s_isp_rgb[8][8];
 
 float Luminance(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -47,6 +61,30 @@ vec3 LinearToSrgb(vec3 c) {
     return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
 }
 
+uvec3 Rgb01ToYuv8(vec3 rgb01, uint color_flags) {
+    bool is_bt709 = ((color_flags & 1u) != 0u);
+    bool is_full = ((color_flags & 2u) != 0u);
+    float kr = is_bt709 ? 0.2126 : 0.299;
+    float kb = is_bt709 ? 0.0722 : 0.114;
+    float kg = 1.0 - kr - kb;
+
+    float y = kr * rgb01.r + kg * rgb01.g + kb * rgb01.b;
+    float cb = 0.5 * (rgb01.b - y) / (1.0 - kb);
+    float cr = 0.5 * (rgb01.r - y) / (1.0 - kr);
+
+    if (is_full) {
+        uint y8 = uint(clamp(round(y * 255.0), 0.0, 255.0));
+        uint u8 = uint(clamp(round(cb * 255.0 + 128.0), 0.0, 255.0));
+        uint v8 = uint(clamp(round(cr * 255.0 + 128.0), 0.0, 255.0));
+        return uvec3(y8, u8, v8);
+    } else {
+        uint y8 = uint(clamp(round(16.0 + y * 219.0), 16.0, 235.0));
+        uint u8 = uint(clamp(round(128.0 + cb * 224.0), 16.0, 240.0));
+        uint v8 = uint(clamp(round(128.0 + cr * 224.0), 16.0, 240.0));
+        return uvec3(y8, u8, v8);
+    }
+}
+
 vec3 SoftBloomExtract(vec3 hdr, float threshold) {
     float lum = Luminance(hdr);
     float knee = max(threshold * 0.35, 0.15);
@@ -61,50 +99,56 @@ bool IsEmissiveMaterial(uint mat_id) {
             mat_id == 19u || mat_id == 20u || mat_id == 21u);
 }
 
-float SampleFilteredVariance(ivec2 px, uvec2 center_id, out float out_hlen) {
-    const float g3[3] = float[3](0.25, 0.5, 0.25);
-    vec2 center_vh = imageLoad(img_variance, px).xy;
-    out_hlen = max(center_vh.y, 1.0);
-    uint center_mat = center_id.y & 0xFFFFu;
+// LDS-accelerated A-Trous step=1: loads 12x12 tile once into shared memory, serving
+// 3x3 variance filter + 3x3 firefly median clamp + 5x5 bilateral kernel with 0 extra VRAM reads.
+void RunATrousDenoiseStep1Lds(ivec2 px, bool in_bounds) {
+    ivec2 wg_origin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2, 2);
+    uint tid = gl_LocalInvocationIndex;
+    int max_x = int(pc.width) - 1;
+    int max_y = int(pc.height) - 1;
 
-    float sum_v = 0.0;
-    float sum_w = 0.0;
-    for (int dy = -1; dy <= 1; ++dy) {
-        int qy = clamp(px.y + dy, 0, int(pc.height) - 1);
-        for (int dx = -1; dx <= 1; ++dx) {
-            int qx = clamp(px.x + dx, 0, int(pc.width) - 1);
-            ivec2 q = ivec2(qx, qy);
-            uvec2 q_id = imageLoad(img_ids, q).xy;
-            if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) continue;
-            float w = g3[dx + 1] * g3[dy + 1];
-            sum_v += max(imageLoad(img_variance, q).x, 0.0) * w;
-            sum_w += w;
+    for (uint idx = tid; idx < 144u; idx += 64u) {
+        int ty = int(idx / 12u);
+        int tx = int(idx % 12u);
+        ivec2 q = ivec2(clamp(wg_origin.x + tx, 0, max_x),
+                        clamp(wg_origin.y + ty, 0, max_y));
+        s_at_hdr[ty][tx] = imageLoad(img_in_hdr, q);
+        s_at_nd[ty][tx] = imageLoad(img_normal_depth, q);
+        s_at_alb[ty][tx] = imageLoad(img_albedo, q);
+        s_at_id[ty][tx] = imageLoad(img_ids, q).xy;
+        if (pc.use_svgf_variance != 0u) {
+            s_at_vh[ty][tx] = imageLoad(img_variance, q).xy;
+        } else {
+            s_at_vh[ty][tx] = vec2(0.0, 1.0);
         }
     }
-    return (sum_w > 1e-5) ? (sum_v / sum_w) : max(center_vh.x, 0.0);
-}
+    barrier();
 
-void RunATrousDenoise(ivec2 px) {
-    vec4 center_hdr = imageLoad(img_in_hdr, px);
-    vec4 center_nd = imageLoad(img_normal_depth, px);
+    if (!in_bounds) {
+        return;
+    }
+
+    int cx = int(gl_LocalInvocationID.x) + 2;
+    int cy = int(gl_LocalInvocationID.y) + 2;
+
+    vec4 center_hdr = s_at_hdr[cy][cx];
+    vec4 center_nd = s_at_nd[cy][cx];
     float center_z = center_nd.w;
 
-    // Preserve sky & invalid fisheye pixels untouched.
     if (center_z <= 0.0) {
         imageStore(img_out_hdr, px, vec4(center_hdr.rgb, 0.0));
         return;
     }
 
     vec3 center_n = normalize(center_nd.xyz + vec3(0.0, 0.0, 1e-6));
-    vec4 center_alb4 = imageLoad(img_albedo, px);
+    vec4 center_alb4 = s_at_alb[cy][cx];
     vec3 center_alb = center_alb4.rgb;
     bool center_demod = (center_alb4.a > 0.5);
-    uvec2 center_id = imageLoad(img_ids, px).xy;
+    uvec2 center_id = s_at_id[cy][cx];
     uint center_mat = center_id.y & 0xFFFFu;
     bool center_is_emissive = IsEmissiveMaterial(center_mat);
     float center_lum = Luminance(center_hdr.rgb);
 
-    // Keep crisp emissive primary surfaces (headlights/taillights/traffic lights/lit windows) untouched.
     if (center_is_emissive && center_lum > 4.0) {
         vec3 em_col = (pc.remodulate_out != 0u && center_demod) ? (center_hdr.rgb * center_alb) : center_hdr.rgb;
         imageStore(img_out_hdr, px, vec4(max(em_col, vec3(0.0)), 0.0));
@@ -112,29 +156,25 @@ void RunATrousDenoise(ivec2 px) {
     }
 
     const float k_weights[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
-    int step_sz = max(pc.step_size, 1);
 
-    // Subtle 3x3 firefly outlier suppression (neighbor max clamp against 2.5x neighborhood median)
-    // on the raw HDR input before the first A-Trous wavelet pass for non-emissive surfaces.
+    // 3x3 firefly outlier suppression directly from LDS tile.
     float firefly_cap_lum = 1e6;
-    bool apply_firefly_clamp = (step_sz == 1 && !center_is_emissive);
+    bool apply_firefly_clamp = !center_is_emissive;
     if (apply_firefly_clamp) {
         float lums[9];
         int cnt = 0;
         float max_nbr_lum = 0.0;
         for (int dy = -1; dy <= 1; ++dy) {
-            int qy = clamp(px.y + dy, 0, int(pc.height) - 1);
             for (int dx = -1; dx <= 1; ++dx) {
-                int qx = clamp(px.x + dx, 0, int(pc.width) - 1);
-                ivec2 q = ivec2(qx, qy);
-                vec4 q_nd = imageLoad(img_normal_depth, q);
-                if (q_nd.w <= 0.0) continue;
-                uvec2 q_id = imageLoad(img_ids, q).xy;
+                int sy = cy + dy;
+                int sx = cx + dx;
+                if (s_at_nd[sy][sx].w <= 0.0) continue;
+                uvec2 q_id = s_at_id[sy][sx];
                 if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) continue;
-                vec4 q_alb4 = imageLoad(img_albedo, q);
+                vec4 q_alb4 = s_at_alb[sy][sx];
                 if ((q_alb4.a > 0.5) != center_demod) continue;
                 if (!center_demod && length(center_alb - q_alb4.rgb) > 0.25) continue;
-                float ql = Luminance(imageLoad(img_in_hdr, q).rgb);
+                float ql = Luminance(s_at_hdr[sy][sx].rgb);
                 lums[cnt++] = ql;
                 if (dx != 0 || dy != 0) {
                     max_nbr_lum = max(max_nbr_lum, ql);
@@ -170,14 +210,21 @@ void RunATrousDenoise(ivec2 px) {
     float sigma_l = legacy_sigma_l;
     float center_var = 0.0;
     if (pc.use_svgf_variance != 0u) {
-        float hlen = 1.0;
-        if (step_sz == 1) {
-            center_var = SampleFilteredVariance(px, center_id, hlen);
-        } else {
-            // Subsequent A-Trous levels read variance propagated in img_in_hdr.a.
-            center_var = max(center_hdr.a, 0.0);
-            hlen = max(imageLoad(img_variance, px).y, 1.0);
+        const float g3[3] = float[3](0.25, 0.5, 0.25);
+        vec2 center_vh = s_at_vh[cy][cx];
+        float hlen = max(center_vh.y, 1.0);
+        float sum_v = 0.0;
+        float sum_vw = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                uvec2 q_id = s_at_id[cy + dy][cx + dx];
+                if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) continue;
+                float vw = g3[dx + 1] * g3[dy + 1];
+                sum_v += max(s_at_vh[cy + dy][cx + dx].x, 0.0) * vw;
+                sum_vw += vw;
+            }
         }
+        center_var = (sum_vw > 1e-5) ? (sum_v / sum_vw) : max(center_vh.x, 0.0);
         float std_dev = sqrt(max(center_var, 0.0));
         if (hlen <= 1.5) {
             sigma_l = max(4.0 * std_dev + 0.10, legacy_sigma_l);
@@ -187,9 +234,106 @@ void RunATrousDenoise(ivec2 px) {
         }
     }
     float sum_var = (w0 * w0) * center_var;
+    float alb_edge_gain = center_demod ? 2.5 : 14.0;
 
-    // In demodulated irradiance space, texture contrast is already factored out, so relax w_alb
-    // to cleanly denoise illumination while preserving 100% crisp primary albedo on remodulation!
+    for (int dy = -2; dy <= 2; ++dy) {
+        int sy = cy + dy;
+        float wy_k = k_weights[dy + 2];
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int sx = cx + dx;
+            vec4 q_nd = s_at_nd[sy][sx];
+            if (q_nd.w <= 0.0) continue;
+
+            uvec2 q_id = s_at_id[sy][sx];
+            if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) {
+                continue;
+            }
+            vec4 q_alb4 = s_at_alb[sy][sx];
+            if ((q_alb4.a > 0.5) != center_demod) {
+                continue;
+            }
+
+            float w_z = exp(-abs(q_nd.w - center_z) / sigma_z);
+            vec3 q_n = normalize(q_nd.xyz + vec3(0.0, 0.0, 1e-6));
+            float w_n = pow(max(dot(center_n, q_n), 0.0), 48.0);
+            float w_alb = exp(-length(center_alb - q_alb4.rgb) * alb_edge_gain);
+
+            vec4 q_hdr = s_at_hdr[sy][sx];
+            vec3 q_col = q_hdr.rgb;
+            float q_lum = Luminance(q_col);
+            if (apply_firefly_clamp && q_lum > firefly_cap_lum && q_lum > 1e-5) {
+                q_col *= (firefly_cap_lum / q_lum);
+                q_lum = firefly_cap_lum;
+            }
+            float w_l = exp(-abs(q_lum - center_lum) / sigma_l);
+
+            float w = wy_k * k_weights[dx + 2] * w_z * w_n * w_alb * w_l;
+            sum_col += q_col * w;
+            sum_w += w;
+            if (pc.use_svgf_variance != 0u) {
+                float q_var = max(s_at_vh[sy][sx].x, 0.0);
+                sum_var += (w * w) * q_var;
+            }
+        }
+    }
+
+    vec3 out_col = (sum_w > 1e-6) ? (sum_col / sum_w) : center_hdr.rgb;
+    float out_var = (sum_w > 1e-6) ? (sum_var / (sum_w * sum_w)) : center_var;
+    if (pc.remodulate_out != 0u && center_demod) {
+        out_col *= center_alb;
+    }
+    imageStore(img_out_hdr, px, vec4(max(out_col, vec3(0.0)), clamp(out_var, 0.0, 1000.0)));
+}
+
+void RunATrousDenoiseWide(ivec2 px) {
+    vec4 center_hdr = imageLoad(img_in_hdr, px);
+    vec4 center_nd = imageLoad(img_normal_depth, px);
+    float center_z = center_nd.w;
+
+    if (center_z <= 0.0) {
+        imageStore(img_out_hdr, px, vec4(center_hdr.rgb, 0.0));
+        return;
+    }
+
+    vec3 center_n = normalize(center_nd.xyz + vec3(0.0, 0.0, 1e-6));
+    vec4 center_alb4 = imageLoad(img_albedo, px);
+    vec3 center_alb = center_alb4.rgb;
+    bool center_demod = (center_alb4.a > 0.5);
+    uvec2 center_id = imageLoad(img_ids, px).xy;
+    uint center_mat = center_id.y & 0xFFFFu;
+    bool center_is_emissive = IsEmissiveMaterial(center_mat);
+    float center_lum = Luminance(center_hdr.rgb);
+
+    if (center_is_emissive && center_lum > 4.0) {
+        vec3 em_col = (pc.remodulate_out != 0u && center_demod) ? (center_hdr.rgb * center_alb) : center_hdr.rgb;
+        imageStore(img_out_hdr, px, vec4(max(em_col, vec3(0.0)), 0.0));
+        return;
+    }
+
+    const float k_weights[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+    int step_sz = max(pc.step_size, 2);
+
+    float w0 = k_weights[2] * k_weights[2];
+    vec3 sum_col = center_hdr.rgb * w0;
+    float sum_w = w0;
+
+    float sigma_z = max(0.025 * center_z + 0.015, 0.012);
+    float legacy_sigma_l = max(0.85 * center_lum + 0.35, 0.25);
+    float sigma_l = legacy_sigma_l;
+    float center_var = 0.0;
+    if (pc.use_svgf_variance != 0u) {
+        center_var = max(center_hdr.a, 0.0);
+        float hlen = max(imageLoad(img_variance, px).y, 1.0);
+        float std_dev = sqrt(max(center_var, 0.0));
+        if (hlen <= 1.5) {
+            sigma_l = max(4.0 * std_dev + 0.10, legacy_sigma_l);
+        } else {
+            float adapt = clamp(4.0 / hlen, 0.28, 1.0);
+            sigma_l = max(4.0 * std_dev + 0.08 * center_lum + 0.04, legacy_sigma_l * adapt);
+        }
+    }
+    float sum_var = (w0 * w0) * center_var;
     float alb_edge_gain = center_demod ? 2.5 : 14.0;
 
     for (int dy = -2; dy <= 2; ++dy) {
@@ -204,7 +348,6 @@ void RunATrousDenoise(ivec2 px) {
             if (q_nd.w <= 0.0) continue;
 
             uvec2 q_id = imageLoad(img_ids, q).xy;
-            // Strict instance + material edge-stop preserves crisp silhouettes & trim boundaries.
             if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) {
                 continue;
             }
@@ -221,19 +364,13 @@ void RunATrousDenoise(ivec2 px) {
             vec4 q_hdr = imageLoad(img_in_hdr, q);
             vec3 q_col = q_hdr.rgb;
             float q_lum = Luminance(q_col);
-            if (apply_firefly_clamp && q_lum > firefly_cap_lum && q_lum > 1e-5) {
-                q_col *= (firefly_cap_lum / q_lum);
-                q_lum = firefly_cap_lum;
-            }
             float w_l = exp(-abs(q_lum - center_lum) / sigma_l);
 
             float w = wy_k * k_weights[dx + 2] * w_z * w_n * w_alb * w_l;
             sum_col += q_col * w;
             sum_w += w;
             if (pc.use_svgf_variance != 0u) {
-                float q_var = (step_sz == 1) ? max(imageLoad(img_variance, q).x, 0.0)
-                                             : max(q_hdr.a, 0.0);
-                sum_var += (w * w) * q_var;
+                sum_var += (w * w) * max(q_hdr.a, 0.0);
             }
         }
     }
@@ -246,10 +383,41 @@ void RunATrousDenoise(ivec2 px) {
     imageStore(img_out_hdr, px, vec4(max(out_col, vec3(0.0)), clamp(out_var, 0.0, 1000.0)));
 }
 
-void RunBloomHorizontal(ivec2 px) {
+void RunBloomHorizontal(ivec2 px, bool in_bounds) {
     const float gw[6] = float[6](0.19648255, 0.17571314, 0.12170275, 0.06598397, 0.02800156, 0.00930004);
-    vec3 acc = SoftBloomExtract(imageLoad(img_in_hdr, px).rgb, pc.bloom_threshold) * gw[0];
     int radius_scale = max(pc.step_size, 1);
+
+    if (radius_scale <= 3) {
+        // LDS tiled horizontal pass: each texel runs SoftBloomExtract once instead of 11x.
+        int radius = 5 * radius_scale;
+        int strip_len = 8 + 2 * radius;
+        int lx = int(gl_LocalInvocationID.x);
+        int ly = int(gl_LocalInvocationID.y);
+        int row_y = clamp(int(gl_WorkGroupID.y) * 8 + ly, 0, int(pc.height) - 1);
+        int base_x = int(gl_WorkGroupID.x) * 8 - radius;
+        int max_x = int(pc.width) - 1;
+
+        for (int s = lx; s < strip_len; s += 8) {
+            int sx = clamp(base_x + s, 0, max_x);
+            s_bloom_strip[ly][s] = SoftBloomExtract(imageLoad(img_in_hdr, ivec2(sx, row_y)).rgb,
+                                                    pc.bloom_threshold);
+        }
+        barrier();
+
+        if (!in_bounds) return;
+        int center_s = lx + radius;
+        vec3 acc = s_bloom_strip[ly][center_s] * gw[0];
+        for (int i = 1; i <= 5; ++i) {
+            int off = i * radius_scale;
+            acc += s_bloom_strip[ly][center_s - off] * gw[i];
+            acc += s_bloom_strip[ly][center_s + off] * gw[i];
+        }
+        imageStore(img_out_hdr, px, vec4(max(acc, vec3(0.0)), 1.0));
+        return;
+    }
+
+    if (!in_bounds) return;
+    vec3 acc = SoftBloomExtract(imageLoad(img_in_hdr, px).rgb, pc.bloom_threshold) * gw[0];
     for (int i = 1; i <= 5; ++i) {
         int x_l = clamp(px.x - i * radius_scale, 0, int(pc.width) - 1);
         int x_r = clamp(px.x + i * radius_scale, 0, int(pc.width) - 1);
@@ -259,10 +427,39 @@ void RunBloomHorizontal(ivec2 px) {
     imageStore(img_out_hdr, px, vec4(max(acc, vec3(0.0)), 1.0));
 }
 
-void RunBloomVertical(ivec2 px) {
+void RunBloomVertical(ivec2 px, bool in_bounds) {
     const float gw[6] = float[6](0.19648255, 0.17571314, 0.12170275, 0.06598397, 0.02800156, 0.00930004);
-    vec3 acc = imageLoad(img_in_hdr, px).rgb * gw[0];
     int radius_scale = max(pc.step_size, 1);
+
+    if (radius_scale <= 3) {
+        int radius = 5 * radius_scale;
+        int strip_len = 8 + 2 * radius;
+        int lx = int(gl_LocalInvocationID.x);
+        int ly = int(gl_LocalInvocationID.y);
+        int col_x = clamp(int(gl_WorkGroupID.x) * 8 + lx, 0, int(pc.width) - 1);
+        int base_y = int(gl_WorkGroupID.y) * 8 - radius;
+        int max_y = int(pc.height) - 1;
+
+        for (int s = ly; s < strip_len; s += 8) {
+            int sy = clamp(base_y + s, 0, max_y);
+            s_bloom_strip[lx][s] = imageLoad(img_in_hdr, ivec2(col_x, sy)).rgb;
+        }
+        barrier();
+
+        if (!in_bounds) return;
+        int center_s = ly + radius;
+        vec3 acc = s_bloom_strip[lx][center_s] * gw[0];
+        for (int i = 1; i <= 5; ++i) {
+            int off = i * radius_scale;
+            acc += s_bloom_strip[lx][center_s - off] * gw[i];
+            acc += s_bloom_strip[lx][center_s + off] * gw[i];
+        }
+        imageStore(img_out_hdr, px, vec4(max(acc, vec3(0.0)), 1.0));
+        return;
+    }
+
+    if (!in_bounds) return;
+    vec3 acc = imageLoad(img_in_hdr, px).rgb * gw[0];
     for (int i = 1; i <= 5; ++i) {
         int y_u = clamp(px.y - i * radius_scale, 0, int(pc.height) - 1);
         int y_d = clamp(px.y + i * radius_scale, 0, int(pc.height) - 1);
@@ -272,45 +469,139 @@ void RunBloomVertical(ivec2 px) {
     imageStore(img_out_hdr, px, vec4(max(acc, vec3(0.0)), 1.0));
 }
 
-void RunAcesIsp(ivec2 px) {
-    vec3 hdr = imageLoad(img_in_hdr, px).rgb;
-    if (pc.bloom_strength > 1e-4) {
-        vec3 bloom = imageLoad(img_bloom, px).rgb;
-        hdr += bloom * pc.bloom_strength;
+void RunAcesIspPacked(ivec2 px, bool in_bounds) {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint u = gl_GlobalInvocationID.x;
+    uint v = gl_GlobalInvocationID.y;
+
+    uvec4 rgba8 = uvec4(0u, 0u, 0u, 255u);
+    if (in_bounds) {
+        vec3 hdr = imageLoad(img_in_hdr, px).rgb;
+        if (pc.bloom_strength > 1e-4) {
+            vec3 bloom = imageLoad(img_bloom, px).rgb;
+            hdr += bloom * pc.bloom_strength;
+        }
+
+        vec3 exposed = max(hdr * max(pc.exposure, 1e-4), vec3(0.0));
+        vec3 mapped = AcesFilmic(exposed);
+
+        if (pc.vignette_strength > 1e-4) {
+            vec2 uv = (vec2(px) + 0.5) / vec2(float(pc.width), float(pc.height));
+            vec2 d = (uv - vec2(0.5)) * 2.0;
+            float r2 = dot(d, d);
+            float vig = clamp(1.0 - pc.vignette_strength * 0.5 * r2, 0.55, 1.0);
+            mapped *= vig;
+        }
+
+        vec3 srgb = LinearToSrgb(mapped);
+        uint r8 = uint(clamp(round(srgb.r * 255.0), 0.0, 255.0));
+        uint g8 = uint(clamp(round(srgb.g * 255.0), 0.0, 255.0));
+        uint b8 = uint(clamp(round(srgb.b * 255.0), 0.0, 255.0));
+        rgba8 = uvec4(r8, g8, b8, 255u);
     }
 
-    // Exposure -> ACES Filmic tone mapping.
-    vec3 exposed = max(hdr * max(pc.exposure, 1e-4), vec3(0.0));
-    vec3 mapped = AcesFilmic(exposed);
-
-    // Subtle physical radial lens vignette.
-    if (pc.vignette_strength > 1e-4) {
-        vec2 uv = (vec2(px) + 0.5) / vec2(float(pc.width), float(pc.height));
-        vec2 d = (uv - vec2(0.5)) * 2.0;
-        float r2 = dot(d, d);
-        float vig = clamp(1.0 - pc.vignette_strength * 0.5 * r2, 0.55, 1.0);
-        mapped *= vig;
+    if (pc.out_format == 0u) {
+        // RGBA32: 1 coalesced uint32 per pixel (alpha fixed to 255).
+        if (in_bounds) {
+            uint word = rgba8.r | (rgba8.g << 8u) | (rgba8.b << 16u) | (255u << 24u);
+            out_packed.data[v * pc.width + u] = word;
+        }
+        return;
     }
 
-    vec3 srgb = LinearToSrgb(mapped);
-    imageStore(img_out_ldr, px, vec4(srgb, 1.0));
+    if (pc.out_format == 1u) {
+        // RGB24 (width divisible by 4): 4 pixels -> 3 aligned uint32 words.
+        s_isp_rgb[ly][lx] = rgba8;
+        barrier();
+        if (in_bounds && ((lx & 3u) == 0u) && (u + 3u < pc.width)) {
+            uvec4 p0 = s_isp_rgb[ly][lx + 0u];
+            uvec4 p1 = s_isp_rgb[ly][lx + 1u];
+            uvec4 p2 = s_isp_rgb[ly][lx + 2u];
+            uvec4 p3 = s_isp_rgb[ly][lx + 3u];
+            uint word_base = (v * (pc.width * 3u) + u * 3u) >> 2u;
+            out_packed.data[word_base + 0u] = p0.r | (p0.g << 8u) | (p0.b << 16u) | (p1.r << 24u);
+            out_packed.data[word_base + 1u] = p1.g | (p1.b << 8u) | (p2.r << 16u) | (p2.g << 24u);
+            out_packed.data[word_base + 2u] = p2.b | (p3.r << 8u) | (p3.g << 16u) | (p3.b << 24u);
+        }
+        return;
+    }
+
+    // NV12 (out_format == 2) and YUV420 (out_format == 3):
+    // Store sRGB8 in .rgb and Y8 in .w into shared memory for zero-contention 4-pixel packing.
+    uint y8 = 0u;
+    if (in_bounds) {
+        y8 = Rgb01ToYuv8(vec3(rgba8.rgb) / 255.0, pc.color_flags).x;
+    }
+    s_isp_rgb[ly][lx] = uvec4(rgba8.rgb, y8);
+    barrier();
+
+    if (!in_bounds) {
+        return;
+    }
+
+    // Shared 4:2:0 Y plane (width divisible by 4): 4 Y bytes -> 1 uint32 word.
+    if (((lx & 3u) == 0u) && (u + 3u < pc.width)) {
+        uint y0 = s_isp_rgb[ly][lx + 0u].w;
+        uint y1 = s_isp_rgb[ly][lx + 1u].w;
+        uint y2 = s_isp_rgb[ly][lx + 2u].w;
+        uint y3 = s_isp_rgb[ly][lx + 3u].w;
+        out_packed.data[(v * pc.width + u) >> 2u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+    }
+
+    uint y_plane_words = (pc.width * pc.height) >> 2u;
+
+    if (pc.out_format == 2u) {
+        // NV12 interleaved UV plane: 2 adjacent 2x2 chroma blocks -> 4 bytes (U0,V0,U1,V1) -> 1 uint32.
+        if (((lx & 3u) == 0u) && ((ly & 1u) == 0u) && (u + 3u < pc.width) && (v + 1u < pc.height)) {
+            vec3 avg0 = vec3(s_isp_rgb[ly + 0u][lx + 0u].rgb + s_isp_rgb[ly + 0u][lx + 1u].rgb +
+                             s_isp_rgb[ly + 1u][lx + 0u].rgb + s_isp_rgb[ly + 1u][lx + 1u].rgb) / (4.0 * 255.0);
+            vec3 avg1 = vec3(s_isp_rgb[ly + 0u][lx + 2u].rgb + s_isp_rgb[ly + 0u][lx + 3u].rgb +
+                             s_isp_rgb[ly + 1u][lx + 2u].rgb + s_isp_rgb[ly + 1u][lx + 3u].rgb) / (4.0 * 255.0);
+            uvec3 yuv0 = Rgb01ToYuv8(avg0, pc.color_flags);
+            uvec3 yuv1 = Rgb01ToYuv8(avg1, pc.color_flags);
+            uint uv_word = y_plane_words + (((v >> 1u) * pc.width + u) >> 2u);
+            out_packed.data[uv_word] = yuv0.y | (yuv0.z << 8u) | (yuv1.y << 16u) | (yuv1.z << 24u);
+        }
+    } else if (pc.out_format == 3u) {
+        // YUV420 planar U and V planes (width divisible by 8): 4 adjacent 2x2 blocks -> 1 uint32 U + 1 uint32 V.
+        if ((lx == 0u) && ((ly & 1u) == 0u) && (u + 7u < pc.width) && (v + 1u < pc.height)) {
+            uint u_pack = 0u;
+            uint v_pack = 0u;
+            for (uint b = 0u; b < 4u; ++b) {
+                uint bx = b * 2u;
+                vec3 avg = vec3(s_isp_rgb[ly + 0u][bx + 0u].rgb + s_isp_rgb[ly + 0u][bx + 1u].rgb +
+                                s_isp_rgb[ly + 1u][bx + 0u].rgb + s_isp_rgb[ly + 1u][bx + 1u].rgb) / (4.0 * 255.0);
+                uvec3 yuv = Rgb01ToYuv8(avg, pc.color_flags);
+                u_pack |= (yuv.y << (b * 8u));
+                v_pack |= (yuv.z << (b * 8u));
+            }
+            uint half_w = pc.width >> 1u;
+            uint u_plane_words = (half_w * (pc.height >> 1u)) >> 2u;
+            uint uv_off = (((v >> 1u) * half_w) + (u >> 1u)) >> 2u;
+            out_packed.data[y_plane_words + uv_off] = u_pack;
+            out_packed.data[y_plane_words + u_plane_words + uv_off] = v_pack;
+        }
+    }
 }
 
 void main() {
     uint u = gl_GlobalInvocationID.x;
     uint v = gl_GlobalInvocationID.y;
-    if (u >= pc.width || v >= pc.height) {
-        return;
-    }
+    bool in_bounds = (u < pc.width && v < pc.height);
     ivec2 px = ivec2(u, v);
 
     if (pc.mode == 0u) {
-        RunATrousDenoise(px);
+        if (pc.step_size <= 1) {
+            RunATrousDenoiseStep1Lds(px, in_bounds);
+        } else if (in_bounds) {
+            RunATrousDenoiseWide(px);
+        }
     } else if (pc.mode == 1u) {
-        RunBloomHorizontal(px);
+        RunBloomHorizontal(px, in_bounds);
     } else if (pc.mode == 2u) {
-        RunBloomVertical(px);
+        RunBloomVertical(px, in_bounds);
     } else {
-        RunAcesIsp(px);
+        RunAcesIspPacked(px, in_bounds);
     }
 }

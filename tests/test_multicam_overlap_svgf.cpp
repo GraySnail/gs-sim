@@ -813,5 +813,90 @@ TEST(MultiCamOverlapSvgfTest, SharcTombstoneProbingAndNoElevenXOverAging) {
         << "SHaRC linear probing must traverse tombstones cleanly and hit live cells";
 }
 
+// ============================================================================
+// 7. Single-Submission Batched RenderCameraSuite, Zero Steady-State Allocs & Dirty Desc Skip
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, BatchedSuiteSingleSubmitZeroSteadyStateAllocsAndDescSkip) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 2;
+    env.enable_denoiser = true;
+    env.enable_bloom = true;
+    env.enable_ddgi = true;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    auto make_cam = [](const std::string& id, float fx, float yaw_deg, PixelFormat fmt) {
+        PhotorealCameraView v{};
+        v.camera_id = id;
+        v.projection_kind = CameraProjectionKind::kPerspective;
+        v.width = 128;
+        v.height = 72;
+        v.intrinsics = {128, 72, fx, fx, 63.5f, 35.5f, 0.0f};
+        v.t_world_cam = MakeForwardCameraExtrinsics({0.0f, 0.0f, 1.5f}, yaw_deg * kPiF / 180.0f);
+        v.output_format = fmt;
+        v.enable_svgf = true;
+        v.enable_sharc = true;
+        v.has_ego_pos = true;
+        v.ego_pos_world = {0.0f, 0.0f, 1.5f};
+        v.readback_hdr = false;
+        v.readback_depth = false;
+        v.readback_normals = false;
+        v.readback_ids = false;
+        return v;
+    };
+
+    std::vector<PhotorealCameraView> views = {
+        make_cam("batch_narrow", 180.0f, 0.0f, PixelFormat::kNV12),
+        make_cam("batch_wide", 90.0f, 5.0f, PixelFormat::kRGB24),
+        make_cam("batch_left", 95.0f, 40.0f, PixelFormat::kNV12),
+        make_cam("batch_right", 95.0f, -40.0f, PixelFormat::kYUV420),
+    };
+
+    // Frame 0: cold warm-up populates targets pool, temporal states, staging buffers & static descriptors.
+    std::vector<PhotorealRenderOutput> outs;
+    MultiCamOverlapStats stats{};
+    ASSERT_TRUE(renderer.RenderCameraSuite(views, outs, &stats, &err)) << err;
+    ASSERT_EQ(outs.size(), 4u);
+
+    // Frame 1: steady-state batched suite MUST execute in 1 single vkQueueSubmit,
+    //          with 0 new staging allocations and 0 bindless/static scene descriptor rewrites!
+    for (auto& v : views) {
+        v.frame_index = 1;
+        v.has_prev_pose = true;
+        v.prev_t_world_cam = v.t_world_cam;
+    }
+    const uint64_t submits_before = renderer.BatchSubmitCount();
+    const uint64_t allocs_before = renderer.StagingAllocCount();
+    const uint64_t scene_desc_before = renderer.SceneDescUpdateCount();
+
+    ASSERT_TRUE(renderer.RenderCameraSuite(views, outs, &stats, &err)) << err;
+
+    EXPECT_EQ(renderer.BatchSubmitCount() - submits_before, 1u)
+        << "4-camera RenderCameraSuite must submit in ONE single vkQueueSubmit!";
+    EXPECT_EQ(renderer.StagingAllocCount() - allocs_before, 0u)
+        << "Steady-state RenderCameraSuite must perform ZERO staging buffer allocations!";
+    EXPECT_EQ(renderer.SceneDescUpdateCount() - scene_desc_before, 0u)
+        << "Steady-state RenderCameraSuite must perform ZERO static/bindless scene descriptor writes!";
+
+    ASSERT_EQ(outs.size(), 4u);
+    EXPECT_EQ(outs[0].encoded_color.size(), 128u * 72u * 3u / 2u);
+    EXPECT_EQ(outs[1].encoded_color.size(), 128u * 72u * 3u);
+    EXPECT_EQ(outs[2].encoded_color.size(), 128u * 72u * 3u / 2u);
+    EXPECT_EQ(outs[3].encoded_color.size(), 128u * 72u * 3u / 2u);
+    for (const auto& o : outs) {
+        EXPECT_TRUE(o.ok);
+        EXPECT_GT(o.total_gpu_ms, 0.0)
+            << "Every camera in a batched suite must receive valid per-camera GPU hardware timestamps";
+    }
+}
+
 }  // namespace
 }  // namespace gs

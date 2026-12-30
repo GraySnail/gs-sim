@@ -15,13 +15,15 @@ GS-Sim 采用严格分层的**两层无头 Vulkan 1.3 渲染架构**，共享同
 | **Tier 1：实时 HIL/SIL 混合光栅 + 选择性光追路径**<br>`VulkanRenderer` / `VulkanRtPipeline` | `perspective_pbr.{vert,frag}`、`multiview_pbr.{vert,frag}`、`fisheye_raycast.comp`、`ray_query_rt.comp` | 实时 HIL / 大规模 SIL 闭环（Config A/B 30 Hz、Config C 20–30 Hz） | 多视图/间接光栅主可见性 + `GL_EXT_ray_query` 鱼眼主射线与近场选择性光追反射、低开销 MRT 真值导出、确定性预算控制 |
 | **Tier 2：照片级路径追踪路径**<br>`PhotorealVulkanRenderer` | `ddgi_update.comp`、`photoreal_pt.comp`、`sharc_resolve.comp`、`svgf_temporal.comp`、`denoise_isp.comp` | 高保真感知评测、端到端视觉训练数据生成、离线/准实时回放 | 统一 `GL_EXT_ray_query` 路径追踪、**SHaRC** 多相机世界空间辐射缓存、逐相机隔离 **SVGF** 时域降噪、3 级环形滚动 **DDGI**、滚动快门、步进自动曝光（AE）、ACES 电影级 ISP 及 5 级离线地图 BLAS 流送 |
 
-Tier 2 照片级路径的关键已实现子系统说明：
+Tier 2 照片级路径的核心架构与关键机制：
 
-- **SHaRC 多相机世界空间辐射缓存（`sharc_resolve.comp`）：** 固定容量 `kSharcCapacity = 262,144` 哈希槽（累积缓冲 + 解析缓冲共 16 MiB），在 11 路相机之间共享世界空间间接光辐射度；同帧组内相机间执行 `mode=1`（仅解析复用），跨帧执行 `mode=2`（指数衰减 `decay_factor = 0.85` 与 `max_age = 16` LRU 淘汰），显著消除多视角交叉重叠区域的间接光亮度差。
-- **逐相机隔离 SVGF 时域降噪（`svgf_temporal.comp` + `denoise_isp.comp` 3 遍 À-Trous）：** 每路相机持有严格隔离的紧凑双缓冲历史（`hdr` `rgba16f` 并在 `.a` 中复用存储 `history_len`、`moments` `rg16f`、`normal_depth` `rgba16f`、`ids` `r32ui` 打包 `(inst16 | mat16 << 16)`，合计 `48 B/px`）。重投影时同时消费屏幕空间运动矢量（`mv = curr_px - prev_px`）与**运动矢量预期上一帧深度**（`expected_prev_z = mv4.z`，相对深度差 `< 5%`、法线点积 `> 0.90` 且打包 ID 一致），避免自车平动/转动导致误判遮挡失效。
-- **3 级环形滚动 DDGI（`ddgi_update.comp`）：** 以自车为中心的 3 级 `8 × 8 × 4` 探针级联（每级 256 探针、总计 **768 探针**），覆盖半径 `15 m / 50 m / 150 m`、垂向 Z 跨度 `6 m / 12 m / 24 m`（对应实际水平间距 `4.29 m / 14.29 m / 42.86 m`，垂向间距 `2.0 m / 4.0 m / 8.0 m`）。采用整数**环形滚动（toroidal scrolling）**（`tier_scroll` 与 `tier_scroll_delta` 仅重置新露出切片，保留重叠区探针历史）与 **Chebyshev 可见性检验**（存储平均命中距离与距离平方及背面命中比例）抑制薄墙/桥底漏光。
-- **滚动快门与步进自动曝光（AE）：** `photoreal_pt.comp` 支持逐行时间插值相机位姿（`enable_rolling_shutter`、`row_readout_time_s`）与子帧运动模糊；`denoise_isp.comp` 配合 16 行步进宿主缓存暂存缓冲（`stg_ae`）低开销采样场景对数亮度，支持单相机独立 AE 与跨相机组锁定 AE（`ae_group_lock`），避免全分辨率回读卡顿管线。
-- **5 级离线地图 BLAS 流送（`MapStreamingSceneBridge`）：** 衔接离线 `map.json` 地图包、5 级 `ChunkStreamer`（Core / Active / Preload / FarHlod / Release + 速度/路径前瞻）与 `.gstex` 压缩纹理，按快照版本边界增量构建/退役静态块 BLAS 并刷新 TLAS，且远景分块流送不清空相机 SVGF/SHaRC/AE 时域历史。
+- **256 槽 Bindless 逐资产 PBR 与物理光学（`photoreal_pt.comp`）：** 支持从 glTF 2.0 资产直接提取每材质 BaseColor/Normal/ORM/Emissive 贴图经单路径 `.gstex` BC5/BC7 上传至 256 槽 Bindless 纹理数组；路径追踪集成 Alpha-Test Cutout 非透明求交遍历、各向同性 Ray Cone Mip LOD、Snell 玻璃折射、Rayleigh+Mie 大气散射雾与近场接触 AO。
+- **SHaRC 多相机世界空间辐射缓存（`sharc_resolve.comp`）：** 固定容量 `kSharcCapacity = 262,144` 哈希槽（累积缓冲 + 解析缓冲共 16 MiB），按窄视场优先顺序在多路相机之间共享世界空间间接光辐射度；同帧组内相机间执行 `mode=1`（仅解析复用），跨帧执行 `mode=2`（指数衰减 `decay_factor = 0.85` 与 `max_age = 16` 墓碑线性探测淘汰），显著降低重叠视角二次光线开销并消除跨镜头亮度差。
+- **逐相机隔离 Albedo 解调 SVGF 与 LDS 分块滤波（`svgf_temporal.comp` + `denoise_isp.comp`）：** 每路相机持有严格隔离的紧凑双缓冲历史（`hdr` `rgba16f` 并在 `.a` 中复用存储 `history_len`、`moments` `rg16f`、`normal_depth` `rgba16f`、`ids` `r32ui`，合计 `48 B/px`）。重投影消费屏幕空间运动矢量与预期上一帧深度（`expected_prev_z`）防止运动自车误判遮挡；路径追踪输出解调辐照度供 SVGF 与 3 遍 À-Trous 滤波后再重调制主反照率，保留路面颗粒、标线与细杆锐度；À-Trous 首遍（12×12 Tile）与可分离 Bloom H/V 采用 Workgroup Shared Memory (LDS) 分块缓存大幅降低显存带宽。
+- **单次提交多相机合批与 GPU 直出紧排 ISP（`RenderCameraSuite` + `denoise_isp.comp`）：** 最多 16 路相机共享复用命令缓冲与 Fence，将跨帧 SHaRC 衰减、各相机路径追踪/SHaRC 解析/SVGF/À-Trous/Bloom/ACES ISP 与回读拷贝合批录制至 **1 次 `vkQueueSubmit`** 并按每路 8 个硬件时间戳独立计时；静态场景/Bindless 描述符通过场景代次脏追踪跳过稳态重写，输出端由 `denoise_isp.comp` 直接在 GPU 上编码紧排 `RGBA32`/`RGB24`/`NV12`/`YUV420` 写入持久化宿主缓存暂存池，消除 CPU 格式转换并使 NV12 PCIe 回读带宽较 RGBA32 降低 62.5%。
+- **3 级环形滚动 DDGI（`ddgi_update.comp`）：** 以自车为中心的 3 级 `8 × 8 × 4` 探针级联（总计 **768 探针**），覆盖半径 `15 m / 50 m / 150 m`、垂向 Z 跨度 `6 m / 12 m / 24 m`。采用整数环形滚动仅重置新露出切片，并结合 Chebyshev 可见性检验抑制薄墙与桥底漏光。
+- **滚动快门与步进自动曝光（AE）：** `photoreal_pt.comp` 支持逐行时间插值相机位姿与子帧运动模糊；配合 16 行步进宿主缓存暂存缓冲低开销采样对数亮度，支持单相机独立 AE 与跨相机组锁定 AE（`ae_group_lock`）。
+- **Free-List GPU 几何 Arena 与 5 级离线地图 BLAS 流送（`MapStreamingSceneBridge`）：** 衔接离线 `map.json` 地图包、5 级 `ChunkStreamer`（Core / Active / Preload / FarHlod / Release + 速度前瞻）与 `.gstex` 压缩纹理。GPU 顶点/索引/图元缓冲采用合并 Free-List 子分配 Arena，新块通过增量散射 `vkCmdCopyBuffer` 写入空闲槽位，淘汰块与旧 TLAS 挂入按提交序号回收的延迟销毁队列，全程消除全量几何重建与 `vkDeviceWaitIdle` 同步卡顿，且远景流送不破坏相机 SVGF/SHaRC/AE 时域历史。
 
 ## 每个采样时刻的数据流
 

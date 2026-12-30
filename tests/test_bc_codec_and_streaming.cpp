@@ -724,5 +724,92 @@ TEST(MapStreamingBridgeTest, TileEvictionPreservesDynamicActorBlasAndClearsLastT
     vk_ctx.Shutdown();
 }
 
+// ===========================================================================
+// Test 6: Free-List GPU Geometry Arena Incremental Scatter-Copy & Zero Full Rebuilds
+// ===========================================================================
+
+TEST(MapStreamingBridgeTest, FreeListArenaIncrementalUploadZeroFullRebuildsAcrossEvictReload) {
+    VulkanContext vk_ctx;
+    VulkanContextConfig vk_cfg;
+    vk_cfg.app_name = "test_freelist_arena_streaming";
+    vk_cfg.require_hardware_rt = true;
+    auto vk_init = vk_ctx.Initialize(vk_cfg);
+    ASSERT_TRUE(vk_init.ok) << vk_init.message;
+
+    PhotorealVulkanRenderer renderer;
+    std::string err;
+    ASSERT_TRUE(renderer.Initialize(&vk_ctx, "", "", &err)) << err;
+
+    ScopedTempDir tmp("gs_test_freelist_arena");
+    const fs::path map_dir = tmp.path / "arena_corridor_map";
+    constexpr int32_t kNumTiles = 12;
+    constexpr float kTileSizeM = 256.0f;
+    ASSERT_TRUE(BuildSyntheticOfflineMapPackage(map_dir, kNumTiles, kTileSizeM, &err)) << err;
+
+    StreamingBridgeConfig cfg;
+    cfg.streaming.core_radius_m = 100.0f;
+    cfg.streaming.active_radius_m = 300.0f;
+    cfg.streaming.preload_radius_m = 800.0f;
+    cfg.streaming.far_hlod_radius_m = 2000.0f;
+    cfg.streaming.hysteresis_m = 25.0f;
+    cfg.streaming.tile_size_m = kTileSizeM;
+
+    MapStreamingSceneBridge bridge(&renderer, cfg);
+    ASSERT_TRUE(bridge.LoadMapPackage(map_dir.string(), "", "1.0.0", &err)) << err;
+
+    // 1. Initial load at x = 0 m allocates initial arena capacity once.
+    auto r0 = bridge.UpdateForEgo({0.0, 0.0, 0.0}, {0.0f, 0.0f, 0.0f}, 1u, 5.0f);
+    ASSERT_TRUE(r0.ok) << r0.error;
+    EXPECT_GT(renderer.ArenaIncrementalUploadCount(), 0u);
+
+    const uint64_t full_rebuilds_after_init = renderer.GeometryFullRebuildCount();
+    const uint64_t inc_uploads_after_init = renderer.ArenaIncrementalUploadCount();
+
+    // 2. Drive to x = 2500 m (evicts early tiles & loads far tiles incrementally into arena).
+    auto r1 = bridge.UpdateForEgo({2500.0, 0.0, 0.0}, {0.0f, 0.0f, 0.0f}, 2u, 5.0f);
+    ASSERT_TRUE(r1.ok) << r1.error;
+    ASSERT_FALSE(r1.newly_evicted_mesh_ids.empty());
+
+    // 3. Drive back to x = 0 m (evicts far tiles & reloads tiles 0..3 into freed Free-List ranges!).
+    auto r2 = bridge.UpdateForEgo({0.0, 0.0, 0.0}, {0.0f, 0.0f, 0.0f}, 3u, 5.0f);
+    ASSERT_TRUE(r2.ok) << r2.error;
+    ASSERT_FALSE(r2.newly_evicted_mesh_ids.empty());
+
+    EXPECT_EQ(renderer.GeometryFullRebuildCount(), full_rebuilds_after_init)
+        << "Streaming evict/reload cycles must reuse Free-List Arena slots with ZERO full arena rebuilds!";
+    EXPECT_GT(renderer.ArenaIncrementalUploadCount(), inc_uploads_after_init)
+        << "Streaming new/reloaded tiles must use incremental scatter-copy uploads";
+
+    // 4. Render frame at x = 0 m to prove reloaded tile geometry in reused arena ranges traces cleanly.
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.enable_denoiser = false;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    PhotorealCameraView view{};
+    view.camera_id = "arena_verify_cam";
+    view.width = 128;
+    view.height = 72;
+    view.intrinsics = {128, 72, 110.0f, 110.0f, 63.5f, 35.5f, 0.0f};
+    view.t_world_cam = MakeForwardCameraExtrinsics({10.0f, 0.0f, 1.5f});
+    view.enable_svgf = false;
+    view.enable_sharc = false;
+    view.readback_depth = true;
+
+    PhotorealRenderOutput out{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out, &err)) << err;
+    ASSERT_TRUE(out.ok);
+    uint32_t valid_road_hits = 0;
+    for (float d : out.depth_m) {
+        if (std::isfinite(d) && d > 1.0f && d < 250.0f) valid_road_hits++;
+    }
+    EXPECT_GT(valid_road_hits, 2000u)
+        << "Reloaded map tiles in reused Free-List Arena ranges must trace cleanly";
+
+    renderer.Shutdown();
+    vk_ctx.Shutdown();
+}
+
 }  // namespace
 }  // namespace gs

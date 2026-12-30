@@ -6,6 +6,26 @@ Before making structural changes, consult [`docs/sim-engine-design.md`](docs/sim
 
 ---
 
+## 0. Project Mission & Production Engineering Standards
+
+GS-Sim is **NOT a prototype or visual demo**. It is built toward a **production-ready autonomous driving simulation engine** capable of real-world perception training/validation, closed-loop planning/control testing, and Hardware-in-the-Loop (HIL) bench execution. Every design and coding decision MUST satisfy these core standards:
+
+1. **Extreme Engineering & Runtime Performance**:
+   - Eliminate avoidable CPU↔GPU sync bubbles, per-frame memory allocations, redundant copies, and full-scene stalls (`vkDeviceWaitIdle`) on hot paths.
+   - Target real-time multi-camera + unified ray-traced LiDAR/Radar throughput on Ubuntu 24.04 + NVIDIA RTX GPUs (RTX 3060 / 5070 / 5080) while remaining runnable headlessly on Mesa Lavapipe (`llvmpipe`) for CI/dev verification.
+   - Skip GPU rendering entirely when no camera/LiDAR/Radar sensors are active so headless logic-only runs (`gs_sim_nogpu`) remain ultra-lightweight for large-scale parallel simulation.
+2. **Photorealistic Multi-Sensor Fidelity**:
+   - Deliver photorealistic camera rendering (hardware-accelerated Vulkan 1.3 ray tracing, bindless per-asset PBR textures, Albedo Demodulation SVGF, multi-camera overlap SHaRC reuse, physical optics/atmosphere, non-whitebox OpenDRIVE road surface variation & details) alongside unified shared-TLAS GPU ray-traced LiDAR and mmWave Radar.
+3. **Single-Path Discipline (Zero Redundant Parallel Implementations)**:
+   - Maintain **one clean, authoritative implementation path** per subsystem rather than parallel legacy/experimental code paths (e.g., single `.gstex` BC5/BC7 texture pipeline, sole Jolt Physics v5.2.0 rigid-body/collision backend, unified GPU ISP pixel encoding, single Free-List GPU geometry arena).
+4. **Tiered Vehicle Dynamics & Real-Vehicle Calibration**:
+   - Run **high-fidelity calibrated dynamics** exclusively on the **Ego** vehicle (14-DOF vehicle model with Pacejka `.tir` tire parameters or hardened FMI 2.0 `.fmu` co-simulation + ISO calibration pipeline `tools/vehicle_calibration/calibrate_vehicle.py`), while keeping **NPC** traffic on lightweight tiered LOD dynamics (`NpcLodManager`) so dense traffic never starves real-time budgets.
+5. **Clean Decoupling, External Assets & Zero-ROS Visualization**:
+   - Keep core simulation, collision, sensors, IPC, and offline map/asset tools strictly **zero-GPU / zero-window**; store large PBR/HDRI/GLB assets externally in private repo `GraySnail/gs-sim-assets` pinned by `assets.lock.json`; use the zero-ROS visualization stack (chunked MCAP v1.0 + Foxglove/Lichtblick WebSocket + loopback-hardened Web Control Console) and keep offline 3D scene refinement AI-agent vendor-agnostic.
+   - Avoid unnecessary scope creep (for example, do not build a Python client SDK unless explicitly requested; the public client ABI is C11 / strict C++14 via `libgs_sim_c_api.so`).
+
+---
+
 ## 1. Repository Architecture & Module Map
 
 GS-Sim is a **Linux + C++17 + Vulkan 1.3** autonomous driving simulation engine organized into strictly layered CMake targets:
@@ -138,4 +158,6 @@ Before finishing a change:
 2. Run `ctest --test-dir build --output-on-failure` and relevant Python tests.
 3. If modifying CMake targets, `interfaces/`, or `app/`, run the `ldd` zero-GPU audit (including `gs_sim_viz_bridge`) and `nm` C ABI audit above.
 4. If modifying visual rendering shaders or assets, visually inspect rendered frames (`--dump-frames`) across `day` / `wet` / `sunset` presets.
-5. Keep [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) and [`README.md`](README.md) in sync when adding new subsystems, CLI flags, or design items.
+5. **Mandatory Design-Doc Synchronization (`docs/`)**: Whenever code changes diverge from any design document under `docs/` (architecture, data flow, subsystem boundaries, rendering/physics/sensor/toolchain mechanisms, or performance budgets), you MUST update the corresponding `docs/*.md` file(s) in the same change.
+   - **Style Rule (No Changelogs / 严禁流水账)**: Design documents under `docs/` MUST ONLY describe **high-level design rationale, end-to-end workflows, and key technical mechanisms** — NEVER write commit-by-commit changelogs, line-level edit logs, or chronological implementation diaries into `docs/`.
+6. Keep [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) and [`README.md`](README.md) in sync when adding new subsystems, CLI flags, or completed milestones.

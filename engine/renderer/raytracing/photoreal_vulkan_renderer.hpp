@@ -311,6 +311,11 @@ public:
     uint64_t TlasUpdateCount() const { return tlas_update_count_; }
     uint64_t DdgiUpdateCount() const { return ddgi_update_count_; }
     uint64_t SharcAgeDispatchCount() const { return sharc_age_dispatch_count_; }
+    uint64_t BatchSubmitCount() const { return batch_submit_count_; }
+    uint64_t StagingAllocCount() const { return staging_alloc_count_; }
+    uint64_t SceneDescUpdateCount() const { return scene_desc_update_count_; }
+    uint64_t GeometryFullRebuildCount() const { return geometry_full_rebuild_count_; }
+    uint64_t ArenaIncrementalUploadCount() const { return arena_incremental_upload_count_; }
 
     static bool SaveRgb24AsPpm(const std::string& path,
                                uint32_t width,
@@ -319,8 +324,40 @@ public:
                                std::string* error_out = nullptr);
 
 private:
-    static constexpr size_t kMaxPooledRenderTargets = 8;
+    static constexpr size_t kMaxPooledRenderTargets = 16;
     static constexpr size_t kMaxCachedRayLuts = 16;
+    static constexpr uint32_t kMaxBatchedSuiteCameras = 16;
+
+    // Coalescing free-list sub-allocator over element indices in DEVICE_LOCAL geometry arenas.
+    struct FreeListArena {
+        struct Range {
+            uint32_t offset = 0;
+            uint32_t count = 0;
+        };
+        uint32_t capacity = 0;
+        uint32_t high_water = 0;
+        std::vector<Range> free_ranges;
+
+        void Reset(uint32_t initial_capacity = 0) {
+            capacity = initial_capacity;
+            high_water = 0;
+            free_ranges.clear();
+        }
+        bool Allocate(uint32_t count, uint32_t& out_offset);
+        void Free(uint32_t offset, uint32_t count);
+    };
+
+    struct DeferredDestroyItem {
+        uint64_t retire_serial = 0;
+        VkAccelerationStructureKHR accel = VK_NULL_HANDLE;
+        std::vector<VulkanBuffer> buffers;
+        uint32_t vert_offset = 0;
+        uint32_t vert_count = 0;
+        uint32_t idx_offset = 0;
+        uint32_t idx_count = 0;
+        uint32_t tri_offset = 0;
+        uint32_t tri_count = 0;
+    };
 
     struct alignas(16) GpuPbrMaterialEntry {
         std::array<float, 4> base_color_factor{1.0f, 1.0f, 1.0f, 1.0f};
@@ -357,8 +394,13 @@ private:
         VulkanBuffer blas_vert_buf{};
         VulkanBuffer blas_idx_buf{};
         uint32_t combined_vert_offset = 0;
+        uint32_t combined_vert_count = 0;
         uint32_t combined_idx_offset = 0;
+        uint32_t combined_idx_count = 0;
         uint32_t combined_tri_offset = 0;
+        uint32_t combined_tri_count = 0;
+        bool arena_allocated = false;
+        bool arena_uploaded = false;
         std::vector<PackedVertex> host_verts;
         std::vector<uint32_t> host_indices;
         std::vector<PackedTriMeta> host_tris;
@@ -377,10 +419,20 @@ private:
         VulkanImage normal_depth{};       // rgba32f (xyz = normal, w = linear depth)
         VulkanImage ids{};                // rg32ui  (x = instance_id, y = mat | sem<<16)
         VulkanImage motion_vec{};         // rgba16f (xy = mv, z = expected_prev_depth)
-        VulkanImage ldr_rgba8{};          // rgba8   (ACES ISP + Vignette + sRGB)
-        VulkanBuffer stg_ldr{};           // persistent host-cached readback staging for ldr_rgba8
-        VulkanBuffer stg_ae{};            // persistent small host-cached staging for 16-row strided AE
+        VulkanBuffer out_packed_buf{};    // DEVICE_LOCAL GPU-encoded RGBA32/RGB24/NV12/YUV420 output
         uint64_t lru_tick = 0;
+    };
+
+    // Persistent host-cached readback staging buffers per batched camera slot (zero steady-state allocs).
+    struct ReadbackSlot {
+        VulkanBuffer stg_packed{};
+        VulkanBuffer stg_ae{};
+        VulkanBuffer stg_hdr{};
+        VulkanBuffer stg_raw_hdr{};
+        VulkanBuffer stg_nd{};
+        VulkanBuffer stg_ids{};
+        VulkanBuffer stg_mv{};
+        VulkanBuffer stg_vh{};
     };
 
     struct CachedRayLutBuffer {
@@ -430,6 +482,40 @@ private:
         bool ae_initialized = false;
     };
 
+    struct PreparedBatchCamera {
+        const PhotorealCameraView* view = nullptr;
+        PhotorealRenderOutput* out = nullptr;
+        uint32_t slot = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        RenderTargets* rt = nullptr;
+        CameraTemporalState* temp_state = nullptr;
+        std::string cam_id;
+        std::string ae_key;
+        ViewHistoryKey vhk{};
+        PixelLayoutDescriptor layout{};
+        uint32_t gpu_pack_format = 0;  // 0=RGBA32, 1=RGB24, 2=NV12, 3=YUV420
+        uint32_t color_flags = 3;
+        bool gpu_direct_packed = false;
+        VkDeviceSize packed_copy_bytes = 0;
+        bool is_fisheye = false;
+        bool reset_hist = false;
+        uint32_t prev_idx = 0;
+        uint32_t curr_idx = 0;
+        float active_exposure = 1.0f;
+        bool need_full_hdr_readback = false;
+        bool need_strided_ae_copy = false;
+        bool need_vh_readback = false;
+        uint32_t ae_rows = 0;
+        bool final_hdr_is_temporal = false;
+        bool standalone_sharc_age = false;
+        bool do_sharc_resolve_after = false;
+        uint32_t ts_base = UINT32_MAX;
+        uint64_t* out_primary_rays = nullptr;
+        uint64_t* out_sharc_hits = nullptr;
+        uint64_t* out_sharc_misses = nullptr;
+    };
+
     bool CreateSamplers(std::string* error_out);
     bool LoadPbrTextureLibrary(std::string* error_out);
     bool LoadHdriTexture(const std::string& hdr_path, std::string* error_out);
@@ -450,6 +536,16 @@ private:
                                  VramCategory category,
                                  VulkanBuffer& dst,
                                  std::string* error_out);
+    bool EnsureArenaBufferCapacity(VulkanBuffer& buf,
+                                   uint32_t& capacity_elems,
+                                   uint32_t elem_bytes,
+                                   uint32_t required_elems,
+                                   uint32_t active_high_water,
+                                   std::string* error_out);
+    bool EnsureHostCachedStaging(VulkanBuffer& buf,
+                                 VkDeviceSize required_bytes,
+                                 std::string* error_out);
+    void FlushDeferredDestroys(bool force_all);
     bool EnsureCachedRayLutBuffer(const std::string& cam_id,
                                   const std::shared_ptr<const RayDirectionLut>& lut,
                                   VkBuffer& out_vk_buf,
@@ -462,22 +558,49 @@ private:
     bool CreatePipelines(const std::string& spv_dir, std::string* error_out);
     bool BuildBlasEntry(const PhotorealMeshInput& mesh, BlasEntry& out_entry, std::string* error_out);
     bool UploadCombinedSceneBuffers(std::string* error_out);
-    bool EnsureRenderTargets(uint32_t width, uint32_t height, std::string* error_out);
+    RenderTargets* AcquireRenderTargets(uint32_t width, uint32_t height, std::string* error_out);
     void DestroyRenderTargets();
+    void DestroyReadbackSlots();
     CameraTemporalState* EnsureCameraTemporalState(const CameraTemporalKey& key, std::string* error_out);
     void DestroyCameraTemporalStates();
     void DestroyTlas();
     void UpdateDdgiDescriptorSet();
-    void UpdatePtDescriptorSet();
+    void UpdatePtDescriptorSetSlot(uint32_t slot,
+                                   const RenderTargets& rt,
+                                   VkBuffer ray_lut_buf,
+                                   VkBuffer prev_inst_buf);
     void UpdateSharcResolveDescriptorSet();
-    void UpdateSvgfDescriptorSet(const CameraTemporalState& st, uint32_t prev_idx, uint32_t curr_idx);
-    void UpdateDenoiseDescriptorSet(VkImageView in_hdr,
+    void UpdateSvgfDescriptorSetSlot(uint32_t slot,
+                                     const RenderTargets& rt,
+                                     const CameraTemporalState& st,
+                                     uint32_t prev_idx,
+                                     uint32_t curr_idx);
+    void UpdateDenoiseDescriptorSet(const RenderTargets& rt,
+                                    VkImageView in_hdr,
                                     VkImageView bloom_in,
                                     VkImageView out_hdr,
-                                    VkImageView out_ldr,
+                                    VkBuffer out_packed_buf,
                                     VkImageView variance_view,
                                     VkDescriptorSet target_set);
+    void RecordSharcResolve(VkCommandBuffer cmd, uint32_t mode);
     bool DispatchSharcResolve(uint32_t mode, double* out_gpu_ms, std::string* error_out);
+    bool PrepareBatchCamera(const PhotorealCameraView& view,
+                            PhotorealRenderOutput& out,
+                            uint32_t slot,
+                            const Vec3f* shared_sharc_ego,
+                            bool in_suite,
+                            uint64_t* out_primary_rays,
+                            uint64_t* out_sharc_hits,
+                            uint64_t* out_sharc_misses,
+                            PreparedBatchCamera& prep,
+                            std::string* error_out);
+    void RecordBatchCamera(VkCommandBuffer cmd, const PreparedBatchCamera& prep);
+    bool FinalizeBatchCamera(const PreparedBatchCamera& prep,
+                             const std::vector<double>* all_ts_ns,
+                             double fallback_wall_ms,
+                             double ddgi_ms,
+                             bool in_suite,
+                             std::string* error_out);
     bool RenderCameraInternal(const PhotorealCameraView& view,
                               PhotorealRenderOutput& out,
                               const Vec3f* shared_sharc_ego,
@@ -495,6 +618,12 @@ private:
     uint32_t base_srgb_mask_ = 0;
     uint32_t normal_bc5_mask_ = 0;
     uint32_t rough_orm_mask_ = 0;
+
+    // Reusable command buffer & fence + submission serial for deferred destruction.
+    VkCommandBuffer render_cmd_ = VK_NULL_HANDLE;
+    VkFence render_fence_ = VK_NULL_HANDLE;
+    uint64_t submit_serial_ = 0;
+    std::vector<DeferredDestroyItem> deferred_destroys_;
 
     // Samplers & CC0 PBR / HDRI textures.
     VkSampler pbr_sampler_ = VK_NULL_HANDLE;
@@ -523,7 +652,9 @@ private:
     VkDescriptorSetLayout pt_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout pt_pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline pt_pipe_ = VK_NULL_HANDLE;
-    VkDescriptorSet pt_ds_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, kMaxBatchedSuiteCameras> pt_ds_slots_{};
+    std::array<uint64_t, kMaxBatchedSuiteCameras> pt_ds_scene_epoch_{};
+    uint64_t scene_desc_epoch_ = 1;
 
     VkDescriptorSetLayout sharc_resolve_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout sharc_resolve_pipe_layout_ = VK_NULL_HANDLE;
@@ -533,21 +664,21 @@ private:
     VkDescriptorSetLayout svgf_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout svgf_pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline svgf_pipe_ = VK_NULL_HANDLE;
-    VkDescriptorSet svgf_ds_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, kMaxBatchedSuiteCameras> svgf_ds_slots_{};
 
     VkDescriptorSetLayout denoise_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout denoise_pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline denoise_pipe_ = VK_NULL_HANDLE;
-    // 6 pre-allocated descriptor sets for the multi-pass denoiser + bloom + ISP chain:
+    // Per-slot 6 pre-allocated descriptor sets for the multi-pass denoiser + bloom + ISP chain:
     // [0] A-Trous step 1 (raw/temporal -> ping)
     // [1] A-Trous step 2 (ping -> pong)
     // [2] A-Trous step 4 (pong -> ping, remodulates crisp primary albedo)
     // [3] Bloom H (denoised -> bloom_h)
     // [4] Bloom V (bloom_h -> bloom_v)
-    // [5] ACES ISP (denoised + bloom_v -> ldr_rgba8)
-    std::array<VkDescriptorSet, 6> denoise_ds_{};
+    // [5] ACES ISP (denoised + bloom_v -> out_packed_buf)
+    std::array<std::array<VkDescriptorSet, 6>, kMaxBatchedSuiteCameras> denoise_ds_slots_{};
 
-    // Scene BLAS/TLAS & GPU buffers.
+    // Scene BLAS/TLAS & Free-List Sub-Allocated GPU Geometry Arenas.
     std::unordered_map<uint32_t, BlasEntry> blas_map_;
     std::unordered_map<uint32_t, Mat4f> last_instance_model_mats_;
     std::vector<uint32_t> current_instance_ids_;
@@ -556,6 +687,13 @@ private:
     std::vector<bool> has_explicit_prev_mat_;
     std::unordered_map<std::string, std::unordered_map<uint32_t, Mat4f>> camera_prev_instance_mats_;
     bool combined_geom_dirty_ = true;
+
+    FreeListArena vert_arena_{};
+    FreeListArena idx_arena_{};
+    FreeListArena tri_arena_{};
+    uint32_t combined_vert_cap_ = 0;
+    uint32_t combined_idx_cap_ = 0;
+    uint32_t combined_tri_cap_ = 0;
 
     VkAccelerationStructureKHR tlas_ = VK_NULL_HANDLE;
     VulkanBuffer tlas_buf_{};
@@ -568,9 +706,8 @@ private:
     VulkanBuffer combined_idx_buf_{};
     VulkanBuffer combined_tri_buf_{};
     VulkanBuffer inst_desc_buf_{};
-    VulkanBuffer prev_inst_mat_buf_{};
+    std::array<VulkanBuffer, kMaxBatchedSuiteCameras> prev_inst_mat_slots_{};
     VulkanBuffer dummy_ray_lut_buf_{};
-    VkBuffer active_ray_lut_vk_buf_ = VK_NULL_HANDLE;
     std::unordered_map<std::string, CachedRayLutBuffer> ray_lut_cache_;
     uint64_t ray_lut_lru_tick_ = 0;
 
@@ -578,15 +715,17 @@ private:
     VulkanBuffer ddgi_probe_buf_{};
     VulkanBuffer ddgi_readback_stg_{};
     VulkanBuffer pt_ubo_buf_{};
+    VkDeviceSize pt_ubo_stride_ = 0;
     VulkanBuffer sharc_accum_buf_{};
     VulkanBuffer sharc_resolved_buf_{};
     VulkanBuffer sharc_stats_buf_{};
+    VkDeviceSize sharc_stats_stride_ = 0;
     VulkanBuffer pbr_material_buf_{};
     VulkanBuffer tex_flags_buf_{};
 
-    RenderTargets targets_{};
-    std::unordered_map<uint64_t, RenderTargets> targets_pool_;
+    std::unordered_map<uint64_t, std::unique_ptr<RenderTargets>> targets_pool_;
     uint64_t targets_pool_lru_tick_ = 0;
+    std::array<ReadbackSlot, kMaxBatchedSuiteCameras> readback_slots_{};
     std::unordered_map<CameraTemporalKey, CameraTemporalState, CameraTemporalKeyHash>
         camera_temporal_states_;
     std::unordered_map<std::string, float> camera_ae_exposure_;
@@ -613,6 +752,11 @@ private:
     uint64_t tlas_update_count_ = 0;
     uint64_t ddgi_update_count_ = 0;
     uint64_t sharc_age_dispatch_count_ = 0;
+    uint64_t batch_submit_count_ = 0;
+    uint64_t staging_alloc_count_ = 0;
+    uint64_t scene_desc_update_count_ = 0;
+    uint64_t geometry_full_rebuild_count_ = 0;
+    uint64_t arena_incremental_upload_count_ = 0;
     uint64_t last_tlas_gpu_ns_ = 0;
 };
 

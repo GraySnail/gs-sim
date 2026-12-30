@@ -553,5 +553,168 @@ TEST(VulkanPhotorealTest, PhotorealSlotToBuiltinMaterialIdCoversAllSlots) {
     EXPECT_EQ(PhotorealSlotToBuiltinMaterialId(999u), 2u);
 }
 
+// ============================================================================
+// 4. GPU-Direct Packed ISP Encoding Parity (RGB24 / NV12 / YUV420 vs CPU Reference)
+// ============================================================================
+
+TEST(VulkanPhotorealTest, GpuDirectPackedIspFormatsMatchCpuReference) {
+    VulkanContext ctx;
+    VulkanContextConfig cfg;
+    cfg.app_name = "test_gpu_direct_packed_isp";
+    cfg.require_hardware_rt = true;
+    auto init = ctx.Initialize(cfg);
+    ASSERT_TRUE(init.ok) << init.message;
+
+    PhotorealVulkanRenderer renderer;
+    std::string err;
+    ASSERT_TRUE(renderer.Initialize(&ctx, "", "", &err)) << err;
+
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    BuildPhotorealTestScene(meshes, instances);
+    ASSERT_TRUE(renderer.UploadSceneMeshesAndInstances(meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 2;
+    env.enable_denoiser = true;
+    env.enable_bloom = true;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    auto make_view = [](uint32_t w, uint32_t h, PixelFormat fmt,
+                        ColorMatrix mat = ColorMatrix::kBT709,
+                        ColorRange rng = ColorRange::kFull) {
+        PhotorealCameraView v{};
+        v.camera_id = "isp_parity_cam";
+        v.projection_kind = CameraProjectionKind::kPerspective;
+        v.width = w;
+        v.height = h;
+        v.intrinsics = {w, h, static_cast<float>(w) * 0.85f, static_cast<float>(w) * 0.85f,
+                        static_cast<float>(w) * 0.5f - 0.5f, static_cast<float>(h) * 0.5f - 0.5f, 0.0f};
+        v.t_world_cam = MakeForwardCameraExtrinsics({0.0f, -0.5f, 1.45f});
+        v.output_format = fmt;
+        v.color_matrix = mat;
+        v.color_range = rng;
+        v.frame_index = 0;
+        v.enable_svgf = false;
+        v.enable_sharc = false;
+        v.readback_hdr = false;
+        v.readback_depth = false;
+        v.readback_normals = false;
+        v.readback_ids = false;
+        return v;
+    };
+
+    constexpr uint32_t kW = 160;
+    constexpr uint32_t kH = 96;
+    PhotorealRenderOutput out_rgba{};
+    ASSERT_TRUE(renderer.RenderCamera(make_view(kW, kH, PixelFormat::kRGBA32), out_rgba, &err)) << err;
+    ASSERT_EQ(out_rgba.encoded_color.size(), static_cast<size_t>(kW) * kH * 4u);
+
+    auto rgb_to_yuv_ref = [](double r, double g, double b, ColorMatrix mat, ColorRange rng,
+                             uint8_t& y_out, uint8_t& u_out, uint8_t& v_out) {
+        const double kr = (mat == ColorMatrix::kBT709) ? 0.2126 : 0.299;
+        const double kb = (mat == ColorMatrix::kBT709) ? 0.0722 : 0.114;
+        const double kg = 1.0 - kr - kb;
+        const double y = kr * r + kg * g + kb * b;
+        const double cb = 0.5 * (b - y) / (1.0 - kb);
+        const double cr = 0.5 * (r - y) / (1.0 - kr);
+        if (rng == ColorRange::kFull) {
+            y_out = static_cast<uint8_t>(std::clamp(std::lround(y * 255.0), 0l, 255l));
+            u_out = static_cast<uint8_t>(std::clamp(std::lround(cb * 255.0 + 128.0), 0l, 255l));
+            v_out = static_cast<uint8_t>(std::clamp(std::lround(cr * 255.0 + 128.0), 0l, 255l));
+        } else {
+            y_out = static_cast<uint8_t>(std::clamp(std::lround(16.0 + y * 219.0), 16l, 235l));
+            u_out = static_cast<uint8_t>(std::clamp(std::lround(128.0 + cb * 224.0), 16l, 240l));
+            v_out = static_cast<uint8_t>(std::clamp(std::lround(128.0 + cr * 224.0), 16l, 240l));
+        }
+    };
+
+    // 1. GPU-direct RGB24 must match RGBA32 RGB channels with 0 error!
+    PhotorealRenderOutput out_rgb24{};
+    ASSERT_TRUE(renderer.RenderCamera(make_view(kW, kH, PixelFormat::kRGB24), out_rgb24, &err)) << err;
+    ASSERT_EQ(out_rgb24.encoded_color.size(), static_cast<size_t>(kW) * kH * 3u);
+    int max_rgb_err = 0;
+    for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            int d = std::abs(static_cast<int>(out_rgb24.encoded_color[i * 3u + c]) -
+                             static_cast<int>(out_rgba.encoded_color[i * 4u + c]));
+            max_rgb_err = std::max(max_rgb_err, d);
+        }
+    }
+    EXPECT_EQ(max_rgb_err, 0) << "GPU-direct RGB24 must match RGBA32 RGB channels bit-exactly";
+
+    // 2. GPU-direct NV12 & YUV420 across BT.709/BT.601 and Full/Limited ranges (<= 1 LSB vs CPU reference).
+    struct YuvCase {
+        PixelFormat fmt;
+        ColorMatrix mat;
+        ColorRange rng;
+    };
+    const std::vector<YuvCase> yuv_cases = {
+        {PixelFormat::kNV12, ColorMatrix::kBT709, ColorRange::kFull},
+        {PixelFormat::kNV12, ColorMatrix::kBT709, ColorRange::kLimited},
+        {PixelFormat::kNV12, ColorMatrix::kBT601, ColorRange::kLimited},
+        {PixelFormat::kYUV420, ColorMatrix::kBT709, ColorRange::kFull},
+        {PixelFormat::kYUV420, ColorMatrix::kBT601, ColorRange::kLimited},
+    };
+    for (const auto& tc : yuv_cases) {
+        PhotorealRenderOutput out_yuv{};
+        ASSERT_TRUE(renderer.RenderCamera(make_view(kW, kH, tc.fmt, tc.mat, tc.rng), out_yuv, &err)) << err;
+        ASSERT_EQ(out_yuv.encoded_color.size(), static_cast<size_t>(kW) * kH * 3u / 2u);
+
+        int max_y_err = 0;
+        int max_uv_err = 0;
+        const size_t y_bytes = static_cast<size_t>(kW) * kH;
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kW + x;
+                uint8_t ry = 0, ru = 0, rv = 0;
+                rgb_to_yuv_ref(out_rgba.encoded_color[idx * 4u + 0u] / 255.0,
+                               out_rgba.encoded_color[idx * 4u + 1u] / 255.0,
+                               out_rgba.encoded_color[idx * 4u + 2u] / 255.0,
+                               tc.mat, tc.rng, ry, ru, rv);
+                max_y_err = std::max(max_y_err, std::abs(static_cast<int>(out_yuv.encoded_color[idx]) - static_cast<int>(ry)));
+            }
+        }
+        for (uint32_t cy = 0; cy < kH / 2u; ++cy) {
+            for (uint32_t cx = 0; cx < kW / 2u; ++cx) {
+                double sr = 0.0, sg = 0.0, sb = 0.0;
+                for (uint32_t dy = 0; dy < 2u; ++dy) {
+                    for (uint32_t dx = 0; dx < 2u; ++dx) {
+                        const size_t idx = static_cast<size_t>(cy * 2u + dy) * kW + (cx * 2u + dx);
+                        sr += out_rgba.encoded_color[idx * 4u + 0u];
+                        sg += out_rgba.encoded_color[idx * 4u + 1u];
+                        sb += out_rgba.encoded_color[idx * 4u + 2u];
+                    }
+                }
+                uint8_t ry = 0, ru = 0, rv = 0;
+                rgb_to_yuv_ref(sr / (4.0 * 255.0), sg / (4.0 * 255.0), sb / (4.0 * 255.0),
+                               tc.mat, tc.rng, ry, ru, rv);
+                uint8_t gu = 0, gv = 0;
+                if (tc.fmt == PixelFormat::kNV12) {
+                    const size_t uv_off = y_bytes + static_cast<size_t>(cy) * kW + cx * 2u;
+                    gu = out_yuv.encoded_color[uv_off + 0u];
+                    gv = out_yuv.encoded_color[uv_off + 1u];
+                } else {
+                    const size_t c_plane = (kW / 2u) * (kH / 2u);
+                    const size_t c_idx = static_cast<size_t>(cy) * (kW / 2u) + cx;
+                    gu = out_yuv.encoded_color[y_bytes + c_idx];
+                    gv = out_yuv.encoded_color[y_bytes + c_plane + c_idx];
+                }
+                max_uv_err = std::max(max_uv_err, std::abs(static_cast<int>(gu) - static_cast<int>(ru)));
+                max_uv_err = std::max(max_uv_err, std::abs(static_cast<int>(gv) - static_cast<int>(rv)));
+            }
+        }
+        EXPECT_LE(max_y_err, 1) << "GPU-direct Y plane mismatch";
+        EXPECT_LE(max_uv_err, 1) << "GPU-direct UV plane mismatch";
+    }
+
+    // 3. Unaligned width fallback (130 % 4 != 0) must still produce exact RGB24 output cleanly.
+    PhotorealRenderOutput out_unaligned{};
+    ASSERT_TRUE(renderer.RenderCamera(make_view(130, 74, PixelFormat::kRGB24), out_unaligned, &err)) << err;
+    EXPECT_EQ(out_unaligned.encoded_color.size(), 130u * 74u * 3u);
+}
+
 }  // namespace
 }  // namespace gs
