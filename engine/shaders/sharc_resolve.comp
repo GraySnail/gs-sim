@@ -103,6 +103,18 @@ void main() {
         return;
     }
     if (c.key_lo == SHARC_TOMBSTONE) {
+        if (pc.mode == 2u) {
+            uint tomb_age = c.age + 1u;
+            uint mask = max(pc.capacity, 1u) - 1u;
+            uint next_lo = sharc_accum.cells[(idx + 1u) & mask].key_lo;
+            // Reclaim tail-less tombstones (next slot is EMPTY) once past a 4-frame grace window
+            // so probe chains stay intact while preventing permanent tombstone accumulation.
+            if (next_lo == SHARC_EMPTY && tomb_age >= 4u) {
+                ClearSlot(idx);
+                return;
+            }
+            sharc_accum.cells[idx].age = tomb_age;
+        }
         ClearResolvedOnly(idx, SHARC_TOMBSTONE);
         return;
     }

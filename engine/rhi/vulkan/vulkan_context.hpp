@@ -98,6 +98,7 @@ struct VulkanCapabilities {
     std::string driver_name;
     std::string driver_info;
     std::array<uint8_t, VK_UUID_SIZE> pipeline_cache_uuid{};
+    std::array<uint8_t, VK_UUID_SIZE> device_uuid{};
 
     bool timeline_semaphore = false;
     bool multiview = false;
@@ -126,6 +127,7 @@ struct VulkanCapabilities {
     }
 
     std::string ApiVersionString() const;
+    std::string DeviceUuidString() const;
 };
 
 // Dynamically loaded Vulkan 1.3 RT & External FD extension function pointers.
@@ -146,6 +148,12 @@ struct VulkanContextConfig {
     std::string app_name = "gs-sim";
     bool enable_validation = false;
     bool prefer_discrete_gpu = true;
+
+    // Optional explicit GPU selection:
+    // - gpu_uuid: 32-hex-char device UUID (hyphens optional); takes precedence when non-empty.
+    // - gpu_index: physical device index from vkEnumeratePhysicalDevices (-1 = auto score).
+    int gpu_index = -1;
+    std::string gpu_uuid;
 
     // Strict hardware capability gates: if required and absent, Initialize() MUST fail
     // with SimErrorCode::kHardwareCapabilityMissing (never silently downgrade).
@@ -250,6 +258,19 @@ public:
     uint32_t GraphicsQueueFamily() const { return graphics_queue_family_; }
     VkQueue ComputeQueue() const { return compute_queue_; }
     uint32_t ComputeQueueFamily() const { return compute_queue_family_; }
+    VkQueue AsyncComputeQueue() const { return async_compute_queue_; }
+    uint32_t AsyncComputeQueueFamily() const { return async_compute_queue_family_; }
+    bool HasDedicatedAsyncComputeQueue() const {
+        return async_compute_queue_family_ != UINT32_MAX &&
+               async_compute_queue_family_ != graphics_queue_family_;
+    }
+    VkQueue TransferQueue() const { return transfer_queue_; }
+    uint32_t TransferQueueFamily() const { return transfer_queue_family_; }
+    bool HasDedicatedTransferQueue() const {
+        return transfer_queue_family_ != UINT32_MAX &&
+               transfer_queue_family_ != graphics_queue_family_ &&
+               transfer_queue_family_ != compute_queue_family_;
+    }
     VkCommandPool CommandPool() const { return command_pool_; }
     VkPipelineCache PipelineCache() const { return pipeline_cache_; }
     VkQueryPool TimestampQueryPool() const { return timestamp_query_pool_; }
@@ -326,6 +347,11 @@ public:
     bool BeginCommandBuffer(VkCommandBuffer cmd, bool one_time = true) const;
     VkFence CreateFence(bool signaled = false) const;
     void DestroyFence(VkFence& fence) const;
+    bool SubmitCommandBuffer(VkCommandBuffer cmd,
+                             VkFence fence,
+                             VkSemaphore signal_timeline_sem = VK_NULL_HANDLE,
+                             uint64_t signal_value = 0) const;
+    bool WaitForFence(VkFence fence, uint64_t timeout_ns = UINT64_MAX) const;
     bool SubmitAndWaitFence(VkCommandBuffer cmd,
                             VkFence fence,
                             VkSemaphore signal_timeline_sem = VK_NULL_HANDLE,
@@ -368,8 +394,12 @@ private:
     VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
     VkQueue compute_queue_ = VK_NULL_HANDLE;
+    VkQueue async_compute_queue_ = VK_NULL_HANDLE;
+    VkQueue transfer_queue_ = VK_NULL_HANDLE;
     uint32_t graphics_queue_family_ = UINT32_MAX;
     uint32_t compute_queue_family_ = UINT32_MAX;
+    uint32_t async_compute_queue_family_ = UINT32_MAX;
+    uint32_t transfer_queue_family_ = UINT32_MAX;
 
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;

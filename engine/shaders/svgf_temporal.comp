@@ -19,8 +19,8 @@ layout(set = 0, binding = 2, rg32ui) uniform readonly uimage2D img_curr_ids;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D img_curr_motion_vec;
 
 // Compact per-camera history buffers:
-// - prev/out_temporal_hdr.a stores history_len (1..32), eliminating per-camera variance_hist ping-pong
-// - prev/out_hist_normal_depth uses rgba16f (0.1% relative depth accuracy vs 5% disocclusion threshold)
+// - prev/out_temporal_hdr.a stores history_len (1..32)
+// - prev/out_hist_normal_depth uses rgba16f
 // - prev/out_hist_ids uses r32ui packed (inst16 | (mat16 << 16))
 layout(set = 0, binding = 4, rgba16f) uniform readonly image2D img_prev_hdr;
 layout(set = 0, binding = 5, rg16f) uniform readonly image2D img_prev_moments;
@@ -33,6 +33,12 @@ layout(set = 0, binding = 10, rg16f) uniform writeonly image2D img_out_variance_
 layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D img_out_hist_normal_depth;
 layout(set = 0, binding = 12, r32ui) uniform writeonly uimage2D img_out_hist_ids;
 
+// Split un-demodulated specular/clearcoat channel + virtual reflection motion vector:
+layout(set = 0, binding = 13, rgba16f) uniform readonly image2D img_curr_spec_hdr;
+layout(set = 0, binding = 14, rg16f) uniform readonly image2D img_curr_spec_mv;
+layout(set = 0, binding = 15, rgba16f) uniform readonly image2D img_prev_spec_hdr;
+layout(set = 0, binding = 16, rgba16f) uniform writeonly image2D img_out_temporal_spec_hdr;
+
 uint PackHistId(uvec2 id) {
     uint inst_hash = (id.x ^ (id.x >> 16u)) & 0xFFFFu;
     uint mat_id = id.y & 0xFFFFu;
@@ -43,9 +49,46 @@ float Luminance(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-float ComputeSpatial3x3Variance(ivec2 px, float curr_z, vec3 curr_n, uvec2 curr_id, float curr_lum) {
+vec3 RgbToYCoCg(vec3 c) {
+    float co = c.r - c.b;
+    float t = c.b + co * 0.5;
+    float cg = c.g - t;
+    float y = t + cg * 0.5;
+    return vec3(y, co, cg);
+}
+
+vec3 YCoCgToRgb(vec3 ycc) {
+    float t = ycc.x - ycc.z * 0.5;
+    float g = ycc.z + t;
+    float b = t - ycc.y * 0.5;
+    float r = b + ycc.y;
+    return max(vec3(r, g, b), vec3(0.0));
+}
+
+void ComputeSpatial3x3Stats(ivec2 px,
+                            float curr_z,
+                            vec3 curr_n,
+                            uvec2 curr_id,
+                            vec3 curr_rgb,
+                            vec3 curr_spec,
+                            out float out_spatial_var,
+                            out vec3 out_ycc_mean,
+                            out vec3 out_ycc_std,
+                            out vec3 out_spec_ycc_mean,
+                            out vec3 out_spec_ycc_std,
+                            out float out_valid_nbrs) {
+    float curr_lum = Luminance(curr_rgb);
     float sum_l = curr_lum;
     float sum_l2 = curr_lum * curr_lum;
+
+    vec3 c_ycc = RgbToYCoCg(curr_rgb);
+    vec3 sum_ycc = c_ycc;
+    vec3 sum_ycc2 = c_ycc * c_ycc;
+
+    vec3 cs_ycc = RgbToYCoCg(curr_spec);
+    vec3 sum_sycc = cs_ycc;
+    vec3 sum_sycc2 = cs_ycc * cs_ycc;
+
     float sum_w = 1.0;
     uint curr_mat = curr_id.y & 0xFFFFu;
 
@@ -64,23 +107,43 @@ float ComputeSpatial3x3Variance(ivec2 px, float curr_z, vec3 curr_n, uvec2 curr_
             if (q_id.x != curr_id.x || (q_id.y & 0xFFFFu) != curr_mat) continue;
 
             float rel_z = abs(q_nd.w - curr_z) / max(curr_z, 0.05);
-            if (rel_z > 0.08) continue;
+            if (rel_z > 0.10) continue;
             vec3 q_n = normalize(q_nd.xyz + vec3(0.0, 0.0, 1e-6));
             if (dot(curr_n, q_n) < 0.85) continue;
 
-            float ql = Luminance(max(imageLoad(img_curr_hdr, q).rgb, vec3(0.0)));
+            vec3 q_rgb = max(imageLoad(img_curr_hdr, q).rgb, vec3(0.0));
+            float ql = Luminance(q_rgb);
             sum_l += ql;
             sum_l2 += ql * ql;
+
+            vec3 q_ycc = RgbToYCoCg(q_rgb);
+            sum_ycc += q_ycc;
+            sum_ycc2 += q_ycc * q_ycc;
+
+            vec3 q_spec = max(imageLoad(img_curr_spec_hdr, q).rgb, vec3(0.0));
+            vec3 qs_ycc = RgbToYCoCg(q_spec);
+            sum_sycc += qs_ycc;
+            sum_sycc2 += qs_ycc * qs_ycc;
+
             sum_w += 1.0;
         }
     }
 
-    float m1 = sum_l / sum_w;
-    float m2 = sum_l2 / sum_w;
-    return max(0.0, m2 - m1 * m1);
+    float inv_w = 1.0 / sum_w;
+    float m1 = sum_l * inv_w;
+    float m2 = sum_l2 * inv_w;
+    out_spatial_var = max(0.0, m2 - m1 * m1);
+
+    out_ycc_mean = sum_ycc * inv_w;
+    out_ycc_std = sqrt(max(sum_ycc2 * inv_w - out_ycc_mean * out_ycc_mean, vec3(0.0)));
+
+    out_spec_ycc_mean = sum_sycc * inv_w;
+    out_spec_ycc_std = sqrt(max(sum_sycc2 * inv_w - out_spec_ycc_mean * out_spec_ycc_mean, vec3(0.0)));
+
+    out_valid_nbrs = sum_w;
 }
 
-bool ValidatePrevTap(ivec2 q, float expected_prev_z, vec3 curr_n, uint curr_packed_id) {
+bool ValidatePrevTap(ivec2 q, float expected_prev_z, vec3 curr_n, uint curr_packed_id, float depth_tol) {
     if (q.x < 0 || q.y < 0 || q.x >= int(pc.width) || q.y >= int(pc.height)) {
         return false;
     }
@@ -92,9 +155,11 @@ bool ValidatePrevTap(ivec2 q, float expected_prev_z, vec3 curr_n, uint curr_pack
     if (prev_packed_id != curr_packed_id) {
         return false;
     }
-    float rel_z = abs(prev_nd.w - expected_prev_z) / max(expected_prev_z, 0.05);
-    if (rel_z >= pc.max_rel_depth) {
-        return false;
+    if (depth_tol > 0.0) {
+        float rel_z = abs(prev_nd.w - expected_prev_z) / max(expected_prev_z, 0.05);
+        if (rel_z >= depth_tol) {
+            return false;
+        }
     }
     vec3 prev_n = normalize(prev_nd.xyz + vec3(0.0, 0.0, 1e-6));
     if (dot(curr_n, prev_n) <= pc.min_normal_dot) {
@@ -113,6 +178,7 @@ void main() {
     ivec2 px = ivec2(u, v);
     vec4 curr_hdr = imageLoad(img_curr_hdr, px);
     vec3 curr_rgb = max(curr_hdr.rgb, vec3(0.0));
+    vec3 curr_spec = max(imageLoad(img_curr_spec_hdr, px).rgb, vec3(0.0));
     vec4 curr_nd = imageLoad(img_curr_normal_depth, px);
     uvec4 curr_id_full = imageLoad(img_curr_ids, px);
     uvec2 curr_id = curr_id_full.xy;
@@ -128,25 +194,34 @@ void main() {
     // Sky or invalid fisheye pixels bypass temporal reprojection cleanly.
     if (curr_z <= 0.0) {
         imageStore(img_out_temporal_hdr, px, vec4(curr_rgb, 1.0));
+        imageStore(img_out_temporal_spec_hdr, px, vec4(curr_spec, 1.0));
         imageStore(img_out_moments_next, px, vec4(curr_lum, curr_lum * curr_lum, 0.0, 0.0));
         imageStore(img_out_variance_hist, px, vec4(0.0, 1.0, 0.0, 0.0));
         return;
     }
 
     vec3 curr_n = normalize(curr_nd.xyz + vec3(0.0, 0.0, 1e-6));
-    float spatial_var = ComputeSpatial3x3Variance(px, curr_z, curr_n, curr_id, curr_lum);
+    float spatial_var = 0.0;
+    vec3 ycc_mean, ycc_std, spec_ycc_mean, spec_ycc_std;
+    float valid_nbrs = 1.0;
+    ComputeSpatial3x3Stats(px, curr_z, curr_n, curr_id, curr_rgb, curr_spec,
+                           spatial_var, ycc_mean, ycc_std, spec_ycc_mean, spec_ycc_std, valid_nbrs);
 
     if (pc.has_prev_history == 0u || pc.reset_history != 0u) {
         imageStore(img_out_temporal_hdr, px, vec4(curr_rgb, 1.0));
+        imageStore(img_out_temporal_spec_hdr, px, vec4(curr_spec, 1.0));
         imageStore(img_out_moments_next, px, vec4(curr_lum, curr_lum * curr_lum, 0.0, 0.0));
         imageStore(img_out_variance_hist, px, vec4(min(spatial_var, 1000.0), 1.0, 0.0, 0.0));
         return;
     }
 
-    // Reproject using screen-space motion vector (mv = curr_px - prev_px) and expected previous-frame depth.
+    // ------------------------------------------------------------------------
+    // 1. Diffuse / Primary Surface Reprojection + YCoCg 3x3 Variance Clamping
+    // ------------------------------------------------------------------------
     vec4 mv4 = imageLoad(img_curr_motion_vec, px);
     vec2 mv = mv4.xy;
     float expected_prev_z = (mv4.z > 1e-4) ? mv4.z : curr_z;
+    float use_virtual_refl = mv4.w;  // > 0.5 when specular/clearcoat reflection virtual depth is valid
     vec2 prev_pos = vec2(float(px.x), float(px.y)) - mv;
 
     bool in_bounds = (prev_pos.x >= -0.5 && prev_pos.y >= -0.5 &&
@@ -166,7 +241,7 @@ void main() {
         for (int dy = 0; dy <= 1; ++dy) {
             for (int dx = 0; dx <= 1; ++dx) {
                 ivec2 q = p0 + ivec2(dx, dy);
-                if (!ValidatePrevTap(q, expected_prev_z, curr_n, curr_packed_id)) {
+                if (!ValidatePrevTap(q, expected_prev_z, curr_n, curr_packed_id, pc.max_rel_depth)) {
                     continue;
                 }
                 float w = wx[dx] * wy[dy];
@@ -190,7 +265,26 @@ void main() {
         vec2 prev_m = sum_moments / sum_w;
         float prev_hlen = sum_hlen / sum_w;
 
+        // YCoCg 3x3 variance neighborhood clamping: eliminates 8-30 frame ghosting on moving shadows
+        // and flashing brake/turn lights while preserving smooth Monte Carlo convergence on static areas.
         float history_len = min(prev_hlen + 1.0, 32.0);
+        if (valid_nbrs >= 3.0) {
+            vec3 prev_ycc = RgbToYCoCg(prev_col);
+            float mv_len = length(mv);
+            float gamma = mix(2.25, 1.35, clamp(mv_len * 0.25, 0.0, 1.0));
+            vec3 min_margin = vec3(max(abs(ycc_mean.x) * 0.08, 0.025), 0.02, 0.02);
+            vec3 half_box = max(ycc_std * gamma, min_margin);
+            vec3 lo_box = ycc_mean - half_box;
+            vec3 hi_box = ycc_mean + half_box;
+            vec3 clamped_ycc = clamp(prev_ycc, lo_box, hi_box);
+            float clamp_delta = abs(prev_ycc.x - clamped_ycc.x) / max(half_box.x, 1e-3);
+            if (clamp_delta > 0.35) {
+                // Significant lighting change detected -> clamp history & accelerate response.
+                prev_col = YCoCgToRgb(clamped_ycc);
+                history_len = min(history_len, mix(6.0, 2.0, clamp(clamp_delta - 0.35, 0.0, 1.0)));
+            }
+        }
+
         float alpha = max(pc.alpha_min, 1.0 / history_len);
         float alpha_m = max(pc.moments_alpha_min, 1.0 / history_len);
 
@@ -214,5 +308,68 @@ void main() {
         imageStore(img_out_temporal_hdr, px, vec4(curr_rgb, 1.0));
         imageStore(img_out_moments_next, px, vec4(curr_lum, curr_lum * curr_lum, 0.0, 0.0));
         imageStore(img_out_variance_hist, px, vec4(min(spatial_var, 1000.0), 1.0, 0.0, 0.0));
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Specular / Clearcoat Virtual Reflection Reprojection + YCoCg Clamping
+    // ------------------------------------------------------------------------
+    vec2 spec_mv = (use_virtual_refl > 0.5) ? imageLoad(img_curr_spec_mv, px).xy : mv;
+    vec2 prev_spec_pos = vec2(float(px.x), float(px.y)) - spec_mv;
+    bool spec_in_bounds = (prev_spec_pos.x >= -0.5 && prev_spec_pos.y >= -0.5 &&
+                           prev_spec_pos.x <= float(pc.width) - 0.5 &&
+                           prev_spec_pos.y <= float(pc.height) - 0.5);
+
+    vec3 sum_spec = vec3(0.0);
+    float sum_shlen = 0.0;
+    float sum_sw = 0.0;
+    // Virtual reflection parallax shifts along the reflector plane; relax depth tolerance slightly
+    // while keeping strict instance/material/normal validation so reflections stay crisp on puddles.
+    float spec_depth_tol = (use_virtual_refl > 0.5) ? (pc.max_rel_depth * 3.0) : pc.max_rel_depth;
+
+    if (spec_in_bounds) {
+        ivec2 p0 = ivec2(floor(prev_spec_pos));
+        vec2 frac = clamp(prev_spec_pos - vec2(p0), vec2(0.0), vec2(1.0));
+        float wx[2] = float[2](1.0 - frac.x, frac.x);
+        float wy[2] = float[2](1.0 - frac.y, frac.y);
+
+        for (int dy = 0; dy <= 1; ++dy) {
+            for (int dx = 0; dx <= 1; ++dx) {
+                ivec2 q = p0 + ivec2(dx, dy);
+                if (!ValidatePrevTap(q, expected_prev_z, curr_n, curr_packed_id, spec_depth_tol)) {
+                    continue;
+                }
+                float w = wx[dx] * wy[dy];
+                if (w <= 1e-5) continue;
+
+                vec4 ps4 = imageLoad(img_prev_spec_hdr, q);
+                sum_spec += max(ps4.rgb, vec3(0.0)) * w;
+                sum_shlen += max(ps4.a, 1.0) * w;
+                sum_sw += w;
+            }
+        }
+    }
+
+    if (sum_sw > 1e-4) {
+        vec3 prev_spec = sum_spec / sum_sw;
+        float spec_hlen = min(sum_shlen / sum_sw + 1.0, 16.0);
+
+        if (valid_nbrs >= 3.0) {
+            vec3 prev_sycc = RgbToYCoCg(prev_spec);
+            float gamma_s = mix(1.75, 1.15, clamp(length(spec_mv) * 0.25, 0.0, 1.0));
+            vec3 min_ms = vec3(max(abs(spec_ycc_mean.x) * 0.06, 0.015), 0.015, 0.015);
+            vec3 half_s = max(spec_ycc_std * gamma_s, min_ms);
+            vec3 clamped_sycc = clamp(prev_sycc, spec_ycc_mean - half_s, spec_ycc_mean + half_s);
+            float s_delta = abs(prev_sycc.x - clamped_sycc.x) / max(half_s.x, 1e-3);
+            if (s_delta > 0.25) {
+                prev_spec = YCoCgToRgb(clamped_sycc);
+                spec_hlen = min(spec_hlen, mix(4.0, 1.5, clamp(s_delta - 0.25, 0.0, 1.0)));
+            }
+        }
+
+        float alpha_s = max(max(pc.alpha_min, 0.16), 1.0 / spec_hlen);
+        vec3 temporal_spec = mix(prev_spec, curr_spec, alpha_s);
+        imageStore(img_out_temporal_spec_hdr, px, vec4(max(temporal_spec, vec3(0.0)), spec_hlen));
+    } else {
+        imageStore(img_out_temporal_spec_hdr, px, vec4(curr_spec, 1.0));
     }
 }

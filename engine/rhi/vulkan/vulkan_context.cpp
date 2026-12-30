@@ -180,6 +180,17 @@ std::string VulkanCapabilities::ApiVersionString() const {
     return oss.str();
 }
 
+std::string VulkanCapabilities::DeviceUuidString() const {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(VK_UUID_SIZE * 2u);
+    for (uint8_t b : device_uuid) {
+        out.push_back(kHex[(b >> 4u) & 0xFu]);
+        out.push_back(kHex[b & 0xFu]);
+    }
+    return out;
+}
+
 VulkanContext::~VulkanContext() {
     Shutdown();
 }
@@ -187,8 +198,12 @@ VulkanContext::~VulkanContext() {
 VulkanCapabilities VulkanContext::ProbePhysicalDevice(VkPhysicalDevice phys) {
     VulkanCapabilities caps{};
 
+    VkPhysicalDeviceIDProperties id_props{};
+    id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+
     VkPhysicalDeviceDriverProperties driver_props{};
     driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    driver_props.pNext = &id_props;
 
     VkPhysicalDeviceMultiviewProperties mv_props{};
     mv_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
@@ -211,6 +226,7 @@ VulkanCapabilities VulkanContext::ProbePhysicalDevice(VkPhysicalDevice phys) {
     caps.driver_name = driver_props.driverName;
     caps.driver_info = driver_props.driverInfo;
     std::memcpy(caps.pipeline_cache_uuid.data(), p.pipelineCacheUUID, VK_UUID_SIZE);
+    std::memcpy(caps.device_uuid.data(), id_props.deviceUUID, VK_UUID_SIZE);
 
     caps.timestamp_period_ns = p.limits.timestampPeriod;
     caps.max_color_attachments = p.limits.maxColorAttachments;
@@ -489,7 +505,7 @@ VulkanInitResult VulkanContext::Initialize(const VulkanContextConfig& config) {
                 "Failed to create headless Vulkan instance (VkResult=" + std::to_string(res) + ")"};
     }
 
-    // 2. Enumerate & select physical device (prefer discrete GPU, fall back to llvmpipe CPU).
+    // 2. Enumerate & select physical device (explicit gpu_uuid / gpu_index, else auto-score).
     uint32_t dev_count = 0;
     res = vkEnumeratePhysicalDevices(instance_, &dev_count, nullptr);
     if (res != VK_SUCCESS || dev_count == 0) {
@@ -501,17 +517,57 @@ VulkanInitResult VulkanContext::Initialize(const VulkanContextConfig& config) {
     std::vector<VkPhysicalDevice> phys_devs(dev_count);
     vkEnumeratePhysicalDevices(instance_, &dev_count, phys_devs.data());
 
-    int best_score = -1;
+    auto normalize_uuid = [](const std::string& raw) -> std::string {
+        std::string out;
+        out.reserve(raw.size());
+        for (unsigned char c : raw) {
+            if (c == '-' || c == ' ' || c == '{' || c == '}') continue;
+            if (c >= 'A' && c <= 'F') {
+                out.push_back(static_cast<char>(c - 'A' + 'a'));
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+        return out;
+    };
+
     VkPhysicalDevice best_phys = VK_NULL_HANDLE;
     VulkanCapabilities best_caps{};
 
-    for (VkPhysicalDevice pd : phys_devs) {
-        VulkanCapabilities c = ProbePhysicalDevice(pd);
-        int score = ScorePhysicalDevice(c, config.prefer_discrete_gpu);
-        if (score > best_score) {
-            best_score = score;
-            best_phys = pd;
-            best_caps = std::move(c);
+    if (!config.gpu_uuid.empty()) {
+        const std::string want_uuid = normalize_uuid(config.gpu_uuid);
+        for (VkPhysicalDevice pd : phys_devs) {
+            VulkanCapabilities c = ProbePhysicalDevice(pd);
+            if (c.DeviceUuidString() == want_uuid) {
+                best_phys = pd;
+                best_caps = std::move(c);
+                break;
+            }
+        }
+        if (best_phys == VK_NULL_HANDLE) {
+            Shutdown();
+            return {false, SimErrorCode::kHardwareCapabilityMissing, {"gpu_uuid"},
+                    "No Vulkan physical device matched requested gpu_uuid='" + config.gpu_uuid + "'"};
+        }
+    } else if (config.gpu_index >= 0) {
+        if (static_cast<uint32_t>(config.gpu_index) >= dev_count) {
+            Shutdown();
+            return {false, SimErrorCode::kHardwareCapabilityMissing, {"gpu_index"},
+                    "Requested gpu_index=" + std::to_string(config.gpu_index) +
+                    " out of range (available=" + std::to_string(dev_count) + ")"};
+        }
+        best_phys = phys_devs[static_cast<size_t>(config.gpu_index)];
+        best_caps = ProbePhysicalDevice(best_phys);
+    } else {
+        int best_score = -1;
+        for (VkPhysicalDevice pd : phys_devs) {
+            VulkanCapabilities c = ProbePhysicalDevice(pd);
+            int score = ScorePhysicalDevice(c, config.prefer_discrete_gpu);
+            if (score > best_score) {
+                best_score = score;
+                best_phys = pd;
+                best_caps = std::move(c);
+            }
         }
     }
 
@@ -557,7 +613,7 @@ VulkanInitResult VulkanContext::Initialize(const VulkanContextConfig& config) {
         return {false, SimErrorCode::kHardwareCapabilityMissing, std::move(missing), oss.str()};
     }
 
-    // 4. Find graphics and compute queue families.
+    // 4. Find graphics, compute, and optional dedicated async-compute & DMA transfer queue families.
     uint32_t qcount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qcount, nullptr);
     std::vector<VkQueueFamilyProperties> qprops(qcount);
@@ -565,6 +621,8 @@ VulkanInitResult VulkanContext::Initialize(const VulkanContextConfig& config) {
 
     graphics_queue_family_ = UINT32_MAX;
     compute_queue_family_ = UINT32_MAX;
+    async_compute_queue_family_ = UINT32_MAX;
+    transfer_queue_family_ = UINT32_MAX;
 
     for (uint32_t i = 0; i < qcount; ++i) {
         if ((qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
@@ -594,7 +652,37 @@ VulkanInitResult VulkanContext::Initialize(const VulkanContextConfig& config) {
                 "Selected Vulkan device lacks required graphics/compute queue families"};
     }
 
-    std::unordered_set<uint32_t> unique_families = {graphics_queue_family_, compute_queue_family_};
+    // Detect optional dedicated async compute queue family (compute-only, distinct from graphics).
+    for (uint32_t i = 0; i < qcount; ++i) {
+        if (i != graphics_queue_family_ &&
+            (qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+            !(qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            async_compute_queue_family_ = i;
+            break;
+        }
+    }
+    if (async_compute_queue_family_ == UINT32_MAX) {
+        async_compute_queue_family_ = compute_queue_family_;
+    }
+
+    // Detect optional dedicated DMA transfer queue family (transfer-only, no graphics/compute).
+    for (uint32_t i = 0; i < qcount; ++i) {
+        if (i != graphics_queue_family_ && i != compute_queue_family_ &&
+            (qprops[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+            !(qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+            !(qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+            transfer_queue_family_ = i;
+            break;
+        }
+    }
+    if (transfer_queue_family_ == UINT32_MAX) {
+        transfer_queue_family_ = graphics_queue_family_;
+    }
+
+    std::unordered_set<uint32_t> unique_families = {
+        graphics_queue_family_, compute_queue_family_,
+        async_compute_queue_family_, transfer_queue_family_
+    };
     std::vector<VkDeviceQueueCreateInfo> queue_cis;
     float queue_priority = 1.0f;
     for (uint32_t fam : unique_families) {
@@ -732,6 +820,8 @@ VulkanInitResult VulkanContext::Initialize(const VulkanContextConfig& config) {
 
     vkGetDeviceQueue(device_, graphics_queue_family_, 0, &graphics_queue_);
     vkGetDeviceQueue(device_, compute_queue_family_, 0, &compute_queue_);
+    vkGetDeviceQueue(device_, async_compute_queue_family_, 0, &async_compute_queue_);
+    vkGetDeviceQueue(device_, transfer_queue_family_, 0, &transfer_queue_);
 
     // 5. Command pool.
     VkCommandPoolCreateInfo pool_ci{};
@@ -875,8 +965,12 @@ void VulkanContext::Shutdown() {
     physical_device_ = VK_NULL_HANDLE;
     graphics_queue_ = VK_NULL_HANDLE;
     compute_queue_ = VK_NULL_HANDLE;
+    async_compute_queue_ = VK_NULL_HANDLE;
+    transfer_queue_ = VK_NULL_HANDLE;
     graphics_queue_family_ = UINT32_MAX;
     compute_queue_family_ = UINT32_MAX;
+    async_compute_queue_family_ = UINT32_MAX;
+    transfer_queue_family_ = UINT32_MAX;
     initialized_ = false;
 }
 
@@ -971,11 +1065,12 @@ bool VulkanContext::CreateBuffer(VkDeviceSize size,
     buf_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     const bool is_host_visible = (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    const bool is_device_local = (mem_props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     const bool is_readback =
         is_host_visible &&
         ((mem_props & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0 ||
-         ((usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0 &&
-          (mem_props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0));
+         ((usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0 && !is_device_local));
+    const bool is_host_upload = is_host_visible && !is_readback && !is_device_local;
 
     if (vma_allocator_ != VK_NULL_HANDLE) {
         VmaAllocationCreateInfo alloc_ci{};
@@ -987,6 +1082,17 @@ bool VulkanContext::CreateBuffer(VkDeviceSize size,
                              VMA_ALLOCATION_CREATE_MAPPED_BIT;
             alloc_ci.requiredFlags = (mem_props & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
             alloc_ci.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        } else if (is_host_upload) {
+            // Host-visible upload/staging/UBO buffers MUST use system RAM (AUTO_PREFER_HOST +
+            // SEQUENTIAL_WRITE) rather than UNKNOWN + HOST_VISIBLE, which can exhaust the 256 MiB
+            // PCIe BAR DEVICE_LOCAL|HOST_VISIBLE heap on discrete NVIDIA RTX GPUs.
+            alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                             VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            alloc_ci.requiredFlags = mem_props;
+        } else if (is_device_local && !is_host_visible) {
+            alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            alloc_ci.requiredFlags = mem_props;
         } else {
             alloc_ci.usage = VMA_MEMORY_USAGE_UNKNOWN;
             alloc_ci.requiredFlags = mem_props;
@@ -998,13 +1104,17 @@ bool VulkanContext::CreateBuffer(VkDeviceSize size,
         VmaAllocationInfo alloc_info{};
         VkResult res = vmaCreateBuffer(vma_allocator_, &buf_ci, &alloc_ci,
                                        &out_buf.buffer, &out_buf.allocation, &alloc_info);
-        if (res != VK_SUCCESS && is_readback) {
-            // Fallback for unusual drivers without a matching AUTO_PREFER_HOST type.
+        if (res != VK_SUCCESS && (is_readback || is_host_upload || (is_device_local && !is_host_visible))) {
+            // Fallback for unusual drivers without a matching AUTO_PREFER_* memory type.
             alloc_ci = {};
             alloc_ci.usage = VMA_MEMORY_USAGE_UNKNOWN;
-            alloc_ci.requiredFlags = (mem_props & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-            alloc_ci.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-            alloc_ci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            alloc_ci.requiredFlags = is_readback ? (mem_props & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : mem_props;
+            if (is_readback) {
+                alloc_ci.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            }
+            if (is_host_visible) {
+                alloc_ci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            }
             res = vmaCreateBuffer(vma_allocator_, &buf_ci, &alloc_ci,
                                   &out_buf.buffer, &out_buf.allocation, &alloc_info);
         }
@@ -1526,10 +1636,10 @@ void VulkanContext::DestroyFence(VkFence& fence) const {
     fence = VK_NULL_HANDLE;
 }
 
-bool VulkanContext::SubmitAndWaitFence(VkCommandBuffer cmd,
-                                       VkFence fence,
-                                       VkSemaphore signal_timeline_sem,
-                                       uint64_t signal_value) const {
+bool VulkanContext::SubmitCommandBuffer(VkCommandBuffer cmd,
+                                        VkFence fence,
+                                        VkSemaphore signal_timeline_sem,
+                                        uint64_t signal_value) const {
     if (!initialized_ || cmd == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) return false;
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
     if (vkResetFences(device_, 1, &fence) != VK_SUCCESS) return false;
@@ -1549,10 +1659,22 @@ bool VulkanContext::SubmitAndWaitFence(VkCommandBuffer cmd,
         submit.pSignalSemaphores = &signal_timeline_sem;
     }
 
-    VkResult res = vkQueueSubmit(graphics_queue_, 1, &submit, fence);
-    if (res != VK_SUCCESS) return false;
-    res = vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
-    return res == VK_SUCCESS;
+    return vkQueueSubmit(graphics_queue_, 1, &submit, fence) == VK_SUCCESS;
+}
+
+bool VulkanContext::WaitForFence(VkFence fence, uint64_t timeout_ns) const {
+    if (!initialized_ || fence == VK_NULL_HANDLE) return false;
+    return vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns) == VK_SUCCESS;
+}
+
+bool VulkanContext::SubmitAndWaitFence(VkCommandBuffer cmd,
+                                       VkFence fence,
+                                       VkSemaphore signal_timeline_sem,
+                                       uint64_t signal_value) const {
+    if (!SubmitCommandBuffer(cmd, fence, signal_timeline_sem, signal_value)) {
+        return false;
+    }
+    return WaitForFence(fence, UINT64_MAX);
 }
 
 VkShaderModule VulkanContext::LoadShaderModule(const std::string& spv_path,

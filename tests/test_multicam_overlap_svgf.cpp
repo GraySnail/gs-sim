@@ -876,6 +876,7 @@ TEST(MultiCamOverlapSvgfTest, BatchedSuiteSingleSubmitZeroSteadyStateAllocsAndDe
     const uint64_t submits_before = renderer.BatchSubmitCount();
     const uint64_t allocs_before = renderer.StagingAllocCount();
     const uint64_t scene_desc_before = renderer.SceneDescUpdateCount();
+    const uint64_t total_desc_before = renderer.DescriptorUpdateCount();
 
     ASSERT_TRUE(renderer.RenderCameraSuite(views, outs, &stats, &err)) << err;
 
@@ -885,6 +886,8 @@ TEST(MultiCamOverlapSvgfTest, BatchedSuiteSingleSubmitZeroSteadyStateAllocsAndDe
         << "Steady-state RenderCameraSuite must perform ZERO staging buffer allocations!";
     EXPECT_EQ(renderer.SceneDescUpdateCount() - scene_desc_before, 0u)
         << "Steady-state RenderCameraSuite must perform ZERO static/bindless scene descriptor writes!";
+    EXPECT_EQ(renderer.DescriptorUpdateCount() - total_desc_before, 0u)
+        << "Steady-state RenderCameraSuite must perform ZERO vkUpdateDescriptorSets calls!";
 
     ASSERT_EQ(outs.size(), 4u);
     EXPECT_EQ(outs[0].encoded_color.size(), 128u * 72u * 3u / 2u);
@@ -896,6 +899,230 @@ TEST(MultiCamOverlapSvgfTest, BatchedSuiteSingleSubmitZeroSteadyStateAllocsAndDe
         EXPECT_GT(o.total_gpu_ms, 0.0)
             << "Every camera in a batched suite must receive valid per-camera GPU hardware timestamps";
     }
+}
+
+// ============================================================================
+// 8. Wet Asphalt Split Diffuse/Specular SVGF (No 16x Amplification) & YCoCg Anti-Ghosting
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, WetAsphaltSplitSpecularNoAmplificationAndYCoCgAntiGhosting) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    // 8A. Wet dark asphalt at dusk with bright headlight reflection: split diffuse/specular SVGF
+    //     must NOT amplify specular noise 16x by dividing clearcoat by dark asphalt albedo (~0.06).
+    PhotorealEnvConfig env = renderer.Environment();
+    env.wetness = 0.92f;
+    env.sun_irradiance = 0.3f;
+    env.hdri_exposure = 0.12f;
+    env.spp = 1;
+    env.max_bounces = 2;
+    env.enable_denoiser = true;
+    env.enable_bloom = false;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    renderer.SetAutoGenerateVehicleLights(false);
+    PhotorealAnalyticLight spot{};
+    spot.position = {14.0f, 0.0f, 2.2f};
+    spot.direction = {-0.8f, 0.0f, -0.6f};
+    spot.type = AnalyticLightType::kHeadlight;
+    spot.color = {1.0f, 0.95f, 0.85f};
+    spot.intensity = 120.0f;
+    spot.range_m = 45.0f;
+    spot.inner_cone_rad = 0.35f;
+    spot.outer_cone_rad = 0.70f;
+    renderer.SetAnalyticLights({spot});
+
+    PhotorealCameraView view{};
+    view.camera_id = "wet_asphalt_cam";
+    view.projection_kind = CameraProjectionKind::kPerspective;
+    view.width = 160;
+    view.height = 96;
+    view.intrinsics = {160, 96, 140.0f, 140.0f, 79.5f, 47.5f, 0.0f};
+    view.t_world_cam = MakeForwardCameraExtrinsics({0.0f, 0.0f, 1.45f});
+    view.output_format = PixelFormat::kRGB24;
+    view.enable_svgf = true;
+    view.enable_sharc = false;
+    view.readback_hdr = true;
+    view.readback_ids = true;
+
+    auto road_stats = [](const PhotorealRenderOutput& o, double& out_mean, double& out_max) {
+        double sum = 0.0;
+        double mx = 0.0;
+        size_t cnt = 0;
+        for (size_t i = 0; i < o.material_ids.size(); ++i) {
+            if (o.material_ids[i] == 1u) {  // Asphalt road
+                const Vec4f& c = o.hdr_color[i];
+                ASSERT_TRUE(std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z));
+                double lum = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+                sum += lum;
+                mx = std::max(mx, lum);
+                cnt++;
+            }
+        }
+        out_mean = (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
+        out_max = mx;
+    };
+
+    // Accumulate 4 steady frames with bright light ON.
+    PhotorealRenderOutput out_lit{};
+    for (uint32_t f = 0; f < 4u; ++f) {
+        view.frame_index = f;
+        view.has_prev_pose = (f > 0u);
+        view.prev_t_world_cam = view.t_world_cam;
+        ASSERT_TRUE(renderer.RenderCamera(view, out_lit, &err)) << err;
+    }
+    double lit_mean = 0.0, lit_max = 0.0;
+    road_stats(out_lit, lit_mean, lit_max);
+    EXPECT_GT(lit_mean, 0.01) << "Wet asphalt should reflect the spotlight";
+    EXPECT_LT(lit_max, 80.0) << "Split specular SVGF must prevent 16x dark-albedo amplification spikes";
+
+    // 8B. Dynamic light turns OFF abruptly: YCoCg 3x3 neighborhood variance clamping must suppress
+    //     stale bright history rapidly (no multi-frame ghosting!).
+    renderer.ClearAnalyticLights();
+    env.sun_irradiance = 0.0f;
+    env.hdri_exposure = 0.01f;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    PhotorealRenderOutput out_off1{}, out_off2{};
+    view.frame_index = 4u;
+    view.has_prev_pose = true;
+    view.prev_t_world_cam = view.t_world_cam;
+    ASSERT_TRUE(renderer.RenderCamera(view, out_off1, &err)) << err;
+
+    view.frame_index = 5u;
+    ASSERT_TRUE(renderer.RenderCamera(view, out_off2, &err)) << err;
+
+    double off1_mean = 0.0, off1_max = 0.0;
+    double off2_mean = 0.0, off2_max = 0.0;
+    road_stats(out_off1, off1_mean, off1_max);
+    road_stats(out_off2, off2_mean, off2_max);
+    EXPECT_LT(off2_mean, lit_mean * 0.25 + 0.01)
+        << "YCoCg variance clamping must clear stale dynamic-light ghosting within 2 frames! "
+        << "lit=" << lit_mean << " off1=" << off1_mean << " off2=" << off2_mean;
+}
+
+// ============================================================================
+// 9. Dynamic Moving Object Rolling Shutter Skew & Per-Row Unit Contract Fix
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, DynamicMovingObjectRollingShutterSkewAndUnitContract) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    // Add a tall vertical pole directly ahead of a STATIONARY camera, moving laterally at 45 m/s!
+    meshes.push_back({60u, MakeBoxMesh({-0.20f, -0.20f, 0.0f}, {0.20f, 0.20f, 6.0f},
+                                       11u, SemanticClassId::kBuilding)});
+    PhotorealInstanceInput moving_pole{};
+    moving_pole.mesh_id = 60u;
+    moving_pole.instance_id = 60u;
+    moving_pole.transform = Transform3f{{12.0f, 0.0f, 0.0f}, Quatf::Identity()};
+    moving_pole.linear_velocity_mps = {0.0f, 45.0f, 0.0f};  // High lateral speed across sensor
+    instances.push_back(moving_pole);
+    ASSERT_TRUE(renderer.UploadSceneMeshesAndInstances(meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 1;
+    env.enable_denoiser = false;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    auto measure_pole_skew = [](const PhotorealRenderOutput& out,
+                                double& x_top_out, double& x_bot_out,
+                                uint32_t& top_cnt_out, uint32_t& bot_cnt_out) {
+        std::vector<uint32_t> pole_rows;
+        for (uint32_t y = 0; y < out.height; ++y) {
+            for (uint32_t x = 0; x < out.width; ++x) {
+                if (out.instance_ids[static_cast<size_t>(y) * out.width + x] == 60u) {
+                    pole_rows.push_back(y);
+                    break;
+                }
+            }
+        }
+        if (pole_rows.size() < 20) {
+            top_cnt_out = bot_cnt_out = 0;
+            return;
+        }
+        uint32_t y_min = pole_rows.front();
+        uint32_t y_max = pole_rows.back();
+        uint32_t band = std::max(3u, (y_max - y_min) / 5u);
+        double top_sum = 0.0, bot_sum = 0.0;
+        uint32_t tc = 0, bc = 0;
+        for (uint32_t y = y_min; y <= y_min + band && y < out.height; ++y) {
+            for (uint32_t x = 0; x < out.width; ++x) {
+                if (out.instance_ids[static_cast<size_t>(y) * out.width + x] == 60u) {
+                    top_sum += static_cast<double>(x);
+                    tc++;
+                }
+            }
+        }
+        for (uint32_t y = (y_max > band ? y_max - band : 0); y <= y_max && y < out.height; ++y) {
+            for (uint32_t x = 0; x < out.width; ++x) {
+                if (out.instance_ids[static_cast<size_t>(y) * out.width + x] == 60u) {
+                    bot_sum += static_cast<double>(x);
+                    bc++;
+                }
+            }
+        }
+        top_cnt_out = tc;
+        bot_cnt_out = bc;
+        x_top_out = (tc > 0) ? (top_sum / static_cast<double>(tc)) : 0.0;
+        x_bot_out = (bc > 0) ? (bot_sum / static_cast<double>(bc)) : 0.0;
+    };
+
+    PhotorealCameraView view{};
+    view.camera_id = "dyn_rs_cam";
+    view.projection_kind = CameraProjectionKind::kPerspective;
+    view.width = 240;
+    view.height = 180;
+    view.intrinsics = {240, 180, 210.0f, 210.0f, 119.5f, 89.5f, 0.0f};
+    // Camera is completely STATIONARY (t_world_cam == t_world_cam_end); ONLY the object moves!
+    view.t_world_cam = MakeForwardCameraExtrinsics({0.0f, 0.0f, 1.8f});
+    view.shutter.t_world_cam_end = view.t_world_cam;
+    // Realistic per-row readout time: 160 us/row * 180 rows = 28.8 ms total readout!
+    // Before the unit contract fix, 160e-6 / (1/30) = 0.0048 attenuated skew by ~200x!
+    view.shutter.row_readout_time_s = 160e-6f;
+    view.shutter.frame_duration_s = 1.0f / 30.0f;
+    view.enable_svgf = false;
+    view.enable_sharc = false;
+    view.readback_ids = true;
+
+    // 9A. Global shutter: stationary camera + moving object at t=0 remains vertical.
+    view.shutter.enable_rolling_shutter = false;
+    PhotorealRenderOutput out_gs{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_gs, &err)) << err;
+    double gx_top = 0.0, gx_bot = 0.0;
+    uint32_t gtc = 0, gbc = 0;
+    measure_pole_skew(out_gs, gx_top, gx_bot, gtc, gbc);
+    ASSERT_GT(gtc, 5u);
+    ASSERT_GT(gbc, 5u);
+    const double gs_skew = std::abs(gx_bot - gx_top);
+    EXPECT_LT(gs_skew, 2.0) << "Global shutter pole must stay vertical";
+
+    // 9B. Rolling shutter with per-row 160 us readout time: moving object MUST skew visibly!
+    view.shutter.enable_rolling_shutter = true;
+    PhotorealRenderOutput out_rs{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_rs, &err)) << err;
+    double rx_top = 0.0, rx_bot = 0.0;
+    uint32_t rtc = 0, rbc = 0;
+    measure_pole_skew(out_rs, rx_top, rx_bot, rtc, rbc);
+    ASSERT_GT(rtc, 5u);
+    ASSERT_GT(rbc, 5u);
+    const double rs_skew = std::abs(rx_bot - rx_top);
+    EXPECT_GT(rs_skew, 3.5)
+        << "Dynamic moving object under rolling shutter (per-row 160 us) must produce visible skew "
+        << "without 1000x unit attenuation! top=" << rx_top << " bot=" << rx_bot;
+    EXPECT_GT(rs_skew, gs_skew + 2.5);
 }
 
 }  // namespace

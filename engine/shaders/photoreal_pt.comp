@@ -43,6 +43,12 @@ layout(set = 0, binding = 1, std140) uniform PhotorealCameraUbo {
     vec4 fisheye_crop_fov;         // x = crop_x, y = crop_y, z = max_fov_rad, w = reserved
     uvec4 tex_format_flags;        // x = base_srgb_mask, y = normal_bc5_mask, z = sharc_capacity, w = (rough_orm_mask & 0xFF) | (proc_road_markings << 8) | (albedo_demod << 9) | (mat_count << 16)
     ivec4 ddgi_tier_scroll[3];     // xyz = toroidal integer scroll offset per DDGI tier
+    vec4 prev_cam_quat_start;      // Previous frame start camera quat (x,y,z,w)
+    vec4 prev_cam_quat_end;        // Previous frame end camera quat (x,y,z,w)
+    vec4 prev_cam_pos_start_rs;    // xyz = prev start cam pos, w = prev rs_weight
+    vec4 prev_cam_pos_end_flags;   // xyz = prev end cam pos, w = prev_has_rs (1.0 or 0.0)
+    vec4 shutter_time_params;      // x = total_readout_s, y = exposure_time_s, z = frame_duration_s, w = uintBitsToFloat(inst_count)
+    uvec4 light_motion_counts;     // x = analytic_light_count, y = moving_inst_count, z = has_prev_restir, w = restir_spatial_enable
 } ubo;
 
 struct GpuPhotorealVertex {
@@ -163,12 +169,42 @@ layout(set = 0, binding = 20, std430) readonly buffer PrevInstanceMatBuffer {
     mat4 prev_model_mats[];
 } prev_inst_buf;
 
+struct GpuAnalyticLight {
+    vec4 pos_range;       // xyz = world position, w = range (m)
+    vec4 dir_type;        // xyz = unit direction, w = uintBitsToFloat(type)
+    vec4 color_intensity; // rgb = linear color, w = intensity
+    vec4 cone_radius;     // x = inner_cos, y = outer_cos, z = source_radius, w = flags
+};
+
+layout(set = 0, binding = 21, std430) readonly buffer AnalyticLightBuffer {
+    GpuAnalyticLight lights[];
+} light_buf;
+
+struct GpuInstanceMotion {
+    vec4 lin_vel_has;    // xyz = linear velocity (m/s), w = 1.0 if moving else 0.0
+    vec4 ang_vel_inst;   // xyz = angular velocity (rad/s), w = uintBitsToFloat(inst_idx)
+    vec4 aabb_min_pad;   // xyz = world AABB min at t=0
+    vec4 aabb_max_pad;   // xyz = world AABB max at t=0
+};
+
+layout(set = 0, binding = 22, std430) readonly buffer InstanceMotionBuffer {
+    GpuInstanceMotion motions[];
+} inst_motion_buf;
+
+layout(set = 0, binding = 23, rgba16f) uniform writeonly image2D out_spec_hdr;
+layout(set = 0, binding = 24, rg16f) uniform writeonly image2D out_spec_mv;
+layout(set = 0, binding = 25, rgba32ui) uniform readonly uimage2D img_prev_restir;
+layout(set = 0, binding = 26, rgba32ui) uniform writeonly uimage2D img_out_restir;
+
 shared uint s_wg_primary;
 shared uint s_wg_hits;
 shared uint s_wg_misses;
+// Workgroup-LDS ReSTIR DI spatial reuse buffer (64 threads x 32 bytes = 2 KiB):
+shared uvec4 s_restir_res[64];     // x = light_idx, y = floatBitsToUint(W), z = floatBitsToUint(M), w = floatBitsToUint(depth)
+shared vec4 s_restir_norm_pad[64]; // xyz = primary shading normal, w = valid (1.0 or 0.0)
 
 // ============================================================================
-// PRNG & Math Helpers
+// PRNG, Low-Discrepancy R2 / Cranley-Patterson Sequence & Math Helpers
 // ============================================================================
 
 uint PcgHash(uint v) {
@@ -180,6 +216,15 @@ uint PcgHash(uint v) {
 float Rand01(inout uint seed) {
     seed = PcgHash(seed);
     return float(seed) * (1.0 / 4294967296.0);
+}
+
+// Low-discrepancy R2 quasirandom sequence with per-pixel Cranley-Patterson shift
+// for substantially lower 1-2 SPP variance than pure white noise.
+vec2 SampleR2(uint seq_idx, vec2 cp_shift) {
+    const float a1 = 0.7548776662466927;
+    const float a2 = 0.5698402909980532;
+    float f = float(seq_idx + 1u);
+    return fract(vec2(a1 * f, a2 * f) + cp_shift);
 }
 
 vec3 SrgbToLinear(vec3 c) {
@@ -507,27 +552,31 @@ float GeometrySmith(float NdotV, float NdotL, float rough) {
     return GeometrySchlickGGX(NdotV, rough) * GeometrySchlickGGX(NdotL, rough);
 }
 
+vec3 SampleCosineHemisphereU(vec3 N, vec2 u) {
+    float phi = TWO_PI * u.x;
+    float cos_t = sqrt(max(1.0 - u.y, 0.0));
+    float sin_t = sqrt(max(u.y, 0.0));
+    vec3 T, B;
+    BuildOrthonormalBasis(N, T, B);
+    return normalize(T * (cos(phi) * sin_t) + B * (sin(phi) * sin_t) + N * cos_t);
+}
+
 vec3 SampleCosineHemisphere(vec3 N, inout uint seed) {
-    float r1 = Rand01(seed);
-    float r2 = Rand01(seed);
-    float phi = TWO_PI * r1;
-    float cos_t = sqrt(max(1.0 - r2, 0.0));
-    float sin_t = sqrt(max(r2, 0.0));
+    return SampleCosineHemisphereU(N, vec2(Rand01(seed), Rand01(seed)));
+}
+
+vec3 SampleGGXHalfVectorU(vec3 N, float rough, vec2 u) {
+    float a = max(rough * rough, 0.0015);
+    float phi = TWO_PI * u.x;
+    float cos_t = sqrt((1.0 - u.y) / max(1.0 + (a * a - 1.0) * u.y, 1e-5));
+    float sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
     vec3 T, B;
     BuildOrthonormalBasis(N, T, B);
     return normalize(T * (cos(phi) * sin_t) + B * (sin(phi) * sin_t) + N * cos_t);
 }
 
 vec3 SampleGGXHalfVector(vec3 N, float rough, inout uint seed) {
-    float a = max(rough * rough, 0.0015);
-    float r1 = Rand01(seed);
-    float r2 = Rand01(seed);
-    float phi = TWO_PI * r1;
-    float cos_t = sqrt((1.0 - r2) / max(1.0 + (a * a - 1.0) * r2, 1e-5));
-    float sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-    vec3 T, B;
-    BuildOrthonormalBasis(N, T, B);
-    return normalize(T * (cos(phi) * sin_t) + B * (sin(phi) * sin_t) + N * cos_t);
+    return SampleGGXHalfVectorU(N, rough, vec2(Rand01(seed), Rand01(seed)));
 }
 
 // ============================================================================
@@ -552,7 +601,7 @@ struct SurfaceEval {
 SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
                              vec3 world_pos, vec3 geom_N, vec3 smooth_N, vec3 world_T, float handedness,
                              vec2 mesh_uv, vec4 v_color, float ray_dist, float cone_spread, vec3 ray_dir,
-                             vec4 paint_tint) {
+                             vec4 paint_tint, uint bounce) {
     SurfaceEval m;
     m.albedo = vec3(0.45);
     m.normal = smooth_N;
@@ -665,6 +714,20 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
     }
 
     if (mat_id == 1u) {
+        // Fast secondary-bounce asphalt evaluation: 1 texture tap + wetness darkening (skips dual-fBm & crack noise).
+        if (bounce >= 1u) {
+            vec2 road_uv = world_pos.xy / 4.6;
+            vec3 base0 = SampleBaseTex(0, road_uv, max(mip_lod, 1.5)) * 0.68;
+            m.albedo = base0 * mix(1.0, 0.45, wetness);
+            m.normal = smooth_N;
+            m.roughness = mix(0.75, 0.14, wetness);
+            if (wetness > 0.05) {
+                m.clearcoat = wetness * 0.55;
+                m.clearcoat_rough = 0.06;
+                m.clearcoat_ior = 1.333;
+            }
+            return m;
+        }
         // ====================================================================
         // ASPHALT ROAD: Real CC0 Asphalt020L + ph_asphalt_02, per-vertex COLOR_0
         // surface variation (asphalt aging, OpenDRIVE lane-local tire ruts,
@@ -962,6 +1025,15 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         m.albedo = mix(vec3(0.08, 0.055, 0.035), vec3(0.20, 0.14, 0.09), furrow);
         m.roughness = 0.88;
     } else if (mat_id == 17u) {
+        // Fast secondary-bounce foliage evaluation (2 cheap ops instead of 15 3D noise evals!).
+        if (bounce >= 1u) {
+            float mottle = Hash31(floor(world_pos * 2.5));
+            m.albedo = mix(vec3(0.05, 0.13, 0.03), vec3(0.16, 0.25, 0.05), mottle);
+            m.normal = smooth_N;
+            m.roughness = 0.55;
+            m.translucency = 0.42;
+            return m;
+        }
         // ====================================================================
         // ORGANIC TREE FOLIAGE: Multi-scale 3D leaf clusters, vein detail,
         // dappled olive/forest/sunlit yellow-green variation, high-frequency
@@ -1086,26 +1158,27 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
 }
 
 // ============================================================================
-// Direct Sun BRDF Evaluation (Diffuse + GGX + Clearcoat + Translucency + Retroreflection)
+// Direct BRDF Evaluation Split (Diffuse vs Specular/Clearcoat/Retroreflection)
 // ============================================================================
 
-vec3 EvaluateDirectBrdf(SurfaceEval m, vec3 V, vec3 L) {
+void EvaluateDirectBrdfSplit(SurfaceEval m, vec3 V, vec3 L, out vec3 diff_out, out vec3 spec_out) {
     vec3 N = m.normal;
     float NdotL = max(dot(N, L), 0.0);
     float NdotV = max(dot(N, V), 1e-4);
 
-    vec3 result = vec3(0.0);
+    diff_out = vec3(0.0);
+    spec_out = vec3(0.0);
 
-    // Warm chlorophyll-tinted backlit foliage translucency when sunlight shines through leaves.
+    // Warm chlorophyll-tinted backlit foliage translucency when light shines through leaves.
     if (m.translucency > 0.01) {
         float back_l = max(dot(-N, L), 0.0);
         float view_back = pow(max(dot(-V, L), 0.0), 3.0);
         vec3 leaf_scatter = m.albedo * vec3(1.15, 1.35, 0.62);
-        result += leaf_scatter * m.translucency * (back_l * 0.45 + view_back * 0.85) * INV_PI;
+        diff_out += leaf_scatter * m.translucency * (back_l * 0.45 + view_back * 0.85) * INV_PI;
     }
 
     if (NdotL <= 0.0) {
-        return result;
+        return;
     }
 
     vec3 H = normalize(V + L);
@@ -1119,12 +1192,14 @@ vec3 EvaluateDirectBrdf(SurfaceEval m, vec3 V, vec3 L) {
     float G = GeometrySmith(NdotV, NdotL, m.roughness);
     vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
     vec3 kD = (vec3(1.0) - F) * (1.0 - m.metallic) * (1.0 - m.transmission);
-    vec3 base_brdf = (kD * m.albedo * INV_PI + spec);
+    vec3 base_diff = kD * m.albedo * INV_PI;
+    vec3 base_spec = spec;
 
-    // Optional directional retroreflective sheeting lobe (road signs / license plates).
+    // Directional retroreflective sheeting lobe (road signs / license plates):
+    // responds strongly when view V aligns with light L (e.g. Ego headlights at night!).
     if (m.retroreflectivity > 0.01) {
-        float retro_align = pow(max(dot(V, L), 0.0), 24.0);
-        base_brdf += m.albedo * m.retroreflectivity * retro_align * 1.6 * INV_PI;
+        float retro_align = pow(max(dot(V, L), 0.0), 16.0);
+        base_spec += m.albedo * m.retroreflectivity * retro_align * 6.5 * INV_PI;
     }
 
     // Optional clearcoat dielectric layer (IOR 1.5 car paint / 1.333 wet puddles / 1.52 glass).
@@ -1134,16 +1209,121 @@ vec3 EvaluateDirectBrdf(SurfaceEval m, vec3 V, vec3 L) {
         float Dc = DistributionGGX(NdotH, m.clearcoat_rough);
         float Gc = GeometrySmith(NdotV, NdotL, m.clearcoat_rough);
         float spec_cc = (Dc * Gc * Fc) / max(4.0 * NdotV * NdotL, 1e-4);
-        result += (base_brdf * (1.0 - Fc) + vec3(spec_cc)) * NdotL;
+        diff_out += base_diff * (1.0 - Fc) * NdotL;
+        spec_out += (base_spec * (1.0 - Fc) + vec3(spec_cc)) * NdotL;
     } else {
-        result += base_brdf * NdotL;
+        diff_out += base_diff * NdotL;
+        spec_out += base_spec * NdotL;
     }
-    return result;
 }
 
-// Soft area-light sun shadow ray (jittered cone around sun_dir, with Alpha-Test cutout on primary hits
+vec3 EvaluateDirectBrdf(SurfaceEval m, vec3 V, vec3 L) {
+    vec3 d, s;
+    EvaluateDirectBrdfSplit(m, V, L, d, s);
+    return d + s;
+}
+
+// Evaluate analytic light unshadowed irradiance & direction at shading point.
+bool EvaluateAnalyticLightSample(uint light_idx, vec3 hit_pos,
+                                 out vec3 out_L, out float out_dist,
+                                 out float out_src_radius, out vec3 out_rad) {
+    out_L = vec3(0.0, 0.0, 1.0);
+    out_dist = 0.0;
+    out_src_radius = 0.1;
+    out_rad = vec3(0.0);
+
+    GpuAnalyticLight lt = light_buf.lights[light_idx];
+    vec3 to_l = lt.pos_range.xyz - hit_pos;
+    float dist2 = dot(to_l, to_l);
+    float range = max(lt.pos_range.w, 0.1);
+    if (dist2 <= 1e-5 || dist2 >= range * range) {
+        return false;
+    }
+    float dist = sqrt(dist2);
+    vec3 L = to_l / dist;
+
+    uint ltype = floatBitsToUint(lt.dir_type.w);
+    float spot_att = 1.0;
+    if (ltype != 0u) {
+        float cos_ang = dot(-L, normalize(lt.dir_type.xyz));
+        float inner_c = lt.cone_radius.x;
+        float outer_c = lt.cone_radius.y;
+        spot_att = smoothstep(outer_c, max(inner_c, outer_c + 1e-3), cos_ang);
+        if (spot_att <= 1e-4) {
+            return false;
+        }
+    }
+    float r_ratio = dist / range;
+    float r2 = r_ratio * r_ratio;
+    float win = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    float src_r = max(lt.cone_radius.z, 0.08);
+    float att = (win * win) / max(dist2 + src_r * src_r, 0.04);
+
+    out_L = L;
+    out_dist = dist;
+    out_src_radius = src_r;
+    out_rad = lt.color_intensity.rgb * (lt.color_intensity.w * att * spot_att);
+    return true;
+}
+
+float TraceAnalyticLightShadow(vec3 hit_pos, vec3 geom_N, vec3 L, float dist, float src_r,
+                               uint mask, bool fast_opaque) {
+    float max_t = max(dist - max(src_r, 0.05), 0.02);
+    vec3 ray_orig = hit_pos + geom_N * 0.02;
+    uint rflags = gl_RayFlagsTerminateOnFirstHitEXT | (fast_opaque ? gl_RayFlagsOpaqueEXT : 0u);
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, rflags, mask, ray_orig, 0.01, L, max_t);
+    while (rayQueryProceedEXT(rq)) {
+        if (!fast_opaque &&
+            rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (TestCandidateAlpha(rq)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+struct RestirReservoir {
+    uint light_idx;   // 0xFFFFFFFF = invalid
+    float w_sum;
+    float M;
+    float p_hat;
+};
+
+void RestirUpdate(inout RestirReservoir r, uint cand_idx, float weight, float cand_p_hat, inout uint seed) {
+    r.w_sum += weight;
+    r.M += 1.0;
+    if (weight > 0.0 && Rand01(seed) * r.w_sum < weight) {
+        r.light_idx = cand_idx;
+        r.p_hat = cand_p_hat;
+    }
+}
+
+void RestirCombine(inout RestirReservoir dst, uint src_idx, float src_W, float src_M,
+                   float target_p_hat, inout uint seed) {
+    if (src_idx == 0xFFFFFFFFu || src_M <= 0.0 || src_W <= 0.0) {
+        return;
+    }
+    float w = target_p_hat * src_W * src_M;
+    dst.w_sum += w;
+    dst.M += src_M;
+    if (w > 0.0 && Rand01(seed) * dst.w_sum < w) {
+        dst.light_idx = src_idx;
+        dst.p_hat = target_p_hat;
+    }
+}
+
+float RestirFinalizeWeight(RestirReservoir r) {
+    if (r.light_idx == 0xFFFFFFFFu || r.M <= 0.0 || r.p_hat <= 1e-6) {
+        return 0.0;
+    }
+    return clamp(r.w_sum / (r.p_hat * r.M), 0.0, 64.0);
+}
+
+// Soft area-light sun shadow ray (R2-jittered cone around sun_dir, with Alpha-Test cutout on primary hits
 // and pure-hardware opaque early-exit on secondary GI bounces).
-float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backlit, bool fast_opaque, inout uint seed) {
+float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backlit, bool fast_opaque, vec2 u_disk) {
     if (ubo.sun_dir_intensity.w <= 0.001) {
         return 0.0;
     }
@@ -1152,8 +1332,8 @@ float TraceSoftSunShadow(vec3 hit_pos, vec3 geom_N, uint mask, bool allow_backli
 
     vec3 sT, sB;
     BuildOrthonormalBasis(sun_dir, sT, sB);
-    float r = sqrt(Rand01(seed)) * sun_r;
-    float a = TWO_PI * Rand01(seed);
+    float r = sqrt(u_disk.x) * sun_r;
+    float a = TWO_PI * u_disk.y;
     vec3 jittered_L = normalize(sun_dir + sT * (r * cos(a)) + sB * (r * sin(a)));
     float side = dot(geom_N, jittered_L);
     if (side <= 0.0 && !allow_backlit) {
@@ -1406,14 +1586,15 @@ vec2 ComputeMotionVector(uint u, uint v, vec3 prev_world_pos, float fallback_dep
     }
     vec3 p_cam = (ubo.prev_world_to_cam * vec4(prev_world_pos, 1.0)).xyz;
 
-    // When rolling shutter is active, transform into row v's per-row camera pose.
-    if ((ubo.extra_flags.z & 1u) != 0u && ubo.cam_pos_start_rs.w > 1e-5) {
+    // When rolling shutter was active on the PREVIOUS frame, transform into row v's previous-frame pose
+    // using the stored previous-frame shutter delta (not the current frame's shutter delta!).
+    if (ubo.prev_cam_pos_end_flags.w > 0.5 && ubo.prev_cam_pos_start_rs.w > 1e-5) {
         float row_frac = (float(v) + 0.5) / max(float(ubo.dims_spp.y), 1.0);
-        float t_rs = clamp(row_frac * ubo.cam_pos_start_rs.w, 0.0, 1.0);
-        vec3 d_world = (ubo.cam_pos_end_mb.xyz - ubo.cam_pos_start_rs.xyz) * t_rs;
-        vec4 q_start_inv = QuatConj(ubo.cam_quat_start);
+        float t_rs = clamp(row_frac * ubo.prev_cam_pos_start_rs.w, 0.0, 1.0);
+        vec3 d_world = (ubo.prev_cam_pos_end_flags.xyz - ubo.prev_cam_pos_start_rs.xyz) * t_rs;
+        vec4 q_start_inv = QuatConj(ubo.prev_cam_quat_start);
         vec3 d_cam = QuatRotate(q_start_inv, d_world);
-        vec4 q_row = QuatSlerp(ubo.cam_quat_start, ubo.cam_quat_end, t_rs);
+        vec4 q_row = QuatSlerp(ubo.prev_cam_quat_start, ubo.prev_cam_quat_end, t_rs);
         vec4 q_rel_inv = QuatConj(QuatMul(q_start_inv, q_row));
         p_cam = QuatRotate(q_rel_inv, p_cam - d_cam);
     }
@@ -1462,10 +1643,11 @@ vec2 ComputeMotionVector(uint u, uint v, vec3 prev_world_pos, float fallback_dep
 }
 
 // ============================================================================
-// Camera Ray Generation (Perspective Brown-Conrady + 190° Fisheye LUT with AA)
+// Camera Ray Generation (2-Step Damped Newton Brown-Conrady + 190° Fisheye LUT)
 // ============================================================================
 
-bool GenerateCameraRay(uint u, uint v, vec2 jitter, float t_sub, out vec3 ro, out vec3 rd) {
+bool GenerateCameraRay(uint u, uint v, vec2 jitter, float t_sub,
+                       out vec3 ro, out vec3 rd, out float out_t_ray_s) {
     uint width = ubo.dims_spp.x;
     uint height = ubo.dims_spp.y;
 
@@ -1477,6 +1659,7 @@ bool GenerateCameraRay(uint u, uint v, vec2 jitter, float t_sub, out vec3 ro, ou
         if (r00.w < 0.5) {
             ro = ubo.cam_pos_start_rs.xyz;
             rd = vec3(0.0, 0.0, 1.0);
+            out_t_ray_s = 0.0;
             return false;
         }
         vec2 d = jitter - vec2(0.5);
@@ -1500,24 +1683,46 @@ bool GenerateCameraRay(uint u, uint v, vec2 jitter, float t_sub, out vec3 ro, ou
         float y = yd;
         vec4 k = ubo.distortion_k;
         if (abs(k.x) + abs(k.y) + abs(k.z) + abs(k.w) > 1e-7) {
-            for (int iter = 0; iter < 4; ++iter) {
+            // Cheap radial initial guess + 2-step damped 2x2 Newton-Raphson inversion.
+            float r2_0 = xd * xd + yd * yd;
+            float rad0 = max(1.0 + k.x * r2_0 + k.y * r2_0 * r2_0, 0.25);
+            x = xd / rad0;
+            y = yd / rad0;
+            for (int iter = 0; iter < 2; ++iter) {
                 float r2 = x * x + y * y;
                 float rad = 1.0 + k.x * r2 + k.y * r2 * r2;
-                float dx = 2.0 * k.z * x * y + k.w * (r2 + 2.0 * x * x);
-                float dy = k.z * (r2 + 2.0 * y * y) + 2.0 * k.w * x * y;
-                x = (xd - dx) / max(rad, 0.25);
-                y = (yd - dy) / max(rad, 0.25);
+                float drad = 2.0 * k.x + 4.0 * k.y * r2;
+                float fx = x * rad + 2.0 * k.z * x * y + k.w * (r2 + 2.0 * x * x) - xd;
+                float fy = y * rad + k.z * (r2 + 2.0 * y * y) + 2.0 * k.w * x * y - yd;
+                float j00 = rad + x * x * drad + 2.0 * k.z * y + 6.0 * k.w * x;
+                float j01 = x * y * drad + 2.0 * k.z * x + 2.0 * k.w * y;
+                float j11 = rad + y * y * drad + 6.0 * k.z * y + 2.0 * k.w * x;
+                float det = j00 * j11 - j01 * j01;
+                if (abs(det) > 1e-5) {
+                    vec2 step_xy = vec2((j11 * fx - j01 * fy) / det,
+                                        (-j01 * fx + j00 * fy) / det);
+                    float sm = length(step_xy);
+                    if (sm > 0.25) {
+                        step_xy *= (0.25 / sm);
+                    }
+                    x -= step_xy.x;
+                    y -= step_xy.y;
+                }
             }
         }
         dir_cam = normalize(vec3(x, y, 1.0));
     }
+
+    float row_frac = (float(v) + jitter.y) / max(float(height), 1.0);
+    float rs_s = ((ubo.extra_flags.z & 1u) != 0u) ? (row_frac * ubo.shutter_time_params.x) : 0.0;
+    float mb_s = ((ubo.extra_flags.z & 2u) != 0u) ? (t_sub * ubo.shutter_time_params.y) : 0.0;
+    out_t_ray_s = rs_s + mb_s;
 
     if (ubo.extra_flags.z == 0u) {
         ro = (ubo.cam_to_world * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
         rd = normalize(mat3(ubo.cam_to_world) * dir_cam);
     } else {
         // Rolling shutter (row_frac = y / height) and/or motion blur (t_sub in [0, 1]).
-        float row_frac = (float(v) + jitter.y) / max(float(height), 1.0);
         float t_ray = clamp(row_frac * ubo.cam_pos_start_rs.w + t_sub * ubo.cam_pos_end_mb.w, 0.0, 1.0);
         ro = mix(ubo.cam_pos_start_rs.xyz, ubo.cam_pos_end_mb.xyz, t_ray);
         vec4 q = QuatSlerp(ubo.cam_quat_start, ubo.cam_quat_end, t_ray);
@@ -1527,7 +1732,198 @@ bool GenerateCameraRay(uint u, uint v, vec2 jitter, float t_sub, out vec3 ro, ou
 }
 
 // ============================================================================
-// Main Multi-Bounce Path Tracer
+// Dynamic-Actor Intra-Frame Rolling Shutter / Motion Blur Primary Ray Tracer
+// ============================================================================
+
+vec4 QuatFromAxisAngle(vec3 w_dt) {
+    float ang = length(w_dt);
+    if (ang < 1e-5) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    float half_ang = 0.5 * ang;
+    return vec4((w_dt / ang) * sin(half_ang), cos(half_ang));
+}
+
+bool RayIntersectsAabb(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, float tmin, float tmax) {
+    vec3 inv_d = 1.0 / mix(rd, vec3(1e-6), lessThan(abs(rd), vec3(1e-6)));
+    vec3 t0 = (bmin - ro) * inv_d;
+    vec3 t1 = (bmax - ro) * inv_d;
+    vec3 tsmall = min(t0, t1);
+    vec3 tbig = max(t0, t1);
+    float t_enter = max(tmin, max(tsmall.x, max(tsmall.y, tsmall.z)));
+    float t_exit = min(tmax, min(tbig.x, min(tbig.y, tbig.z)));
+    return t_exit >= t_enter;
+}
+
+struct PrimaryHitResult {
+    bool hit;
+    float t_hit;
+    uint inst_idx;
+    uint prim_id;
+    vec2 bary;
+    vec4 motion_dq;  // World-space rotation quaternion delta for moving actor at t_ray_s
+};
+
+PrimaryHitResult TracePrimaryRay(vec3 ro, vec3 rd, float t_min, float t_max,
+                                 uint mask, float t_ray_s) {
+    PrimaryHitResult res;
+    res.hit = false;
+    res.t_hit = t_max;
+    res.inst_idx = 0u;
+    res.prim_id = 0u;
+    res.bary = vec2(0.0);
+    res.motion_dq = vec4(0.0, 0.0, 0.0, 1.0);
+
+    uint moving_count = ubo.light_motion_counts.y;
+    uint total_insts = floatBitsToUint(ubo.shutter_time_params.w);
+    bool dynamic_shutter = (moving_count > 0u) && (abs(t_ray_s) > 1e-5) && (total_insts > 0u);
+
+    // 1. Trace static scene (skipping moving instances when intra-frame motion skew is active).
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, 0u, mask, ro, t_min, rd, t_max);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (dynamic_shutter) {
+                uint cand_inst = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+                if (cand_inst < total_insts && inst_motion_buf.motions[cand_inst].lin_vel_has.w > 0.5) {
+                    continue;  // Handled below at exact displaced time t_ray_s.
+                }
+            }
+            if (TestCandidateAlpha(rq)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        res.hit = true;
+        res.t_hit = rayQueryGetIntersectionTEXT(rq, true);
+        res.inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+        res.prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        res.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    }
+
+    // 2. Test compact moving instances by inverse-transforming the ray back to t = 0.
+    if (dynamic_shutter) {
+        for (uint k = 0u; k < moving_count; ++k) {
+            GpuInstanceMotion m = inst_motion_buf.motions[total_insts + k];
+            uint target_inst = floatBitsToUint(m.ang_vel_inst.w);
+            vec3 bmin = m.aabb_min_pad.xyz;
+            vec3 bmax = m.aabb_max_pad.xyz;
+            vec3 center = 0.5 * (bmin + bmax);
+            vec3 delta_p = m.lin_vel_has.xyz * t_ray_s;
+            vec4 dq = QuatFromAxisAngle(m.ang_vel_inst.xyz * t_ray_s);
+            vec4 dq_inv = QuatConj(dq);
+
+            vec3 ro_inv = center + QuatRotate(dq_inv, (ro - delta_p) - center);
+            vec3 rd_inv = normalize(QuatRotate(dq_inv, rd));
+            if (!RayIntersectsAabb(ro_inv, rd_inv, bmin - vec3(0.05), bmax + vec3(0.05), t_min, res.t_hit)) {
+                continue;
+            }
+
+            rayQueryEXT rq_m;
+            rayQueryInitializeEXT(rq_m, topLevelAS, 0u, mask, ro_inv, t_min, rd_inv, res.t_hit);
+            while (rayQueryProceedEXT(rq_m)) {
+                if (rayQueryGetIntersectionTypeEXT(rq_m, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                    if (rayQueryGetIntersectionInstanceIdEXT(rq_m, false) != target_inst) {
+                        continue;
+                    }
+                    if (TestCandidateAlpha(rq_m)) {
+                        rayQueryConfirmIntersectionEXT(rq_m);
+                    }
+                }
+            }
+            if (rayQueryGetIntersectionTypeEXT(rq_m, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+                float tm = rayQueryGetIntersectionTEXT(rq_m, true);
+                if (tm < res.t_hit) {
+                    res.hit = true;
+                    res.t_hit = tm;
+                    res.inst_idx = target_inst;
+                    res.prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq_m, true);
+                    res.bary = rayQueryGetIntersectionBarycentricsEXT(rq_m, true);
+                    res.motion_dq = dq;
+                }
+            }
+        }
+    }
+
+    return res;
+}
+
+// Helper: unpack triangle surface geometry + material evaluation for a committed hit.
+void FetchHitSurface(uint inst_idx, uint prim_id, vec2 bary, vec4 motion_dq,
+                     vec3 ro, vec3 rd, float t_hit, float cone_spread, uint bounce,
+                     out GpuInstanceDesc out_inst, out vec3 out_local_pos,
+                     out vec3 out_geom_N, out uint out_mat_id, out uint out_sem_id,
+                     out bool out_entering, out SurfaceEval out_mat) {
+    float b0 = 1.0 - bary.x - bary.y;
+    out_inst = inst_buf.insts[inst_idx];
+    uint base_v = out_inst.offsets_ids.x;
+    uint base_i = out_inst.offsets_ids.y + prim_id * 3u;
+    uint i0 = ibuf.indices[base_i + 0u];
+    uint i1 = ibuf.indices[base_i + 1u];
+    uint i2 = ibuf.indices[base_i + 2u];
+
+    GpuPhotorealVertex v0 = vbuf.verts[base_v + i0];
+    GpuPhotorealVertex v1 = vbuf.verts[base_v + i1];
+    GpuPhotorealVertex v2 = vbuf.verts[base_v + i2];
+
+    out_local_pos = v0.pos_u.xyz * b0 + v1.pos_u.xyz * bary.x + v2.pos_u.xyz * bary.y;
+    vec3 local_n = v0.norm_v.xyz * b0 + v1.norm_v.xyz * bary.x + v2.norm_v.xyz * bary.y;
+    vec3 local_t = v0.tangent_w.xyz * b0 + v1.tangent_w.xyz * bary.x + v2.tangent_w.xyz * bary.y;
+    vec2 mesh_uv = vec2(v0.pos_u.w, v0.norm_v.w) * b0 +
+                   vec2(v1.pos_u.w, v1.norm_v.w) * bary.x +
+                   vec2(v2.pos_u.w, v2.norm_v.w) * bary.y;
+    vec4 v_color = v0.color * b0 + v1.color * bary.x + v2.color * bary.y;
+    float handedness = (v0.tangent_w.w < 0.0) ? -1.0 : 1.0;
+
+    vec3 e1 = v1.pos_u.xyz - v0.pos_u.xyz;
+    vec3 e2 = v2.pos_u.xyz - v0.pos_u.xyz;
+    vec3 geom_local_n = cross(e1, e2);
+    mat3 nmat = mat3(out_inst.normal_mat);
+    vec3 geom_N = (dot(geom_local_n, geom_local_n) > 1e-12)
+                      ? normalize(nmat * geom_local_n)
+                      : vec3(0.0, 0.0, 1.0);
+    vec3 smooth_N = (dot(local_n, local_n) > 1e-12) ? normalize(nmat * local_n) : geom_N;
+    vec3 world_T = (dot(local_t, local_t) > 1e-12) ? normalize(mat3(out_inst.model_mat) * local_t) : vec3(1.0, 0.0, 0.0);
+
+    if (motion_dq.w < 0.99999) {
+        geom_N = normalize(QuatRotate(motion_dq, geom_N));
+        smooth_N = normalize(QuatRotate(motion_dq, smooth_N));
+        world_T = normalize(QuatRotate(motion_dq, world_T));
+    }
+
+    out_entering = (dot(geom_N, rd) < 0.0);
+    if (!out_entering) {
+        geom_N = -geom_N;
+    }
+    if (dot(smooth_N, geom_N) < 0.0) {
+        smooth_N = -smooth_N;
+    }
+    out_geom_N = geom_N;
+
+    uvec4 tri = tbuf.tris[out_inst.offsets_ids.z + prim_id];
+    out_mat_id = (out_inst.mat_info.x != 0u) ? out_inst.mat_info.x : tri.x;
+    uint part_id = tri.y + out_inst.mat_info.z;
+    out_sem_id = (out_inst.mat_info.y != 0u) ? out_inst.mat_info.y : tri.z;
+
+    vec3 hit_pos = ro + rd * t_hit;
+    float eff_cone = (bounce == 0u) ? cone_spread : (cone_spread * 3.0);
+    out_mat = EvaluateMaterial(
+        out_mat_id, out_inst.offsets_ids.w, part_id,
+        hit_pos, geom_N, smooth_N, world_T, handedness,
+        mesh_uv, v_color, t_hit, eff_cone, rd, out_inst.paint_tint_rgba, bounce);
+
+    // Smoothly pull grazing normal-mapped normals back toward geometric normal to avoid microfacet spikes.
+    vec3 V = -rd;
+    float ndv = dot(out_mat.normal, V);
+    if (ndv < 0.05) {
+        float blend_g = clamp((0.05 - ndv) / max(dot(geom_N, V) - ndv, 1e-3), 0.0, 1.0);
+        out_mat.normal = normalize(mix(out_mat.normal, geom_N, max(blend_g, 0.5)));
+    }
+}
+
+// ============================================================================
+// Main Multi-Bounce Path Tracer (ReSTIR DI + Diffuse/Specular Split SVGF + R2)
 // ============================================================================
 
 void main() {
@@ -1536,6 +1932,8 @@ void main() {
         s_wg_hits = 0u;
         s_wg_misses = 0u;
     }
+    s_restir_res[gl_LocalInvocationIndex] = uvec4(0xFFFFFFFFu, 0u, 0u, 0u);
+    s_restir_norm_pad[gl_LocalInvocationIndex] = vec4(0.0, 0.0, 1.0, 0.0);
     barrier();
 
     uint u = gl_GlobalInvocationID.x;
@@ -1544,73 +1942,271 @@ void main() {
     uint height = ubo.dims_spp.y;
     bool is_active = (u < width && v < height);
 
+    uint spp = clamp(ubo.dims_spp.z, 1u, 64u);
+    uint max_bounces = clamp(ubo.dims_spp.w, 1u, 5u);
+    uint mask = ubo.cam_flags.w & 0xFFu;
+    float t_min = max(ubo.clip_planes.x, 1e-4);
+    float t_max = max(ubo.clip_planes.y, 10.0);
+    bool sharc_enabled = (ubo.extra_flags.x != 0u);
+    bool motion_blur_enabled = ((ubo.extra_flags.z & 2u) != 0u);
+    uint light_count = ubo.light_motion_counts.x;
+    bool restir_has_lights = (light_count > 0u);
+
+    vec3 sun_dir = normalize(ubo.sun_dir_intensity.xyz);
+    vec3 sun_rad = ubo.sun_color_radius.rgb * ubo.sun_dir_intensity.w;
+    float fog_density = max(ubo.env_params.w, 0.0);
+
     uint local_primary = 0u;
     uint local_sharc_hits = 0u;
     uint local_sharc_misses = 0u;
 
+    uint seed = PcgHash(u * 1973u + v * 9277u + ubo.cam_flags.y * 26699u + 911u);
+    vec2 cp_shift = vec2(Rand01(seed), Rand01(seed));
+    uint r2_seq = ubo.cam_flags.y * max(spp, 1u) * 8u;
+
+    float cone_spread = (ubo.cam_flags.x == 1u)
+        ? (max(ubo.fisheye_crop_fov.z, 2.4) / max(float(width), 1.0))
+        : (1.0 / max(ubo.intrinsics.x, 1.0));
+
+    // Per-pixel outputs & sample-0 state (persisted across uniform ReSTIR spatial barrier).
+    vec3 accum_diff = vec3(0.0);
+    vec3 accum_spec = vec3(0.0);
+    vec3 primary_albedo = vec3(0.0);
+    vec3 primary_normal = vec3(0.0, 0.0, 1.0);
+    float primary_depth = 0.0;
+    uvec2 primary_ids = uvec2(0u, 0u);
+    vec2 primary_mv = vec2(0.0, 0.0);
+    float primary_prev_depth = 0.0;
+    vec2 primary_spec_mv = vec2(0.0, 0.0);
+    bool primary_has_spec_mv = false;
+    bool primary_can_demod = false;
+    bool primary_is_emissive = false;
+    bool valid_pixel = false;
+    float primary_contact_ao = 1.0;
+
+    // Sample-0 primary hit state held across the uniform workgroup ReSTIR spatial barrier.
+    bool s0_hit = false;
+    vec3 s0_ro = vec3(0.0);
+    vec3 s0_rd = vec3(0.0, 0.0, 1.0);
+    float s0_t_hit = 0.0;
+    vec3 s0_hit_pos = vec3(0.0);
+    vec3 s0_geom_N = vec3(0.0, 0.0, 1.0);
+    uint s0_mat_id = 0u;
+    bool s0_entering = true;
+    SurfaceEval s0_mat;
+    RestirReservoir s0_res;
+    s0_res.light_idx = 0xFFFFFFFFu;
+    s0_res.w_sum = 0.0;
+    s0_res.M = 0.0;
+    s0_res.p_hat = 0.0;
+    float s0_res_W = 0.0;
+    float s0_res_M = 0.0;
+
+    // ---- Stage A (Sample 0 Primary Hit + Initial ReSTIR RIS + Temporal Reuse) ----
     if (is_active) {
+        float t_sub0 = motion_blur_enabled ? ((spp > 1u) ? clamp(Rand01(seed) / float(spp), 0.0, 1.0) : 0.5) : 0.0;
+        float t_ray0_s = 0.0;
+        if (GenerateCameraRay(u, v, vec2(0.5, 0.5), t_sub0, s0_ro, s0_rd, t_ray0_s)) {
+            valid_pixel = true;
+            local_primary += 1u;
+            PrimaryHitResult ph = TracePrimaryRay(s0_ro, s0_rd, t_min, t_max, mask, t_ray0_s);
+            if (!ph.hit) {
+                accum_diff += SampleHdriEnvironment(s0_rd, true);
+            } else {
+                s0_hit = true;
+                s0_t_hit = ph.t_hit;
+                s0_hit_pos = s0_ro + s0_rd * s0_t_hit;
+                GpuInstanceDesc inst0;
+                vec3 local_pos0;
+                uint sem_id0;
+                FetchHitSurface(ph.inst_idx, ph.prim_id, ph.bary, ph.motion_dq,
+                                s0_ro, s0_rd, s0_t_hit, cone_spread, 0u,
+                                inst0, local_pos0, s0_geom_N, s0_mat_id, sem_id0, s0_entering, s0_mat);
+
+                primary_albedo = s0_mat.albedo;
+                primary_normal = s0_mat.normal;
+                primary_depth = s0_t_hit;
+                primary_ids = uvec2(inst0.offsets_ids.w, (s0_mat_id & 0xFFFFu) | ((sem_id0 & 0xFFFFu) << 16u));
+                vec3 prev_world_pos = (prev_inst_buf.prev_model_mats[ph.inst_idx] * vec4(local_pos0, 1.0)).xyz;
+                primary_mv = ComputeMotionVector(u, v, prev_world_pos, s0_t_hit, primary_prev_depth);
+                float em_mag = dot(s0_mat.emissive, s0_mat.emissive);
+                primary_is_emissive = (em_mag > 0.04);
+                primary_can_demod = (s0_mat.metallic < 0.65 && s0_mat.transmission < 0.1 && !primary_is_emissive);
+
+                // ReSTIR DI candidate RIS + temporal reuse at sample 0 primary hit.
+                if (restir_has_lights) {
+                    vec3 V0 = -s0_rd;
+                    if (light_count <= 8u) {
+                        for (uint li = 0u; li < light_count; ++li) {
+                            vec3 L_l, rad_l;
+                            float dist_l, sr_l;
+                            if (EvaluateAnalyticLightSample(li, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                                vec3 d_l, s_l;
+                                EvaluateDirectBrdfSplit(s0_mat, V0, L_l, d_l, s_l);
+                                float p_hat = Luminance((d_l + s_l) * rad_l);
+                                RestirUpdate(s0_res, li, p_hat, p_hat, seed);
+                            }
+                        }
+                        s0_res.M = 1.0;
+                    } else {
+                        const uint kRisCands = 8u;
+                        for (uint c = 0u; c < kRisCands; ++c) {
+                            uint li = min(uint(Rand01(seed) * float(light_count)), light_count - 1u);
+                            vec3 L_l, rad_l;
+                            float dist_l, sr_l;
+                            if (EvaluateAnalyticLightSample(li, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                                vec3 d_l, s_l;
+                                EvaluateDirectBrdfSplit(s0_mat, V0, L_l, d_l, s_l);
+                                float p_hat = Luminance((d_l + s_l) * rad_l);
+                                RestirUpdate(s0_res, li, p_hat * float(light_count), p_hat, seed);
+                            } else {
+                                s0_res.M += 1.0;
+                            }
+                        }
+                        float W_init = RestirFinalizeWeight(s0_res);
+                        s0_res.M = 1.0;
+                        s0_res.w_sum = s0_res.p_hat * W_init;
+                    }
+
+                    // Temporal reservoir reuse from previous frame via reprojected motion vector.
+                    if (ubo.extra_flags.y != 0u && ubo.light_motion_counts.z != 0u) {
+                        vec2 prev_f = vec2(float(u), float(v)) - primary_mv;
+                        ivec2 prev_px = ivec2(round(prev_f));
+                        if (prev_px.x >= 0 && prev_px.y >= 0 &&
+                            prev_px.x < int(width) && prev_px.y < int(height)) {
+                            uvec4 prev_r = imageLoad(img_prev_restir, prev_px);
+                            uint prev_li = prev_r.x;
+                            float prev_W = uintBitsToFloat(prev_r.y);
+                            float prev_M = min(uintBitsToFloat(prev_r.z), 12.0);
+                            float prev_d = uintBitsToFloat(prev_r.w);
+                            bool depth_ok = (prev_d > 0.0) &&
+                                            (abs(prev_d - primary_prev_depth) / max(primary_prev_depth, 0.25) < 0.14);
+                            if (depth_ok && prev_li < light_count && prev_W > 0.0 && prev_M > 0.0) {
+                                vec3 L_l, rad_l;
+                                float dist_l, sr_l;
+                                if (EvaluateAnalyticLightSample(prev_li, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                                    vec3 d_l, s_l;
+                                    EvaluateDirectBrdfSplit(s0_mat, V0, L_l, d_l, s_l);
+                                    float p_hat = Luminance((d_l + s_l) * rad_l);
+                                    RestirCombine(s0_res, prev_li, prev_W, prev_M, p_hat, seed);
+                                }
+                            }
+                        }
+                    }
+
+                    s0_res_W = RestirFinalizeWeight(s0_res);
+                    s0_res_M = min(s0_res.M, 20.0);
+                    s_restir_res[gl_LocalInvocationIndex] = uvec4(
+                        s0_res.light_idx, floatBitsToUint(s0_res_W),
+                        floatBitsToUint(s0_res_M), floatBitsToUint(s0_t_hit));
+                    s_restir_norm_pad[gl_LocalInvocationIndex] = vec4(s0_mat.normal, 1.0);
+                }
+            }
+        }
+    }
+
+    // ---- Uniform Workgroup-LDS ReSTIR Spatial Reuse Barrier ----
+    if (restir_has_lights && ubo.light_motion_counts.w != 0u) {
+        barrier();
+    }
+
+    // ---- Stage B (Full Path Tracing for s = 0..spp-1) ----
+    if (is_active && valid_pixel) {
         ivec2 px = ivec2(u, v);
-        uint spp = clamp(ubo.dims_spp.z, 1u, 64u);
-        uint max_bounces = clamp(ubo.dims_spp.w, 1u, 5u);
-        uint mask = ubo.cam_flags.w & 0xFFu;
-        float t_min = max(ubo.clip_planes.x, 1e-4);
-        float t_max = max(ubo.clip_planes.y, 10.0);
-        bool sharc_enabled = (ubo.extra_flags.x != 0u);
-        bool motion_blur_enabled = ((ubo.extra_flags.z & 2u) != 0u);
-
-        vec3 sun_dir = normalize(ubo.sun_dir_intensity.xyz);
-        vec3 sun_rad = ubo.sun_color_radius.rgb * ubo.sun_dir_intensity.w;
-        float fog_density = max(ubo.env_params.w, 0.0);
-
-        uint seed = PcgHash(u * 1973u + v * 9277u + ubo.cam_flags.y * 26699u + 911u);
-
-        // Stratified 2D grid dimensions for subpixel AA.
         uint strata = max(uint(ceil(sqrt(float(spp)))), 1u);
 
-        vec3 accum_radiance = vec3(0.0);
-        vec3 primary_albedo = vec3(0.0);
-        vec3 primary_normal = vec3(0.0, 0.0, 1.0);
-        float primary_depth = 0.0;
-        uvec2 primary_ids = uvec2(0u, 0u);
-        vec2 primary_mv = vec2(0.0, 0.0);
-        float primary_prev_depth = 0.0;
-        bool primary_can_demod = false;
-        bool valid_pixel = false;
-        float primary_contact_ao = 1.0;
+        // Finalize sample-0 ReSTIR DI via 3 workgroup-LDS spatial neighbor taps & store for next frame.
+        uvec4 out_restir_packed = uvec4(0xFFFFFFFFu, 0u, 0u, 0u);
+        vec3 s0_restir_diff = vec3(0.0);
+        vec3 s0_restir_spec = vec3(0.0);
+        if (s0_hit && restir_has_lights) {
+            if (ubo.light_motion_counts.w != 0u) {
+                ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+                const ivec2 kSpatialOff[4] = ivec2[4](
+                    ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+                vec3 V0 = -s0_rd;
+                for (int k = 0; k < 4; ++k) {
+                    ivec2 nid = lid + kSpatialOff[k];
+                    if (nid.x < 0 || nid.y < 0 || nid.x >= 8 || nid.y >= 8) {
+                        continue;
+                    }
+                    uint n_idx = uint(nid.y * 8 + nid.x);
+                    vec4 n_norm = s_restir_norm_pad[n_idx];
+                    if (n_norm.w < 0.5 || dot(n_norm.xyz, s0_mat.normal) < 0.85) {
+                        continue;
+                    }
+                    uvec4 n_r = s_restir_res[n_idx];
+                    float n_depth = uintBitsToFloat(n_r.w);
+                    if (abs(n_depth - s0_t_hit) / max(s0_t_hit, 0.25) > 0.12) {
+                        continue;
+                    }
+                    uint n_li = n_r.x;
+                    float n_W = uintBitsToFloat(n_r.y);
+                    float n_M = min(uintBitsToFloat(n_r.z), 8.0);
+                    if (n_li < light_count && n_W > 0.0 && n_M > 0.0) {
+                        vec3 L_l, rad_l;
+                        float dist_l, sr_l;
+                        if (EvaluateAnalyticLightSample(n_li, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                            vec3 d_l, s_l;
+                            EvaluateDirectBrdfSplit(s0_mat, V0, L_l, d_l, s_l);
+                            float p_hat = Luminance((d_l + s_l) * rad_l);
+                            RestirCombine(s0_res, n_li, n_W, n_M, p_hat, seed);
+                        }
+                    }
+                }
+            }
 
-        // Analytical primary pixel ray cone angular spread (rad / pixel).
-        float cone_spread = (ubo.cam_flags.x == 1u)
-            ? (max(ubo.fisheye_crop_fov.z, 2.4) / max(float(width), 1.0))
-            : (1.0 / max(ubo.intrinsics.x, 1.0));
+            float final_W = RestirFinalizeWeight(s0_res);
+            float stored_M = min(s0_res.M, 20.0);
+            if (s0_res.light_idx < light_count && final_W > 0.0) {
+                vec3 L_l, rad_l;
+                float dist_l, sr_l;
+                if (EvaluateAnalyticLightSample(s0_res.light_idx, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                    vec3 d_l, s_l;
+                    EvaluateDirectBrdfSplit(s0_mat, -s0_rd, L_l, d_l, s_l);
+                    if (dot(d_l + s_l, d_l + s_l) > 1e-9) {
+                        float vis_l = TraceAnalyticLightShadow(s0_hit_pos, s0_geom_N, L_l, dist_l, sr_l, mask, false);
+                        if (vis_l > 0.5) {
+                            s0_restir_diff = d_l * rad_l * final_W;
+                            s0_restir_spec = s_l * rad_l * final_W;
+                            out_restir_packed = uvec4(
+                                s0_res.light_idx, floatBitsToUint(final_W),
+                                floatBitsToUint(stored_M), floatBitsToUint(s0_t_hit));
+                        }
+                    }
+                }
+            }
+        }
+        imageStore(img_out_restir, px, out_restir_packed);
 
         for (uint s = 0u; s < spp; ++s) {
-            // Sample 0 uses exact pixel center (0.5, 0.5) so G-buffer IDs & depth have zero subpixel jitter!
-            vec2 jitter;
-            if (s == 0u) {
-                jitter = vec2(0.5, 0.5);
+            vec3 ro, rd;
+            float t_ray_s = 0.0;
+            bool reuse_s0_primary = (s == 0u);
+            if (reuse_s0_primary) {
+                if (!s0_hit) {
+                    continue;  // Sky already accumulated in Stage A for s == 0.
+                }
+                ro = s0_ro;
+                rd = s0_rd;
             } else {
                 uint sx = s % strata;
                 uint sy = (s / strata) % strata;
-                jitter = (vec2(float(sx), float(sy)) + vec2(Rand01(seed), Rand01(seed))) / float(strata);
-            }
-
-            float t_sub = 0.0;
-            if (motion_blur_enabled) {
-                t_sub = (spp > 1u) ? clamp((float(s) + Rand01(seed)) / float(spp), 0.0, 1.0) : 0.5;
-            }
-
-            vec3 ro, rd;
-            if (!GenerateCameraRay(u, v, jitter, t_sub, ro, rd)) {
-                if (s == 0u) {
-                    break;
+                vec2 u_aa = SampleR2(r2_seq++, cp_shift);
+                vec2 jitter = (vec2(float(sx), float(sy)) + u_aa) / float(strata);
+                float t_sub = motion_blur_enabled
+                                  ? clamp((float(s) + Rand01(seed)) / float(spp), 0.0, 1.0)
+                                  : 0.0;
+                if (!GenerateCameraRay(u, v, jitter, t_sub, ro, rd, t_ray_s)) {
+                    continue;
                 }
-                continue;
+                local_primary += 1u;
             }
-            valid_pixel = true;
-            local_primary += 1u;
 
             vec3 throughput = vec3(1.0);
-            vec3 sample_rad = vec3(0.0);
+            vec3 sample_diff = vec3(0.0);
+            vec3 sample_spec = vec3(0.0);
+            bool first_bounce_is_spec = false;
             bool primary_specular_or_cam = true;
             bool last_bounce_is_mirror = false;
 
@@ -1623,106 +2219,90 @@ void main() {
             vec3 sharc_rec_rad = vec3(0.0);
 
             for (uint bounce = 0u; bounce <= max_bounces; ++bounce) {
-                rayQueryEXT rq;
-                rayQueryInitializeEXT(rq, topLevelAS, 0u, mask,
-                                      ro, (bounce == 0u) ? t_min : 0.008, rd, t_max);
-                while (rayQueryProceedEXT(rq)) {
-                    if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                        if (TestCandidateAlpha(rq)) {
-                            rayQueryConfirmIntersectionEXT(rq);
+                float t_hit;
+                vec3 hit_pos;
+                vec3 geom_N;
+                uint mat_id;
+                bool entering;
+                SurfaceEval mat;
+
+                if (reuse_s0_primary && bounce == 0u) {
+                    t_hit = s0_t_hit;
+                    hit_pos = s0_hit_pos;
+                    geom_N = s0_geom_N;
+                    mat_id = s0_mat_id;
+                    entering = s0_entering;
+                    mat = s0_mat;
+                } else {
+                    PrimaryHitResult hr;
+                    if (bounce == 0u) {
+                        hr = TracePrimaryRay(ro, rd, t_min, t_max, mask, t_ray_s);
+                    } else {
+                        hr.hit = false;
+                        hr.t_hit = t_max;
+                        hr.inst_idx = 0u;
+                        hr.prim_id = 0u;
+                        hr.bary = vec2(0.0);
+                        hr.motion_dq = vec4(0.0, 0.0, 0.0, 1.0);
+                        rayQueryEXT rq;
+                        rayQueryInitializeEXT(rq, topLevelAS, 0u, mask, ro, 0.008, rd, t_max);
+                        while (rayQueryProceedEXT(rq)) {
+                            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                                if (TestCandidateAlpha(rq)) {
+                                    rayQueryConfirmIntersectionEXT(rq);
+                                }
+                            }
+                        }
+                        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+                            hr.hit = true;
+                            hr.t_hit = rayQueryGetIntersectionTEXT(rq, true);
+                            hr.inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+                            hr.prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+                            hr.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
                         }
                     }
-                }
 
-                if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-                    vec3 sky = SampleHdriEnvironment(rd, primary_specular_or_cam);
-                    vec3 sky_contrib = throughput * sky;
-                    if (bounce >= 1u) {
-                        float max_lum = last_bounce_is_mirror ? 8.0 : 4.5;
-                        sky_contrib = ClampRadianceLuminance(sky_contrib, max_lum);
-                        if (sharc_recording) {
-                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * sky, 6.0);
+                    if (!hr.hit) {
+                        vec3 sky = SampleHdriEnvironment(rd, primary_specular_or_cam);
+                        vec3 sky_contrib = throughput * sky;
+                        if (bounce >= 1u) {
+                            float max_lum = last_bounce_is_mirror ? 20.0 : 12.0;
+                            sky_contrib = ClampRadianceLuminance(sky_contrib, max_lum);
+                            if (sharc_recording) {
+                                sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * sky, 10.0);
+                            }
+                            if (s == 0u && bounce == 1u && first_bounce_is_spec && !primary_has_spec_mv) {
+                                vec3 virt_world = s0_ro + s0_rd * (s0_t_hit + 200.0);
+                                float dummy_d;
+                                primary_spec_mv = ComputeMotionVector(u, v, virt_world, s0_t_hit + 200.0, dummy_d);
+                                primary_has_spec_mv = true;
+                            }
                         }
+                        if (first_bounce_is_spec && bounce >= 1u) {
+                            sample_spec += sky_contrib;
+                        } else {
+                            sample_diff += sky_contrib;
+                        }
+                        break;
                     }
-                    sample_rad += sky_contrib;
-                    break;
+
+                    t_hit = hr.t_hit;
+                    hit_pos = ro + rd * t_hit;
+                    if (s == 0u && bounce == 1u && first_bounce_is_spec && !primary_has_spec_mv) {
+                        vec3 virt_world = s0_ro + s0_rd * (s0_t_hit + t_hit);
+                        float dummy_d;
+                        primary_spec_mv = ComputeMotionVector(u, v, virt_world, s0_t_hit + t_hit, dummy_d);
+                        primary_has_spec_mv = true;
+                    }
+                    GpuInstanceDesc inst_h;
+                    vec3 local_pos_h;
+                    uint sem_id_h;
+                    FetchHitSurface(hr.inst_idx, hr.prim_id, hr.bary, hr.motion_dq,
+                                    ro, rd, t_hit, cone_spread, bounce,
+                                    inst_h, local_pos_h, geom_N, mat_id, sem_id_h, entering, mat);
                 }
 
-                float t_hit = rayQueryGetIntersectionTEXT(rq, true);
-                uint inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, true);
-                uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
-                vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-                float b0 = 1.0 - bary.x - bary.y;
-
-                GpuInstanceDesc inst = inst_buf.insts[inst_idx];
-                uint base_v = inst.offsets_ids.x;
-                uint base_i = inst.offsets_ids.y + prim_id * 3u;
-                uint i0 = ibuf.indices[base_i + 0u];
-                uint i1 = ibuf.indices[base_i + 1u];
-                uint i2 = ibuf.indices[base_i + 2u];
-
-                GpuPhotorealVertex v0 = vbuf.verts[base_v + i0];
-                GpuPhotorealVertex v1 = vbuf.verts[base_v + i1];
-                GpuPhotorealVertex v2 = vbuf.verts[base_v + i2];
-
-                vec3 local_pos = v0.pos_u.xyz * b0 + v1.pos_u.xyz * bary.x + v2.pos_u.xyz * bary.y;
-                vec3 local_n = v0.norm_v.xyz * b0 + v1.norm_v.xyz * bary.x + v2.norm_v.xyz * bary.y;
-                vec3 local_t = v0.tangent_w.xyz * b0 + v1.tangent_w.xyz * bary.x + v2.tangent_w.xyz * bary.y;
-                vec2 mesh_uv = vec2(v0.pos_u.w, v0.norm_v.w) * b0 +
-                               vec2(v1.pos_u.w, v1.norm_v.w) * bary.x +
-                               vec2(v2.pos_u.w, v2.norm_v.w) * bary.y;
-                vec4 v_color = v0.color * b0 + v1.color * bary.x + v2.color * bary.y;
-                float handedness = (v0.tangent_w.w < 0.0) ? -1.0 : 1.0;
-
-                vec3 e1 = v1.pos_u.xyz - v0.pos_u.xyz;
-                vec3 e2 = v2.pos_u.xyz - v0.pos_u.xyz;
-                vec3 geom_local_n = cross(e1, e2);
-                mat3 nmat = mat3(inst.normal_mat);
-                vec3 geom_N = (dot(geom_local_n, geom_local_n) > 1e-12)
-                                  ? normalize(nmat * geom_local_n)
-                                  : vec3(0.0, 0.0, 1.0);
-                vec3 smooth_N = (dot(local_n, local_n) > 1e-12) ? normalize(nmat * local_n) : geom_N;
-                vec3 world_T = (dot(local_t, local_t) > 1e-12) ? normalize(mat3(inst.model_mat) * local_t) : vec3(1.0, 0.0, 0.0);
-
-                bool entering = (dot(geom_N, rd) < 0.0);
-                if (!entering) {
-                    geom_N = -geom_N;
-                }
-                if (dot(smooth_N, geom_N) < 0.0) {
-                    smooth_N = -smooth_N;
-                }
-
-                uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
-                uint mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
-                uint part_id = tri.y + inst.mat_info.z;
-                uint sem_id = (inst.mat_info.y != 0u) ? inst.mat_info.y : tri.z;
-
-                vec3 hit_pos = ro + rd * t_hit;
-                float eff_cone = (bounce == 0u) ? cone_spread : (cone_spread * 3.0);
-                SurfaceEval mat = EvaluateMaterial(
-                    mat_id, inst.offsets_ids.w, part_id,
-                    hit_pos, geom_N, smooth_N, world_T, handedness,
-                    mesh_uv, v_color, t_hit, eff_cone, rd, inst.paint_tint_rgba);
-
-                // Smoothly pull grazing normal-mapped normals back toward geometric normal to avoid microfacet spikes.
                 vec3 V = -rd;
-                float ndv = dot(mat.normal, V);
-                if (ndv < 0.05) {
-                    float blend_g = clamp((0.05 - ndv) / max(dot(geom_N, V) - ndv, 1e-3), 0.0, 1.0);
-                    mat.normal = normalize(mix(mat.normal, geom_N, max(blend_g, 0.5)));
-                }
-
-                // Record exact primary G-buffer outputs + motion vector + expected previous depth + demodulation eligibility.
-                if (s == 0u && bounce == 0u) {
-                    primary_albedo = mat.albedo;
-                    primary_normal = mat.normal;
-                    primary_depth = t_hit;
-                    primary_ids = uvec2(inst.offsets_ids.w, (mat_id & 0xFFFFu) | ((sem_id & 0xFFFFu) << 16u));
-                    vec3 prev_world_pos = (prev_inst_buf.prev_model_mats[inst_idx] * vec4(local_pos, 1.0)).xyz;
-                    primary_mv = ComputeMotionVector(u, v, prev_world_pos, t_hit, primary_prev_depth);
-                    float em_mag = dot(mat.emissive, mat.emissive);
-                    primary_can_demod = (mat.metallic < 0.65 && mat.transmission < 0.1 && em_mag < 0.04);
-                }
 
                 // Physical Rayleigh + Mie Aerial Perspective (skip 2K HDRI horizon lookup on near/secondary hits).
                 vec3 fog_trans = vec3(1.0);
@@ -1746,8 +2326,7 @@ void main() {
                     }
                 }
 
-                // Short-range Contact AO grounding on near-field (< 35m) primary diffuse surfaces:
-                // traced once per pixel (s == 0) and reused across SPP samples (SVGF smooths temporally).
+                // Short-range Contact AO grounding on near-field (< 35m) primary diffuse surfaces.
                 float contact_ao = 1.0;
                 if (bounce == 0u && mat.transmission < 0.05 && dot(mat.emissive, mat.emissive) < 0.01) {
                     if (s == 0u) {
@@ -1758,55 +2337,122 @@ void main() {
                     contact_ao = primary_contact_ao;
                 }
 
-                // 1. Emissive radiance + 2. Direct Sun Next-Event Estimation (NEE) with soft area-light shadows.
-                vec3 local_direct = fog_trans * mat.emissive;
+                // 1. Emissive + 2. Direct Sun NEE + 3. Analytic Lights (ReSTIR DI / RIS).
+                vec3 local_diff = vec3(0.0);
+                vec3 local_spec = fog_trans * mat.emissive;
+
                 if (ubo.sun_dir_intensity.w > 0.001) {
-                    vec3 brdf_sun = EvaluateDirectBrdf(mat, V, sun_dir);
-                    if (dot(brdf_sun, brdf_sun) > 1e-9) {
+                    vec3 d_sun, s_sun;
+                    EvaluateDirectBrdfSplit(mat, V, sun_dir, d_sun, s_sun);
+                    if (dot(d_sun + s_sun, d_sun + s_sun) > 1e-9) {
+                        vec2 u_disk = SampleR2(r2_seq++, cp_shift);
                         float vis = TraceSoftSunShadow(hit_pos, geom_N, mask, (mat.translucency > 0.01),
-                                                       (bounce >= 1u), seed);
-                        local_direct += fog_trans * brdf_sun * sun_rad * vis * mix(0.82, 1.0, contact_ao);
+                                                       (bounce >= 1u), u_disk);
+                        local_diff += fog_trans * d_sun * sun_rad * vis * mix(0.82, 1.0, contact_ao);
+                        local_spec += fog_trans * s_sun * sun_rad * vis;
                     }
                 }
-                vec3 hit_contrib = throughput * local_direct;
-                vec3 inscatter_contrib = throughput * fog_inscatter;
-                if (bounce >= 1u) {
-                    float max_lum = last_bounce_is_mirror ? 8.0 : 4.5;
-                    hit_contrib = ClampRadianceLuminance(hit_contrib, max_lum);
-                    inscatter_contrib = ClampRadianceLuminance(inscatter_contrib, max_lum);
+
+                if (restir_has_lights) {
+                    if (reuse_s0_primary && bounce == 0u) {
+                        local_diff += fog_trans * s0_restir_diff * mix(0.82, 1.0, contact_ao);
+                        local_spec += fog_trans * s0_restir_spec;
+                    } else {
+                        // Fast RIS analytic light NEE for extra SPP samples & secondary bounces.
+                        RestirReservoir r_b;
+                        r_b.light_idx = 0xFFFFFFFFu;
+                        r_b.w_sum = 0.0;
+                        r_b.M = 0.0;
+                        r_b.p_hat = 0.0;
+                        uint n_cands = (bounce == 0u) ? min(light_count, 4u) : min(light_count, 2u);
+                        for (uint c = 0u; c < n_cands; ++c) {
+                            uint li = (light_count <= n_cands)
+                                          ? c
+                                          : min(uint(Rand01(seed) * float(light_count)), light_count - 1u);
+                            vec3 L_l, rad_l;
+                            float dist_l, sr_l;
+                            if (EvaluateAnalyticLightSample(li, hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                                vec3 d_l, s_l;
+                                EvaluateDirectBrdfSplit(mat, V, L_l, d_l, s_l);
+                                float p_hat = Luminance((d_l + s_l) * rad_l);
+                                float w = (light_count <= n_cands) ? p_hat : (p_hat * float(light_count));
+                                RestirUpdate(r_b, li, w, p_hat, seed);
+                            } else {
+                                r_b.M += 1.0;
+                            }
+                        }
+                        if (light_count <= n_cands) {
+                            r_b.M = 1.0;
+                        }
+                        float W_b = RestirFinalizeWeight(r_b);
+                        if (r_b.light_idx < light_count && W_b > 0.0) {
+                            vec3 L_l, rad_l;
+                            float dist_l, sr_l;
+                            if (EvaluateAnalyticLightSample(r_b.light_idx, hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                                vec3 d_l, s_l;
+                                EvaluateDirectBrdfSplit(mat, V, L_l, d_l, s_l);
+                                if (dot(d_l + s_l, d_l + s_l) > 1e-9) {
+                                    float vis_l = TraceAnalyticLightShadow(
+                                        hit_pos, geom_N, L_l, dist_l, sr_l, mask, (bounce >= 1u));
+                                    local_diff += fog_trans * d_l * rad_l * vis_l * W_b * mix(0.82, 1.0, contact_ao);
+                                    local_spec += fog_trans * s_l * rad_l * vis_l * W_b;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (bounce == 0u) {
+                    sample_diff += throughput * local_diff;
+                    sample_spec += throughput * (local_spec + fog_inscatter);
+                } else {
+                    float max_lum = last_bounce_is_mirror ? 20.0 : 12.0;
+                    vec3 hit_contrib = ClampRadianceLuminance(throughput * (local_diff + local_spec), max_lum);
+                    vec3 inscatter_contrib = ClampRadianceLuminance(throughput * fog_inscatter, max_lum);
                     if (sharc_recording) {
-                        sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * (local_direct + fog_inscatter), 6.0);
+                        sharc_rec_rad += ClampRadianceLuminance(
+                            sharc_rec_tp * (local_diff + local_spec + fog_inscatter), 10.0);
                         sharc_rec_tp *= fog_trans;
                     }
+                    if (first_bounce_is_spec) {
+                        sample_spec += hit_contrib + inscatter_contrib;
+                    } else {
+                        sample_diff += hit_contrib + inscatter_contrib;
+                    }
                 }
-                sample_rad += hit_contrib + inscatter_contrib;
+
                 throughput *= fog_trans;
                 if (bounce == 0u) {
                     throughput *= mix(1.0, contact_ao, (1.0 - mat.metallic) * (1.0 - mat.transmission));
                 }
 
-                // If we hit the final bounce, add 3-tier DDGI diffuse indirect irradiance fallback & stop.
+                // Final bounce: add 3-tier DDGI diffuse indirect irradiance fallback & stop.
                 if (bounce == max_bounces) {
                     vec3 ddgi_irr = SampleDdgiIrradiance(hit_pos + geom_N * 0.05, mat.normal);
                     float diff_w = (1.0 - mat.metallic) * (1.0 - mat.transmission);
                     vec3 local_ddgi = mat.albedo * diff_w * ddgi_irr;
                     vec3 ddgi_contrib = throughput * local_ddgi;
                     if (bounce >= 1u) {
-                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 8.0 : 4.5);
+                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 20.0 : 12.0);
                         if (sharc_recording) {
-                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * local_ddgi, 6.0);
+                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * local_ddgi, 10.0);
                         }
                     }
-                    sample_rad += ddgi_contrib;
+                    if (first_bounce_is_spec && bounce >= 1u) {
+                        sample_spec += ddgi_contrib;
+                    } else {
+                        sample_diff += ddgi_contrib;
+                    }
                     break;
                 }
 
-                // 3. Multi-Bounce Path Continuation:
-                //    Importance-sample Clearcoat / Glass Refraction & Transmission / Specular GGX / Diffuse GI!
+                // Multi-Bounce Path Continuation:
                 float NdotV = max(dot(mat.normal, V), 1e-4);
+                vec2 u_brdf = SampleR2(r2_seq++, cp_shift);
 
-                // Dielectric Glass (automotive mat 5 or glTF transmission/BLEND): exact Fresnel reflection vs Snell's law refraction + Beer-Lambert.
+                // Dielectric Glass: exact Fresnel reflection (with GGX microfacet Jacobian) vs Snell refraction.
                 if (mat.transmission > 0.01) {
+                    if (bounce == 0u) first_bounce_is_spec = true;
                     float ior = max(mat.clearcoat_ior, 1.01);
                     float eta = entering ? (1.0 / ior) : ior;
                     vec3 refr_dir = refract(rd, mat.normal, eta);
@@ -1816,10 +2462,19 @@ void main() {
                     float Fg = tir ? 1.0 : FresnelSchlick(NdotV, vec3(f0_g)).x;
                     float p_refl = tir ? 1.0 : clamp(Fg, 0.08, 0.92);
                     if (tir || Rand01(seed) < p_refl) {
-                        vec3 H = SampleGGXHalfVector(mat.normal, mat.clearcoat_rough, seed);
+                        vec3 H = SampleGGXHalfVectorU(mat.normal, mat.clearcoat_rough, u_brdf);
                         vec3 L_refl = reflect(-V, H);
-                        if (dot(L_refl, geom_N) <= 0.0) L_refl = reflect(-V, geom_N);
-                        float step_f = min(Fg / max(p_refl, 0.02), 4.0);
+                        if (dot(L_refl, geom_N) <= 0.0) {
+                            L_refl = reflect(-V, geom_N);
+                            H = normalize(V + L_refl);
+                        }
+                        float VdotH = max(dot(V, H), 1e-4);
+                        float NdotL = max(dot(mat.normal, L_refl), 1e-4);
+                        float NdotH = max(dot(mat.normal, H), 1e-4);
+                        float Fg_h = tir ? 1.0 : FresnelSchlick(VdotH, vec3(f0_g)).x;
+                        float G_g = GeometrySmith(NdotV, NdotL, mat.clearcoat_rough);
+                        float weight_g = Fg_h * G_g * VdotH / max(NdotV * NdotH, 1e-4);
+                        float step_f = clamp(weight_g / max(p_refl, 0.02), 0.0, 4.0);
                         throughput *= step_f;
                         if (sharc_recording && bounce >= 1u) sharc_rec_tp *= step_f;
                         ro = hit_pos + geom_N * 0.015;
@@ -1829,7 +2484,7 @@ void main() {
                     } else {
                         vec3 refr_unit = normalize(refr_dir);
                         float cos_t = max(abs(dot(refr_unit, mat.normal)), 0.15);
-                        const float kGlassPaneThicknessM = 0.006;  // 6 mm laminated automotive glass
+                        const float kGlassPaneThicknessM = 0.006;
                         float path_len_m = kGlassPaneThicknessM / cos_t;
                         vec3 beer = exp(-mat.absorption * path_len_m);
                         vec3 step_v = ((1.0 - Fg) / max(1.0 - p_refl, 0.05)) * beer * mat.transmission;
@@ -1843,7 +2498,7 @@ void main() {
                     continue;
                 }
 
-                // Compute lobe probabilities: Clearcoat, Base Specular, Diffuse.
+                // Lobe probabilities: Clearcoat, Base Specular, Diffuse.
                 float f0_cc = pow((mat.clearcoat_ior - 1.0) / (mat.clearcoat_ior + 1.0), 2.0);
                 float F_cc = (mat.clearcoat > 0.005) ? (FresnelSchlick(NdotV, vec3(f0_cc)).x * mat.clearcoat) : 0.0;
 
@@ -1863,16 +2518,21 @@ void main() {
                 float xi = Rand01(seed);
 
                 if (xi < p_cc && p_cc > 0.005) {
-                    // Crisp clearcoat GGX reflection ray (car clearcoat / wet road puddle / window).
-                    vec3 H = SampleGGXHalfVector(mat.normal, mat.clearcoat_rough, seed);
+                    if (bounce == 0u) first_bounce_is_spec = true;
+                    // Clearcoat GGX reflection ray with exact microfacet Jacobian G*VdotH/(NdotV*NdotH).
+                    vec3 H = SampleGGXHalfVectorU(mat.normal, mat.clearcoat_rough, u_brdf);
                     vec3 L_dir = reflect(-V, H);
                     if (dot(L_dir, geom_N) <= 0.0) {
                         L_dir = reflect(-V, geom_N);
                         H = normalize(V + L_dir);
                     }
                     float VdotH = max(dot(V, H), 1e-4);
+                    float NdotL = max(dot(mat.normal, L_dir), 1e-4);
+                    float NdotH = max(dot(mat.normal, H), 1e-4);
                     float Fc_h = FresnelSchlick(VdotH, vec3(f0_cc)).x * mat.clearcoat;
-                    float step_f = min(Fc_h / max(p_cc, 0.02), 4.0);
+                    float G_cc = GeometrySmith(NdotV, NdotL, mat.clearcoat_rough);
+                    float weight_cc = Fc_h * G_cc * VdotH / max(NdotV * NdotH, 1e-4);
+                    float step_f = clamp(weight_cc / max(p_cc, 0.02), 0.0, 4.0);
                     throughput *= step_f;
                     if (sharc_recording && bounce >= 1u) sharc_rec_tp *= step_f;
                     ro = hit_pos + geom_N * 0.015;
@@ -1880,8 +2540,9 @@ void main() {
                     primary_specular_or_cam = (mat.clearcoat_rough < 0.08);
                     last_bounce_is_mirror = (mat.clearcoat_rough < 0.08);
                 } else if (xi < p_cc + p_sp && p_sp > 0.005) {
-                    // Basecoat metallic/dielectric GGX specular ray (excluded from isotropic diffuse SHaRC table).
-                    vec3 H = SampleGGXHalfVector(mat.normal, mat.roughness, seed);
+                    if (bounce == 0u) first_bounce_is_spec = true;
+                    // Basecoat metallic/dielectric GGX specular ray.
+                    vec3 H = SampleGGXHalfVectorU(mat.normal, mat.roughness, u_brdf);
                     vec3 L_dir = reflect(-V, H);
                     if (dot(L_dir, geom_N) <= 0.0) {
                         L_dir = reflect(-V, geom_N);
@@ -1902,12 +2563,9 @@ void main() {
                     } else {
                         step_v = clamp(weight / max(p_sp, 0.02), vec3(0.0), vec3(4.0));
                     }
-
-                    // Keep SHaRC strictly diffuse-only to avoid view-dependent specular contamination across cameras.
                     if (sharc_recording && bounce >= 1u) {
                         sharc_rec_tp *= step_v;
                     }
-
                     throughput *= step_v;
                     ro = hit_pos + geom_N * 0.015;
                     rd = normalize(L_dir);
@@ -1918,13 +2576,16 @@ void main() {
                     float p_df = max(1.0 - p_cc - p_sp, 0.05);
                     vec3 diff_step = diff_albedo / p_df;
 
-                    // Query World-Space SHaRC before tracing secondary diffuse rays!
                     if (sharc_enabled && !sharc_recording) {
                         vec3 cached_rad;
                         if (SharcQuery(hit_pos, geom_N, mat_id, cached_rad)) {
                             local_sharc_hits += 1u;
-                            vec3 sharc_contrib = ClampRadianceLuminance(throughput * diff_step * cached_rad, 6.0);
-                            sample_rad += sharc_contrib;
+                            vec3 sharc_contrib = ClampRadianceLuminance(throughput * diff_step * cached_rad, 12.0);
+                            if (first_bounce_is_spec && bounce >= 1u) {
+                                sample_spec += sharc_contrib;
+                            } else {
+                                sample_diff += sharc_contrib;
+                            }
                             break;
                         } else {
                             local_sharc_misses += 1u;
@@ -1939,18 +2600,21 @@ void main() {
                         sharc_rec_tp *= diff_step;
                     }
 
-                    // On bounce >= 1, blend in DDGI probe irradiance smoothly for low-noise multi-bounce GI!
                     if (bounce >= 1u && ubo.cam_flags.z != 0u) {
                         vec3 ddgi_irr = SampleDdgiIrradiance(hit_pos + geom_N * 0.05, mat.normal);
                         vec3 ddgi_contrib = throughput * diff_step * ddgi_irr;
-                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 8.0 : 4.5);
-                        sample_rad += ddgi_contrib;
+                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 20.0 : 12.0);
+                        if (first_bounce_is_spec) {
+                            sample_spec += ddgi_contrib;
+                        } else {
+                            sample_diff += ddgi_contrib;
+                        }
                         if (sharc_recording) {
-                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * ddgi_irr, 6.0);
+                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * ddgi_irr, 10.0);
                         }
                         break;
                     }
-                    vec3 L_dir = SampleCosineHemisphere(mat.normal, seed);
+                    vec3 L_dir = SampleCosineHemisphereU(mat.normal, u_brdf);
                     if (dot(L_dir, geom_N) <= 0.0) L_dir = SampleCosineHemisphere(geom_N, seed);
                     throughput *= diff_step;
                     ro = hit_pos + geom_N * 0.015;
@@ -1980,37 +2644,47 @@ void main() {
                 SharcDeposit(sharc_rec_pos, sharc_rec_n, sharc_rec_mat, sharc_rec_rad);
             }
 
-            // Firefly clamping per sample (preserves bright headlights/sun while preventing extreme variance spikes).
-            sample_rad = clamp(sample_rad, vec3(0.0), vec3(45.0));
-            accum_radiance += sample_rad;
+            // Smart firefly clamping per sample: preserves genuine bright headlights & retroreflective signs.
+            sample_diff = clamp(sample_diff, vec3(0.0), vec3(120.0));
+            sample_spec = clamp(sample_spec, vec3(0.0), vec3(160.0));
+            accum_diff += sample_diff;
+            accum_spec += sample_spec;
         }
 
-        if (!valid_pixel) {
-            imageStore(out_hdr_color, px, vec4(0.0, 0.0, 0.0, 1.0));
-            imageStore(out_albedo, px, vec4(0.0, 0.0, 0.0, 0.0));
-            imageStore(out_normal_depth, px, vec4(0.0, 0.0, 1.0, 0.0));
-            imageStore(out_ids, px, uvec4(0u, 0u, 0u, 0u));
-            imageStore(out_motion_vec, px, vec4(0.0, 0.0, 0.0, 0.0));
+        vec3 final_diff = max(accum_diff / float(spp), vec3(0.0));
+        vec3 final_spec = max(accum_spec / float(spp), vec3(0.0));
+        bool do_demod = ((ubo.tex_format_flags.w & (1u << 9u)) != 0u) && primary_can_demod && (primary_depth > 0.0);
+        if (do_demod) {
+            vec3 demod_alb = clamp(max(primary_albedo, vec3(0.06)), vec3(0.06), vec3(2.0));
+            vec3 diff_irr = min(final_diff / demod_alb, vec3(400.0));
+            imageStore(out_hdr_color, px, vec4(diff_irr, 1.0));
+            imageStore(out_spec_hdr, px, vec4(final_spec, 1.0));
+            imageStore(out_albedo, px, vec4(demod_alb, 1.0));
         } else {
-            vec3 final_hdr = max(accum_radiance / float(spp), vec3(0.0));
-            bool do_demod = ((ubo.tex_format_flags.w & (1u << 9u)) != 0u) && primary_can_demod && (primary_depth > 0.0);
-            if (do_demod) {
-                vec3 demod_alb = clamp(max(primary_albedo, vec3(0.06)), vec3(0.06), vec3(2.0));
-                vec3 irr = min(final_hdr / demod_alb, vec3(400.0));
-                imageStore(out_hdr_color, px, vec4(irr, 1.0));
-                imageStore(out_albedo, px, vec4(demod_alb, 1.0));
-            } else {
-                imageStore(out_hdr_color, px, vec4(final_hdr, 1.0));
-                imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), 0.0));
-            }
-            imageStore(out_normal_depth, px, vec4(primary_normal, primary_depth));
-            imageStore(out_ids, px, uvec4(primary_ids, 0u, 0u));
-            imageStore(out_motion_vec, px, vec4(primary_mv, primary_prev_depth, 0.0));
+            vec3 combined = final_diff + final_spec;
+            float alb_flag = primary_is_emissive ? 0.35 : 0.0;
+            imageStore(out_hdr_color, px, vec4(combined, 1.0));
+            imageStore(out_spec_hdr, px, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), alb_flag));
         }
+        imageStore(out_normal_depth, px, vec4(primary_normal, primary_depth));
+        imageStore(out_ids, px, uvec4(primary_ids, 0u, 0u));
+        imageStore(out_motion_vec, px, vec4(primary_mv, primary_prev_depth, primary_has_spec_mv ? 1.0 : 0.0));
+        imageStore(out_spec_mv, px, vec4(primary_has_spec_mv ? primary_spec_mv : primary_mv, 0.0, 0.0));
 
         if (local_primary > 0u) atomicAdd(s_wg_primary, local_primary);
         if (local_sharc_hits > 0u) atomicAdd(s_wg_hits, local_sharc_hits);
         if (local_sharc_misses > 0u) atomicAdd(s_wg_misses, local_sharc_misses);
+    } else if (is_active) {
+        ivec2 px = ivec2(u, v);
+        imageStore(out_hdr_color, px, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(out_spec_hdr, px, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(out_albedo, px, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(out_normal_depth, px, vec4(0.0, 0.0, 1.0, 0.0));
+        imageStore(out_ids, px, uvec4(0u, 0u, 0u, 0u));
+        imageStore(out_motion_vec, px, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(out_spec_mv, px, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(img_out_restir, px, uvec4(0xFFFFFFFFu, 0u, 0u, 0u));
     }
 
     barrier();
@@ -2020,4 +2694,5 @@ void main() {
         if (s_wg_misses > 0u) atomicAdd(sharc_stats.sharc_misses, s_wg_misses);
     }
 }
+
 

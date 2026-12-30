@@ -226,6 +226,9 @@ void MapStreamingSceneBridge::UploadLoadedTexturesToRenderer() {
     // bundled textures don't unnecessarily overwrite one another when slots are free.
     std::array<uint32_t, 3> used_mask{0u, 0u, 0u};
 
+    std::vector<CompressedPbrUploadDesc> batch;
+    batch.reserve(keys.size());
+
     for (const std::string& rel : keys) {
         const GsTexImage& img = loaded_textures_.at(rel);
         if (!img.IsValid()) continue;
@@ -288,20 +291,28 @@ void MapStreamingSceneBridge::UploadLoadedTexturesToRenderer() {
             vk_fmt = VK_FORMAT_BC5_UNORM_BLOCK;
         }
 
-        std::vector<size_t> mip_offsets;
-        mip_offsets.reserve(img.mips.size());
+        CompressedPbrUploadDesc desc{};
+        desc.slot = slot;
+        desc.format = vk_fmt;
+        desc.width = img.header.width;
+        desc.height = img.header.height;
+        desc.mip_levels = img.header.mip_levels;
+        desc.compressed_data = &img.payload;
+        desc.mip_offsets.reserve(img.mips.size());
         for (const auto& m : img.mips) {
-            mip_offsets.push_back(static_cast<size_t>(m.offset));
+            desc.mip_offsets.push_back(static_cast<size_t>(m.offset));
         }
+        desc.channel_kind = channel_kind;
+        desc.is_orm_packed = is_orm;
 
-        if (renderer_->UploadCompressedPbrSlot(slot, vk_fmt, img.header.width, img.header.height,
-                                               img.header.mip_levels, img.payload, mip_offsets,
-                                               channel_kind, nullptr)) {
-            if (channel_kind == 2) {
-                renderer_->SetPbrSlotOrmPacked(slot, is_orm);
-            }
-            used_mask[static_cast<size_t>(channel_kind)] |= (1u << slot);
-            ++stats_.uploaded_gstex_count;
+        batch.push_back(std::move(desc));
+        used_mask[static_cast<size_t>(channel_kind)] |= (1u << slot);
+    }
+
+    if (!batch.empty()) {
+        size_t uploaded = 0;
+        if (renderer_->UploadCompressedPbrSlotsBatch(batch, &uploaded, nullptr)) {
+            stats_.uploaded_gstex_count = uploaded;
         }
     }
 }

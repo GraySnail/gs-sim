@@ -444,6 +444,160 @@ TEST(CameraModelsTest, KannalaBrandtWideFovOver190DegRoundTrip) {
     EXPECT_FALSE(cam.Unproject({639.5f, 539.5f + 535.0f}, ray));
 }
 
+TEST(CameraModelsTest, FThetaNormalizedAndPixelPolynomialRoundTrip) {
+    // 1. Normalized F-Theta polynomial (NVIDIA DriveWorks style) with >180 deg FOV.
+    FThetaParams params;
+    params.intrinsics = {1280, 1080, 310.0f, 310.0f, 639.5f, 539.5f, 530.0f};
+    params.fw_poly = {0.0f, 1.0f, -0.02f, -0.03f, 0.005f, -0.0005f};
+    params.poly_in_pixels = false;
+    params.max_fov_rad = 200.0f * kPiF / 180.0f;
+
+    FThetaCameraModel cam(params);
+    EXPECT_EQ(cam.Type(), CameraModelType::kFTheta);
+    EXPECT_GT(cam.MaxMonotonicThetaRad(), 95.0 * kPiD / 180.0);
+
+    const std::vector<float> test_theta_deg = {0.0f, 20.0f, 55.0f, 90.0f, 96.0f};
+    for (float deg : test_theta_deg) {
+        float th = deg * kPiF / 180.0f;
+        float phi = 0.7f;
+        Vec3f pt{std::sin(th) * std::cos(phi), std::sin(th) * std::sin(phi), std::cos(th)};
+        Vec2f px{};
+        ASSERT_TRUE(cam.Project(pt, px)) << "FTheta project failed at " << deg << " deg";
+        Vec3f ray{};
+        ASSERT_TRUE(cam.Unproject(px, ray)) << "FTheta unproject failed at " << deg << " deg";
+        EXPECT_LT(ComputeRayAngularErrorRad(pt, ray), 1e-5);
+        if (deg > 90.0f) {
+            EXPECT_LT(ray.z, 0.0f);
+        }
+    }
+
+    // 2. Pixel-unit F-Theta polynomial with direct linear backward polynomial.
+    FThetaParams px_params;
+    px_params.intrinsics = {1280, 1080, 1.0f, 1.0f, 639.5f, 539.5f, 520.0f};
+    px_params.fw_poly = {0.0f, 300.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    px_params.bw_poly = {0.0f, 1.0f / 300.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    px_params.poly_in_pixels = true;
+    px_params.max_fov_rad = 190.0f * kPiF / 180.0f;
+    FThetaCameraModel px_cam(px_params);
+    Vec3f p_test{std::sin(1.2f), 0.0f, std::cos(1.2f)};
+    Vec2f px{};
+    ASSERT_TRUE(px_cam.Project(p_test, px));
+    EXPECT_NEAR(px.x, 639.5f + 300.0f * 1.2f, 1e-3f);
+    Vec3f ray{};
+    ASSERT_TRUE(px_cam.Unproject(px, ray));
+    EXPECT_LT(ComputeRayAngularErrorRad(p_test, ray), 1e-5);
+    EXPECT_FALSE(px_cam.Unproject({639.5f + 530.0f, 539.5f}, ray));
+}
+
+TEST(CameraModelsTest, MeiUnifiedOmnidirectionalWideFovRoundTrip) {
+    MeiUnifiedParams params;
+    params.intrinsics = {1280, 1080, 520.0f, 520.0f, 639.5f, 539.5f, 535.0f};
+    params.xi = 1.15f;
+    params.k1 = -0.12f;
+    params.k2 = 0.025f;
+    params.p1 = 0.0005f;
+    params.p2 = -0.0004f;
+    params.max_fov_rad = 205.0f * kPiF / 180.0f;
+
+    MeiUnifiedCameraModel cam(params);
+    EXPECT_EQ(cam.Type(), CameraModelType::kMeiUnified);
+    EXPECT_GT(cam.MaxValidThetaRad(), 95.0 * kPiD / 180.0);
+
+    const std::vector<float> test_theta_deg = {0.0f, 25.0f, 60.0f, 90.0f, 98.0f};
+    for (float deg : test_theta_deg) {
+        float th = deg * kPiF / 180.0f;
+        float phi = -0.55f;
+        Vec3f pt{std::sin(th) * std::cos(phi), std::sin(th) * std::sin(phi), std::cos(th)};
+        Vec2f px{};
+        ASSERT_TRUE(cam.Project(pt, px)) << "MeiUnified project failed at " << deg << " deg";
+        Vec3f ray{};
+        ASSERT_TRUE(cam.Unproject(px, ray)) << "MeiUnified unproject failed at " << deg << " deg";
+        EXPECT_LT(ComputeRayAngularErrorRad(pt, ray), 1e-5);
+        if (deg > 90.0f) {
+            EXPECT_LT(ray.z, 0.0f);
+        }
+    }
+
+    Vec2f px{};
+    EXPECT_FALSE(cam.Project({0.0f, 0.0f, 0.0f}, px));
+    Vec3f ray{};
+    EXPECT_FALSE(cam.Unproject({639.5f + 540.0f, 539.5f}, ray));
+}
+
+TEST(CameraModelsTest, VendorLutRadialAndDenseGridRoundTripAndFactory) {
+    // 1. 1D Radial LUT mode (non-linear equidistant + cubic compression curve).
+    VendorLutParams radial_params;
+    radial_params.intrinsics = {1280, 1080, 320.0f, 320.0f, 639.5f, 539.5f, 530.0f};
+    radial_params.radius_in_pixels = false;
+    for (int i = 0; i <= 40; ++i) {
+        float th = static_cast<float>(i) * (100.0f * kPiF / 180.0f) / 40.0f;
+        float r = th - 0.025f * th * th * th;
+        radial_params.theta_rad_samples.push_back(th);
+        radial_params.radius_samples.push_back(r);
+    }
+    VendorLutCameraModel radial_cam(radial_params);
+    ASSERT_TRUE(radial_cam.IsValid());
+    EXPECT_EQ(radial_cam.Type(), CameraModelType::kVendorLut);
+
+    for (float deg : {0.0f, 18.5f, 53.2f, 90.0f, 95.5f}) {
+        float th = deg * kPiF / 180.0f;
+        float phi = 1.1f;
+        Vec3f pt{std::sin(th) * std::cos(phi), std::sin(th) * std::sin(phi), std::cos(th)};
+        Vec2f px{};
+        ASSERT_TRUE(radial_cam.Project(pt, px));
+        Vec3f ray{};
+        ASSERT_TRUE(radial_cam.Unproject(px, ray));
+        EXPECT_LT(ComputeRayAngularErrorRad(pt, ray), 1e-4);
+    }
+
+    // 2. 2D Dense Pixel-to-Ray Grid LUT mode (synthesized from a pinhole camera).
+    CameraIntrinsics dense_in{64, 48, 50.0f, 50.0f, 31.5f, 23.5f, 0.0f};
+    PinholeCameraModel ref_pin(dense_in);
+    VendorLutParams dense_params;
+    dense_params.intrinsics = dense_in;
+    dense_params.lut_width = 64;
+    dense_params.lut_height = 48;
+    dense_params.dense_pixel_rays.resize(64u * 48u);
+    for (uint32_t y = 0; y < 48; ++y) {
+        for (uint32_t x = 0; x < 64; ++x) {
+            Vec3f r{};
+            ASSERT_TRUE(ref_pin.Unproject({static_cast<float>(x), static_cast<float>(y)}, r));
+            dense_params.dense_pixel_rays[y * 64u + x] = r;
+        }
+    }
+    VendorLutCameraModel dense_cam(dense_params);
+    ASSERT_TRUE(dense_cam.IsValid());
+    const Vec2f sub_px{21.25f, 14.75f};
+    Vec3f dense_ray{};
+    ASSERT_TRUE(dense_cam.Unproject(sub_px, dense_ray));
+    Vec2f dense_reproj{};
+    ASSERT_TRUE(dense_cam.Project(dense_ray * 10.0f, dense_reproj));
+    EXPECT_NEAR(dense_reproj.x, sub_px.x, 0.05f);
+    EXPECT_NEAR(dense_reproj.y, sub_px.y, 0.05f);
+
+    // 3. Factory CreateCameraModel covers every declared CameraModelType cleanly.
+    std::string err;
+    for (CameraModelType t : {CameraModelType::kPinhole,
+                              CameraModelType::kBrownConrady,
+                              CameraModelType::kOpenCvFisheye,
+                              CameraModelType::kKannalaBrandt,
+                              CameraModelType::kFTheta,
+                              CameraModelType::kMeiUnified,
+                              CameraModelType::kVendorLut}) {
+        CameraModelConfig cfg{};
+        cfg.type = t;
+        cfg.vendor_lut = radial_params;
+        auto m = CreateCameraModel(cfg, &err);
+        ASSERT_NE(m, nullptr) << "Factory failed for type " << static_cast<int>(t) << ": " << err;
+        EXPECT_EQ(m->Type(), t);
+        Vec2f p{};
+        ASSERT_TRUE(m->Project({0.0f, 0.0f, 2.0f}, p));
+        Vec3f r{};
+        ASSERT_TRUE(m->Unproject(p, r));
+        EXPECT_LT(ComputeRayAngularErrorRad({0.0f, 0.0f, 1.0f}, r), 1e-4);
+    }
+}
+
 // ============================================================================
 // 3. GPU Ray Direction LUT Cache & Error Validation
 // ============================================================================

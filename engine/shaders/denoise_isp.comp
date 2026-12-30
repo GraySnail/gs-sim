@@ -12,7 +12,7 @@ layout(push_constant) uniform DenoiseIspPush {
     float bloom_strength;
     float vignette_strength;
     uint use_svgf_variance; // 0 = legacy sigma_l, 1 = SVGF variance-guided sigma_l
-    uint remodulate_out;    // 1 = multiply denoised irradiance by primary albedo when out_albedo.a > 0.5
+    uint remodulate_out;    // 1 = multiply denoised diffuse irradiance by albedo + add filtered specular
     uint out_format;        // 0 = RGBA32, 1 = RGB24, 2 = NV12, 3 = YUV420
     uint color_flags;       // bit0: 1=BT.709 (0=BT.601), bit1: 1=Full (0=Limited)
 } pc;
@@ -23,20 +23,55 @@ layout(set = 0, binding = 2, rgba32f) uniform readonly image2D img_normal_depth;
 layout(set = 0, binding = 3, rg32ui) uniform readonly uimage2D img_ids;
 layout(set = 0, binding = 4, rgba16f) uniform readonly image2D img_bloom;
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D img_out_hdr;
-layout(set = 0, binding = 6, std430) writeonly buffer PackedOutBuf {
+layout(set = 0, binding = 6, std430) buffer PackedOutBuf {
     uint data[];
 } out_packed;
 layout(set = 0, binding = 7, rg16f) uniform readonly image2D img_variance;
+layout(set = 0, binding = 8, rgba16f) uniform readonly image2D img_spec_hdr;
 
-// Compact aliased Workgroup Shared Memory (LDS) pool: 4,096 B total (down from 15.3 KiB!)
-// so NVIDIA Ampere/Ada SMs sustain full threadblock occupancy across all 4 compute modes:
-// - A-Trous step=1 (10x10 tile = 100 texels x 8 uints = 800 uints = 3,200 B)
-// - Bloom H/V strip (8 x 38 FP16-packed RGB = 608 uints = 2,432 B)
-// - ACES ISP 8x8 packed RGBA/Y8 tile (64 uints = 256 B)
+layout(set = 0, binding = 9, std430) buffer AeStatsBuf {
+    uint log_lum_fixed;   // Sum of per-workgroup (mean(log(lum)) + 8.0) * 1024
+    uint valid_wg_cnt;    // Count of contributing workgroups
+    uint pad0;
+    uint pad1;
+} ae_stats;
+
+layout(set = 0, binding = 10, std140) uniform IspSim2RealUbo {
+    vec4 wb_gains_enable;      // rgb = WB RGB gains, w = 1.0 when Sim2Real ISP enabled
+    vec4 ccm_row0;             // rgb = CCM row 0, w = shot_noise_scale
+    vec4 ccm_row1;             // rgb = CCM row 1, w = read_noise_std
+    vec4 ccm_row2;             // rgb = CCM row 2, w = chromatic_aberration_px
+    vec4 lens_fx;              // x = starburst_strength, y = droplet_strength, z = wetness, w = uintBitsToFloat(frame_seed)
+    uvec4 ae_flags;            // x = enable_gpu_ae, y = has_split_spec, z = pad, w = pad
+} isp_ubo;
+
+// Compact aliased Workgroup Shared Memory (LDS) pool: 4,096 B + 512 B AE reduction = 4.5 KiB total
+// so NVIDIA Ampere/Ada SMs sustain full threadblock occupancy across all compute modes.
 shared uint s_lds[1024];
+shared float s_ae_sum[64];
+shared uint s_ae_cnt[64];
 
 float Luminance(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+uint PcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float Rand01(inout uint seed) {
+    seed = PcgHash(seed);
+    return float(seed) * (1.0 / 4294967296.0);
+}
+
+vec2 GaussianPair(inout uint seed) {
+    float u1 = max(Rand01(seed), 1e-6);
+    float u2 = Rand01(seed);
+    float r = sqrt(-2.0 * log(u1));
+    float a = 6.28318530718 * u2;
+    return vec2(r * cos(a), r * sin(a));
 }
 
 vec2 OctEncodeNormal(vec3 n) {
@@ -106,9 +141,62 @@ vec3 SoftBloomExtract(vec3 hdr, float threshold) {
     return min(hdr * max(contrib, 0.0), vec3(12.0));
 }
 
-bool IsEmissiveMaterial(uint mat_id) {
-    return (mat_id == 9u || mat_id == 10u || mat_id == 12u ||
-            mat_id == 19u || mat_id == 20u || mat_id == 21u);
+// Albedo.a flag encoding (written by photoreal_pt.comp):
+//   0.00 = non-demodulated, non-emissive
+//   0.35 = emissive surface (built-in OR dynamic glTF emissive)
+//   1.00 = albedo-demodulated diffuse irradiance (with un-demodulated specular in img_spec_hdr)
+bool IsDemodFlag(float alb_a) {
+    return alb_a > 0.65;
+}
+
+bool IsEmissiveFlag(float alb_a) {
+    return (alb_a > 0.15 && alb_a < 0.65);
+}
+
+// Edge-aware 3x3 bilateral filter on the split un-demodulated specular/clearcoat channel,
+// invoked during final remodulation so wet asphalt puddles stay crisp without 16x noise blow-up!
+vec3 FilterSplitSpecular3x3(ivec2 px, float center_z, vec3 center_n, uvec2 center_id, float dz_dx, float dz_dy) {
+    vec3 center_spec = max(imageLoad(img_spec_hdr, px).rgb, vec3(0.0));
+    if (isp_ubo.ae_flags.y == 0u) {
+        return center_spec;
+    }
+    float c_lum = Luminance(center_spec);
+    if (c_lum <= 1e-6) {
+        // Still check immediate neighbors in case of 1-SPP specular hit drop-out.
+    }
+    const float k3[3] = float[3](0.25, 0.5, 0.25);
+    float w0 = k3[1] * k3[1];
+    vec3 sum_s = center_spec * w0;
+    float sum_w = w0;
+    uint center_mat = center_id.y & 0xFFFFu;
+    float base_sz = max(0.025 * center_z + 0.015, 0.012);
+    float sigma_sl = max(0.65 * c_lum + 0.18, 0.12);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        int qy = clamp(px.y + dy, 0, int(pc.height) - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int qx = clamp(px.x + dx, 0, int(pc.width) - 1);
+            ivec2 q = ivec2(qx, qy);
+
+            uvec2 q_id = imageLoad(img_ids, q).xy;
+            if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) continue;
+            vec4 q_nd = imageLoad(img_normal_depth, q);
+            if (q_nd.w <= 0.0) continue;
+
+            float eff_sz = max(base_sz, (dz_dx * abs(float(dx)) + dz_dy * abs(float(dy))) * 1.5 + 0.015);
+            float w_z = exp(-abs(q_nd.w - center_z) / eff_sz);
+            vec3 q_n = normalize(q_nd.xyz + vec3(0.0, 0.0, 1e-6));
+            float w_n = pow(max(dot(center_n, q_n), 0.0), 64.0);
+
+            vec3 q_spec = max(imageLoad(img_spec_hdr, q).rgb, vec3(0.0));
+            float w_l = exp(-abs(Luminance(q_spec) - c_lum) / sigma_sl);
+            float w = k3[dx + 1] * k3[dy + 1] * w_z * w_n * w_l;
+            sum_s += q_spec * w;
+            sum_w += w;
+        }
+    }
+    return (sum_w > 1e-6) ? (sum_s / sum_w) : center_spec;
 }
 
 // Helpers to unpack a texel from the 10x10 LDS tile (base = (ty * 10 + tx) * 8).
@@ -133,7 +221,7 @@ vec4 LoadLdsAlb(uint base) {
 }
 
 // LDS-accelerated SVGF A-Trous step=1 (3x3 kernel, 10x10 tile in 3.2 KiB):
-// Serves 3x3 firefly median clamp + 3x3 variance filter + 3x3 bilateral wavelet with 0 extra VRAM reads.
+// Serves 3x3 firefly median clamp + 3x3 variance filter + depth-gradient bilateral wavelet.
 void RunATrousDenoiseStep1Lds(ivec2 px, bool in_bounds) {
     ivec2 wg_origin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1, 1);
     uint tid = gl_LocalInvocationIndex;
@@ -182,17 +270,25 @@ void RunATrousDenoiseStep1Lds(ivec2 px, bool in_bounds) {
     vec3 center_n = LoadLdsNormal(cbase);
     vec4 center_alb4 = LoadLdsAlb(cbase);
     vec3 center_alb = center_alb4.rgb;
-    bool center_demod = (center_alb4.a > 0.5);
+    bool center_demod = IsDemodFlag(center_alb4.a);
+    bool center_is_emissive = IsEmissiveFlag(center_alb4.a);
     uvec2 center_id = LoadLdsId(cbase);
     uint center_mat = center_id.y & 0xFFFFu;
-    bool center_is_emissive = IsEmissiveMaterial(center_mat);
     float center_lum = Luminance(center_hdr.rgb);
 
-    if (center_is_emissive && center_lum > 4.0) {
+    if (center_is_emissive && center_lum > 2.0) {
         vec3 em_col = (pc.remodulate_out != 0u && center_demod) ? (center_hdr.rgb * center_alb) : center_hdr.rgb;
         imageStore(img_out_hdr, px, vec4(max(em_col, vec3(0.0)), 0.0));
         return;
     }
+
+    // Screen-space depth gradient (min of one-sided diffs preserves silhouettes while compensating grazing roads).
+    float z_l = LoadLdsDepth(uint(cy * 10 + (cx - 1)) * 8u);
+    float z_r = LoadLdsDepth(uint(cy * 10 + (cx + 1)) * 8u);
+    float z_u = LoadLdsDepth(uint((cy - 1) * 10 + cx) * 8u);
+    float z_d = LoadLdsDepth(uint((cy + 1) * 10 + cx) * 8u);
+    float dz_dx = min(abs(z_r - center_z), abs(center_z - z_l));
+    float dz_dy = min(abs(z_d - center_z), abs(center_z - z_u));
 
     // 3x3 firefly outlier suppression directly from 10x10 LDS tile.
     float firefly_cap_lum = 1e6;
@@ -208,7 +304,7 @@ void RunATrousDenoiseStep1Lds(ivec2 px, bool in_bounds) {
                 uvec2 q_id = LoadLdsId(qbase);
                 if (q_id.x != center_id.x || (q_id.y & 0xFFFFu) != center_mat) continue;
                 vec4 q_alb4 = LoadLdsAlb(qbase);
-                if ((q_alb4.a > 0.5) != center_demod) continue;
+                if (IsDemodFlag(q_alb4.a) != center_demod) continue;
                 if (!center_demod && length(center_alb - q_alb4.rgb) > 0.25) continue;
                 float ql = Luminance(LoadLdsHdr(qbase).rgb);
                 lums[cnt++] = ql;
@@ -286,11 +382,12 @@ void RunATrousDenoiseStep1Lds(ivec2 px, bool in_bounds) {
                 continue;
             }
             vec4 q_alb4 = LoadLdsAlb(qbase);
-            if ((q_alb4.a > 0.5) != center_demod) {
+            if (IsDemodFlag(q_alb4.a) != center_demod) {
                 continue;
             }
 
-            float w_z = exp(-abs(q_z - center_z) / sigma_z);
+            float eff_sigma_z = max(sigma_z, (dz_dx * abs(float(dx)) + dz_dy * abs(float(dy))) * 1.5 + 0.015);
+            float w_z = exp(-abs(q_z - center_z) / eff_sigma_z);
             vec3 q_n = LoadLdsNormal(qbase);
             float w_n = pow(max(dot(center_n, q_n), 0.0), 48.0);
             float w_alb = center_demod ? 1.0 : exp(-length(center_alb - q_alb4.rgb) * alb_edge_gain);
@@ -316,13 +413,14 @@ void RunATrousDenoiseStep1Lds(ivec2 px, bool in_bounds) {
     vec3 out_col = (sum_w > 1e-6) ? (sum_col / sum_w) : center_hdr.rgb;
     float out_var = (sum_w > 1e-6) ? (sum_var / (sum_w * sum_w)) : center_var;
     if (pc.remodulate_out != 0u && center_demod) {
-        out_col *= center_alb;
+        vec3 spec_col = FilterSplitSpecular3x3(px, center_z, center_n, center_id, dz_dx, dz_dy);
+        out_col = out_col * center_alb + spec_col;
     }
     imageStore(img_out_hdr, px, vec4(max(out_col, vec3(0.0)), clamp(out_var, 0.0, 1000.0)));
 }
 
 // Standard SVGF 3x3 (8-neighbor) A-Trous pass for step=2 and step=4.
-// Skips neighbor albedo fetches on albedo-demodulated irradiance pixels (3.5x-4x lower VRAM traffic).
+// Enforces q_alb4.a demodulation consistency across ALL pixels and depth-gradient sigma_z compensation.
 void RunATrousDenoiseWide(ivec2 px) {
     vec4 center_hdr = imageLoad(img_in_hdr, px);
     vec4 center_nd = imageLoad(img_normal_depth, px);
@@ -336,17 +434,27 @@ void RunATrousDenoiseWide(ivec2 px) {
     vec3 center_n = normalize(center_nd.xyz + vec3(0.0, 0.0, 1e-6));
     vec4 center_alb4 = imageLoad(img_albedo, px);
     vec3 center_alb = center_alb4.rgb;
-    bool center_demod = (center_alb4.a > 0.5);
+    bool center_demod = IsDemodFlag(center_alb4.a);
+    bool center_is_emissive = IsEmissiveFlag(center_alb4.a);
     uvec2 center_id = imageLoad(img_ids, px).xy;
     uint center_mat = center_id.y & 0xFFFFu;
-    bool center_is_emissive = IsEmissiveMaterial(center_mat);
     float center_lum = Luminance(center_hdr.rgb);
 
-    if (center_is_emissive && center_lum > 4.0) {
+    if (center_is_emissive && center_lum > 2.0) {
         vec3 em_col = (pc.remodulate_out != 0u && center_demod) ? (center_hdr.rgb * center_alb) : center_hdr.rgb;
         imageStore(img_out_hdr, px, vec4(max(em_col, vec3(0.0)), 0.0));
         return;
     }
+
+    // Screen-space depth gradient for grazing road plane compensation.
+    int max_x = int(pc.width) - 1;
+    int max_y = int(pc.height) - 1;
+    float z_l = imageLoad(img_normal_depth, ivec2(max(px.x - 1, 0), px.y)).w;
+    float z_r = imageLoad(img_normal_depth, ivec2(min(px.x + 1, max_x), px.y)).w;
+    float z_u = imageLoad(img_normal_depth, ivec2(px.x, max(px.y - 1, 0))).w;
+    float z_d = imageLoad(img_normal_depth, ivec2(px.x, min(px.y + 1, max_y))).w;
+    float dz_dx = min(abs(z_r - center_z), abs(center_z - z_l));
+    float dz_dy = min(abs(z_d - center_z), abs(center_z - z_u));
 
     const float k3[3] = float[3](0.25, 0.5, 0.25);
     int step_sz = max(pc.step_size, 2);
@@ -373,11 +481,11 @@ void RunATrousDenoiseWide(ivec2 px) {
     float sum_var = (w0 * w0) * center_var;
 
     for (int dy = -1; dy <= 1; ++dy) {
-        int qy = clamp(px.y + dy * step_sz, 0, int(pc.height) - 1);
+        int qy = clamp(px.y + dy * step_sz, 0, max_y);
         float wy_k = k3[dy + 1];
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
-            int qx = clamp(px.x + dx * step_sz, 0, int(pc.width) - 1);
+            int qx = clamp(px.x + dx * step_sz, 0, max_x);
             ivec2 q = ivec2(qx, qy);
 
             uvec2 q_id = imageLoad(img_ids, q).xy;
@@ -388,14 +496,17 @@ void RunATrousDenoiseWide(ivec2 px) {
             vec4 q_nd = imageLoad(img_normal_depth, q);
             if (q_nd.w <= 0.0) continue;
 
-            float w_alb = 1.0;
-            if (!center_demod) {
-                vec4 q_alb4 = imageLoad(img_albedo, q);
-                if (q_alb4.a > 0.5) continue;
-                w_alb = exp(-length(center_alb - q_alb4.rgb) * 14.0);
+            // Enforce demodulation flag consistency strictly for BOTH demod and non-demod pixels!
+            vec4 q_alb4 = imageLoad(img_albedo, q);
+            if (IsDemodFlag(q_alb4.a) != center_demod) {
+                continue;
             }
+            float w_alb = center_demod ? 1.0 : exp(-length(center_alb - q_alb4.rgb) * 14.0);
 
-            float w_z = exp(-abs(q_nd.w - center_z) / sigma_z);
+            float eff_sigma_z = max(
+                sigma_z,
+                (dz_dx * abs(float(dx * step_sz)) + dz_dy * abs(float(dy * step_sz))) * 1.5 + 0.015);
+            float w_z = exp(-abs(q_nd.w - center_z) / eff_sigma_z);
             vec3 q_n = normalize(q_nd.xyz + vec3(0.0, 0.0, 1e-6));
             float w_n = pow(max(dot(center_n, q_n), 0.0), 48.0);
 
@@ -415,7 +526,8 @@ void RunATrousDenoiseWide(ivec2 px) {
     vec3 out_col = (sum_w > 1e-6) ? (sum_col / sum_w) : center_hdr.rgb;
     float out_var = (sum_w > 1e-6) ? (sum_var / (sum_w * sum_w)) : center_var;
     if (pc.remodulate_out != 0u && center_demod) {
-        out_col *= center_alb;
+        vec3 spec_col = FilterSplitSpecular3x3(px, center_z, center_n, center_id, dz_dx, dz_dy);
+        out_col = out_col * center_alb + spec_col;
     }
     imageStore(img_out_hdr, px, vec4(max(out_col, vec3(0.0)), clamp(out_var, 0.0, 1000.0)));
 }
@@ -523,25 +635,132 @@ uvec4 UnpackIspLds(uint row, uint col) {
     return uvec4(p & 0xFFu, (p >> 8u) & 0xFFu, (p >> 16u) & 0xFFu, (p >> 24u) & 0xFFu);
 }
 
+void WritePackedByteAtomic(uint byte_offset, uint val) {
+    uint word_idx = byte_offset >> 2u;
+    uint shift = (byte_offset & 3u) * 8u;
+    atomicOr(out_packed.data[word_idx], (val & 0xFFu) << shift);
+}
+
+vec2 SampleLensDropletOffset(vec2 uv, float strength) {
+    if (strength <= 1e-4) return vec2(0.0);
+    // Multi-cell spherical raindrop lens refraction on outer camera glass.
+    vec2 grid = uv * vec2(14.0, 9.0);
+    vec2 cell = floor(grid);
+    vec2 f = fract(grid) - vec2(0.5);
+    uint h = PcgHash(uint(cell.x) * 374761393u + uint(cell.y) * 668265263u + 17u);
+    float prob = float(h & 0xFFFFu) / 65535.0;
+    if (prob > clamp(strength * 0.55, 0.0, 0.65)) {
+        return vec2(0.0);
+    }
+    vec2 jitter = vec2(float((h >> 16u) & 0xFFu) / 255.0 - 0.5,
+                       float((h >> 24u) & 0xFFu) / 255.0 - 0.5) * 0.35;
+    vec2 d = f - jitter;
+    float r = length(d);
+    float rad = 0.16 + 0.14 * float((h >> 8u) & 0xFFu) / 255.0;
+    if (r >= rad) return vec2(0.0);
+    float dome = sqrt(max(1.0 - (r / rad) * (r / rad), 0.0));
+    return -d * (dome * strength * 14.0);
+}
+
+vec3 SampleHdrClamped(ivec2 q) {
+    q = clamp(q, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    return max(imageLoad(img_in_hdr, q).rgb, vec3(0.0));
+}
+
 void RunAcesIspPacked(ivec2 px, bool in_bounds) {
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
+    uint tid = gl_LocalInvocationIndex;
     uint u = gl_GlobalInvocationID.x;
     uint v = gl_GlobalInvocationID.y;
 
+    vec3 raw_hdr_for_ae = vec3(0.0);
     uvec4 rgba8 = uvec4(0u, 0u, 0u, 255u);
     if (in_bounds) {
-        vec3 hdr = imageLoad(img_in_hdr, px).rgb;
+        vec2 uv = (vec2(px) + 0.5) / vec2(float(pc.width), float(pc.height));
+        vec3 hdr = SampleHdrClamped(px);
+        raw_hdr_for_ae = hdr;
+
+        bool sim2real = (isp_ubo.wb_gains_enable.w > 0.5);
+        if (sim2real) {
+            // 1. Optional wet-weather lens droplet refraction + smudge blur.
+            float drop_str = clamp(isp_ubo.lens_fx.y, 0.0, 1.0);
+            ivec2 sample_px = px;
+            if (drop_str > 1e-4) {
+                vec2 doff = SampleLensDropletOffset(uv, drop_str);
+                if (dot(doff, doff) > 1e-4) {
+                    sample_px = ivec2(round(vec2(px) + doff));
+                    vec3 d0 = SampleHdrClamped(sample_px);
+                    vec3 d1 = SampleHdrClamped(sample_px + ivec2(1, 0));
+                    vec3 d2 = SampleHdrClamped(sample_px + ivec2(0, 1));
+                    hdr = mix(hdr, (d0 * 0.5 + d1 * 0.25 + d2 * 0.25), clamp(drop_str * 0.9, 0.0, 0.92));
+                }
+            }
+
+            // 2. Optional lateral chromatic aberration (radial R/B channel shift).
+            float ca_px = isp_ubo.ccm_row2.w;
+            if (abs(ca_px) > 1e-4) {
+                vec2 radial = (uv - vec2(0.5)) * 2.0;
+                ivec2 r_px = ivec2(round(vec2(sample_px) + radial * ca_px));
+                ivec2 b_px = ivec2(round(vec2(sample_px) - radial * ca_px));
+                hdr.r = SampleHdrClamped(r_px).r;
+                hdr.b = SampleHdrClamped(b_px).b;
+            }
+
+            // 3. Optional highlight 6-point diffraction starburst / lens flare.
+            float star_str = clamp(isp_ubo.lens_fx.x, 0.0, 2.0);
+            if (star_str > 1e-4) {
+                vec3 star_acc = vec3(0.0);
+                const vec2 dirs[3] = vec2[3](
+                    vec2(1.0, 0.0),
+                    vec2(0.5, 0.8660254),
+                    vec2(-0.5, 0.8660254));
+                for (int d = 0; d < 3; ++d) {
+                    for (int k = 1; k <= 4; ++k) {
+                        ivec2 off = ivec2(round(dirs[d] * float(k * 2)));
+                        vec3 sp = SoftBloomExtract(SampleHdrClamped(px + off), pc.bloom_threshold * 1.15);
+                        vec3 sm = SoftBloomExtract(SampleHdrClamped(px - off), pc.bloom_threshold * 1.15);
+                        float fall = 1.0 / float(k + 1);
+                        star_acc += (sp + sm) * fall;
+                    }
+                }
+                hdr += star_acc * (star_str * 0.045);
+            }
+        }
+
         if (pc.bloom_strength > 1e-4) {
             vec3 bloom = imageLoad(img_bloom, px).rgb;
             hdr += bloom * pc.bloom_strength;
         }
 
         vec3 exposed = max(hdr * max(pc.exposure, 1e-4), vec3(0.0));
+
+        if (sim2real) {
+            // 4. White Balance RGB gains + 3x3 Color Correction Matrix (CCM).
+            exposed *= max(isp_ubo.wb_gains_enable.rgb, vec3(0.05));
+            mat3 ccm = mat3(
+                isp_ubo.ccm_row0.r, isp_ubo.ccm_row1.r, isp_ubo.ccm_row2.r,
+                isp_ubo.ccm_row0.g, isp_ubo.ccm_row1.g, isp_ubo.ccm_row2.g,
+                isp_ubo.ccm_row0.b, isp_ubo.ccm_row1.b, isp_ubo.ccm_row2.b);
+            exposed = max(ccm * exposed, vec3(0.0));
+
+            // 5. Physical Photon Shot Noise (proportional to sqrt(signal)) + Gaussian Readout Noise.
+            float shot_scale = max(isp_ubo.ccm_row0.w, 0.0);
+            float read_std = max(isp_ubo.ccm_row1.w, 0.0);
+            if (shot_scale > 1e-6 || read_std > 1e-6) {
+                uint fseed = floatBitsToUint(isp_ubo.lens_fx.w);
+                uint nseed = PcgHash(u * 1973u + v * 9277u + fseed * 26699u + 4177u);
+                vec2 g0 = GaussianPair(nseed);
+                vec2 g1 = GaussianPair(nseed);
+                vec3 gauss = vec3(g0.x, g0.y, g1.x);
+                vec3 sigma = sqrt(max(exposed, vec3(0.0)) * (shot_scale * shot_scale) + vec3(read_std * read_std));
+                exposed = max(exposed + gauss * sigma, vec3(0.0));
+            }
+        }
+
         vec3 mapped = AcesFilmic(exposed);
 
         if (pc.vignette_strength > 1e-4) {
-            vec2 uv = (vec2(px) + 0.5) / vec2(float(pc.width), float(pc.height));
             vec2 d = (uv - vec2(0.5)) * 2.0;
             float r2 = dot(d, d);
             float vig = clamp(1.0 - pc.vignette_strength * 0.5 * r2, 0.55, 1.0);
@@ -555,6 +774,32 @@ void RunAcesIspPacked(ivec2 px, bool in_bounds) {
         rgba8 = uvec4(r8, g8, b8, 255u);
     }
 
+    // Optional GPU Auto-Exposure log-luminance reduction (16-byte SSBO, zero CPU readback loop!).
+    if (isp_ubo.ae_flags.x != 0u) {
+        float lum = in_bounds ? Luminance(raw_hdr_for_ae) : 0.0;
+        if (in_bounds && lum > 1e-5) {
+            s_ae_sum[tid] = log(clamp(lum, 1e-3, 64.0));
+            s_ae_cnt[tid] = 1u;
+        } else {
+            s_ae_sum[tid] = 0.0;
+            s_ae_cnt[tid] = 0u;
+        }
+        barrier();
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_ae_sum[tid] += s_ae_sum[tid + stride];
+                s_ae_cnt[tid] += s_ae_cnt[tid + stride];
+            }
+            barrier();
+        }
+        if (tid == 0u && s_ae_cnt[0] > 0u) {
+            float wg_mean_log_plus8 = (s_ae_sum[0] / float(s_ae_cnt[0])) + 8.0;
+            uint q_val = uint(clamp(round(wg_mean_log_plus8 * 1024.0), 0.0, 65535.0));
+            atomicAdd(ae_stats.log_lum_fixed, q_val);
+            atomicAdd(ae_stats.valid_wg_cnt, 1u);
+        }
+    }
+
     if (pc.out_format == 0u) {
         if (in_bounds) {
             uint word = rgba8.r | (rgba8.g << 8u) | (rgba8.b << 16u) | (255u << 24u);
@@ -564,18 +809,26 @@ void RunAcesIspPacked(ivec2 px, bool in_bounds) {
     }
 
     if (pc.out_format == 1u) {
-        // RGB24 (width divisible by 4): 4 pixels -> 3 aligned uint32 words.
-        s_lds[ly * 8u + lx] = rgba8.r | (rgba8.g << 8u) | (rgba8.b << 16u) | (255u << 24u);
-        barrier();
-        if (in_bounds && ((lx & 3u) == 0u) && (u + 3u < pc.width)) {
-            uvec4 p0 = UnpackIspLds(ly, lx + 0u);
-            uvec4 p1 = UnpackIspLds(ly, lx + 1u);
-            uvec4 p2 = UnpackIspLds(ly, lx + 2u);
-            uvec4 p3 = UnpackIspLds(ly, lx + 3u);
-            uint word_base = (v * (pc.width * 3u) + u * 3u) >> 2u;
-            out_packed.data[word_base + 0u] = p0.r | (p0.g << 8u) | (p0.b << 16u) | (p1.r << 24u);
-            out_packed.data[word_base + 1u] = p1.g | (p1.b << 8u) | (p2.r << 16u) | (p2.g << 24u);
-            out_packed.data[word_base + 2u] = p2.b | (p3.r << 8u) | (p3.g << 16u) | (p3.b << 24u);
+        // RGB24: fast 4-pixel coalesced path when width % 4 == 0; atomic byte-pack for unaligned widths
+        // so rightmost columns are NEVER silently dropped!
+        if ((pc.width & 3u) == 0u) {
+            s_lds[ly * 8u + lx] = rgba8.r | (rgba8.g << 8u) | (rgba8.b << 16u) | (255u << 24u);
+            barrier();
+            if (in_bounds && ((lx & 3u) == 0u) && (u + 3u < pc.width)) {
+                uvec4 p0 = UnpackIspLds(ly, lx + 0u);
+                uvec4 p1 = UnpackIspLds(ly, lx + 1u);
+                uvec4 p2 = UnpackIspLds(ly, lx + 2u);
+                uvec4 p3 = UnpackIspLds(ly, lx + 3u);
+                uint word_base = (v * (pc.width * 3u) + u * 3u) >> 2u;
+                out_packed.data[word_base + 0u] = p0.r | (p0.g << 8u) | (p0.b << 16u) | (p1.r << 24u);
+                out_packed.data[word_base + 1u] = p1.g | (p1.b << 8u) | (p2.r << 16u) | (p2.g << 24u);
+                out_packed.data[word_base + 2u] = p2.b | (p3.r << 8u) | (p3.g << 16u) | (p3.b << 24u);
+            }
+        } else if (in_bounds) {
+            uint base_byte = (v * pc.width + u) * 3u;
+            WritePackedByteAtomic(base_byte + 0u, rgba8.r);
+            WritePackedByteAtomic(base_byte + 1u, rgba8.g);
+            WritePackedByteAtomic(base_byte + 2u, rgba8.b);
         }
         return;
     }
@@ -593,45 +846,76 @@ void RunAcesIspPacked(ivec2 px, bool in_bounds) {
         return;
     }
 
-    // Shared 4:2:0 Y plane (width divisible by 4): 4 Y bytes -> 1 uint32 word.
-    if (((lx & 3u) == 0u) && (u + 3u < pc.width)) {
-        uint y0 = (s_lds[ly * 8u + lx + 0u] >> 24u) & 0xFFu;
-        uint y1 = (s_lds[ly * 8u + lx + 1u] >> 24u) & 0xFFu;
-        uint y2 = (s_lds[ly * 8u + lx + 2u] >> 24u) & 0xFFu;
-        uint y3 = (s_lds[ly * 8u + lx + 3u] >> 24u) & 0xFFu;
-        out_packed.data[(v * pc.width + u) >> 2u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+    // Shared 4:2:0 Y plane: fast word store when width % 4 == 0, atomic byte store for width % 4 == 2.
+    if ((pc.width & 3u) == 0u) {
+        if (((lx & 3u) == 0u) && (u + 3u < pc.width)) {
+            uint y0 = (s_lds[ly * 8u + lx + 0u] >> 24u) & 0xFFu;
+            uint y1 = (s_lds[ly * 8u + lx + 1u] >> 24u) & 0xFFu;
+            uint y2 = (s_lds[ly * 8u + lx + 2u] >> 24u) & 0xFFu;
+            uint y3 = (s_lds[ly * 8u + lx + 3u] >> 24u) & 0xFFu;
+            out_packed.data[(v * pc.width + u) >> 2u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+        }
+    } else {
+        WritePackedByteAtomic(v * pc.width + u, y8);
     }
 
-    uint y_plane_words = (pc.width * pc.height) >> 2u;
+    uint y_plane_bytes = pc.width * pc.height;
+    uint y_plane_words = y_plane_bytes >> 2u;
 
     if (pc.out_format == 2u) {
-        if (((lx & 3u) == 0u) && ((ly & 1u) == 0u) && (u + 3u < pc.width) && (v + 1u < pc.height)) {
-            vec3 avg0 = vec3(UnpackIspLds(ly + 0u, lx + 0u).rgb + UnpackIspLds(ly + 0u, lx + 1u).rgb +
-                             UnpackIspLds(ly + 1u, lx + 0u).rgb + UnpackIspLds(ly + 1u, lx + 1u).rgb) / (4.0 * 255.0);
-            vec3 avg1 = vec3(UnpackIspLds(ly + 0u, lx + 2u).rgb + UnpackIspLds(ly + 0u, lx + 3u).rgb +
-                             UnpackIspLds(ly + 1u, lx + 2u).rgb + UnpackIspLds(ly + 1u, lx + 3u).rgb) / (4.0 * 255.0);
-            uvec3 yuv0 = Rgb01ToYuv8(avg0, pc.color_flags);
-            uvec3 yuv1 = Rgb01ToYuv8(avg1, pc.color_flags);
-            uint uv_word = y_plane_words + (((v >> 1u) * pc.width + u) >> 2u);
-            out_packed.data[uv_word] = yuv0.y | (yuv0.z << 8u) | (yuv1.y << 16u) | (yuv1.z << 24u);
+        if ((pc.width & 3u) == 0u) {
+            if (((lx & 3u) == 0u) && ((ly & 1u) == 0u) && (u + 3u < pc.width) && (v + 1u < pc.height)) {
+                vec3 avg0 = vec3(UnpackIspLds(ly + 0u, lx + 0u).rgb + UnpackIspLds(ly + 0u, lx + 1u).rgb +
+                                 UnpackIspLds(ly + 1u, lx + 0u).rgb + UnpackIspLds(ly + 1u, lx + 1u).rgb) / (4.0 * 255.0);
+                vec3 avg1 = vec3(UnpackIspLds(ly + 0u, lx + 2u).rgb + UnpackIspLds(ly + 0u, lx + 3u).rgb +
+                                 UnpackIspLds(ly + 1u, lx + 2u).rgb + UnpackIspLds(ly + 1u, lx + 3u).rgb) / (4.0 * 255.0);
+                uvec3 yuv0 = Rgb01ToYuv8(avg0, pc.color_flags);
+                uvec3 yuv1 = Rgb01ToYuv8(avg1, pc.color_flags);
+                uint uv_word = y_plane_words + (((v >> 1u) * pc.width + u) >> 2u);
+                out_packed.data[uv_word] = yuv0.y | (yuv0.z << 8u) | (yuv1.y << 16u) | (yuv1.z << 24u);
+            }
+        } else {
+            // Even width not divisible by 4 (e.g. 322x240): emit every 2x2 chroma pair cleanly!
+            if (((lx & 1u) == 0u) && ((ly & 1u) == 0u) && (u + 1u < pc.width) && (v + 1u < pc.height)) {
+                vec3 avg = vec3(UnpackIspLds(ly + 0u, lx + 0u).rgb + UnpackIspLds(ly + 0u, lx + 1u).rgb +
+                                UnpackIspLds(ly + 1u, lx + 0u).rgb + UnpackIspLds(ly + 1u, lx + 1u).rgb) / (4.0 * 255.0);
+                uvec3 yuv = Rgb01ToYuv8(avg, pc.color_flags);
+                uint uv_byte = y_plane_bytes + (v >> 1u) * pc.width + u;
+                WritePackedByteAtomic(uv_byte + 0u, yuv.y);
+                WritePackedByteAtomic(uv_byte + 1u, yuv.z);
+            }
         }
     } else if (pc.out_format == 3u) {
-        if ((lx == 0u) && ((ly & 1u) == 0u) && (u + 7u < pc.width) && (v + 1u < pc.height)) {
-            uint u_pack = 0u;
-            uint v_pack = 0u;
-            for (uint b = 0u; b < 4u; ++b) {
-                uint bx = b * 2u;
-                vec3 avg = vec3(UnpackIspLds(ly + 0u, bx + 0u).rgb + UnpackIspLds(ly + 0u, bx + 1u).rgb +
-                                UnpackIspLds(ly + 1u, bx + 0u).rgb + UnpackIspLds(ly + 1u, bx + 1u).rgb) / (4.0 * 255.0);
-                uvec3 yuv = Rgb01ToYuv8(avg, pc.color_flags);
-                u_pack |= (yuv.y << (b * 8u));
-                v_pack |= (yuv.z << (b * 8u));
+        if ((pc.width & 7u) == 0u) {
+            if ((lx == 0u) && ((ly & 1u) == 0u) && (u + 7u < pc.width) && (v + 1u < pc.height)) {
+                uint u_pack = 0u;
+                uint v_pack = 0u;
+                for (uint b = 0u; b < 4u; ++b) {
+                    uint bx = b * 2u;
+                    vec3 avg = vec3(UnpackIspLds(ly + 0u, bx + 0u).rgb + UnpackIspLds(ly + 0u, bx + 1u).rgb +
+                                    UnpackIspLds(ly + 1u, bx + 0u).rgb + UnpackIspLds(ly + 1u, bx + 1u).rgb) / (4.0 * 255.0);
+                    uvec3 yuv = Rgb01ToYuv8(avg, pc.color_flags);
+                    u_pack |= (yuv.y << (b * 8u));
+                    v_pack |= (yuv.z << (b * 8u));
+                }
+                uint half_w = pc.width >> 1u;
+                uint u_plane_words = (half_w * (pc.height >> 1u)) >> 2u;
+                uint uv_off = (((v >> 1u) * half_w) + (u >> 1u)) >> 2u;
+                out_packed.data[y_plane_words + uv_off] = u_pack;
+                out_packed.data[y_plane_words + u_plane_words + uv_off] = v_pack;
             }
-            uint half_w = pc.width >> 1u;
-            uint u_plane_words = (half_w * (pc.height >> 1u)) >> 2u;
-            uint uv_off = (((v >> 1u) * half_w) + (u >> 1u)) >> 2u;
-            out_packed.data[y_plane_words + uv_off] = u_pack;
-            out_packed.data[y_plane_words + u_plane_words + uv_off] = v_pack;
+        } else {
+            // Even width not divisible by 8 (e.g. 322x240 or 324x240): emit every U & V byte cleanly!
+            if (((lx & 1u) == 0u) && ((ly & 1u) == 0u) && (u + 1u < pc.width) && (v + 1u < pc.height)) {
+                vec3 avg = vec3(UnpackIspLds(ly + 0u, lx + 0u).rgb + UnpackIspLds(ly + 0u, lx + 1u).rgb +
+                                UnpackIspLds(ly + 1u, lx + 0u).rgb + UnpackIspLds(ly + 1u, lx + 1u).rgb) / (4.0 * 255.0);
+                uvec3 yuv = Rgb01ToYuv8(avg, pc.color_flags);
+                uint half_w = pc.width >> 1u;
+                uint u_plane_bytes = half_w * (pc.height >> 1u);
+                uint c_off = (v >> 1u) * half_w + (u >> 1u);
+                WritePackedByteAtomic(y_plane_bytes + c_off, yuv.y);
+                WritePackedByteAtomic(y_plane_bytes + u_plane_bytes + c_off, yuv.z);
+            }
         }
     }
 }

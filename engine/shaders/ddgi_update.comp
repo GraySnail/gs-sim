@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_query : enable
+#extension GL_EXT_nonuniform_qualifier : require
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -10,6 +11,8 @@ const uint DDGI_GRID_Y = 8u;
 const uint DDGI_GRID_Z = 4u;
 const uint DDGI_PROBES_PER_TIER = DDGI_GRID_X * DDGI_GRID_Y * DDGI_GRID_Z;  // 256
 const uint DDGI_TOTAL_PROBES = DDGI_PROBES_PER_TIER * 3u;                  // 768
+const uint MAX_BINDLESS_TEXTURES = 256u;
+const uint DYNAMIC_MATERIAL_BASE = 32u;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
 
@@ -22,6 +25,7 @@ layout(set = 0, binding = 1, std140) uniform DdgiParamsUbo {
     uvec4 config;                  // x = rays_per_probe, y = frame_seed, z = ray_mask, w = reset_flag
     ivec4 tier_scroll[3];          // xyz = current toroidal integer scroll offset (sx, sy, sz)
     ivec4 tier_scroll_delta[3];    // xyz = scroll delta since previous update (reset newly exposed slices)
+    uvec4 extra_config;            // x = dyn_mat_count, y = analytic_light_count, z = pad, w = pad
 } ubo;
 
 struct GpuPhotorealVertex {
@@ -68,6 +72,31 @@ layout(set = 0, binding = 7, std430) buffer DdgiProbeBuffer {
     GpuDdgiProbe probes[];
 } ddgi_buf;
 
+struct GpuPbrMaterial {
+    vec4 base_color_factor;
+    vec4 emissive_alpha_cutoff;
+    vec4 pbr_params;
+    uvec4 tex_indices;
+    uvec4 flags;
+};
+
+layout(set = 0, binding = 8, std430) readonly buffer PbrMaterialBuffer {
+    GpuPbrMaterial materials[];
+} mat_buf;
+
+layout(set = 0, binding = 9) uniform sampler2D bindless_tex[256];
+
+struct GpuAnalyticLight {
+    vec4 pos_range;       // xyz = world position, w = range (m)
+    vec4 dir_type;        // xyz = unit direction, w = uintBitsToFloat(type)
+    vec4 color_intensity; // rgb = linear color, w = intensity
+    vec4 cone_radius;     // x = inner_cos, y = outer_cos, z = source_radius, w = flags
+};
+
+layout(set = 0, binding = 10, std430) readonly buffer AnalyticLightBuffer {
+    GpuAnalyticLight lights[];
+} light_buf;
+
 uint PcgHash(uint v) {
     uint state = v * 747796405u + 2891336453u;
     uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -101,10 +130,72 @@ vec3 SphericalFibonacci(uint i, uint n, float rot_phi, float rot_cos) {
     return normalize(vec3(d.x * c - d.z * s, d.y, d.x * s + d.z * c));
 }
 
-void GetFastMaterialBaseAndEmissive(uint mat_id, vec4 paint_tint, out vec3 albedo, out vec3 emissive) {
+bool TestCandidateAlpha(rayQueryEXT rq) {
+    uint mat_count = ubo.extra_config.x;
+    if (mat_count <= DYNAMIC_MATERIAL_BASE) {
+        return true;
+    }
+    uint inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, false);
+    uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+    GpuInstanceDesc inst = inst_buf.insts[inst_idx];
+    uvec4 tri = tbuf.tris[inst.offsets_ids.z + prim_id];
+    uint mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
+    if (mat_id < DYNAMIC_MATERIAL_BASE || mat_id >= mat_count) {
+        return true;
+    }
+    GpuPbrMaterial pm = mat_buf.materials[mat_id];
+    if ((pm.flags.x & 2u) == 0u) {
+        return true;
+    }
+    float alpha = pm.base_color_factor.a;
+    uint base_slot = pm.tex_indices.x;
+    if (base_slot < MAX_BINDLESS_TEXTURES) {
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+        float b0 = 1.0 - bary.x - bary.y;
+        uint base_v = inst.offsets_ids.x;
+        uint base_i = inst.offsets_ids.y + prim_id * 3u;
+        GpuPhotorealVertex v0 = vbuf.verts[base_v + ibuf.indices[base_i + 0u]];
+        GpuPhotorealVertex v1 = vbuf.verts[base_v + ibuf.indices[base_i + 1u]];
+        GpuPhotorealVertex v2 = vbuf.verts[base_v + ibuf.indices[base_i + 2u]];
+        vec2 uv = vec2(v0.pos_u.w, v0.norm_v.w) * b0 +
+                  vec2(v1.pos_u.w, v1.norm_v.w) * bary.x +
+                  vec2(v2.pos_u.w, v2.norm_v.w) * bary.y;
+        float uv_scale = uintBitsToFloat(pm.flags.z);
+        if (uv_scale > 1e-4) uv *= uv_scale;
+        alpha *= textureLod(bindless_tex[nonuniformEXT(base_slot)], uv, 1.0).a;
+    }
+    return alpha >= pm.emissive_alpha_cutoff.w;
+}
+
+void GetFastMaterialBaseAndEmissive(uint mat_id, vec4 paint_tint, vec2 mesh_uv, out vec3 albedo, out vec3 emissive) {
     albedo = vec3(0.35);
     emissive = vec3(0.0);
     float boost = max(ubo.sun_color_emissive.w, 0.1);
+
+    // Dynamic glTF 2.0 PBR materials (mat_id >= 32): evaluate real base color & emissive GI!
+    uint dyn_mat_count = ubo.extra_config.x;
+    if (mat_id >= DYNAMIC_MATERIAL_BASE && mat_id < dyn_mat_count) {
+        GpuPbrMaterial pm = mat_buf.materials[mat_id];
+        if ((pm.flags.x & 1u) != 0u) {
+            float uv_scale = uintBitsToFloat(pm.flags.z);
+            vec2 uv = (uv_scale > 1e-4) ? (mesh_uv * uv_scale) : mesh_uv;
+            vec3 alb = pm.base_color_factor.rgb;
+            if (pm.tex_indices.x < MAX_BINDLESS_TEXTURES) {
+                alb *= textureLod(bindless_tex[nonuniformEXT(pm.tex_indices.x)], uv, 2.5).rgb;
+            }
+            if (paint_tint.a > 0.001) {
+                alb = mix(alb, paint_tint.rgb, clamp(paint_tint.a, 0.0, 1.0));
+            }
+            vec3 em = pm.emissive_alpha_cutoff.xyz;
+            if (pm.tex_indices.w < MAX_BINDLESS_TEXTURES) {
+                em *= textureLod(bindless_tex[nonuniformEXT(pm.tex_indices.w)], uv, 2.5).rgb;
+            }
+            albedo = clamp(alb, vec3(0.0), vec3(1.5));
+            emissive = max(em * boost, vec3(0.0));
+            return;
+        }
+    }
+
     // Strictly aligned with PhotorealMaterialSlot (engine/assets/mesh_asset.hpp).
     if (mat_id == 1u) {
         albedo = mix(vec3(0.11, 0.115, 0.125), vec3(0.045, 0.05, 0.055), ubo.hdri_params.w);
@@ -157,6 +248,55 @@ void GetFastMaterialBaseAndEmissive(uint mat_id, vec4 paint_tint, out vec3 albed
     }
 }
 
+vec3 EvaluateAnalyticLightsForProbe(vec3 hit_pos, vec3 N, uint ray_mask, inout uint seed) {
+    uint num_lights = ubo.extra_config.y;
+    if (num_lights == 0u) return vec3(0.0);
+
+    // Sample 1 stochastic light candidate with inverse-square + cone attenuation so night/tunnel GI stays fast.
+    uint idx = uint(Rand01(seed) * float(num_lights));
+    idx = min(idx, num_lights - 1u);
+    GpuAnalyticLight lt = light_buf.lights[idx];
+    vec3 to_l = lt.pos_range.xyz - hit_pos;
+    float dist2 = dot(to_l, to_l);
+    float range = max(lt.pos_range.w, 0.1);
+    if (dist2 <= 1e-4 || dist2 >= range * range) {
+        return vec3(0.0);
+    }
+    float dist = sqrt(dist2);
+    vec3 L = to_l / dist;
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 1e-4) return vec3(0.0);
+
+    uint ltype = floatBitsToUint(lt.dir_type.w);
+    float spot_att = 1.0;
+    if (ltype != 0u) {
+        float cos_ang = dot(-L, normalize(lt.dir_type.xyz));
+        float inner_c = lt.cone_radius.x;
+        float outer_c = lt.cone_radius.y;
+        spot_att = smoothstep(outer_c, max(inner_c, outer_c + 1e-3), cos_ang);
+        if (spot_att <= 1e-4) return vec3(0.0);
+    }
+    float win = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
+    float radius = max(lt.cone_radius.z, 0.08);
+    float att = (win * win) / max(dist2 + radius * radius, 0.05);
+
+    rayQueryEXT rq_sh;
+    rayQueryInitializeEXT(rq_sh, topLevelAS,
+                          gl_RayFlagsTerminateOnFirstHitEXT,
+                          ray_mask, hit_pos + N * 0.03, 0.02, L, max(dist - radius, 0.03));
+    while (rayQueryProceedEXT(rq_sh)) {
+        if (rayQueryGetIntersectionTypeEXT(rq_sh, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (TestCandidateAlpha(rq_sh)) {
+                rayQueryConfirmIntersectionEXT(rq_sh);
+            }
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq_sh, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+        return vec3(0.0);
+    }
+    return lt.color_intensity.rgb * (lt.color_intensity.w * att * spot_att * NdotL * float(num_lights));
+}
+
 void main() {
     uint probe_idx = gl_GlobalInvocationID.x;
     if (probe_idx >= DDGI_TOTAL_PROBES) {
@@ -202,6 +342,8 @@ void main() {
     vec3 sun_dir = normalize(ubo.sun_dir_intensity.xyz);
     vec3 sun_rad = ubo.sun_color_emissive.rgb * ubo.sun_dir_intensity.w;
     float max_dist = max(ubo.tier_origin_radius[tier].w * 2.5, 45.0);
+    // Cover full tier-2 radius (150m diameter -> 450m shadow ray) so far buildings cast proper GI shadows.
+    float shadow_t_max = max(ubo.tier_origin_radius[2].w * 3.0, 450.0);
     // Clamp Chebyshev visibility distances to ~1.5 cell diagonals so sky misses don't explode variance.
     float max_vis_dist = max(length(spacing) * 1.5, 2.0);
 
@@ -219,9 +361,14 @@ void main() {
         vec3 rd = SphericalFibonacci(r, rays, rot_phi, rot_cos);
 
         rayQueryEXT rq;
-        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, ray_mask,
+        rayQueryInitializeEXT(rq, topLevelAS, 0u, ray_mask,
                               probe_pos, 0.04, rd, max_dist);
         while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                if (TestCandidateAlpha(rq)) {
+                    rayQueryConfirmIntersectionEXT(rq);
+                }
+            }
         }
 
         vec3 rad = vec3(0.0);
@@ -243,9 +390,13 @@ void main() {
             uint i1 = ibuf.indices[base_i + 1u];
             uint i2 = ibuf.indices[base_i + 2u];
 
-            vec3 n_local = vbuf.verts[base_v + i0].norm_v.xyz * b0 +
-                           vbuf.verts[base_v + i1].norm_v.xyz * bary.x +
-                           vbuf.verts[base_v + i2].norm_v.xyz * bary.y;
+            GpuPhotorealVertex v0 = vbuf.verts[base_v + i0];
+            GpuPhotorealVertex v1 = vbuf.verts[base_v + i1];
+            GpuPhotorealVertex v2 = vbuf.verts[base_v + i2];
+            vec3 n_local = v0.norm_v.xyz * b0 + v1.norm_v.xyz * bary.x + v2.norm_v.xyz * bary.y;
+            vec2 mesh_uv = vec2(v0.pos_u.w, v0.norm_v.w) * b0 +
+                           vec2(v1.pos_u.w, v1.norm_v.w) * bary.x +
+                           vec2(v2.pos_u.w, v2.norm_v.w) * bary.y;
             vec3 N = normalize(mat3(inst.normal_mat) * n_local);
             if (dot(N, rd) > 0.0) {
                 backface_count += 1.0;
@@ -256,7 +407,7 @@ void main() {
             uint mat_id = (inst.mat_info.x != 0u) ? inst.mat_info.x : tri.x;
 
             vec3 albedo, emissive;
-            GetFastMaterialBaseAndEmissive(mat_id, inst.paint_tint_rgba, albedo, emissive);
+            GetFastMaterialBaseAndEmissive(mat_id, inst.paint_tint_rgba, mesh_uv, albedo, emissive);
 
             vec3 hit_pos = probe_pos + rd * t_hit;
             float NdotL = max(dot(N, sun_dir), 0.0);
@@ -264,17 +415,26 @@ void main() {
             if (NdotL > 0.0 && ubo.sun_dir_intensity.w > 0.001) {
                 rayQueryEXT rq_sh;
                 rayQueryInitializeEXT(rq_sh, topLevelAS,
-                                      gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                                      ray_mask, hit_pos + N * 0.03, 0.02, sun_dir, 200.0);
+                                      gl_RayFlagsTerminateOnFirstHitEXT,
+                                      ray_mask, hit_pos + N * 0.03, 0.02, sun_dir, shadow_t_max);
                 while (rayQueryProceedEXT(rq_sh)) {
+                    if (rayQueryGetIntersectionTypeEXT(rq_sh, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                        if (TestCandidateAlpha(rq_sh)) {
+                            rayQueryConfirmIntersectionEXT(rq_sh);
+                        }
+                    }
                 }
                 if (rayQueryGetIntersectionTypeEXT(rq_sh, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
                     vis = 1.0;
                 }
             }
 
-            vec3 sky_amb = SampleHdriSky(N) * 0.35;
-            rad = emissive + (albedo / PI) * (sun_rad * NdotL * vis + sky_amb * PI);
+            vec3 direct_irr = sun_rad * (NdotL * vis);
+            if (ubo.extra_config.y > 0u) {
+                direct_irr += EvaluateAnalyticLightsForProbe(hit_pos, N, ray_mask, seed);
+            }
+            // No unconditional sky_amb leak on occluded hit surfaces (keeps sealed tunnels dark!).
+            rad = emissive + (albedo / PI) * direct_irr;
             // Soft firefly clamp for stable GI probes.
             rad = min(rad, vec3(25.0));
         } else {

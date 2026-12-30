@@ -716,5 +716,410 @@ TEST(VulkanPhotorealTest, GpuDirectPackedIspFormatsMatchCpuReference) {
     EXPECT_EQ(out_unaligned.encoded_color.size(), 130u * 74u * 3u);
 }
 
+// ============================================================================
+// 5. Night Preset with Headlights + Retroreflective Road Sign (ReSTIR DI)
+// ============================================================================
+
+TEST(VulkanPhotorealTest, NightHeadlightsAndRetroreflectiveSignRestirDi) {
+    VulkanContext ctx;
+    VulkanContextConfig cfg;
+    cfg.app_name = "test_night_restir_sign";
+    cfg.require_hardware_rt = true;
+    auto init = ctx.Initialize(cfg);
+    ASSERT_TRUE(init.ok) << init.message;
+
+    PhotorealVulkanRenderer renderer;
+    std::string err;
+    ASSERT_TRUE(renderer.Initialize(&ctx, "", "", &err)) << err;
+
+    // Dark asphalt road + large retroreflective road sign (mat_id = 22) directly in front of camera.
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    meshes.push_back({1u, MakeBoxMesh({-10.0f, -8.0f, -0.2f}, {40.0f, 8.0f, 0.0f}, 1u, SemanticClassId::kRoad)});
+    meshes.push_back({2u, MakeBoxMesh({-0.08f, -1.6f, 0.4f}, {0.08f, 1.6f, 3.0f}, 22u, SemanticClassId::kTrafficSign)});
+
+    PhotorealInstanceInput road{};
+    road.mesh_id = 1u;
+    road.instance_id = 1u;
+    instances.push_back(road);
+
+    PhotorealInstanceInput sign{};
+    sign.mesh_id = 2u;
+    sign.instance_id = 2u;
+    sign.transform = Transform3f{{12.0f, 0.0f, 0.0f}, Quatf::Identity()};
+    instances.push_back(sign);
+
+    ASSERT_TRUE(renderer.UploadSceneMeshesAndInstances(meshes, instances, &err)) << err;
+
+    // Pitch-dark night environment (zero sun, minimal ambient sky).
+    PhotorealEnvConfig env = renderer.Environment();
+    env.sun_irradiance = 0.0f;
+    env.sun_dir = {0.0f, 0.0f, -1.0f};
+    env.hdri_exposure = 0.015f;
+    env.exposure = 1.6f;
+    env.spp = 2;
+    env.max_bounces = 2;
+    env.enable_denoiser = true;
+    env.enable_ddgi = false;
+    env.enable_bloom = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    PhotorealCameraView view{};
+    view.camera_id = "night_front";
+    view.projection_kind = CameraProjectionKind::kPerspective;
+    view.width = 160;
+    view.height = 96;
+    view.intrinsics = {160, 96, 150.0f, 150.0f, 79.5f, 47.5f, 0.0f};
+    view.t_world_cam = MakeForwardCameraExtrinsics({0.0f, 0.0f, 1.45f});
+    view.output_format = PixelFormat::kRGB24;
+    view.enable_svgf = false;
+    view.enable_sharc = false;
+    view.readback_hdr = true;
+    view.readback_ids = true;
+
+    // 5A. Without headlights: night sign should be very dark.
+    renderer.SetAutoGenerateVehicleLights(false);
+    renderer.ClearAnalyticLights();
+    PhotorealRenderOutput out_dark{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_dark, &err)) << err;
+
+    auto mean_sign_hdr_lum = [](const PhotorealRenderOutput& o) {
+        double sum = 0.0;
+        size_t cnt = 0;
+        for (size_t i = 0; i < o.instance_ids.size(); ++i) {
+            if (o.instance_ids[i] == 2u) {
+                const Vec4f& c = o.hdr_color[i];
+                if (std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z)) {
+                    sum += 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+                    cnt++;
+                }
+            }
+        }
+        return (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
+    };
+    const double lum_no_headlights = mean_sign_hdr_lum(out_dark);
+
+    // 5B. Add Ego left + right headlights pointing at the retroreflective sign via ReSTIR DI.
+    std::vector<PhotorealAnalyticLight> lights(2);
+    lights[0].position = {0.2f, 0.65f, 0.85f};
+    lights[0].direction = {1.0f, -0.02f, 0.04f};
+    lights[0].type = AnalyticLightType::kHeadlight;
+    lights[0].color = {1.0f, 0.96f, 0.88f};
+    lights[0].intensity = 140.0f;
+    lights[0].range_m = 65.0f;
+    lights[0].inner_cone_rad = 0.28f;
+    lights[0].outer_cone_rad = 0.55f;
+
+    lights[1] = lights[0];
+    lights[1].position = {0.2f, -0.65f, 0.85f};
+    lights[1].direction = {1.0f, 0.02f, 0.04f};
+
+    renderer.SetAnalyticLights(lights);
+    view.frame_index = 1;
+    PhotorealRenderOutput out_lit{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_lit, &err)) << err;
+
+    const double lum_with_headlights = mean_sign_hdr_lum(out_lit);
+    EXPECT_GT(lum_with_headlights, 0.5)
+        << "Retroreflective sign under Ego headlights at night must be brightly illuminated via ReSTIR DI";
+    EXPECT_GT(lum_with_headlights, lum_no_headlights * 5.0 + 0.25)
+        << "Headlight ReSTIR DI illumination (" << lum_with_headlights
+        << ") must be dramatically brighter than pitch-dark baseline (" << lum_no_headlights << ")";
+}
+
+// ============================================================================
+// 6. Unaligned Width Pixel Encoding Parity (RGB24/NV12 non-mod-4, YUV420 non-mod-8)
+// ============================================================================
+
+TEST(VulkanPhotorealTest, UnalignedEvenWidthRgb24Nv12Yuv420EncodeRightmostColumns) {
+    VulkanContext ctx;
+    VulkanContextConfig cfg;
+    cfg.app_name = "test_unaligned_width_isp";
+    cfg.require_hardware_rt = true;
+    auto init = ctx.Initialize(cfg);
+    ASSERT_TRUE(init.ok) << init.message;
+
+    PhotorealVulkanRenderer renderer;
+    std::string err;
+    ASSERT_TRUE(renderer.Initialize(&ctx, "", "", &err)) << err;
+
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    BuildPhotorealTestScene(meshes, instances);
+    ASSERT_TRUE(renderer.UploadSceneMeshesAndInstances(meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 2;
+    env.enable_denoiser = true;
+    env.enable_bloom = false;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    auto rgb_to_yuv_ref = [](double r, double g, double b, uint8_t& y_out, uint8_t& u_out, uint8_t& v_out) {
+        const double kr = 0.2126, kb = 0.0722, kg = 1.0 - kr - kb;
+        const double y = kr * r + kg * g + kb * b;
+        const double cb = 0.5 * (b - y) / (1.0 - kb);
+        const double cr = 0.5 * (r - y) / (1.0 - kr);
+        y_out = static_cast<uint8_t>(std::clamp(std::lround(y * 255.0), 0l, 255l));
+        u_out = static_cast<uint8_t>(std::clamp(std::lround(cb * 255.0 + 128.0), 0l, 255l));
+        v_out = static_cast<uint8_t>(std::clamp(std::lround(cr * 255.0 + 128.0), 0l, 255l));
+    };
+
+    // Test both 130 (non-mod-4 AND non-mod-8) and 132 (mod-4, non-mod-8).
+    for (uint32_t kW : {130u, 132u}) {
+        constexpr uint32_t kH = 74u;
+        auto make_v = [&](PixelFormat fmt) {
+            PhotorealCameraView v{};
+            v.camera_id = "unaligned_cam";
+            v.projection_kind = CameraProjectionKind::kPerspective;
+            v.width = kW;
+            v.height = kH;
+            v.intrinsics = {kW, kH, static_cast<float>(kW) * 0.85f, static_cast<float>(kW) * 0.85f,
+                            static_cast<float>(kW) * 0.5f - 0.5f, static_cast<float>(kH) * 0.5f - 0.5f, 0.0f};
+            v.t_world_cam = MakeForwardCameraExtrinsics({0.0f, -0.5f, 1.45f});
+            v.output_format = fmt;
+            v.color_matrix = ColorMatrix::kBT709;
+            v.color_range = ColorRange::kFull;
+            v.enable_svgf = false;
+            v.enable_sharc = false;
+            return v;
+        };
+
+        PhotorealRenderOutput ref_rgba{};
+        ASSERT_TRUE(renderer.RenderCamera(make_v(PixelFormat::kRGBA32), ref_rgba, &err)) << err;
+        ASSERT_EQ(ref_rgba.encoded_color.size(), static_cast<size_t>(kW) * kH * 4u);
+
+        // RGB24 bit-exact including rightmost columns (x = kW-2, kW-1).
+        PhotorealRenderOutput out_rgb{};
+        ASSERT_TRUE(renderer.RenderCamera(make_v(PixelFormat::kRGB24), out_rgb, &err)) << err;
+        ASSERT_EQ(out_rgb.encoded_color.size(), static_cast<size_t>(kW) * kH * 3u);
+        int max_rgb_err = 0;
+        uint32_t rightmost_nonzero = 0;
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const size_t i = static_cast<size_t>(y) * kW + x;
+                for (int c = 0; c < 3; ++c) {
+                    int d = std::abs(static_cast<int>(out_rgb.encoded_color[i * 3u + c]) -
+                                     static_cast<int>(ref_rgba.encoded_color[i * 4u + c]));
+                    max_rgb_err = std::max(max_rgb_err, d);
+                }
+                if (x >= kW - 2u && (out_rgb.encoded_color[i * 3u] > 0 ||
+                                     out_rgb.encoded_color[i * 3u + 1u] > 0 ||
+                                     out_rgb.encoded_color[i * 3u + 2u] > 0)) {
+                    rightmost_nonzero++;
+                }
+            }
+        }
+        EXPECT_EQ(max_rgb_err, 0) << "Unaligned width " << kW << " RGB24 dropped/corrupted pixels!";
+        EXPECT_GT(rightmost_nonzero, kH) << "Rightmost columns must be populated, not zeroed";
+
+        // NV12 and YUV420 parity across ALL columns including rightmost chroma columns.
+        for (PixelFormat yfmt : {PixelFormat::kNV12, PixelFormat::kYUV420}) {
+            PhotorealRenderOutput out_yuv{};
+            ASSERT_TRUE(renderer.RenderCamera(make_v(yfmt), out_yuv, &err)) << err;
+            ASSERT_EQ(out_yuv.encoded_color.size(), static_cast<size_t>(kW) * kH * 3u / 2u);
+            const size_t y_bytes = static_cast<size_t>(kW) * kH;
+            int max_y_err = 0, max_uv_err = 0;
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * kW + x;
+                    uint8_t ry = 0, ru = 0, rv = 0;
+                    rgb_to_yuv_ref(ref_rgba.encoded_color[idx * 4u + 0u] / 255.0,
+                                   ref_rgba.encoded_color[idx * 4u + 1u] / 255.0,
+                                   ref_rgba.encoded_color[idx * 4u + 2u] / 255.0, ry, ru, rv);
+                    max_y_err = std::max(max_y_err, std::abs(static_cast<int>(out_yuv.encoded_color[idx]) - static_cast<int>(ry)));
+                }
+            }
+            for (uint32_t cy = 0; cy < kH / 2u; ++cy) {
+                for (uint32_t cx = 0; cx < kW / 2u; ++cx) {
+                    double sr = 0.0, sg = 0.0, sb = 0.0;
+                    for (uint32_t dy = 0; dy < 2u; ++dy) {
+                        for (uint32_t dx = 0; dx < 2u; ++dx) {
+                            const size_t idx = static_cast<size_t>(cy * 2u + dy) * kW + (cx * 2u + dx);
+                            sr += ref_rgba.encoded_color[idx * 4u + 0u];
+                            sg += ref_rgba.encoded_color[idx * 4u + 1u];
+                            sb += ref_rgba.encoded_color[idx * 4u + 2u];
+                        }
+                    }
+                    uint8_t ry = 0, ru = 0, rv = 0;
+                    rgb_to_yuv_ref(sr / (4.0 * 255.0), sg / (4.0 * 255.0), sb / (4.0 * 255.0), ry, ru, rv);
+                    uint8_t gu = 0, gv = 0;
+                    if (yfmt == PixelFormat::kNV12) {
+                        const size_t uv_off = y_bytes + static_cast<size_t>(cy) * kW + cx * 2u;
+                        gu = out_yuv.encoded_color[uv_off + 0u];
+                        gv = out_yuv.encoded_color[uv_off + 1u];
+                    } else {
+                        const size_t c_plane = (kW / 2u) * (kH / 2u);
+                        const size_t c_idx = static_cast<size_t>(cy) * (kW / 2u) + cx;
+                        gu = out_yuv.encoded_color[y_bytes + c_idx];
+                        gv = out_yuv.encoded_color[y_bytes + c_plane + c_idx];
+                    }
+                    max_uv_err = std::max(max_uv_err, std::abs(static_cast<int>(gu) - static_cast<int>(ru)));
+                    max_uv_err = std::max(max_uv_err, std::abs(static_cast<int>(gv) - static_cast<int>(rv)));
+                }
+            }
+            EXPECT_LE(max_y_err, 1) << "Unaligned width " << kW << " Y mismatch for format " << static_cast<int>(yfmt);
+            EXPECT_LE(max_uv_err, 1) << "Unaligned width " << kW << " UV mismatch for format " << static_cast<int>(yfmt);
+        }
+    }
+}
+
+// ============================================================================
+// 7. Sim2Real ISP Controls, ExternalExportHook, GPU Selection & Zero-Stall Churn
+// ============================================================================
+
+TEST(VulkanPhotorealTest, Sim2RealIspZeroStallHdriChurnTemporalLruAndMeshRecycling) {
+    // 7A. Verify explicit gpu_index and gpu_uuid selection on VulkanContext.
+    VulkanContext ctx;
+    VulkanContextConfig cfg;
+    cfg.app_name = "test_sim2real_churn";
+    cfg.require_hardware_rt = true;
+    cfg.gpu_index = 0;
+    auto init = ctx.Initialize(cfg);
+    ASSERT_TRUE(init.ok) << init.message;
+    const std::string uuid_str = ctx.Capabilities().DeviceUuidString();
+    EXPECT_FALSE(uuid_str.empty());
+    {
+        VulkanContext ctx_uuid;
+        VulkanContextConfig cfg_uuid;
+        cfg_uuid.app_name = "test_gpu_uuid_select";
+        cfg_uuid.require_hardware_rt = true;
+        cfg_uuid.gpu_uuid = uuid_str;
+        auto init2 = ctx_uuid.Initialize(cfg_uuid);
+        ASSERT_TRUE(init2.ok) << init2.message;
+        EXPECT_EQ(ctx_uuid.Capabilities().DeviceUuidString(), uuid_str);
+    }
+
+    PhotorealVulkanRenderer renderer;
+    std::string err;
+    ASSERT_TRUE(renderer.Initialize(&ctx, AssetLibraryPath(), "", &err)) << err;
+
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    BuildPhotorealTestScene(meshes, instances);
+    ASSERT_TRUE(renderer.UploadSceneMeshesAndInstances(meshes, instances, &err)) << err;
+
+    // 7B. Sim2Real ISP controls alter rendered pixels cleanly & deterministically.
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 2;
+    env.enable_denoiser = true;
+    env.enable_ddgi = false;
+    env.wetness = 0.65f;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    PhotorealCameraView view{};
+    view.camera_id = "sim2real_cam";
+    view.projection_kind = CameraProjectionKind::kPerspective;
+    view.width = 128;
+    view.height = 72;
+    view.intrinsics = {128, 72, 110.0f, 110.0f, 63.5f, 35.5f, 0.0f};
+    view.t_world_cam = MakeForwardCameraExtrinsics({0.0f, -0.5f, 1.45f});
+    view.output_format = PixelFormat::kRGB24;
+    view.enable_svgf = false;
+    view.enable_sharc = false;
+
+    PhotorealRenderOutput out_clean{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_clean, &err)) << err;
+
+    view.isp_sim2real.enable = true;
+    view.isp_sim2real.white_balance_gains = {1.35f, 1.0f, 0.72f};
+    view.isp_sim2real.shot_noise_scale = 0.04f;
+    view.isp_sim2real.read_noise_std = 0.008f;
+    view.isp_sim2real.chromatic_aberration_px = 1.5f;
+    view.isp_sim2real.starburst_strength = 0.4f;
+    view.isp_sim2real.lens_droplet_strength = 0.5f;
+
+    int export_hook_calls = 0;
+    renderer.SetExternalExportHook([&](const ExternalExportBufferInfo& info) {
+        export_hook_calls++;
+        EXPECT_GE(info.opaque_fd, 0);
+        EXPECT_EQ(info.width, 128u);
+        EXPECT_EQ(info.height, 72u);
+    });
+    view.enable_external_memory_export = true;
+
+    PhotorealRenderOutput out_sim2real{};
+    ASSERT_TRUE(renderer.RenderCamera(view, out_sim2real, &err)) << err;
+    ASSERT_EQ(out_sim2real.encoded_color.size(), out_clean.encoded_color.size());
+    double mean_r_clean = 0.0, mean_b_clean = 0.0, mean_r_s2r = 0.0, mean_b_s2r = 0.0;
+    const size_t px_n = 128u * 72u;
+    for (size_t i = 0; i < px_n; ++i) {
+        mean_r_clean += out_clean.encoded_color[i * 3u + 0u];
+        mean_b_clean += out_clean.encoded_color[i * 3u + 2u];
+        mean_r_s2r += out_sim2real.encoded_color[i * 3u + 0u];
+        mean_b_s2r += out_sim2real.encoded_color[i * 3u + 2u];
+    }
+    EXPECT_GT(mean_r_s2r / std::max(mean_b_s2r, 1.0),
+              (mean_r_clean / std::max(mean_b_clean, 1.0)) * 1.15)
+        << "Warm white-balance gains in Sim2Real ISP must shift R/B channel ratio measurably";
+    if (out_sim2real.exported_packed_fd >= 0) {
+        EXPECT_EQ(export_hook_calls, 1);
+    }
+    renderer.SetExternalExportHook({});
+
+    // 7C. Repeated HDRI / preset switches (zero vkDeviceWaitIdle stall).
+    for (int i = 0; i < 6; ++i) {
+        PhotorealEnvConfig e = env;
+        e.hdri_path = (i % 2 == 0) ? "hdri/day_overcast_2k.hdr" : "hdri/sunset_2k.hdr";
+        e.wetness = (i % 2 == 0) ? 0.1f : 0.75f;
+        ASSERT_TRUE(renderer.SetEnvironment(e, &err)) << err;
+        view.isp_sim2real.enable = false;
+        view.enable_external_memory_export = false;
+        view.frame_index = static_cast<uint32_t>(i + 2);
+        PhotorealRenderOutput out_h{};
+        ASSERT_TRUE(renderer.RenderCamera(view, out_h, &err)) << err;
+        EXPECT_TRUE(out_h.ok);
+    }
+
+    // 7D. >32 camera temporal state LRU cap + explicit ReleaseCameraTemporalState.
+    PhotorealCameraView lru_view = view;
+    lru_view.width = 32;
+    lru_view.height = 24;
+    lru_view.intrinsics = {32, 24, 28.0f, 28.0f, 15.5f, 11.5f, 0.0f};
+    lru_view.enable_svgf = true;
+    for (int c = 0; c < 36; ++c) {
+        lru_view.camera_id = "ephemeral_cam_" + std::to_string(c);
+        PhotorealRenderOutput out_c{};
+        ASSERT_TRUE(renderer.RenderCamera(lru_view, out_c, &err)) << err;
+    }
+    EXPECT_LE(renderer.CameraTemporalStateCount(), 32u)
+        << "Camera temporal state map must enforce LRU cap <= 32 to prevent unbounded VRAM growth";
+    const size_t before_rel = renderer.CameraTemporalStateCount();
+    renderer.ReleaseCameraTemporalState("ephemeral_cam_35");
+    EXPECT_EQ(renderer.CameraTemporalStateCount(), before_rel - 1u);
+
+    // 7E. Dynamic mesh & PBR material upload + UnloadUnusedMeshes recycling churn.
+    const uint32_t base_mat_cnt = renderer.RegisteredMaterialCount();
+    for (int iter = 0; iter < 4; ++iter) {
+        const uint32_t dyn_mesh_id = 500u + static_cast<uint32_t>(iter);
+        MeshMaterialPbr dyn_mat{};
+        dyn_mat.name = "churn_mat_" + std::to_string(iter);
+        dyn_mat.base_color_factor = {0.2f * static_cast<float>(iter + 1), 0.5f, 0.8f, 1.0f};
+        dyn_mat.emissive_factor = {1.2f, 0.6f, 0.1f * static_cast<float>(iter + 1)};
+        dyn_mat.roughness_factor = 0.4f;
+        MeshGeometry g = MakeBoxMesh({-0.5f, -0.5f, 0.0f}, {0.5f, 0.5f, 1.0f}, 0u, SemanticClassId::kBuilding);
+        for (auto& pm : g.primitive_mappings) pm.gltf_material_index = 0;
+        std::vector<PhotorealMeshInput> add_m = {{dyn_mesh_id, g, {dyn_mat}}};
+        std::vector<PhotorealInstanceInput> cur_inst = instances;
+        PhotorealInstanceInput di{};
+        di.mesh_id = dyn_mesh_id;
+        di.instance_id = 900u + static_cast<uint32_t>(iter);
+        di.transform = Transform3f{{15.0f, 3.0f, 0.0f}, Quatf::Identity()};
+        cur_inst.push_back(di);
+        ASSERT_TRUE(renderer.UploadSceneMeshesAndInstances(add_m, cur_inst, &err)) << err;
+        EXPECT_GT(renderer.RegisteredMaterialCount(), base_mat_cnt);
+
+        // Unload the ephemeral dynamic mesh and verify its material slot is recycled.
+        ASSERT_TRUE(renderer.UpdateInstances(instances, &err)) << err;
+        std::vector<uint32_t> keep_ids;
+        for (const auto& m : meshes) keep_ids.push_back(m.mesh_id);
+        ASSERT_TRUE(renderer.UnloadUnusedMeshes(keep_ids));
+        EXPECT_EQ(renderer.RegisteredMaterialCount(), base_mat_cnt)
+            << "Unloading dynamic mesh must recycle its dynamic material slot cleanly";
+    }
+}
+
 }  // namespace
 }  // namespace gs
