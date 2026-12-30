@@ -26,15 +26,31 @@ namespace {
 constexpr uint32_t kSemRoad = 1;
 constexpr uint32_t kSemLaneMarking = 2;
 constexpr uint32_t kSemCurb = 3;
+constexpr uint32_t kSemGuardrail = 4;
 constexpr uint32_t kSemTrafficSign = 6;
 
-// Material IDs matching physical material library
+// Material IDs matching physical material library & PhotorealMaterialSlot
 constexpr uint32_t kMatAsphalt = 1;
 constexpr uint32_t kMatMarkingWhite = 2;
 constexpr uint32_t kMatMarkingYellow = 3;
 constexpr uint32_t kMatCurbConcrete = 4;
 constexpr uint32_t kMatSidewalkConcrete = 5;
 constexpr uint32_t kMatBridgeDeck = 6;
+constexpr uint32_t kMatPropMetal = 18;      // PhotorealMaterialSlot::kMetalDark
+constexpr uint32_t kMatPropConcrete = 4;    // Concrete barrier / plinth
+constexpr uint32_t kMatPropSignRetro = 22;  // PhotorealMaterialSlot::kSignReflective
+constexpr uint32_t kMatPropTlGreen = 19;    // PhotorealMaterialSlot::kEmissiveGreen
+constexpr uint32_t kMatPropTlRed = 20;      // PhotorealMaterialSlot::kEmissiveRed
+constexpr uint32_t kMatPropTlYellow = 21;   // PhotorealMaterialSlot::kEmissiveYellow
+constexpr uint32_t kMatPropLuminaire = 9;   // PhotorealMaterialSlot::kEmissiveHeadlight
+
+constexpr int kMatIdxPropMetal = 10;
+constexpr int kMatIdxPropConcrete = 11;
+constexpr int kMatIdxPropSignRetro = 12;
+constexpr int kMatIdxPropTlRed = 13;
+constexpr int kMatIdxPropTlYellow = 14;
+constexpr int kMatIdxPropTlGreen = 15;
+constexpr int kMatIdxPropLuminaire = 16;
 
 enum class SurfaceDetailKind : uint8_t {
     kNone = 0,
@@ -49,6 +65,11 @@ struct SurfaceDetailStats {
     uint32_t crack_count = 0;
     uint32_t manhole_count = 0;
     uint32_t drain_count = 0;
+    uint32_t crosswalk_count = 0;
+    uint32_t stopline_count = 0;
+    uint32_t lane_arrow_count = 0;
+    uint32_t prop_3d_count = 0;
+    uint32_t junction_apron_count = 0;
 };
 
 struct DoubleVertex {
@@ -61,11 +82,20 @@ struct DoubleVertex {
 
 struct WorldTriangle {
     DoubleVertex v[3];
-    int material_index = 0;  // 0=asphalt, 1=sidewalk, 2=curb, 3=white_mark, 4=yellow_mark, 5=bridge, 6=patch, 7=crack, 8=manhole, 9=drain
+    // 0=asphalt, 1=sidewalk, 2=curb, 3=white_mark, 4=yellow_mark, 5=bridge,
+    // 6=patch, 7=crack, 8=manhole, 9=drain, 10=prop_metal, 11=prop_concrete,
+    // 12=prop_sign_retro, 13=tl_red, 14=tl_yellow, 15=tl_green, 16=luminaire
+    int material_index = 0;
     ToolPrimitiveMapping mapping{};
     SurfaceDetailKind detail_kind = SurfaceDetailKind::kNone;
     uint32_t detail_instance_id = 0;
 };
+
+std::string ToLowerStr(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
 
 std::vector<ToolMaterial> MakeRoadPbrMaterials() {
     auto make_mat = [](const char* name,
@@ -95,6 +125,13 @@ std::vector<ToolMaterial> MakeRoadPbrMaterials() {
         make_mat("mat_crack_tar",         0.06f, 0.06f, 0.07f, 1.0f, 0.00f, 0.38f, "crack_tar",         2.0f),
         make_mat("mat_manhole_iron",      0.22f, 0.21f, 0.20f, 1.0f, 0.75f, 0.48f, "manhole_iron",      1.0f),
         make_mat("mat_storm_drain",       0.26f, 0.27f, 0.28f, 1.0f, 0.70f, 0.52f, "storm_drain_grate", 1.0f),
+        make_mat("mat_prop_metal",        0.34f, 0.36f, 0.39f, 1.0f, 0.85f, 0.34f, "prop_metal",        1.0f),
+        make_mat("mat_prop_concrete",     0.56f, 0.55f, 0.52f, 1.0f, 0.00f, 0.82f, "prop_concrete",     1.0f),
+        make_mat("mat_prop_sign_retro",   0.88f, 0.88f, 0.86f, 1.0f, 0.05f, 0.24f, "sign_retro",        1.0f),
+        make_mat("mat_prop_tl_red",       0.95f, 0.14f, 0.10f, 1.0f, 0.00f, 0.20f, "traffic_light_red", 1.0f),
+        make_mat("mat_prop_tl_yellow",    0.96f, 0.74f, 0.10f, 1.0f, 0.00f, 0.20f, "traffic_light_yel", 1.0f),
+        make_mat("mat_prop_tl_green",     0.12f, 0.88f, 0.32f, 1.0f, 0.00f, 0.20f, "traffic_light_grn", 1.0f),
+        make_mat("mat_prop_luminaire",    0.98f, 0.94f, 0.82f, 1.0f, 0.00f, 0.18f, "street_luminaire",  1.0f),
     };
 }
 
@@ -471,6 +508,141 @@ void AdaptiveSubdivide(const XodrRoad& road, double s0, double s1,
     }
 }
 
+void EmitOrientedTriangle(std::vector<WorldTriangle>& out,
+                          const DoubleVertex& a,
+                          const DoubleVertex& b,
+                          const DoubleVertex& c,
+                          int mat_idx,
+                          const ToolPrimitiveMapping& mapping) {
+    Vec3d ab = b.pos - a.pos;
+    Vec3d ac = c.pos - a.pos;
+    Vec3d cr{
+        ab.y * ac.z - ab.z * ac.y,
+        ab.z * ac.x - ab.x * ac.z,
+        ab.x * ac.y - ab.y * ac.x,
+    };
+    double len = cr.Length();
+    if (len < 1e-8) return;
+    Vec3d fn = cr * (1.0 / len);
+
+    WorldTriangle tri;
+    tri.material_index = mat_idx;
+    tri.mapping = mapping;
+    tri.v[0] = a;
+    tri.v[1] = b;
+    tri.v[2] = c;
+    for (int k = 0; k < 3; ++k) {
+        double nl = tri.v[k].normal.Length();
+        if (nl < 0.5 || nl > 1.5) {
+            tri.v[k].normal = fn;
+        }
+    }
+    out.push_back(tri);
+}
+
+void EmitOrientedQuad(std::vector<WorldTriangle>& out,
+                      const Vec3d& p00, const Vec3d& p10,
+                      const Vec3d& p11, const Vec3d& p01,
+                      const Vec3d& n,
+                      int mat_idx,
+                      const ToolPrimitiveMapping& mapping,
+                      double uv_u = 1.0, double uv_v = 1.0) {
+    DoubleVertex v00{p00, n, 0.0, 0.0};
+    DoubleVertex v10{p10, n, uv_u, 0.0};
+    DoubleVertex v11{p11, n, uv_u, uv_v};
+    DoubleVertex v01{p01, n, 0.0, uv_v};
+    EmitOrientedTriangle(out, v00, v10, v11, mat_idx, mapping);
+    EmitOrientedTriangle(out, v00, v11, v01, mat_idx, mapping);
+}
+
+// Emits a watertight oriented 3D box subdivided vertically so no triangle exceeds 1.5 m Z-span.
+void EmitBox3D(std::vector<WorldTriangle>& out,
+               const Vec3d& center,
+               const Vec3d& ax, const Vec3d& ay, const Vec3d& az,
+               double hx, double hy, double hz,
+               int mat_idx,
+               const ToolPrimitiveMapping& mapping) {
+    const int z_segs = std::max(1, static_cast<int>(std::ceil((2.0 * hz) / 1.5)));
+    const double seg_h = (2.0 * hz) / static_cast<double>(z_segs);
+    const Vec3d nx_pos = ax;
+    const Vec3d nx_neg = ax * -1.0;
+    const Vec3d ny_pos = ay;
+    const Vec3d ny_neg = ay * -1.0;
+    const Vec3d nz_pos = az;
+    const Vec3d nz_neg = az * -1.0;
+
+    for (int s = 0; s < z_segs; ++s) {
+        const double z0 = -hz + seg_h * static_cast<double>(s);
+        const double z1 = z0 + seg_h;
+        auto pt = [&](double x, double y, double z) {
+            return center + ax * x + ay * y + az * z;
+        };
+        Vec3d b00 = pt(-hx, -hy, z0), b10 = pt(hx, -hy, z0), b11 = pt(hx, hy, z0), b01 = pt(-hx, hy, z0);
+        Vec3d t00 = pt(-hx, -hy, z1), t10 = pt(hx, -hy, z1), t11 = pt(hx, hy, z1), t01 = pt(-hx, hy, z1);
+
+        // 4 side faces (outward CCW winding)
+        EmitOrientedQuad(out, b00, b10, t10, t00, ny_neg, mat_idx, mapping, 2.0 * hx, seg_h);
+        EmitOrientedQuad(out, b10, b11, t11, t10, nx_pos, mat_idx, mapping, 2.0 * hy, seg_h);
+        EmitOrientedQuad(out, b11, b01, t01, t11, ny_pos, mat_idx, mapping, 2.0 * hx, seg_h);
+        EmitOrientedQuad(out, b01, b00, t00, t01, nx_neg, mat_idx, mapping, 2.0 * hy, seg_h);
+        if (s == 0) {
+            EmitOrientedQuad(out, b01, b11, b10, b00, nz_neg, mat_idx, mapping, 2.0 * hx, 2.0 * hy);
+        }
+        if (s + 1 == z_segs) {
+            EmitOrientedQuad(out, t00, t10, t11, t01, nz_pos, mat_idx, mapping, 2.0 * hx, 2.0 * hy);
+        }
+    }
+}
+
+// Emits a vertically segmented tapered cylinder/pole (each segment <= 1.5 m Z-span).
+void EmitSegmentedCylinder3D(std::vector<WorldTriangle>& out,
+                             const Vec3d& base_pos,
+                             double r_bot, double r_top,
+                             double height, int sides,
+                             int mat_idx,
+                             const ToolPrimitiveMapping& mapping) {
+    if (height < 1e-3 || sides < 3) return;
+    const int z_segs = std::max(1, static_cast<int>(std::ceil(height / 1.5)));
+    for (int s = 0; s < z_segs; ++s) {
+        const double f0 = static_cast<double>(s) / static_cast<double>(z_segs);
+        const double f1 = static_cast<double>(s + 1) / static_cast<double>(z_segs);
+        const double z0 = height * f0;
+        const double z1 = height * f1;
+        const double r0 = r_bot + (r_top - r_bot) * f0;
+        const double r1 = r_bot + (r_top - r_bot) * f1;
+
+        for (int k = 0; k < sides; ++k) {
+            const double a0 = (2.0 * kPiD * static_cast<double>(k)) / static_cast<double>(sides);
+            const double a1 = (2.0 * kPiD * static_cast<double>(k + 1)) / static_cast<double>(sides);
+            const double c0 = std::cos(a0), s0 = std::sin(a0);
+            const double c1 = std::cos(a1), s1 = std::sin(a1);
+            Vec3d n0{c0, s0, 0.0};
+            Vec3d n1{c1, s1, 0.0};
+            Vec3d p00 = base_pos + Vec3d{r0 * c0, r0 * s0, z0};
+            Vec3d p10 = base_pos + Vec3d{r0 * c1, r0 * s1, z0};
+            Vec3d p11 = base_pos + Vec3d{r1 * c1, r1 * s1, z1};
+            Vec3d p01 = base_pos + Vec3d{r1 * c0, r1 * s0, z1};
+
+            DoubleVertex v00{p00, n0, static_cast<double>(k) / sides, z0};
+            DoubleVertex v10{p10, n1, static_cast<double>(k + 1) / sides, z0};
+            DoubleVertex v11{p11, n1, static_cast<double>(k + 1) / sides, z1};
+            DoubleVertex v01{p01, n0, static_cast<double>(k) / sides, z1};
+            EmitOrientedTriangle(out, v00, v10, v11, mat_idx, mapping);
+            EmitOrientedTriangle(out, v00, v11, v01, mat_idx, mapping);
+        }
+    }
+    // Top cap
+    Vec3d top_c = base_pos + Vec3d{0.0, 0.0, height};
+    DoubleVertex vc{top_c, {0.0, 0.0, 1.0}, 0.5, 0.5};
+    for (int k = 0; k < sides; ++k) {
+        const double a0 = (2.0 * kPiD * static_cast<double>(k)) / static_cast<double>(sides);
+        const double a1 = (2.0 * kPiD * static_cast<double>(k + 1)) / static_cast<double>(sides);
+        DoubleVertex va{top_c + Vec3d{r_top * std::cos(a0), r_top * std::sin(a0), 0.0}, {0.0, 0.0, 1.0}, 0.5, 0.5};
+        DoubleVertex vb{top_c + Vec3d{r_top * std::cos(a1), r_top * std::sin(a1), 0.0}, {0.0, 0.0, 1.0}, 0.5, 0.5};
+        EmitOrientedTriangle(out, vc, va, vb, mat_idx, mapping);
+    }
+}
+
 void EmitRoadMarkStrip(std::vector<WorldTriangle>& tris,
                        const XodrRoad& road,
                        double s0, double s1,
@@ -482,18 +654,39 @@ void EmitRoadMarkStrip(std::vector<WorldTriangle>& tris,
                        uint32_t part_id,
                        nlohmann::json& protection_masks) {
     if (mark.type == "none" || mark.type.empty()) return;
-    double half_w = std::max(0.04, 0.5 * mark.width);
-    bool is_yellow = (mark.color == "yellow");
-    bool is_broken = (mark.type == "broken");
-    int mat_idx = is_yellow ? 4 : 3;
-    uint32_t mat_id = is_yellow ? kMatMarkingYellow : kMatMarkingWhite;
+    const std::string mtype = ToLowerStr(mark.type);
+    const double half_w = std::max(0.04, 0.5 * mark.width);
+    const bool is_yellow = (ToLowerStr(mark.color) == "yellow");
+    const int mat_idx = is_yellow ? 4 : 3;
+    const uint32_t mat_id = is_yellow ? kMatMarkingYellow : kMatMarkingWhite;
 
-    // For broken markings, draw continuous dash segments in continuous-s phase (3m dash, 6m gap)
-    auto emit_dash = [&](double a, double b) {
+    struct SubLineSpec {
+        double t_shift = 0.0;
+        bool broken = false;
+    };
+    std::vector<SubLineSpec> sublines;
+    const double dbl_offset = std::max(0.08, half_w + 0.05);
+    if (mtype == "solid solid" || mtype == "solid_solid") {
+        sublines.push_back({+dbl_offset, false});
+        sublines.push_back({-dbl_offset, false});
+    } else if (mtype == "broken broken" || mtype == "broken_broken") {
+        sublines.push_back({+dbl_offset, true});
+        sublines.push_back({-dbl_offset, true});
+    } else if (mtype == "broken solid" || mtype == "broken_solid") {
+        sublines.push_back({+dbl_offset, true});
+        sublines.push_back({-dbl_offset, false});
+    } else if (mtype == "solid broken" || mtype == "solid_broken") {
+        sublines.push_back({+dbl_offset, false});
+        sublines.push_back({-dbl_offset, true});
+    } else {
+        sublines.push_back({0.0, (mtype == "broken")});
+    }
+
+    auto emit_dash = [&](double a, double b, double t_shift, bool is_broken, int sub_idx) {
         double frac0 = (s1 > s0) ? (a - s0) / (s1 - s0) : 0.0;
         double frac1 = (s1 > s0) ? (b - s0) / (s1 - s0) : 1.0;
-        double ta = t0 + (t1 - t0) * frac0;
-        double tb = t0 + (t1 - t0) * frac1;
+        double ta = t0 + (t1 - t0) * frac0 + t_shift;
+        double tb = t0 + (t1 - t0) * frac1 + t_shift;
         double ha = h0 + (h1 - h0) * frac0 + 0.002;  // 2 mm lift above asphalt
         double hb = h0 + (h1 - h0) * frac1 + 0.002;
 
@@ -528,9 +721,13 @@ void EmitRoadMarkStrip(std::vector<WorldTriangle>& tris,
         double maxx = std::max({p0l.x, p0r.x, p1l.x, p1r.x});
         double miny = std::min({p0l.y, p0r.y, p1l.y, p1r.y});
         double maxy = std::max({p0l.y, p0r.y, p1l.y, p1r.y});
+        std::string mask_id = "mark_r" + std::to_string(road.id) + "_l" + std::to_string(lane_id) +
+                              "_s" + std::to_string(static_cast<int>(a * 100.0));
+        if (sublines.size() > 1) {
+            mask_id += "_d" + std::to_string(sub_idx);
+        }
         protection_masks.push_back({
-            {"mask_id", "mark_r" + std::to_string(road.id) + "_l" + std::to_string(lane_id) +
-                        "_s" + std::to_string(static_cast<int>(a * 100.0))},
+            {"mask_id", mask_id},
             {"kind", "road_marking"},
             {"mark_type", mark.type},
             {"road_id", road.id},
@@ -540,20 +737,513 @@ void EmitRoadMarkStrip(std::vector<WorldTriangle>& tris,
         });
     };
 
-    if (is_broken) {
-        constexpr double kPeriod = 9.0;
-        constexpr double kDash = 3.0;
-        double k0 = std::floor(s0 / kPeriod);
-        double k1 = std::floor(s1 / kPeriod);
-        for (double k = k0; k <= k1; k += 1.0) {
-            double ds_a = std::max(s0, k * kPeriod);
-            double ds_b = std::min(s1, k * kPeriod + kDash);
-            if (ds_b - ds_a > 0.05) {
-                emit_dash(ds_a, ds_b);
+    for (size_t si = 0; si < sublines.size(); ++si) {
+        const auto& sl = sublines[si];
+        if (sl.broken) {
+            constexpr double kPeriod = 9.0;
+            constexpr double kDash = 3.0;
+            double k0 = std::floor(s0 / kPeriod);
+            double k1 = std::floor(s1 / kPeriod);
+            for (double k = k0; k <= k1; k += 1.0) {
+                double ds_a = std::max(s0, k * kPeriod);
+                double ds_b = std::min(s1, k * kPeriod + kDash);
+                if (ds_b - ds_a > 0.05) {
+                    emit_dash(ds_a, ds_b, sl.t_shift, true, static_cast<int>(si));
+                }
+            }
+        } else {
+            emit_dash(s0, s1, sl.t_shift, false, static_cast<int>(si));
+        }
+    }
+}
+
+void EmitStopLineGeometry(std::vector<WorldTriangle>& tris,
+                          const XodrRoad& road,
+                          double s_center, double t_center,
+                          double length_s, double width_t,
+                          int32_t elev_layer,
+                          uint32_t part_id,
+                          SurfaceDetailStats& stats) {
+    const double hl = std::max(0.15, 0.5 * length_s);
+    const double hw = std::max(0.5, 0.5 * width_t - 0.12);
+    const double s0 = std::clamp(s_center - hl, 0.02, road.length - 0.02);
+    const double s1 = std::clamp(s_center + hl, 0.02, road.length - 0.02);
+    if (s1 - s0 < 0.05) return;
+
+    constexpr double kLift = 0.0025;
+    Vec3d p0r = EvaluateRoadPoint(road, s0, t_center - hw, kLift);
+    Vec3d p0l = EvaluateRoadPoint(road, s0, t_center + hw, kLift);
+    Vec3d p1r = EvaluateRoadPoint(road, s1, t_center - hw, kLift);
+    Vec3d p1l = EvaluateRoadPoint(road, s1, t_center + hw, kLift);
+    Vec3d n = EvaluateSurfaceNormal(road, s_center, t_center);
+
+    DoubleVertex v0r{p0r, n, 0.0, 0.0};
+    DoubleVertex v0l{p0l, n, 0.0, 1.0};
+    DoubleVertex v1r{p1r, n, 1.0, 0.0};
+    DoubleVertex v1l{p1l, n, 1.0, 1.0};
+    ComputeMarkingColor(s0, t_center - hw, p0r, false, v0r.col);
+    ComputeMarkingColor(s0, t_center + hw, p0l, false, v0l.col);
+    ComputeMarkingColor(s1, t_center - hw, p1r, false, v1r.col);
+    ComputeMarkingColor(s1, t_center + hw, p1l, false, v1l.col);
+
+    ToolPrimitiveMapping pm;
+    pm.part_id = part_id;
+    pm.material_id = kMatMarkingWhite;
+    pm.semantic_class_id = kSemLaneMarking;
+    pm.source_road_id = road.id;
+    pm.source_lane_id = 0;
+    pm.elevation_layer = elev_layer;
+
+    EmitTriangle(tris, v0r, v1r, v1l, 3, pm);
+    EmitTriangle(tris, v0r, v1l, v0l, 3, pm);
+    stats.stopline_count++;
+}
+
+void EmitCrosswalkGeometry(std::vector<WorldTriangle>& tris,
+                           const XodrRoad& road,
+                           double s_center,
+                           double t_min, double t_max,
+                           double bar_len_s,
+                           int32_t elev_layer,
+                           uint32_t part_id,
+                           nlohmann::json& protection_masks,
+                           SurfaceDetailStats& stats) {
+    if (t_max <= t_min + 0.6) return;
+    const double hl = std::max(0.5, 0.5 * bar_len_s);
+    const double s0 = std::clamp(s_center - hl, 0.05, road.length - 0.05);
+    const double s1 = std::clamp(s_center + hl, 0.05, road.length - 0.05);
+    if (s1 - s0 < 0.4) return;
+
+    constexpr double kBarW = 0.45;
+    constexpr double kGapW = 0.45;
+    constexpr double kPitch = kBarW + kGapW;
+    constexpr double kLift = 0.0025;
+
+    ToolPrimitiveMapping pm;
+    pm.part_id = part_id;
+    pm.material_id = kMatMarkingWhite;
+    pm.semantic_class_id = kSemLaneMarking;
+    pm.source_road_id = road.id;
+    pm.source_lane_id = 0;
+    pm.elevation_layer = elev_layer;
+
+    double minx = 1e30, maxx = -1e30, miny = 1e30, maxy = -1e30;
+    bool emitted = false;
+    for (double t = t_min + 0.25; t + kBarW <= t_max - 0.15; t += kPitch) {
+        Vec3d p0r = EvaluateRoadPoint(road, s0, t, kLift);
+        Vec3d p0l = EvaluateRoadPoint(road, s0, t + kBarW, kLift);
+        Vec3d p1r = EvaluateRoadPoint(road, s1, t, kLift);
+        Vec3d p1l = EvaluateRoadPoint(road, s1, t + kBarW, kLift);
+        Vec3d n = EvaluateSurfaceNormal(road, s_center, t + 0.5 * kBarW);
+
+        DoubleVertex v0r{p0r, n, 0.0, 0.0};
+        DoubleVertex v0l{p0l, n, 0.0, 1.0};
+        DoubleVertex v1r{p1r, n, 1.0, 0.0};
+        DoubleVertex v1l{p1l, n, 1.0, 1.0};
+        ComputeMarkingColor(s0, t, p0r, false, v0r.col);
+        ComputeMarkingColor(s0, t + kBarW, p0l, false, v0l.col);
+        ComputeMarkingColor(s1, t, p1r, false, v1r.col);
+        ComputeMarkingColor(s1, t + kBarW, p1l, false, v1l.col);
+
+        EmitTriangle(tris, v0r, v1r, v1l, 3, pm);
+        EmitTriangle(tris, v0r, v1l, v0l, 3, pm);
+
+        for (const auto& pt : {p0r, p0l, p1r, p1l}) {
+            minx = std::min(minx, pt.x); maxx = std::max(maxx, pt.x);
+            miny = std::min(miny, pt.y); maxy = std::max(maxy, pt.y);
+        }
+        emitted = true;
+    }
+
+    if (emitted) {
+        stats.crosswalk_count++;
+        protection_masks.push_back({
+            {"mask_id", "crosswalk_r" + std::to_string(road.id) + "_s" +
+                        std::to_string(static_cast<int>(s_center * 100.0))},
+            {"kind", "crosswalk"},
+            {"road_id", road.id},
+            {"s", s_center},
+            {"elevation_layer", elev_layer},
+            {"bbox_xy", {minx, miny, maxx, maxy}},
+        });
+    }
+}
+
+// Emits a crisp painted lane directional arrow (straight, left, or right) on the road surface.
+void EmitLaneArrowGeometry(std::vector<WorldTriangle>& tris,
+                           const XodrRoad& road,
+                           double s_center, double t_center,
+                           double dir_sign,  // +1.0 along +s, -1.0 along -s
+                           const std::string& arrow_kind,  // "straight", "left", "right"
+                           int32_t lane_id,
+                           int32_t elev_layer,
+                           uint32_t part_id,
+                           nlohmann::json& protection_masks,
+                           SurfaceDetailStats& stats) {
+    if (s_center < 3.0 || s_center > road.length - 3.0) return;
+    constexpr double kLift = 0.0025;
+    Vec3d n = EvaluateSurfaceNormal(road, s_center, t_center);
+
+    ToolPrimitiveMapping pm;
+    pm.part_id = part_id;
+    pm.material_id = kMatMarkingWhite;
+    pm.semantic_class_id = kSemLaneMarking;
+    pm.source_road_id = road.id;
+    pm.source_lane_id = lane_id;
+    pm.elevation_layer = elev_layer;
+
+    double minx = 1e30, maxx = -1e30, miny = 1e30, maxy = -1e30;
+    auto mk = [&](double ds, double dt) -> DoubleVertex {
+        double s = std::clamp(s_center + dir_sign * ds, 0.05, road.length - 0.05);
+        double t = t_center + dir_sign * dt;
+        Vec3d p = EvaluateRoadPoint(road, s, t, kLift);
+        minx = std::min(minx, p.x); maxx = std::max(maxx, p.x);
+        miny = std::min(miny, p.y); maxy = std::max(maxy, p.y);
+        DoubleVertex dv{p, n, (ds + 2.5) / 5.0, (dt + 0.8) / 1.6};
+        ComputeMarkingColor(s, t, p, false, dv.col);
+        return dv;
+    };
+
+    // Main shaft: ds in [-2.0, +0.9], dt in [-0.14, +0.14]
+    DoubleVertex sh0 = mk(-2.0, -0.14);
+    DoubleVertex sh1 = mk(0.9, -0.14);
+    DoubleVertex sh2 = mk(0.9, 0.14);
+    DoubleVertex sh3 = mk(-2.0, 0.14);
+    EmitTriangle(tris, sh0, sh1, sh2, 3, pm);
+    EmitTriangle(tris, sh0, sh2, sh3, 3, pm);
+
+    // Straight arrowhead: ds in [0.9, 2.3], dt in [-0.48, +0.48]
+    DoubleVertex ah0 = mk(0.9, -0.48);
+    DoubleVertex ah1 = mk(2.3, 0.0);
+    DoubleVertex ah2 = mk(0.9, 0.48);
+    EmitTriangle(tris, ah0, ah1, ah2, 3, pm);
+
+    // Optional left/right turn branch
+    if (arrow_kind == "left" || arrow_kind == "right") {
+        const double side = (arrow_kind == "left") ? 1.0 : -1.0;
+        DoubleVertex b0 = mk(-0.2, 0.0);
+        DoubleVertex b1 = mk(0.3, 0.0);
+        DoubleVertex b2 = mk(0.5, side * 0.72);
+        DoubleVertex b3 = mk(0.0, side * 0.72);
+        EmitTriangle(tris, b0, b1, b2, 3, pm);
+        EmitTriangle(tris, b0, b2, b3, 3, pm);
+
+        DoubleVertex th0 = mk(-0.25, side * 0.70);
+        DoubleVertex th1 = mk(0.75, side * 0.70);
+        DoubleVertex th2 = mk(0.25, side * 1.18);
+        EmitTriangle(tris, th0, th1, th2, 3, pm);
+    }
+
+    stats.lane_arrow_count++;
+    protection_masks.push_back({
+        {"mask_id", "arrow_r" + std::to_string(road.id) + "_l" + std::to_string(lane_id) +
+                    "_s" + std::to_string(static_cast<int>(s_center * 100.0))},
+        {"kind", "lane_arrow"},
+        {"arrow_kind", arrow_kind},
+        {"road_id", road.id},
+        {"lane_id", lane_id},
+        {"elevation_layer", elev_layer},
+        {"bbox_xy", {minx, miny, maxx, maxy}},
+    });
+}
+
+// Emits procedural 3D streetlight: concrete plinth + segmented pole + overhang arm + luminaire.
+void EmitStreetlightProp(std::vector<WorldTriangle>& tris,
+                         const XodrRoad& road,
+                         const XodrRoadObject& obj,
+                         int32_t elev_layer,
+                         uint32_t part_id,
+                         SurfaceDetailStats& stats) {
+    const double pole_h = std::clamp(obj.height > 0.5 ? obj.height : 6.0, 3.0, 12.0);
+    Vec3d base = EvaluateRoadPoint(road, obj.s, obj.t, obj.z_offset);
+    RefPose rp = EvaluateRefPose(road, obj.s);
+    const double ch = std::cos(rp.hdg), sh = std::sin(rp.hdg);
+    const Vec3d fwd{ch, sh, 0.0};
+    // Direction pointing from roadside pole inward toward road centerline (t -> 0)
+    const double inward_sign = (obj.t >= 0.0) ? -1.0 : 1.0;
+    const Vec3d inward{-sh * inward_sign, ch * inward_sign, 0.0};
+    const Vec3d up{0.0, 0.0, 1.0};
+
+    ToolPrimitiveMapping pm_metal;
+    pm_metal.part_id = part_id;
+    pm_metal.material_id = kMatPropMetal;
+    pm_metal.semantic_class_id = kSemTrafficSign;
+    pm_metal.source_road_id = road.id;
+    pm_metal.source_lane_id = 0;
+    pm_metal.elevation_layer = elev_layer;
+
+    ToolPrimitiveMapping pm_conc = pm_metal;
+    pm_conc.material_id = kMatPropConcrete;
+
+    ToolPrimitiveMapping pm_lum = pm_metal;
+    pm_lum.material_id = kMatPropLuminaire;
+
+    // 1. Concrete pedestal base
+    EmitBox3D(tris, base + Vec3d{0.0, 0.0, 0.18}, fwd, inward, up, 0.22, 0.22, 0.18,
+              kMatIdxPropConcrete, pm_conc);
+    // 2. Segmented tapered steel pole
+    EmitSegmentedCylinder3D(tris, base + Vec3d{0.0, 0.0, 0.36}, 0.11, 0.065, pole_h - 0.36, 6,
+                            kMatIdxPropMetal, pm_metal);
+    // 3. Cantilever mast arm reaching 1.7 m toward road
+    const double arm_len = 1.7;
+    Vec3d arm_center = base + inward * (0.5 * arm_len) + Vec3d{0.0, 0.0, pole_h - 0.12};
+    EmitBox3D(tris, arm_center, fwd, inward, up, 0.045, 0.5 * arm_len, 0.045,
+              kMatIdxPropMetal, pm_metal);
+    // 4. Luminaire housing + bottom emissive lamp lens
+    Vec3d head_c = base + inward * (arm_len + 0.18) + Vec3d{0.0, 0.0, pole_h - 0.14};
+    EmitBox3D(tris, head_c, fwd, inward, up, 0.18, 0.32, 0.06, kMatIdxPropMetal, pm_metal);
+    EmitBox3D(tris, head_c + Vec3d{0.0, 0.0, -0.065}, fwd, inward, up, 0.14, 0.26, 0.015,
+              kMatIdxPropLuminaire, pm_lum);
+    stats.prop_3d_count++;
+}
+
+// Emits procedural 3D guardrail (W-beam + posts) or concrete jersey barrier along the road.
+void EmitGuardrailOrBarrierProp(std::vector<WorldTriangle>& tris,
+                                const XodrRoad& road,
+                                double s_start, double s_end,
+                                double t_offset, double z_offset,
+                                bool is_jersey_concrete,
+                                int32_t elev_layer,
+                                uint32_t part_id,
+                                SurfaceDetailStats& stats) {
+    s_start = std::clamp(s_start, 0.05, road.length - 0.05);
+    s_end = std::clamp(s_end, 0.05, road.length - 0.05);
+    if (s_end - s_start < 0.5) return;
+
+    ToolPrimitiveMapping pm;
+    pm.part_id = part_id;
+    pm.material_id = is_jersey_concrete ? kMatPropConcrete : kMatPropMetal;
+    pm.semantic_class_id = kSemGuardrail;
+    pm.source_road_id = road.id;
+    pm.source_lane_id = 0;
+    pm.elevation_layer = elev_layer;
+
+    const int n_bays = std::max(1, static_cast<int>(std::ceil((s_end - s_start) / 3.0)));
+    const double ds = (s_end - s_start) / static_cast<double>(n_bays);
+
+    for (int i = 0; i < n_bays; ++i) {
+        const double sa = s_start + ds * static_cast<double>(i);
+        const double sb = s_start + ds * static_cast<double>(i + 1);
+        const double sm = 0.5 * (sa + sb);
+        RefPose rp = EvaluateRefPose(road, sm);
+        const Vec3d ax{std::cos(rp.hdg), std::sin(rp.hdg), 0.0};
+        const Vec3d ay{-std::sin(rp.hdg), std::cos(rp.hdg), 0.0};
+        const Vec3d az{0.0, 0.0, 1.0};
+        Vec3d p_mid = EvaluateRoadPoint(road, sm, t_offset, z_offset);
+
+        if (is_jersey_concrete) {
+            // Stepped concrete jersey barrier (base plinth + narrower upper parapet)
+            EmitBox3D(tris, p_mid + Vec3d{0.0, 0.0, 0.18}, ax, ay, az, 0.5 * ds, 0.28, 0.18,
+                      kMatIdxPropConcrete, pm);
+            EmitBox3D(tris, p_mid + Vec3d{0.0, 0.0, 0.60}, ax, ay, az, 0.5 * ds, 0.13, 0.24,
+                      kMatIdxPropConcrete, pm);
+        } else {
+            // W-beam steel guardrail horizontal beam + end support post
+            EmitBox3D(tris, p_mid + Vec3d{0.0, 0.0, 0.68}, ax, ay, az, 0.5 * ds, 0.09, 0.15,
+                      kMatIdxPropMetal, pm);
+            Vec3d p_post = EvaluateRoadPoint(road, sa, t_offset, z_offset);
+            EmitBox3D(tris, p_post + Vec3d{0.0, 0.0, 0.42}, ax, ay, az, 0.06, 0.06, 0.42,
+                      kMatIdxPropMetal, pm);
+        }
+    }
+    if (!is_jersey_concrete) {
+        RefPose rp = EvaluateRefPose(road, s_end);
+        Vec3d p_end = EvaluateRoadPoint(road, s_end, t_offset, z_offset);
+        EmitBox3D(tris, p_end + Vec3d{0.0, 0.0, 0.42},
+                  {std::cos(rp.hdg), std::sin(rp.hdg), 0.0},
+                  {-std::sin(rp.hdg), std::cos(rp.hdg), 0.0},
+                  {0.0, 0.0, 1.0}, 0.06, 0.06, 0.42, kMatIdxPropMetal, pm);
+    }
+    stats.prop_3d_count++;
+}
+
+// Emits procedural 3D traffic light gantry/pole + cantilevered arm + 3-lens signal head.
+void EmitTrafficLightProp(std::vector<WorldTriangle>& tris,
+                          const XodrRoad& road,
+                          const XodrSignal& sig,
+                          int32_t elev_layer,
+                          uint32_t part_id,
+                          SurfaceDetailStats& stats) {
+    Vec3d ground_base = EvaluateRoadPoint(road, sig.s, sig.t, 0.0);
+    RefPose rp = EvaluateRefPose(road, sig.s);
+    const double ch = std::cos(rp.hdg), sh = std::sin(rp.hdg);
+    // Signal faces approaching traffic: orientation="+" means drivers traveling in +s see it (face points -s)
+    const double face_sign = (sig.orientation == "-") ? 1.0 : -1.0;
+    const Vec3d face_dir{ch * face_sign, sh * face_sign, 0.0};
+    const double inward_sign = (sig.t >= 0.0) ? -1.0 : 1.0;
+    const Vec3d inward{-sh * inward_sign, ch * inward_sign, 0.0};
+    const Vec3d up{0.0, 0.0, 1.0};
+    const Vec3d right{inward.y * up.z - inward.z * up.y,
+                      inward.z * up.x - inward.x * up.z,
+                      inward.x * up.y - inward.y * up.x};
+
+    const double head_z = std::clamp(sig.z_offset > 1.5 ? sig.z_offset : 4.5, 3.0, 7.5);
+    const double pole_h = head_z + 0.75;
+
+    ToolPrimitiveMapping pm_metal;
+    pm_metal.part_id = part_id;
+    pm_metal.material_id = kMatPropMetal;
+    pm_metal.semantic_class_id = kSemTrafficSign;
+    pm_metal.source_road_id = road.id;
+    pm_metal.source_lane_id = 0;
+    pm_metal.elevation_layer = elev_layer;
+
+    ToolPrimitiveMapping pm_conc = pm_metal;
+    pm_conc.material_id = kMatPropConcrete;
+
+    // 1. Concrete foundation plinth
+    EmitBox3D(tris, ground_base + Vec3d{0.0, 0.0, 0.20}, right, inward, up, 0.26, 0.26, 0.20,
+              kMatIdxPropConcrete, pm_conc);
+    // 2. Vertical segmented gantry mast
+    EmitSegmentedCylinder3D(tris, ground_base + Vec3d{0.0, 0.0, 0.40}, 0.14, 0.095, pole_h - 0.40, 6,
+                            kMatIdxPropMetal, pm_metal);
+    // 3. Horizontal cantilever arm reaching over approaching lane
+    const double arm_len = 2.6;
+    Vec3d arm_c = ground_base + inward * (0.5 * arm_len) + Vec3d{0.0, 0.0, pole_h - 0.18};
+    EmitBox3D(tris, arm_c, right, inward, up, 0.06, 0.5 * arm_len, 0.06, kMatIdxPropMetal, pm_metal);
+
+    // 4. 3-lens signal head housing + Red / Yellow / Green lens faces
+    Vec3d head_c = ground_base + inward * (arm_len - 0.35) + Vec3d{0.0, 0.0, head_z};
+    EmitBox3D(tris, head_c, face_dir, inward, up, 0.16, 0.19, 0.52, kMatIdxPropMetal, pm_metal);
+
+    struct LensSpec {
+        double dz;
+        int mat_idx;
+        uint32_t mat_id;
+    };
+    const LensSpec lenses[3] = {
+        {+0.31, kMatIdxPropTlRed, kMatPropTlRed},
+        { 0.00, kMatIdxPropTlYellow, kMatPropTlYellow},
+        {-0.31, kMatIdxPropTlGreen, kMatPropTlGreen},
+    };
+    for (const auto& ln : lenses) {
+        ToolPrimitiveMapping pm_lens = pm_metal;
+        pm_lens.material_id = ln.mat_id;
+        Vec3d lc = head_c + face_dir * 0.175 + Vec3d{0.0, 0.0, ln.dz};
+        EmitBox3D(tris, lc, face_dir, inward, up, 0.02, 0.11, 0.11, ln.mat_idx, pm_lens);
+    }
+    stats.prop_3d_count++;
+}
+
+// Emits procedural 3D signpost + retroreflective sign board.
+void EmitSignpostProp(std::vector<WorldTriangle>& tris,
+                      const XodrRoad& road,
+                      double s, double t, double z_base,
+                      const std::string& orientation,
+                      int32_t elev_layer,
+                      uint32_t part_id,
+                      SurfaceDetailStats& stats) {
+    Vec3d base = EvaluateRoadPoint(road, s, t, z_base);
+    RefPose rp = EvaluateRefPose(road, s);
+    const double ch = std::cos(rp.hdg), sh = std::sin(rp.hdg);
+    const double face_sign = (orientation == "-") ? 1.0 : -1.0;
+    const Vec3d face_dir{ch * face_sign, sh * face_sign, 0.0};
+    const Vec3d side_dir{-sh * face_sign, ch * face_sign, 0.0};
+    const Vec3d up{0.0, 0.0, 1.0};
+
+    ToolPrimitiveMapping pm_metal;
+    pm_metal.part_id = part_id;
+    pm_metal.material_id = kMatPropMetal;
+    pm_metal.semantic_class_id = kSemTrafficSign;
+    pm_metal.source_road_id = road.id;
+    pm_metal.source_lane_id = 0;
+    pm_metal.elevation_layer = elev_layer;
+
+    ToolPrimitiveMapping pm_sign = pm_metal;
+    pm_sign.material_id = kMatPropSignRetro;
+
+    EmitSegmentedCylinder3D(tris, base, 0.05, 0.045, 2.2, 6, kMatIdxPropMetal, pm_metal);
+    Vec3d board_c = base + Vec3d{0.0, 0.0, 2.35};
+    EmitBox3D(tris, board_c, face_dir, side_dir, up, 0.02, 0.38, 0.38, kMatIdxPropMetal, pm_metal);
+    EmitBox3D(tris, board_c + face_dir * 0.025, face_dir, side_dir, up, 0.01, 0.36, 0.36,
+              kMatIdxPropSignRetro, pm_sign);
+    stats.prop_3d_count++;
+}
+
+// Emits clean stitched convex-hull junction apron patches under multi-road junctions
+// to eliminate open corner gaps and create continuous intersection pavement without Z-fighting.
+void EmitJunctionApronPatches(std::vector<WorldTriangle>& tris,
+                              const XodrMap& map,
+                              uint32_t& next_part_id,
+                              SurfaceDetailStats& stats) {
+    for (const auto& junc : map.junctions) {
+        std::vector<Vec3d> corners;
+        for (const auto& r : map.roads) {
+            if (r.junction_id != junc.id) continue;
+            for (double s : {0.0, r.length}) {
+                EvaluatedCrossSection cs = EvaluateCrossSection(r, s);
+                for (const auto& l : cs.lanes) {
+                    if (l.width < 0.05) continue;
+                    corners.push_back(l.p_inner);
+                    corners.push_back(l.p_outer);
+                }
             }
         }
-    } else {
-        emit_dash(s0, s1);
+        if (corners.size() < 4) continue;
+
+        // Deduplicate XY points and compute 2D convex hull (Andrew's monotone chain).
+        std::sort(corners.begin(), corners.end(), [](const Vec3d& a, const Vec3d& b) {
+            if (std::abs(a.x - b.x) > 1e-4) return a.x < b.x;
+            return a.y < b.y;
+        });
+        std::vector<Vec3d> pts;
+        for (const auto& p : corners) {
+            if (pts.empty() || std::hypot(p.x - pts.back().x, p.y - pts.back().y) > 1e-3) {
+                pts.push_back(p);
+            }
+        }
+        if (pts.size() < 3) continue;
+
+        auto cross2d = [](const Vec3d& o, const Vec3d& a, const Vec3d& b) {
+            return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        };
+        std::vector<Vec3d> hull;
+        for (const auto& p : pts) {
+            while (hull.size() >= 2 && cross2d(hull[hull.size() - 2], hull.back(), p) <= 1e-6) {
+                hull.pop_back();
+            }
+            hull.push_back(p);
+        }
+        const size_t lower_sz = hull.size() + 1;
+        for (size_t i = pts.size(); i-- > 0;) {
+            const auto& p = pts[i];
+            while (hull.size() >= lower_sz && cross2d(hull[hull.size() - 2], hull.back(), p) <= 1e-6) {
+                hull.pop_back();
+            }
+            hull.push_back(p);
+        }
+        if (hull.size() > 1) hull.pop_back();
+        if (hull.size() < 3) continue;
+
+        Vec3d centroid{0.0, 0.0, 0.0};
+        for (const auto& p : hull) centroid = centroid + p;
+        centroid = centroid * (1.0 / static_cast<double>(hull.size()));
+
+        // Seat apron patch cleanly 1.5 mm below connecting road surfaces to prevent Z-fighting.
+        constexpr double kApronSinkM = 0.0015;
+        DoubleVertex vc{centroid - Vec3d{0.0, 0.0, kApronSinkM}, {0.0, 0.0, 1.0},
+                        centroid.x / 4.0, centroid.y / 4.0};
+        ComputeDrivingSurfaceColor(junc.id + 9000, 0, 0.0, 0.5, vc.pos, false, false, vc.col);
+
+        ToolPrimitiveMapping pm;
+        pm.part_id = next_part_id++;
+        pm.material_id = kMatAsphalt;
+        pm.semantic_class_id = kSemRoad;
+        // Distinct negative road_id so validator per-road lane checks never mix apron triangles with lane strips
+        pm.source_road_id = -(junc.id + 1000);
+        pm.source_lane_id = 0;
+        pm.elevation_layer = 0;
+
+        for (size_t i = 0; i < hull.size(); ++i) {
+            const Vec3d& a = hull[i];
+            const Vec3d& b = hull[(i + 1) % hull.size()];
+            DoubleVertex va{a - Vec3d{0.0, 0.0, kApronSinkM}, {0.0, 0.0, 1.0}, a.x / 4.0, a.y / 4.0};
+            DoubleVertex vb{b - Vec3d{0.0, 0.0, kApronSinkM}, {0.0, 0.0, 1.0}, b.x / 4.0, b.y / 4.0};
+            ComputeDrivingSurfaceColor(junc.id + 9000, 0, 0.0, 0.5, va.pos, false, false, va.col);
+            ComputeDrivingSurfaceColor(junc.id + 9000, 0, 0.0, 0.5, vb.pos, false, false, vb.col);
+            EmitTriangle(tris, vc, va, vb, 0, pm);
+        }
+        stats.junction_apron_count++;
     }
 }
 
@@ -1125,11 +1815,13 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
         const double layer_step_m =
             std::min(0.0005, 0.0025 / static_cast<double>(std::max<size_t>(1, max_rank)));
         const double max_off = std::min(static_cast<double>(it->second) * layer_step_m, 0.0025);
-        const double ramp = std::min(1.0, 0.1 * r.length);
+        const double ramp = std::min(1.5, 0.15 * r.length);
         if (ramp <= 1e-6) return max_off;
-        const double w_start = std::clamp(s / ramp, 0.0, 1.0);
-        const double w_end = std::clamp((r.length - s) / ramp, 0.0, 1.0);
-        return max_off * std::min(w_start, w_end);
+        const double u_start = std::clamp(s / ramp, 0.0, 1.0);
+        const double u_end = std::clamp((r.length - s) / ramp, 0.0, 1.0);
+        const double u = std::min(u_start, u_end);
+        const double smooth = u * u * (3.0 - 2.0 * u);
+        return max_off * smooth;
     };
 
     uint32_t next_part_id = 1;
@@ -1437,7 +2129,7 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
             }
         }
 
-        // Bridges -> under-bridge clearance exclusion zones
+        // Bridges -> under-bridge clearance exclusion zones + 3D bridge deck safety guardrails
         for (const auto& br : road.bridges) {
             Vec3d p0 = EvaluateRoadPoint(road, br.s, 0.0, 0.0);
             Vec3d p1 = EvaluateRoadPoint(road, br.s + br.length, 0.0, 0.0);
@@ -1451,9 +2143,29 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                 {"bbox_xy", {std::min(p0.x, p1.x) - 10.0, std::min(p0.y, p1.y) - 10.0,
                              std::max(p0.x, p1.x) + 10.0, std::max(p0.y, p1.y) + 10.0}},
             });
+
+            // Emit left & right bridge deck guardrails on elevation layer 1
+            EvaluatedCrossSection cs_br = EvaluateCrossSection(road, br.s + 0.5 * br.length);
+            double t_left_max = 0.0, t_right_min = 0.0;
+            for (const auto& l : cs_br.lanes) {
+                t_left_max = std::max(t_left_max, std::max(l.t_inner, l.t_outer));
+                t_right_min = std::min(t_right_min, std::min(l.t_inner, l.t_outer));
+            }
+            const int32_t br_layer = EvaluateElevationLayer(road, br.s + 0.5 * br.length);
+            if (t_left_max > 0.5) {
+                EmitGuardrailOrBarrierProp(all_world_tris, road, br.s, br.s + br.length,
+                                           t_left_max + 0.15, 0.0, false, br_layer,
+                                           next_part_id++, surface_stats);
+            }
+            if (t_right_min < -0.5) {
+                EmitGuardrailOrBarrierProp(all_world_tris, road, br.s, br.s + br.length,
+                                           t_right_min - 0.15, 0.0, false, br_layer,
+                                           next_part_id++, surface_stats);
+            }
         }
 
-        // Objects -> facility anchors & stop-line protection masks
+        // Objects -> facility anchors, physical road markings (stop lines, crosswalks, arrows),
+        // and procedural 3D roadside props (streetlights, guardrails/jersey barriers, signposts)
         for (const auto& obj : road.objects) {
             Vec3d pos = EvaluateRoadPoint(road, obj.s, obj.t, obj.z_offset);
             RefPose rp = EvaluateRefPose(road, obj.s);
@@ -1473,8 +2185,11 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                 {"dimensions_m", {obj.length, obj.width, obj.height}},
             });
 
-            if (obj.type == "stopLine" || obj.name.find("stop") != std::string::npos ||
-                obj.name.find("Stop") != std::string::npos) {
+            const std::string otype = ToLowerStr(obj.type);
+            const std::string oname = ToLowerStr(obj.name);
+            const int32_t obj_layer = EvaluateElevationLayer(road, obj.s);
+
+            if (otype == "stopline" || oname.find("stop") != std::string::npos) {
                 double half_l = std::max(0.25, 0.5 * obj.length);
                 double half_w = std::max(1.5, 0.5 * obj.width);
                 exclusion_zones["marking_protection_masks"].push_back({
@@ -1488,10 +2203,90 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
                     {"half_length_m", half_l},
                     {"half_width_m", half_w},
                 });
+
+                // Emit physical white stop-line strip
+                EmitStopLineGeometry(all_world_tris, road, obj.s, obj.t,
+                                     obj.length > 0.05 ? obj.length : 0.40,
+                                     obj.width > 0.5 ? obj.width : 3.5,
+                                     obj_layer, next_part_id++, surface_stats);
+
+                // Emit zebra crosswalk between stop line and junction end (when road approaches a junction)
+                EvaluatedCrossSection cs_sl = EvaluateCrossSection(road, obj.s);
+                double drv_tmin = 1e9, drv_tmax = -1e9;
+                for (const auto& l : cs_sl.lanes) {
+                    if (l.type != "driving" || l.width < 1.0) continue;
+                    drv_tmin = std::min(drv_tmin, std::min(l.t_inner, l.t_outer));
+                    drv_tmax = std::max(drv_tmax, std::max(l.t_inner, l.t_outer));
+                }
+                if (drv_tmax > drv_tmin + 1.0) {
+                    if (road.successor.element_type == "junction" && obj.s > road.length - 5.0) {
+                        double cw_s = std::min(road.length - 0.85, obj.s + 1.15);
+                        if (cw_s > obj.s + 0.45) {
+                            EmitCrosswalkGeometry(all_world_tris, road, cw_s, drv_tmin, drv_tmax,
+                                                  1.4, obj_layer, next_part_id++,
+                                                  exclusion_zones["marking_protection_masks"], surface_stats);
+                        }
+                    } else if (road.predecessor.element_type == "junction" && obj.s < 5.0) {
+                        double cw_s = std::max(0.85, obj.s - 1.15);
+                        if (cw_s < obj.s - 0.45) {
+                            EmitCrosswalkGeometry(all_world_tris, road, cw_s, drv_tmin, drv_tmax,
+                                                  1.4, obj_layer, next_part_id++,
+                                                  exclusion_zones["marking_protection_masks"], surface_stats);
+                        }
+                    }
+                }
+
+                // Emit directional lane arrow ~12 m upstream of stop line in the stopped lane
+                const double approach_dir = (obj.t < 0.0) ? 1.0 : -1.0;
+                const double arrow_s = obj.s - approach_dir * 12.0;
+                if (arrow_s > 4.0 && arrow_s < road.length - 4.0) {
+                    int32_t lane_hint = (obj.t < 0.0) ? -1 : 1;
+                    EmitLaneArrowGeometry(all_world_tris, road, arrow_s, obj.t, approach_dir,
+                                          "straight", lane_hint, obj_layer, next_part_id++,
+                                          exclusion_zones["marking_protection_masks"], surface_stats);
+                }
+            } else if (otype == "crosswalk" || oname.find("crosswalk") != std::string::npos ||
+                       oname.find("zebra") != std::string::npos) {
+                double half_w = std::max(2.0, 0.5 * obj.width);
+                double bar_len = std::max(1.5, obj.length > 0.1 ? obj.length : 2.6);
+                EmitCrosswalkGeometry(all_world_tris, road, obj.s, obj.t - half_w, obj.t + half_w,
+                                      bar_len, obj_layer, next_part_id++,
+                                      exclusion_zones["marking_protection_masks"], surface_stats);
+            } else if (otype == "arrow" || otype == "lanearrow" || otype == "turnarrow" ||
+                       oname.find("arrow") != std::string::npos) {
+                std::string akind = "straight";
+                if (oname.find("left") != std::string::npos || otype.find("left") != std::string::npos) {
+                    akind = "left";
+                } else if (oname.find("right") != std::string::npos || otype.find("right") != std::string::npos) {
+                    akind = "right";
+                }
+                const double dir_sign = (obj.t <= 0.0) ? 1.0 : -1.0;
+                EmitLaneArrowGeometry(all_world_tris, road, obj.s, obj.t, dir_sign, akind,
+                                      (obj.t < 0.0) ? -1 : 1, obj_layer, next_part_id++,
+                                      exclusion_zones["marking_protection_masks"], surface_stats);
+            } else if (otype == "pole" || otype == "streetlamp" || otype == "lamp" ||
+                       oname.find("lamp") != std::string::npos || oname.find("light") != std::string::npos ||
+                       oname.find("pole") != std::string::npos) {
+                EmitStreetlightProp(all_world_tris, road, obj, obj_layer, next_part_id++, surface_stats);
+            } else if (otype == "barrier" || otype == "guardrail" || otype == "railing" ||
+                       otype == "jerseybarrier" || oname.find("guardrail") != std::string::npos ||
+                       oname.find("barrier") != std::string::npos || oname.find("rail") != std::string::npos) {
+                const bool is_jersey = (otype.find("jersey") != std::string::npos ||
+                                        oname.find("jersey") != std::string::npos ||
+                                        oname.find("concrete") != std::string::npos);
+                const double len = std::max(2.0, obj.length > 0.1 ? obj.length : 6.0);
+                EmitGuardrailOrBarrierProp(all_world_tris, road,
+                                           obj.s - 0.5 * len, obj.s + 0.5 * len,
+                                           obj.t, obj.z_offset, is_jersey, obj_layer,
+                                           next_part_id++, surface_stats);
+            } else if (otype == "sign" || otype == "trafficsign" ||
+                       oname.find("sign") != std::string::npos) {
+                EmitSignpostProp(all_world_tris, road, obj.s, obj.t, obj.z_offset,
+                                 (obj.t <= 0.0) ? "+" : "-", obj_layer, next_part_id++, surface_stats);
             }
         }
 
-        // Signals -> facility anchors, road_network signals, and sightline exclusions
+        // Signals -> facility anchors, road_network signals, sightline exclusions, and 3D signal props
         for (const auto& sig : road.signals) {
             Vec3d pos = EvaluateRoadPoint(road, sig.s, sig.t, sig.z_offset);
             RefPose rp = EvaluateRefPose(road, sig.s);
@@ -1514,6 +2309,20 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
             };
             facility_anchors["anchors"].push_back(sig_j);
             road_network["signals"].push_back(sig_j);
+
+            // Emit real 3D traffic light gantry/pole or roadside signpost
+            const int32_t sig_layer = EvaluateElevationLayer(road, sig.s);
+            const std::string sname = ToLowerStr(sig.name);
+            const bool is_traffic_light =
+                sig.dynamic || sig.type == "1000001" ||
+                sname.find("trafficlight") != std::string::npos ||
+                sname.find("traffic_light") != std::string::npos;
+            if (is_traffic_light) {
+                EmitTrafficLightProp(all_world_tris, road, sig, sig_layer, next_part_id++, surface_stats);
+            } else {
+                EmitSignpostProp(all_world_tris, road, sig.s, sig.t, 0.0,
+                                 sig.orientation, sig_layer, next_part_id++, surface_stats);
+            }
 
             // Sightline corridor 30 m upstream of signal
             double s_approach = (sig.orientation == "+")
@@ -1565,6 +2374,9 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
         road_network["roads"].push_back(std::move(road_j));
     }
 
+    // Build stitched convex-hull apron patches for junctions to fill corner gaps cleanly.
+    EmitJunctionApronPatches(all_world_tris, map, next_part_id, surface_stats);
+
     // Export junctions into road_network.json
     for (const auto& junc : map.junctions) {
         nlohmann::json jj = {
@@ -1588,8 +2400,8 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
         road_network["junctions"].push_back(std::move(jj));
     }
 
-    auto make_surface_variation_json = [](uint32_t patches, uint32_t cracks,
-                                          uint32_t manholes, uint32_t drains) {
+    auto make_surface_variation_json = [&](uint32_t patches, uint32_t cracks,
+                                           uint32_t manholes, uint32_t drains) {
         return nlohmann::json{
             {"enabled", true},
             {"color0_channels", {"asphalt_blend", "tire_wear", "puddle_bias", "grime_wear"}},
@@ -1597,8 +2409,16 @@ MapConvertSummary ConvertXodrMapToDirectory(const XodrMap& map,
             {"crack_count", cracks},
             {"manhole_count", manholes},
             {"drain_count", drains},
+            {"crosswalk_count", surface_stats.crosswalk_count},
+            {"stopline_count", surface_stats.stopline_count},
+            {"lane_arrow_count", surface_stats.lane_arrow_count},
+            {"prop_3d_count", surface_stats.prop_3d_count},
+            {"junction_apron_count", surface_stats.junction_apron_count},
         };
     };
+    road_network["surface_variation"] = make_surface_variation_json(
+        surface_stats.patch_count, surface_stats.crack_count,
+        surface_stats.manhole_count, surface_stats.drain_count);
 
     // Build combined whitebox GLB (world ENU coordinates)
     ToolScene whitebox;

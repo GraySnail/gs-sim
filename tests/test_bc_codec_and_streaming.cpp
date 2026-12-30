@@ -344,11 +344,15 @@ TEST(BcCodecTest, Bc7Mode6ColorGradientAndLaneMarkingAndAnchorBit) {
             blk[i * 4 + 2] = bright ? 236u : 48u;
             blk[i * 4 + 3] = 255u;
         }
+        uint8_t enc_m6[16]{};
+        EncodeBlockBC7Mode6(blk, enc_m6);
+        EXPECT_EQ(GetBc7BlockMode(enc_m6), 6);
+        EXPECT_EQ(enc_m6[0] & 0x7Fu, 0x40u);
+
         uint8_t enc[16]{};
         EncodeBlockBC7(blk, enc);
-
-        // Mode 6 header bits 0..6 must be 0b1000000 (0x40).
-        EXPECT_EQ(enc[0] & 0x7Fu, 0x40u);
+        EXPECT_GE(GetBc7BlockMode(enc), 0);
+        EXPECT_LE(GetBc7BlockMode(enc), 7);
 
         // Decode and verify high accuracy (no anchor-bit corruption!).
         uint8_t dec[16 * 4]{};
@@ -367,16 +371,18 @@ TEST(BcCodecTest, Bc7Mode6ColorGradientAndLaneMarkingAndAnchorBit) {
     EXPECT_TRUE(bc7_srgb.IsValid());
     EXPECT_EQ(bc7_srgb.mips[0].size, (kW / 4u) * (kH / 4u) * 16ull);
 
-    // Every encoded block in mip 0 must carry Mode 6 signature (0x40 in bits 0..6).
+    // Every encoded block in mip 0 must carry a valid BC7 mode [0..7].
     const size_t mip0_blocks = static_cast<size_t>(bc7_srgb.mips[0].size / 16u);
     for (size_t b = 0; b < mip0_blocks; ++b) {
-        EXPECT_EQ(bc7_srgb.payload[b * 16u] & 0x7Fu, 0x40u);
+        const int mode = GetBc7BlockMode(bc7_srgb.payload.data() + b * 16u);
+        EXPECT_GE(mode, 0);
+        EXPECT_LE(mode, 7);
     }
 
     std::vector<uint8_t> decoded_road;
     ASSERT_TRUE(DecodeGsTexMipToRgba(bc7_srgb, 0u, decoded_road));
     const double psnr_srgb = ComputePsnrDb(road_rgba.data(), decoded_road.data(), kW, kH, /*rg_only=*/false);
-    EXPECT_GT(psnr_srgb, 34.0) << "BC7_SRGB road+lane marking PSNR was " << psnr_srgb << " dB";
+    EXPECT_GT(psnr_srgb, 38.0) << "BC7_SRGB multi-mode road+lane marking PSNR was " << psnr_srgb << " dB";
 
     // 2c. Full 128x128 ORM texture (BC7_UNORM).
     const auto orm_rgba = MakeOrmTexture(kW, kH);
@@ -387,6 +393,353 @@ TEST(BcCodecTest, Bc7Mode6ColorGradientAndLaneMarkingAndAnchorBit) {
     ASSERT_TRUE(DecodeGsTexMipToRgba(bc7_unorm, 0u, decoded_orm));
     const double psnr_unorm = ComputePsnrDb(orm_rgba.data(), decoded_orm.data(), kW, kH, /*rg_only=*/false);
     EXPECT_GT(psnr_unorm, 34.0) << "BC7_UNORM ORM PSNR was " << psnr_unorm << " dB";
+}
+
+TEST(BcCodecTest, Bc7MultiModeOutperformsMode6OnSharpBiColorEdges) {
+    // Construct a 64x64 test image full of sharp multi-hue high-contrast edges:
+    // yellow/white lane markings over textured dark asphalt + red/blue traffic signs.
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    std::vector<uint8_t> img(static_cast<size_t>(kW) * kH * 4u, 255u);
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            uint8_t* px = img.data() + (static_cast<size_t>(y) * kW + x) * 4u;
+            const uint32_t lx = x & 3u;
+            const uint32_t ly = y & 3u;
+            if ((x / 4u + y / 4u) % 2u == 0u) {
+                // Vertical split inside block: shaded asphalt (left) vs yellow/red marking (right)
+                if (lx < 2u) {
+                    px[0] = static_cast<uint8_t>(38u + ly * 6u);
+                    px[1] = static_cast<uint8_t>(42u + lx * 8u);
+                    px[2] = static_cast<uint8_t>(50u + ly * 5u);
+                } else {
+                    px[0] = static_cast<uint8_t>(235u - ly * 10u);
+                    px[1] = static_cast<uint8_t>(175u + lx * 10u);
+                    px[2] = static_cast<uint8_t>(24u + ly * 12u);
+                }
+            } else {
+                // Horizontal split inside block: crimson red sign top vs bright cyan/blue bottom
+                if (ly < 2u) {
+                    px[0] = static_cast<uint8_t>(220u - lx * 12u);
+                    px[1] = static_cast<uint8_t>(28u + lx * 10u);
+                    px[2] = static_cast<uint8_t>(32u + ly * 14u);
+                } else {
+                    px[0] = static_cast<uint8_t>(28u + lx * 12u);
+                    px[1] = static_cast<uint8_t>(140u + ly * 15u);
+                    px[2] = static_cast<uint8_t>(232u - lx * 10u);
+                }
+            }
+            px[3] = 255u;
+        }
+    }
+
+    std::vector<uint8_t> dec_m6(img.size(), 0u);
+    std::vector<uint8_t> dec_mm(img.size(), 0u);
+    int multi_subset_blocks = 0;
+
+    for (uint32_t by = 0; by < kH / 4u; ++by) {
+        for (uint32_t bx = 0; bx < kW / 4u; ++bx) {
+            uint8_t blk[16 * 4];
+            for (uint32_t ly = 0; ly < 4u; ++ly) {
+                for (uint32_t lx = 0; lx < 4u; ++lx) {
+                    const uint8_t* src = img.data() + ((by * 4u + ly) * kW + (bx * 4u + lx)) * 4u;
+                    std::memcpy(blk + (ly * 4u + lx) * 4u, src, 4u);
+                }
+            }
+            uint8_t enc_m6[16]{}, enc_mm[16]{}, enc_mm2[16]{};
+            EncodeBlockBC7Mode6(blk, enc_m6);
+            EncodeBlockBC7(blk, enc_mm);
+            EncodeBlockBC7(blk, enc_mm2);
+            // Determinism check
+            EXPECT_EQ(std::memcmp(enc_mm, enc_mm2, 16), 0);
+
+            const int mode = GetBc7BlockMode(enc_mm);
+            if (mode == 1 || mode == 3) {
+                ++multi_subset_blocks;
+            }
+
+            uint8_t dm6[16 * 4]{}, dmm[16 * 4]{};
+            DecodeBlockBC7(enc_m6, dm6);
+            DecodeBlockBC7(enc_mm, dmm);
+            for (uint32_t ly = 0; ly < 4u; ++ly) {
+                for (uint32_t lx = 0; lx < 4u; ++lx) {
+                    std::memcpy(dec_m6.data() + ((by * 4u + ly) * kW + (bx * 4u + lx)) * 4u,
+                                dm6 + (ly * 4u + lx) * 4u, 4u);
+                    std::memcpy(dec_mm.data() + ((by * 4u + ly) * kW + (bx * 4u + lx)) * 4u,
+                                dmm + (ly * 4u + lx) * 4u, 4u);
+                }
+            }
+        }
+    }
+
+    const double psnr_m6 = ComputePsnrDb(img.data(), dec_m6.data(), kW, kH, false);
+    const double psnr_mm = ComputePsnrDb(img.data(), dec_mm.data(), kW, kH, false);
+    EXPECT_GT(multi_subset_blocks, 0) << "Expected multi-mode BC7 to pick Mode 1/3 on sharp bi-color edges";
+    EXPECT_GT(psnr_mm, psnr_m6 + 3.0)
+        << "Expected multi-mode BC7 PSNR (" << psnr_mm
+        << " dB) to significantly beat Mode-6-only (" << psnr_m6 << " dB)";
+
+    // Also verify alpha-varying bimodal cutout block triggers Mode 5 or Mode 7 and beats Mode 6.
+    uint8_t alpha_blk[16 * 4];
+    for (int i = 0; i < 16; ++i) {
+        const int x = i & 3;
+        const int y = i >> 2;
+        if (x < 2) {
+            alpha_blk[i * 4 + 0] = static_cast<uint8_t>(220 - y * 20);
+            alpha_blk[i * 4 + 1] = 30u;
+            alpha_blk[i * 4 + 2] = 40u;
+            alpha_blk[i * 4 + 3] = 250u;
+        } else {
+            alpha_blk[i * 4 + 0] = 20u;
+            alpha_blk[i * 4 + 1] = static_cast<uint8_t>(200 - y * 20);
+            alpha_blk[i * 4 + 2] = 230u;
+            alpha_blk[i * 4 + 3] = 16u;
+        }
+    }
+    uint8_t a_m6[16]{}, a_mm[16]{};
+    EncodeBlockBC7Mode6(alpha_blk, a_m6);
+    EncodeBlockBC7(alpha_blk, a_mm);
+    uint8_t da_m6[16 * 4]{}, da_mm[16 * 4]{};
+    DecodeBlockBC7(a_m6, da_m6);
+    DecodeBlockBC7(a_mm, da_mm);
+    const double psnr_a_m6 = ComputePsnrDb(alpha_blk, da_m6, 4u, 4u, false);
+    const double psnr_a_mm = ComputePsnrDb(alpha_blk, da_mm, 4u, 4u, false);
+    EXPECT_GT(psnr_a_mm, psnr_a_m6 + 2.0)
+        << "Expected multi-mode BC7 (mode=" << GetBc7BlockMode(a_mm)
+        << ") to outperform Mode 6 on bimodal RGBA cutout (" << psnr_a_mm << " vs " << psnr_a_m6 << " dB)";
+}
+
+TEST(BcCodecTest, Bc7DecoderSupportsAllModes0Through7) {
+    // Helper bit packer for constructing exact Khronos DFS 1.3 BC7 bitstreams across modes 0..7.
+    struct TestBitPacker {
+        uint8_t buf[16]{};
+        uint32_t pos = 0;
+        void Put(uint32_t v, uint32_t bits) {
+            for (uint32_t b = 0; b < bits; ++b) {
+                if ((v >> b) & 1u) buf[pos >> 3u] |= static_cast<uint8_t>(1u << (pos & 7u));
+                ++pos;
+            }
+        }
+    };
+
+    // Invalid mode (byte 0 == 0x00) -> GetBc7BlockMode == -1 and decodes to all zeros.
+    {
+        uint8_t bad[16]{};
+        uint8_t dec[16 * 4];
+        std::memset(dec, 0xAA, sizeof(dec));
+        EXPECT_EQ(GetBc7BlockMode(bad), -1);
+        DecodeBlockBC7(bad, dec);
+        for (uint8_t v : dec) EXPECT_EQ(v, 0u);
+    }
+
+    // Mode 0 (3 subsets, partition 0, 4-bit RGB + 1 unique P-bit, 3-bit indices; anchors 0, 3, 15).
+    // Set all endpoints of subset 0 to (248, 0, 0), subset 1 to (0, 248, 0), subset 2 to (0, 0, 248).
+    {
+        TestBitPacker p;
+        p.Put(0x01u, 1);  // Mode 0
+        p.Put(0u, 4);     // Partition 0: {0,0,1,1, 0,0,1,1, 0,2,2,1, 2,2,2,2}
+        const uint32_t R[6] = {15, 15, 0, 0, 0, 0};
+        const uint32_t G[6] = {0, 0, 15, 15, 0, 0};
+        const uint32_t B[6] = {0, 0, 0, 0, 15, 15};
+        for (int e = 0; e < 6; ++e) p.Put(R[e], 4);
+        for (int e = 0; e < 6; ++e) p.Put(G[e], 4);
+        for (int e = 0; e < 6; ++e) p.Put(B[e], 4);
+        for (int e = 0; e < 6; ++e) p.Put(1u, 1);  // P-bits = 1 -> 5-bit val 31 -> 255, val 1 -> 8
+        for (int i = 0; i < 16; ++i) p.Put(0u, (i == 0 || i == 3 || i == 15) ? 2u : 3u);
+        ASSERT_EQ(p.pos, 128u);
+        EXPECT_EQ(GetBc7BlockMode(p.buf), 0);
+
+        uint8_t dec[16 * 4]{};
+        DecodeBlockBC7(p.buf, dec);
+        // Pixel 0 (subset 0): R=255, G=8, B=8, A=255
+        EXPECT_EQ(dec[0 * 4 + 0], 255u);
+        EXPECT_EQ(dec[0 * 4 + 1], 8u);
+        EXPECT_EQ(dec[0 * 4 + 3], 255u);
+        // Pixel 2 (subset 1): R=8, G=255, B=8, A=255
+        EXPECT_EQ(dec[2 * 4 + 1], 255u);
+        EXPECT_EQ(dec[2 * 4 + 0], 8u);
+        // Pixel 15 (subset 2): R=8, G=8, B=255, A=255
+        EXPECT_EQ(dec[15 * 4 + 2], 255u);
+        EXPECT_EQ(dec[15 * 4 + 3], 255u);
+    }
+
+    // Mode 1 (2 subsets, partition 0, 6-bit RGB + 1 shared P-bit, 3-bit indices; anchors 0, 15).
+    {
+        TestBitPacker p;
+        p.Put(0x02u, 2);  // Mode 1
+        p.Put(0u, 6);     // Partition 0: left half 0, right half 1
+        const uint32_t R[4] = {63, 63, 0, 0};
+        const uint32_t G[4] = {0, 0, 63, 63};
+        const uint32_t B[4] = {0, 0, 0, 0};
+        for (int e = 0; e < 4; ++e) p.Put(R[e], 6);
+        for (int e = 0; e < 4; ++e) p.Put(G[e], 6);
+        for (int e = 0; e < 4; ++e) p.Put(B[e], 6);
+        p.Put(1u, 1);  // P0=1 -> (63<<1)|1=127 -> 255; (0<<1)|1=1 -> 2
+        p.Put(1u, 1);  // P1=1
+        for (int i = 0; i < 16; ++i) p.Put(0u, (i == 0 || i == 15) ? 2u : 3u);
+        ASSERT_EQ(p.pos, 128u);
+        EXPECT_EQ(GetBc7BlockMode(p.buf), 1);
+
+        uint8_t dec[16 * 4]{};
+        DecodeBlockBC7(p.buf, dec);
+        EXPECT_EQ(dec[0 * 4 + 0], 255u);
+        EXPECT_EQ(dec[0 * 4 + 1], 2u);
+        EXPECT_EQ(dec[0 * 4 + 3], 255u);
+        EXPECT_EQ(dec[2 * 4 + 0], 2u);
+        EXPECT_EQ(dec[2 * 4 + 1], 255u);
+    }
+
+    // Mode 2 (3 subsets, partition 8: rows 0-1=0, row 2=1, row 3=2; 5-bit RGB, 2-bit indices; anchors 0, 8, 15).
+    {
+        TestBitPacker p;
+        p.Put(0x04u, 3);  // Mode 2
+        p.Put(8u, 6);     // Partition 8
+        const uint32_t R[6] = {31, 31, 0, 0, 0, 0};
+        const uint32_t G[6] = {0, 0, 31, 31, 0, 0};
+        const uint32_t B[6] = {0, 0, 0, 0, 31, 31};
+        for (int e = 0; e < 6; ++e) p.Put(R[e], 5);
+        for (int e = 0; e < 6; ++e) p.Put(G[e], 5);
+        for (int e = 0; e < 6; ++e) p.Put(B[e], 5);
+        for (int i = 0; i < 16; ++i) p.Put(0u, (i == 0 || i == 8 || i == 15) ? 1u : 2u);
+        ASSERT_EQ(p.pos, 128u);
+        EXPECT_EQ(GetBc7BlockMode(p.buf), 2);
+
+        uint8_t dec[16 * 4]{};
+        DecodeBlockBC7(p.buf, dec);
+        EXPECT_EQ(dec[0 * 4 + 0], 255u);   // Row 0 -> subset 0 (Red)
+        EXPECT_EQ(dec[8 * 4 + 1], 255u);   // Row 2 -> subset 1 (Green)
+        EXPECT_EQ(dec[12 * 4 + 2], 255u);  // Row 3 -> subset 2 (Blue)
+        EXPECT_EQ(dec[12 * 4 + 3], 255u);
+    }
+
+    // Mode 3 (2 subsets, partition 13: top half 0, bottom half 1; 7-bit RGB + unique P, 2-bit indices).
+    {
+        TestBitPacker p;
+        p.Put(0x08u, 4);  // Mode 3
+        p.Put(13u, 6);    // Partition 13 (anchors 0, 15)
+        const uint32_t R[4] = {100, 100, 10, 10};
+        const uint32_t G[4] = {20, 20, 110, 110};
+        const uint32_t B[4] = {30, 30, 40, 40};
+        for (int e = 0; e < 4; ++e) p.Put(R[e], 7);
+        for (int e = 0; e < 4; ++e) p.Put(G[e], 7);
+        for (int e = 0; e < 4; ++e) p.Put(B[e], 7);
+        const uint32_t P[4] = {1, 1, 0, 0};
+        for (int e = 0; e < 4; ++e) p.Put(P[e], 1);
+        for (int i = 0; i < 16; ++i) p.Put(0u, (i == 0 || i == 15) ? 1u : 2u);
+        ASSERT_EQ(p.pos, 128u);
+        EXPECT_EQ(GetBc7BlockMode(p.buf), 3);
+
+        uint8_t dec[16 * 4]{};
+        DecodeBlockBC7(p.buf, dec);
+        EXPECT_EQ(dec[0 * 4 + 0], 201u);   // (100<<1)|1
+        EXPECT_EQ(dec[0 * 4 + 1], 41u);    // (20<<1)|1
+        EXPECT_EQ(dec[12 * 4 + 0], 20u);   // (10<<1)|0
+        EXPECT_EQ(dec[12 * 4 + 1], 220u);  // (110<<1)|0
+        EXPECT_EQ(dec[12 * 4 + 3], 255u);
+    }
+
+    // Mode 4 (1 subset, rotation=1 swaps R<->A, isb=1 swaps 2-bit/3-bit index streams).
+    {
+        TestBitPacker p;
+        p.Put(0x10u, 5);  // Mode 4
+        p.Put(1u, 2);     // rot = 1 (swap R and A)
+        p.Put(1u, 1);     // isb = 1 (color uses 3-bit idx, alpha uses 2-bit idx)
+        p.Put(0u, 5);  p.Put(31u, 5);  // R: 0 -> 255 (swapped with A after interp!)
+        p.Put(0u, 5);  p.Put(0u, 5);   // G: 0
+        p.Put(31u, 5); p.Put(31u, 5);  // B: 255
+        p.Put(0u, 6);  p.Put(63u, 6);  // A: 0 -> 255 (becomes R after rot=1!)
+        // 2-bit primary indices (alpha since isb=1): pixel 0 -> 0, pixels 1..15 -> 3 (max)
+        for (int i = 0; i < 16; ++i) p.Put((i == 0) ? 0u : 3u, (i == 0) ? 1u : 2u);
+        // 3-bit secondary indices (color since isb=1): pixel 0 -> 0, pixels 1..15 -> 7 (max)
+        for (int i = 0; i < 16; ++i) p.Put((i == 0) ? 0u : 7u, (i == 0) ? 2u : 3u);
+        ASSERT_EQ(p.pos, 128u);
+        EXPECT_EQ(GetBc7BlockMode(p.buf), 4);
+
+        uint8_t dec[16 * 4]{};
+        DecodeBlockBC7(p.buf, dec);
+        // Pixel 0: pre-rot (R=0,G=0,B=255,A=0) -> post-rot (R=0,G=0,B=255,A=0)
+        EXPECT_EQ(dec[0 * 4 + 0], 0u);
+        EXPECT_EQ(dec[0 * 4 + 2], 255u);
+        EXPECT_EQ(dec[0 * 4 + 3], 0u);
+        // Pixel 1: pre-rot (R=255,G=0,B=255,A=255) -> post-rot (R=255,G=0,B=255,A=255)
+        EXPECT_EQ(dec[1 * 4 + 0], 255u);
+        EXPECT_EQ(dec[1 * 4 + 1], 0u);
+        EXPECT_EQ(dec[1 * 4 + 2], 255u);
+        EXPECT_EQ(dec[1 * 4 + 3], 255u);
+    }
+
+    // Mode 5 (1 subset, rotation=2 swaps G<->A, 7-bit RGB + 8-bit A, separate 2-bit indices).
+    {
+        TestBitPacker p;
+        p.Put(0x20u, 6);  // Mode 5
+        p.Put(2u, 2);     // rot = 2 (swap G and A)
+        p.Put(127u, 7); p.Put(127u, 7);  // R = 255
+        p.Put(0u, 7);   p.Put(0u, 7);    // G = 0 (becomes A=0 after rot=2)
+        p.Put(64u, 7);  p.Put(64u, 7);   // B = 129 ((64<<1)|(64>>6))
+        p.Put(200u, 8); p.Put(200u, 8);  // A = 200 (becomes G=200 after rot=2)
+        for (int i = 0; i < 16; ++i) p.Put(0u, (i == 0) ? 1u : 2u);  // c_idx
+        for (int i = 0; i < 16; ++i) p.Put(0u, (i == 0) ? 1u : 2u);  // a_idx
+        ASSERT_EQ(p.pos, 128u);
+        EXPECT_EQ(GetBc7BlockMode(p.buf), 5);
+
+        uint8_t dec[16 * 4]{};
+        DecodeBlockBC7(p.buf, dec);
+        EXPECT_EQ(dec[0 * 4 + 0], 255u);
+        EXPECT_EQ(dec[0 * 4 + 1], 200u);  // Swapped from A
+        EXPECT_EQ(dec[0 * 4 + 2], 129u);
+        EXPECT_EQ(dec[0 * 4 + 3], 0u);    // Swapped from G
+    }
+
+    // Mode 6 (1 subset, 7-bit RGBA + unique P, 4-bit indices).
+    {
+        uint8_t blk[16 * 4];
+        for (int i = 0; i < 16; ++i) {
+            blk[i * 4 + 0] = 120u;
+            blk[i * 4 + 1] = 140u;
+            blk[i * 4 + 2] = 160u;
+            blk[i * 4 + 3] = 200u;
+        }
+        uint8_t enc[16]{};
+        EncodeBlockBC7Mode6(blk, enc);
+        EXPECT_EQ(GetBc7BlockMode(enc), 6);
+        uint8_t dec[16 * 4]{};
+        DecodeBlockBC7(enc, dec);
+        EXPECT_EQ(dec[0], 120u);
+        EXPECT_EQ(dec[1], 140u);
+        EXPECT_EQ(dec[2], 160u);
+        EXPECT_EQ(dec[3], 200u);
+    }
+
+    // Mode 7 (2 subsets, partition 0, 5-bit RGBA + unique P-bit, 2-bit indices; anchors 0, 15).
+    {
+        TestBitPacker p;
+        p.Put(0x80u, 8);  // Mode 7
+        p.Put(0u, 6);     // Partition 0 (left half 0, right half 1)
+        const uint32_t R[4] = {31, 31, 0, 0};
+        const uint32_t G[4] = {0, 0, 31, 31};
+        const uint32_t B[4] = {0, 0, 0, 0};
+        const uint32_t A[4] = {31, 31, 0, 0};
+        for (int e = 0; e < 4; ++e) p.Put(R[e], 5);
+        for (int e = 0; e < 4; ++e) p.Put(G[e], 5);
+        for (int e = 0; e < 4; ++e) p.Put(B[e], 5);
+        for (int e = 0; e < 4; ++e) p.Put(A[e], 5);
+        const uint32_t P[4] = {1, 1, 1, 1};  // (31<<1)|1=63 -> 255; (0<<1)|1=1 -> 4
+        for (int e = 0; e < 4; ++e) p.Put(P[e], 1);
+        for (int i = 0; i < 16; ++i) p.Put(0u, (i == 0 || i == 15) ? 1u : 2u);
+        ASSERT_EQ(p.pos, 128u);
+        EXPECT_EQ(GetBc7BlockMode(p.buf), 7);
+
+        uint8_t dec[16 * 4]{};
+        DecodeBlockBC7(p.buf, dec);
+        // Pixel 0 (subset 0): R=255, G=4, B=4, A=255
+        EXPECT_EQ(dec[0 * 4 + 0], 255u);
+        EXPECT_EQ(dec[0 * 4 + 1], 4u);
+        EXPECT_EQ(dec[0 * 4 + 3], 255u);
+        // Pixel 2 (subset 1): R=4, G=255, B=4, A=4
+        EXPECT_EQ(dec[2 * 4 + 0], 4u);
+        EXPECT_EQ(dec[2 * 4 + 1], 255u);
+        EXPECT_EQ(dec[2 * 4 + 3], 4u);
+    }
 }
 
 // ===========================================================================

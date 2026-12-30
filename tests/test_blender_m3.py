@@ -271,7 +271,8 @@ with open({str(verify_json)!r}, 'w', encoding='utf-8') as f:
         self.assertGreaterEqual(info["cam_count"], 4)
         self.assertGreaterEqual(info["packed_images"], 4)
 
-        # Verify Map01 ENU bounds: 600 m along +X, ~17.6 m along +Y (1.2..18.8), ~0.15 m along +Z
+        # Verify Map01 ENU bounds: 600 m along +X, ~17.6 m along +Y (1.2..18.8),
+        # +Z spans from road surface (0.0 m) to procedural 3D roadside signal/pole props (~6.15 m).
         mn = info["base_min_enu"]
         mx = info["base_max_enu"]
         self.assertAlmostEqual(mn[0], 0.0, delta=0.05)
@@ -279,7 +280,7 @@ with open({str(verify_json)!r}, 'w', encoding='utf-8') as f:
         self.assertAlmostEqual(mn[1], 1.2, delta=0.05)
         self.assertAlmostEqual(mx[1], 18.8, delta=0.05)
         self.assertAlmostEqual(mn[2], 0.0, delta=0.02)
-        self.assertAlmostEqual(mx[2], 0.15, delta=0.05)
+        self.assertAlmostEqual(mx[2], 6.15, delta=0.25)
 
     def test_03_exported_glb_is_valid_gltf2_and_passes_roundtrip(self) -> None:
         self.assertTrue(self.out_glb.is_file(), f"Missing GLB output: {self.out_glb}")

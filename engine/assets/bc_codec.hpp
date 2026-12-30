@@ -73,11 +73,17 @@ void DecodeBlockBC5(const uint8_t in_block[16], uint8_t out_rg_block[16 * 2]);
 // Convenience BC5 decoder outputting RGBA8 with reconstructed tangent-space Z in B and 255 in A.
 void DecodeBlockBC5ToRgba(const uint8_t in_block[16], uint8_t out_rgba_block[16 * 4]);
 
-// BC7 Mode 6 (1 subset, 7-bit RGBA endpoints + 1 unique P-bit per endpoint -> 8-bit RGBA,
-// 4-bit indices with anchor index 0 MSB == 0). Compatible with both BC7_SRGB and BC7_UNORM.
+// Multi-mode BC7 encoder (selects lowest-SSE standard mode among Mode 6 for smooth/alpha blocks,
+// Mode 1 & Mode 3 2-subset RGB partitions for opaque bimodal high-contrast edges, and Mode 5 / Mode 7
+// for alpha-varying edges) and full Khronos/BPTC Modes 0..7 decoder.
+// Compatible with Vulkan VK_FORMAT_BC7_SRGB_BLOCK and VK_FORMAT_BC7_UNORM_BLOCK.
 // Input/output rgba_block layout: 16 texels in row-major 4x4 order (4 bytes/texel: R, G, B, A).
 void EncodeBlockBC7(const uint8_t rgba_block[16 * 4], uint8_t out_block[16]);
+void EncodeBlockBC7Mode6(const uint8_t rgba_block[16 * 4], uint8_t out_block[16]);
 void DecodeBlockBC7(const uint8_t in_block[16], uint8_t out_rgba_block[16 * 4]);
+
+// Returns the BC7 mode index [0..7] encoded in the block header, or -1 if reserved/invalid.
+int GetBc7BlockMode(const uint8_t in_block[16]);
 
 // ---------------------------------------------------------------------------
 // Full Image Mipmap Encoding, Decoding, .gstex Persistence & Quality Metrics

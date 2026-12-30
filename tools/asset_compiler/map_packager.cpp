@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -338,6 +339,305 @@ std::vector<uint8_t> SynthesizeDeterministicPbrTile(const std::string& texture_i
     return rgba;
 }
 
+std::string ToLowerCopy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+fs::path DiscoverAssetLibraryDir(const std::string& explicit_dir, const fs::path& in_root) {
+    std::error_code ec;
+    if (!explicit_dir.empty()) {
+        fs::path p(explicit_dir);
+        return fs::is_directory(p, ec) ? p : fs::path{};
+    }
+    if (const char* env_lib = std::getenv("GS_ASSET_LIBRARY_DIR"); env_lib && env_lib[0] != '\0') {
+        fs::path p(env_lib);
+        if (fs::is_directory(p, ec)) return p;
+    }
+
+    auto probe_up = [&](fs::path start) -> fs::path {
+        if (start.empty()) return {};
+        fs::path cur = fs::weakly_canonical(start, ec);
+        if (ec) cur = start;
+        for (int depth = 0; depth < 5; ++depth) {
+            fs::path cand = cur / "asset_library";
+            if (fs::is_directory(cand / "materials", ec)) {
+                return cand;
+            }
+            if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+            cur = cur.parent_path();
+        }
+        return {};
+    };
+
+    if (auto found = probe_up(in_root); !found.empty()) return found;
+    if (auto found = probe_up(fs::current_path(ec)); !found.empty()) return found;
+    return {};
+}
+
+fs::path FindChannelFileInDir(const fs::path& dir, const std::vector<std::string>& stem_prefixes) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return {};
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec) && HasDecodableLdrExtension(entry.path().string())) {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    for (const auto& prefix : stem_prefixes) {
+        const std::string p_low = ToLowerCopy(prefix);
+        for (const auto& f : files) {
+            const std::string stem_low = ToLowerCopy(f.stem().string());
+            if (stem_low == p_low || stem_low.rfind(p_low, 0) == 0 ||
+                stem_low.find("_" + p_low) != std::string::npos) {
+                return f;
+            }
+        }
+    }
+    return {};
+}
+
+struct ResolvedAssetLibTexture {
+    bool found = false;
+    std::string cache_key;
+    std::string logical_source_path;
+    std::string source_sha256;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> rgba8;
+};
+
+struct AssetLibTexturePlan {
+    bool found = false;
+    TextureSemanticRole role = TextureSemanticRole::kBaseColor;
+    std::string cache_key;
+    std::string logical_source_path;
+    fs::path primary_file;
+    fs::path aux_file_a;   // AO (for unpacked ORM)
+    fs::path aux_file_b;   // Metallic (for unpacked ORM)
+    bool pack_orm_channels = false;
+};
+
+// Finds the best revision directory under <asset_lib>/materials/<category>/ containing real LDR images.
+fs::path SelectMaterialRevisionDir(const fs::path& asset_lib,
+                                   const std::string& category,
+                                   const std::vector<std::string>& preferred_assets) {
+    std::error_code ec;
+    fs::path cat_dir = asset_lib / "materials" / category;
+    if (!fs::is_directory(cat_dir, ec)) return {};
+
+    auto dir_has_images = [&](const fs::path& d) -> bool {
+        if (!fs::is_directory(d, ec)) return false;
+        for (const auto& e : fs::directory_iterator(d, ec)) {
+            if (e.is_regular_file(ec) && HasDecodableLdrExtension(e.path().string())) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Collect all candidate revision directories (either <cat>/<asset>/<rev> or <cat>/<asset> or <cat>).
+    std::vector<fs::path> rev_dirs;
+    if (dir_has_images(cat_dir)) {
+        rev_dirs.push_back(cat_dir);
+    }
+    std::vector<fs::path> subdirs;
+    for (const auto& e : fs::directory_iterator(cat_dir, ec)) {
+        if (e.is_directory(ec)) subdirs.push_back(e.path());
+    }
+    std::sort(subdirs.begin(), subdirs.end());
+    for (const auto& adir : subdirs) {
+        if (dir_has_images(adir)) {
+            rev_dirs.push_back(adir);
+        }
+        std::vector<fs::path> revs;
+        for (const auto& re : fs::directory_iterator(adir, ec)) {
+            if (re.is_directory(ec) && dir_has_images(re.path())) {
+                revs.push_back(re.path());
+            }
+        }
+        std::sort(revs.begin(), revs.end());
+        if (!revs.empty()) {
+            rev_dirs.push_back(revs.back());  // Latest revision (e.g. r1, r2)
+        }
+    }
+    if (rev_dirs.empty()) return {};
+
+    for (const auto& pref : preferred_assets) {
+        const std::string p_low = ToLowerCopy(pref);
+        for (const auto& rd : rev_dirs) {
+            if (ToLowerCopy(rd.string()).find(p_low) != std::string::npos) {
+                return rd;
+            }
+        }
+    }
+    return rev_dirs.front();
+}
+
+// Pure-filesystem lookup (zero image decoding) to determine the source file(s) and cache key.
+AssetLibTexturePlan PlanRealPbrTextureFromAssetLibrary(const fs::path& asset_lib,
+                                                       const std::string& mat_name,
+                                                       TextureSemanticRole role,
+                                                       uint32_t max_dim) {
+    AssetLibTexturePlan plan;
+    plan.role = role;
+    if (asset_lib.empty()) return plan;
+
+    const std::string low = ToLowerCopy(mat_name);
+    std::string category;
+    std::vector<std::string> prefs;
+    if (low.find("asphalt") != std::string::npos || low.find("road") != std::string::npos ||
+        low.find("crack") != std::string::npos) {
+        category = "asphalt";
+        if (low.find("patch") != std::string::npos || low.find("crack") != std::string::npos) {
+            prefs = {"asphalt033", "ph_asphalt", "asphalt020"};
+        } else {
+            prefs = {"asphalt020", "ph_asphalt", "asphalt033"};
+        }
+    } else if (low.find("sidewalk") != std::string::npos || low.find("pavement") != std::string::npos) {
+        category = "concrete";
+        prefs = {"ph_concrete_pavement", "concrete040"};
+    } else if (low.find("curb") != std::string::npos || low.find("concrete") != std::string::npos ||
+               low.find("bridge") != std::string::npos || low.find("barrier") != std::string::npos) {
+        category = "concrete";
+        prefs = {"concrete040", "ph_concrete_pavement"};
+    } else if (low.find("brick") != std::string::npos || low.find("wall") != std::string::npos) {
+        category = "concrete";
+        prefs = {"bricks075", "ph_plastered_wall", "concrete040"};
+    } else if (low.find("marking") != std::string::npos || low.find("white") != std::string::npos ||
+               low.find("yellow") != std::string::npos) {
+        category = "road_marking";
+    } else if (low.find("grass") != std::string::npos || low.find("verge") != std::string::npos ||
+               low.find("vegetation") != std::string::npos || low.find("foliage") != std::string::npos) {
+        category = "vegetation";
+    } else if (low.find("metal") != std::string::npos || low.find("guardrail") != std::string::npos ||
+               low.find("manhole") != std::string::npos || low.find("drain") != std::string::npos) {
+        category = "metal";
+    } else if (low.find("glass") != std::string::npos) {
+        category = "glass";
+    } else {
+        return plan;
+    }
+
+    fs::path rev_dir = SelectMaterialRevisionDir(asset_lib, category, prefs);
+    if (rev_dir.empty()) return plan;
+
+    std::error_code ec;
+    auto rel_from_lib = [&](const fs::path& p) -> std::string {
+        fs::path rel = fs::relative(p, asset_lib, ec);
+        return ec ? p.filename().string() : ("asset_library/" + NormalizeRelativePath(rel.generic_string()));
+    };
+
+    if (role == TextureSemanticRole::kBaseColor) {
+        fs::path f = FindChannelFileInDir(rev_dir, {"BaseColor", "albedo", "diffuse", "color"});
+        if (f.empty()) return plan;
+        plan.found = true;
+        plan.primary_file = f;
+        plan.logical_source_path = rel_from_lib(f);
+        plan.cache_key = "BC|" + f.string() + "|" + std::to_string(max_dim);
+        return plan;
+    }
+    if (role == TextureSemanticRole::kNormal) {
+        fs::path f = FindChannelFileInDir(rev_dir, {"Normal", "norm", "nrm"});
+        if (f.empty()) return plan;
+        plan.found = true;
+        plan.primary_file = f;
+        plan.logical_source_path = rel_from_lib(f);
+        plan.cache_key = "NRM|" + f.string() + "|" + std::to_string(max_dim);
+        return plan;
+    }
+    if (role == TextureSemanticRole::kRoughnessMetallicAo) {
+        fs::path arm_f = FindChannelFileInDir(rev_dir, {"ARM", "ORM"});
+        if (!arm_f.empty()) {
+            plan.found = true;
+            plan.primary_file = arm_f;
+            plan.logical_source_path = rel_from_lib(arm_f);
+            plan.cache_key = "ORM|" + arm_f.string() + "|" + std::to_string(max_dim);
+            return plan;
+        }
+        fs::path rough_f = FindChannelFileInDir(rev_dir, {"Roughness", "rough"});
+        fs::path ao_f = FindChannelFileInDir(rev_dir, {"AO", "Occlusion", "AmbientOcclusion"});
+        fs::path metal_f = FindChannelFileInDir(rev_dir, {"Metallic", "Metalness", "metal"});
+        if (rough_f.empty() && ao_f.empty()) return plan;
+        plan.found = true;
+        plan.pack_orm_channels = true;
+        plan.primary_file = rough_f;
+        plan.aux_file_a = ao_f;
+        plan.aux_file_b = metal_f;
+        plan.logical_source_path = rel_from_lib(!rough_f.empty() ? rough_f : ao_f);
+        plan.cache_key = "ORM_PACK|" + rough_f.string() + "|" + ao_f.string() + "|" + metal_f.string() +
+                         "|" + std::to_string(max_dim);
+        return plan;
+    }
+    return plan;
+}
+
+ResolvedAssetLibTexture LoadAssetLibTexturePlan(const AssetLibTexturePlan& plan, uint32_t max_dim) {
+    ResolvedAssetLibTexture out;
+    if (!plan.found) return out;
+    out.cache_key = plan.cache_key;
+    out.logical_source_path = plan.logical_source_path;
+
+    if (!plan.pack_orm_channels) {
+        const bool is_srgb = (plan.role == TextureSemanticRole::kBaseColor);
+        auto loaded = gs::LoadLdrTexture(plan.primary_file.string(), is_srgb, max_dim, nullptr);
+        if (!loaded || !loaded->IsValid()) return out;
+        auto sha = ComputeFileSha256Hex(plan.primary_file.string(), nullptr);
+        out.found = true;
+        out.source_sha256 = sha ? *sha : "";
+        out.width = loaded->width;
+        out.height = loaded->height;
+        out.rgba8 = std::move(loaded->rgba8);
+        return out;
+    }
+
+    std::optional<gs::TextureImage> rough_img;
+    std::optional<gs::TextureImage> ao_img;
+    std::optional<gs::TextureImage> metal_img;
+    if (!plan.primary_file.empty()) {
+        rough_img = gs::LoadLdrTexture(plan.primary_file.string(), false, max_dim, nullptr);
+    }
+    if (!plan.aux_file_a.empty()) {
+        ao_img = gs::LoadLdrTexture(plan.aux_file_a.string(), false, max_dim, nullptr);
+    }
+    if (!plan.aux_file_b.empty()) {
+        metal_img = gs::LoadLdrTexture(plan.aux_file_b.string(), false, max_dim, nullptr);
+    }
+    const gs::TextureImage* primary =
+        (rough_img && rough_img->IsValid()) ? &(*rough_img)
+                                            : ((ao_img && ao_img->IsValid()) ? &(*ao_img) : nullptr);
+    if (!primary) return out;
+
+    const uint32_t w = primary->width;
+    const uint32_t h = primary->height;
+    std::vector<uint8_t> orm(static_cast<size_t>(w) * h * 4u, 255u);
+    auto sample_ch = [&](const std::optional<gs::TextureImage>& img, uint32_t x, uint32_t y, uint8_t def) -> uint8_t {
+        if (!img || !img->IsValid()) return def;
+        uint32_t sx = (img->width == w) ? x : std::min(img->width - 1u, (x * img->width) / w);
+        uint32_t sy = (img->height == h) ? y : std::min(img->height - 1u, (y * img->height) / h);
+        return img->rgba8[(static_cast<size_t>(sy) * img->width + sx) * 4u];
+    };
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t* dst = orm.data() + (static_cast<size_t>(y) * w + x) * 4u;
+            dst[0] = sample_ch(ao_img, x, y, 255u);
+            dst[1] = sample_ch(rough_img, x, y, 204u);
+            dst[2] = sample_ch(metal_img, x, y, 0u);
+            dst[3] = 255u;
+        }
+    }
+    const fs::path& primary_path = !plan.primary_file.empty() ? plan.primary_file : plan.aux_file_a;
+    auto sha = ComputeFileSha256Hex(primary_path.string(), nullptr);
+    out.found = true;
+    out.source_sha256 = sha ? *sha : "";
+    out.width = w;
+    out.height = h;
+    out.rgba8 = std::move(orm);
+    return out;
+}
+
 nlohmann::json SerializePackedTextureDescriptor(const PackedTextureDescriptor& d) {
     nlohmann::json mips_j = nlohmann::json::array();
     for (const auto& m : d.mips) {
@@ -355,6 +655,7 @@ nlohmann::json SerializePackedTextureDescriptor(const PackedTextureDescriptor& d
         {"texture_id", d.texture_id},
         {"source_path", d.source_path},
         {"source_sha256", d.source_sha256},
+        {"texture_source", d.texture_source},
         {"gstex_path", d.gstex_path},
         {"gstex_sha256", d.gstex_sha256},
         {"semantic_role", TextureSemanticRoleToString(d.semantic_role)},
@@ -1041,9 +1342,23 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
             return res;
         }
 
-        for (const auto& mat : tile_scene.materials) {
-            if (!mat.name.empty()) {
-                discovered_material_names.insert(mat.name);
+        bool added_referenced_mat = false;
+        for (const auto& prim : tile_scene.primitives) {
+            if (prim.indices.size() < 3) continue;
+            if (prim.material_index >= 0 &&
+                static_cast<size_t>(prim.material_index) < tile_scene.materials.size()) {
+                const auto& mname = tile_scene.materials[static_cast<size_t>(prim.material_index)].name;
+                if (!mname.empty()) {
+                    discovered_material_names.insert(mname);
+                    added_referenced_mat = true;
+                }
+            }
+        }
+        if (!added_referenced_mat) {
+            for (const auto& mat : tile_scene.materials) {
+                if (!mat.name.empty()) {
+                    discovered_material_names.insert(mat.name);
+                }
             }
         }
 
@@ -1142,68 +1457,247 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
 
     // Pack pure-CPU mipmap chains & real BC7 (color/ORM) / BC5 (normal) .gstex binary files.
     constexpr uint32_t kSynthesizedTileDim = 128u;
+    const fs::path asset_lib_dir = DiscoverAssetLibraryDir(options.asset_library_dir, in_root);
     std::vector<PackedTextureDescriptor> packed_textures;
     std::set<std::string> used_gstex_names;
+    struct CachedEncodedGsTex {
+        gs::GsTexImage gstex;
+        std::string source_sha256;
+        std::string emitted_gstex_rel;
+        std::string emitted_gstex_sha256;
+        fs::path disk_cache_file;
+    };
+    std::map<std::string, CachedEncodedGsTex> encoded_gstex_cache;
+    size_t asset_library_texture_count = 0;
 
-    auto emit_gstex_for_descriptor = [&](PackedTextureDescriptor& td) -> bool {
+    fs::path disk_gstex_cache_dir;
+    {
+        std::error_code ec;
+        const char* env_cache = std::getenv("GS_GSTEX_CACHE_DIR");
+        if (env_cache && (std::string(env_cache) == "none" || std::string(env_cache) == "0")) {
+            disk_gstex_cache_dir.clear();
+        } else if (env_cache && env_cache[0] != '\0') {
+            disk_gstex_cache_dir = fs::path(env_cache);
+        } else {
+            fs::path tmp_base = fs::temp_directory_path(ec);
+            if (!ec && !tmp_base.empty()) {
+                disk_gstex_cache_dir = tmp_base / "gs_sim_gstex_cache_v2";
+            }
+        }
+        if (!disk_gstex_cache_dir.empty()) {
+            fs::create_directories(disk_gstex_cache_dir, ec);
+            if (ec) disk_gstex_cache_dir.clear();
+        }
+    }
+
+    auto emit_gstex_for_descriptor = [&](PackedTextureDescriptor& td,
+                                         const AssetLibTexturePlan* asset_plan) -> bool {
         gs::BcFormat bc_fmt = ToGsBcFormat(td.format);
-        std::vector<uint8_t> src_rgba;
+        std::string tex_source = "procedural_fallback";
+        std::string cache_key;
+        CachedEncodedGsTex* cache_entry_ptr = nullptr;
+        gs::GsTexImage local_gstex;
+        const gs::GsTexImage* gstex_ptr = nullptr;
         uint32_t enc_w = kSynthesizedTileDim;
         uint32_t enc_h = kSynthesizedTileDim;
-        bool loaded_real_image = false;
 
-        if (!td.source_path.empty() && HasDecodableLdrExtension(td.source_path)) {
-            std::string resolved_src;
-            if (IsRelativePathSafeWithinRoot(in_root.string(), td.source_path, &resolved_src, nullptr) &&
-                fs::is_regular_file(resolved_src)) {
-                bool is_srgb = (td.format == TextureCompressionFormat::kBC7_SRGB);
-                auto loaded = gs::LoadLdrTexture(resolved_src, is_srgb, /*desired_max_dim=*/0, nullptr);
-                if (loaded && loaded->IsValid()) {
-                    enc_w = loaded->width;
-                    enc_h = loaded->height;
-                    src_rgba = std::move(loaded->rgba8);
-                    loaded_real_image = true;
+        if (asset_plan && asset_plan->found) {
+            cache_key = asset_plan->cache_key + "|" + std::to_string(static_cast<int>(bc_fmt));
+            auto cit = encoded_gstex_cache.find(cache_key);
+            if (cit != encoded_gstex_cache.end()) {
+                cache_entry_ptr = &cit->second;
+                gstex_ptr = &cache_entry_ptr->gstex;
+                enc_w = cache_entry_ptr->gstex.header.width;
+                enc_h = cache_entry_ptr->gstex.header.height;
+                td.source_path = asset_plan->logical_source_path;
+                if (!cache_entry_ptr->source_sha256.empty()) {
+                    td.source_sha256 = cache_entry_ptr->source_sha256;
+                }
+                tex_source = "asset_library";
+            } else {
+                // Content-addressed on-disk .gstex bake cache keyed by source file SHA-256 + max_dim + BcFormat.
+                std::string primary_sha;
+                fs::path disk_cache_file;
+                if (!disk_gstex_cache_dir.empty()) {
+                    const fs::path& main_f =
+                        !asset_plan->primary_file.empty() ? asset_plan->primary_file : asset_plan->aux_file_a;
+                    auto s_main = !main_f.empty() ? ComputeFileSha256Hex(main_f.string(), nullptr) : std::nullopt;
+                    auto s_a = !asset_plan->aux_file_a.empty()
+                                   ? ComputeFileSha256Hex(asset_plan->aux_file_a.string(), nullptr)
+                                   : std::nullopt;
+                    auto s_b = !asset_plan->aux_file_b.empty()
+                                   ? ComputeFileSha256Hex(asset_plan->aux_file_b.string(), nullptr)
+                                   : std::nullopt;
+                    if (s_main) {
+                        primary_sha = *s_main;
+                        std::string key_material =
+                            "gstex_v2|" + primary_sha + "|" + (s_a ? *s_a : "") + "|" + (s_b ? *s_b : "") +
+                            "|" + std::to_string(static_cast<int>(asset_plan->pack_orm_channels)) +
+                            "|" + std::to_string(options.max_texture_dim) +
+                            "|" + std::to_string(static_cast<int>(bc_fmt));
+                        disk_cache_file = disk_gstex_cache_dir / (ComputeStringSha256Hex(key_material) + ".gstex");
+                        std::error_code ec;
+                        if (fs::is_regular_file(disk_cache_file, ec) &&
+                            gs::LoadGsTex(disk_cache_file.string(), local_gstex, nullptr)) {
+                            enc_w = local_gstex.header.width;
+                            enc_h = local_gstex.header.height;
+                            td.source_path = asset_plan->logical_source_path;
+                            td.source_sha256 = primary_sha;
+                            CachedEncodedGsTex entry;
+                            entry.gstex = std::move(local_gstex);
+                            entry.source_sha256 = primary_sha;
+                            entry.disk_cache_file = disk_cache_file;
+                            auto [it, _] = encoded_gstex_cache.emplace(cache_key, std::move(entry));
+                            cache_entry_ptr = &it->second;
+                            gstex_ptr = &cache_entry_ptr->gstex;
+                            tex_source = "asset_library";
+                        }
+                    }
+                }
+
+                if (!gstex_ptr) {
+                    ResolvedAssetLibTexture loaded_ext = LoadAssetLibTexturePlan(*asset_plan, options.max_texture_dim);
+                    if (loaded_ext.found && !loaded_ext.rgba8.empty()) {
+                        enc_w = loaded_ext.width;
+                        enc_h = loaded_ext.height;
+                        td.source_path = loaded_ext.logical_source_path;
+                        if (!loaded_ext.source_sha256.empty()) {
+                            td.source_sha256 = loaded_ext.source_sha256;
+                        }
+                        if (!gs::EncodeRgbaToGsTex(loaded_ext.rgba8.data(), enc_w, enc_h, bc_fmt,
+                                                   local_gstex, /*generate_mips=*/true)) {
+                            res.error = "Failed BC5/BC7 .gstex encoding for texture '" + td.texture_id + "'";
+                            return false;
+                        }
+                        fs::path saved_cache_path;
+                        if (!disk_cache_file.empty()) {
+                            std::error_code ec;
+                            uint64_t tmp_id = g_staging_counter.fetch_add(1);
+                            fs::path tmp_cache = disk_cache_file;
+                            tmp_cache += ".tmp." + std::to_string(tmp_id);
+                            if (gs::SaveGsTex(tmp_cache.string(), local_gstex, nullptr)) {
+                                fs::rename(tmp_cache, disk_cache_file, ec);
+                                if (!ec) {
+                                    saved_cache_path = disk_cache_file;
+                                } else {
+                                    fs::remove(tmp_cache, ec);
+                                }
+                            }
+                        }
+                        CachedEncodedGsTex entry;
+                        entry.gstex = std::move(local_gstex);
+                        entry.source_sha256 = loaded_ext.source_sha256;
+                        entry.disk_cache_file = saved_cache_path;
+                        auto [it, _] = encoded_gstex_cache.emplace(cache_key, std::move(entry));
+                        cache_entry_ptr = &it->second;
+                        gstex_ptr = &cache_entry_ptr->gstex;
+                        tex_source = "asset_library";
+                    }
                 }
             }
         }
 
-        if (!loaded_real_image) {
-            src_rgba = SynthesizeDeterministicPbrTile(td.texture_id, td.semantic_role, enc_w, enc_h);
+        if (!gstex_ptr && !td.source_path.empty() && HasDecodableLdrExtension(td.source_path)) {
+            std::string resolved_src;
+            if (IsRelativePathSafeWithinRoot(in_root.string(), td.source_path, &resolved_src, nullptr) &&
+                fs::is_regular_file(resolved_src)) {
+                cache_key = "BUNDLED|" + resolved_src + "|" + std::to_string(options.max_texture_dim) +
+                            "|" + std::to_string(static_cast<int>(bc_fmt));
+                auto cit = encoded_gstex_cache.find(cache_key);
+                if (cit != encoded_gstex_cache.end()) {
+                    cache_entry_ptr = &cit->second;
+                    gstex_ptr = &cache_entry_ptr->gstex;
+                    enc_w = gstex_ptr->header.width;
+                    enc_h = gstex_ptr->header.height;
+                    tex_source = "bundled_asset";
+                } else {
+                    bool is_srgb = (td.format == TextureCompressionFormat::kBC7_SRGB);
+                    auto loaded = gs::LoadLdrTexture(resolved_src, is_srgb, options.max_texture_dim, nullptr);
+                    if (loaded && loaded->IsValid()) {
+                        enc_w = loaded->width;
+                        enc_h = loaded->height;
+                        if (!gs::EncodeRgbaToGsTex(loaded->rgba8.data(), enc_w, enc_h, bc_fmt,
+                                                   local_gstex, /*generate_mips=*/true)) {
+                            res.error = "Failed BC5/BC7 .gstex encoding for texture '" + td.texture_id + "'";
+                            return false;
+                        }
+                        CachedEncodedGsTex entry;
+                        entry.gstex = std::move(local_gstex);
+                        auto [it, _] = encoded_gstex_cache.emplace(cache_key, std::move(entry));
+                        cache_entry_ptr = &it->second;
+                        gstex_ptr = &cache_entry_ptr->gstex;
+                        tex_source = "bundled_asset";
+                    }
+                }
+            }
         }
+
+        if (!gstex_ptr) {
+            enc_w = kSynthesizedTileDim;
+            enc_h = kSynthesizedTileDim;
+            std::vector<uint8_t> src_rgba =
+                SynthesizeDeterministicPbrTile(td.texture_id, td.semantic_role, enc_w, enc_h);
+            if (!gs::EncodeRgbaToGsTex(src_rgba.data(), enc_w, enc_h, bc_fmt, local_gstex, /*generate_mips=*/true)) {
+                res.error = "Failed BC5/BC7 .gstex encoding for texture '" + td.texture_id + "'";
+                return false;
+            }
+            gstex_ptr = &local_gstex;
+            tex_source = "procedural_fallback";
+        }
+
         // Always align descriptor base_width/base_height/mip_count with actual encoded .gstex dimensions.
         td = BuildTextureCompressionDescriptor(
             td.texture_id, td.source_path, td.source_sha256, td.semantic_role, enc_w, enc_h);
+        td.texture_source = tex_source;
 
-        gs::GsTexImage gstex;
-        if (!gs::EncodeRgbaToGsTex(src_rgba.data(), enc_w, enc_h, bc_fmt, gstex, /*generate_mips=*/true)) {
-            res.error = "Failed BC5/BC7 .gstex encoding for texture '" + td.texture_id + "'";
-            return false;
+        if (cache_entry_ptr && !cache_entry_ptr->emitted_gstex_rel.empty()) {
+            // Intra-map deduplication: reuse canonical .gstex binary already emitted into runtime/textures/.
+            td.gstex_path = cache_entry_ptr->emitted_gstex_rel;
+            td.gstex_sha256 = cache_entry_ptr->emitted_gstex_sha256;
+        } else {
+            std::string base_name = SanitizeTextureFilename(td.texture_id);
+            std::string unique_name = base_name;
+            uint32_t suffix = 1u;
+            while (!used_gstex_names.insert(unique_name).second) {
+                unique_name = base_name + "_" + std::to_string(suffix++);
+            }
+            std::string gstex_rel = "runtime/textures/" + unique_name + ".gstex";
+            fs::path gstex_abs = staging / gstex_rel;
+            std::error_code copy_ec;
+            bool copied_from_cache = false;
+            if (cache_entry_ptr && !cache_entry_ptr->disk_cache_file.empty() &&
+                fs::is_regular_file(cache_entry_ptr->disk_cache_file, copy_ec)) {
+                fs::create_directories(gstex_abs.parent_path(), copy_ec);
+                copied_from_cache = fs::copy_file(
+                    cache_entry_ptr->disk_cache_file, gstex_abs,
+                    fs::copy_options::overwrite_existing, copy_ec);
+            }
+            if (!copied_from_cache) {
+                if (!gs::SaveGsTex(gstex_abs.string(), *gstex_ptr, &res.error)) {
+                    return false;
+                }
+            }
+            auto gsha = ComputeFileSha256Hex(gstex_abs.string(), &res.error);
+            if (!gsha) {
+                return false;
+            }
+            td.gstex_path = gstex_rel;
+            td.gstex_sha256 = *gsha;
+            if (cache_entry_ptr) {
+                cache_entry_ptr->emitted_gstex_rel = gstex_rel;
+                cache_entry_ptr->emitted_gstex_sha256 = *gsha;
+            }
         }
 
-        std::string base_name = SanitizeTextureFilename(td.texture_id);
-        std::string unique_name = base_name;
-        uint32_t suffix = 1u;
-        while (!used_gstex_names.insert(unique_name).second) {
-            unique_name = base_name + "_" + std::to_string(suffix++);
+        td.gstex_width = gstex_ptr->header.width;
+        td.gstex_height = gstex_ptr->header.height;
+        td.gstex_mip_levels = gstex_ptr->header.mip_levels;
+        td.compressed_bytes = gstex_ptr->header.payload_bytes;
+        td.uncompressed_bytes = gstex_ptr->UncompressedRgba8Bytes();
+        td.gstex_compression_ratio = gstex_ptr->CompressionRatio();
+        if (td.texture_source == "asset_library") {
+            ++asset_library_texture_count;
         }
-        std::string gstex_rel = "runtime/textures/" + unique_name + ".gstex";
-        fs::path gstex_abs = staging / gstex_rel;
-        if (!gs::SaveGsTex(gstex_abs.string(), gstex, &res.error)) {
-            return false;
-        }
-        auto gsha = ComputeFileSha256Hex(gstex_abs.string(), &res.error);
-        if (!gsha) {
-            return false;
-        }
-
-        td.gstex_path = gstex_rel;
-        td.gstex_sha256 = *gsha;
-        td.gstex_width = gstex.header.width;
-        td.gstex_height = gstex.header.height;
-        td.gstex_mip_levels = gstex.header.mip_levels;
-        td.compressed_bytes = gstex.header.payload_bytes;
-        td.uncompressed_bytes = gstex.UncompressedRgba8Bytes();
-        td.gstex_compression_ratio = gstex.CompressionRatio();
         return true;
     };
 
@@ -1217,16 +1711,16 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
             std::string tex_id = fs::path(canonical_path).stem().string();
             PackedTextureDescriptor td = BuildTextureCompressionDescriptor(
                 tex_id, canonical_path, sha, role, kSynthesizedTileDim, kSynthesizedTileDim);
-            if (!emit_gstex_for_descriptor(td)) {
+            if (!emit_gstex_for_descriptor(td, nullptr)) {
                 cleanup_staging();
                 return res;
             }
             packed_textures.push_back(std::move(td));
         }
     }
-    // Always synthesize material-channel BC7 (baseColor/ORM) and BC5 (normal) mipmap descriptors
-    // and real .gstex binaries for discovered tile materials so downstream GPU loaders have
-    // deterministic block-compressed textures.
+    // Resolve real 1K/2K PBR textures from asset_library/ for discovered tile materials
+    // and pack them via BC7 (baseColor/ORM) and BC5 (normal) .gstex; fall back to
+    // deterministic procedural tiles ONLY when no matching texture exists in asset_library/.
     if (discovered_material_names.empty()) {
         discovered_material_names.insert("road_asphalt");
     }
@@ -1241,10 +1735,12 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
             {"_orm", TextureSemanticRole::kRoughnessMetallicAo},
         };
         for (const auto& sp : specs) {
+            AssetLibTexturePlan plan =
+                PlanRealPbrTextureFromAssetLibrary(asset_lib_dir, mat_name, sp.role, options.max_texture_dim);
             PackedTextureDescriptor td = BuildTextureCompressionDescriptor(
                 mat_name + sp.suffix, "", source_map_digest, sp.role,
                 kSynthesizedTileDim, kSynthesizedTileDim);
-            if (!emit_gstex_for_descriptor(td)) {
+            if (!emit_gstex_for_descriptor(td, plan.found ? &plan : nullptr)) {
                 cleanup_staging();
                 return res;
             }
@@ -1284,6 +1780,8 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
         {"orm_channel_layout", "R=occlusion,G=roughness,B=metallic"},
         {"bc7_texture_count", bc7_count},
         {"bc5_texture_count", bc5_count},
+        {"asset_library_texture_count", asset_library_texture_count},
+        {"asset_library_dir", asset_lib_dir.empty() ? "" : asset_lib_dir.string()},
         {"total_compressed_bytes", total_compressed_tex_bytes},
         {"gstex_file_count", packed_textures.size()},
         {"gstex_compressed_bytes", total_gstex_compressed},
@@ -1345,6 +1843,7 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
             {"normal_format", "BC5_UNORM"},
             {"bc7_count", bc7_count},
             {"bc5_count", bc5_count},
+            {"asset_library_texture_count", asset_library_texture_count},
             {"total_textures", packed_textures.size()},
             {"total_compressed_bytes", total_compressed_tex_bytes},
             {"gstex_count", packed_textures.size()},
@@ -1384,6 +1883,7 @@ MapPackageResult PackageStandaloneMap(const std::string& input_dir,
     res.total_triangles = total_tris;
     res.packed_texture_count = packed_textures.size();
     res.gstex_file_count = packed_textures.size();
+    res.asset_library_texture_count = asset_library_texture_count;
     res.total_gstex_compressed_bytes = total_gstex_compressed;
     return res;
 }

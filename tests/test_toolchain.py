@@ -1705,5 +1705,249 @@ class SyncAssetsTests(unittest.TestCase):
         )
 
 
+class TestWave2ToolchainUpgrades(unittest.TestCase):
+    """Regression suite for Wave 2 (T6-4b/c/d) map_converter, asset_compiler, validator, calibration & RTX script."""
+
+    @staticmethod
+    def _write_png_rgb(path: Path, width: int, height: int, pixel_fn: Any) -> None:
+        import zlib
+
+        def _chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+        raw = bytearray()
+        for y in range(height):
+            raw.append(0)  # filter type None
+            for x in range(width):
+                r, g, b = pixel_fn(x, y)
+                raw.extend((r & 0xFF, g & 0xFF, b & 0xFF))
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + _chunk(b"IEND", b"")
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(png)
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gs_test_w2_"))
+        self.map_converter = _find_tool_bin("map_converter")
+        self.asset_compiler = _find_tool_bin("asset_compiler")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_01_map_converter_double_lines_crosswalk_stopline_arrows_and_3d_props(self) -> None:
+        xodr_path = self.tmp / "RichUrban.xodr"
+        xodr_path.write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="7" name="RichUrban" version="1.0"/>
+  <road name="MainAve" length="120.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="120.0">
+        <line/>
+      </geometry>
+    </planView>
+    <elevationProfile>
+      <elevation s="0.0" a="0.0" b="0.0" c="0.0" d="0.0"/>
+    </elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk" level="false">
+            <width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          </lane>
+          <lane id="1" type="driving" level="false">
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+            <roadMark sOffset="0.0" type="broken solid" color="white" width="0.15"/>
+          </lane>
+        </left>
+        <center>
+          <lane id="0" type="none" level="false">
+            <roadMark sOffset="0.0" type="solid solid" color="yellow" width="0.15"/>
+          </lane>
+        </center>
+        <right>
+          <lane id="-1" type="driving" level="false">
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+            <roadMark sOffset="0.0" type="solid broken" color="white" width="0.15"/>
+          </lane>
+          <lane id="-2" type="sidewalk" level="false">
+            <width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <objects>
+      <object id="10" name="ZebraCrossing" type="crosswalk" s="60.0" t="0.0" zOffset="0.0" hdg="0.0" length="3.6" width="7.0" height="0.02"/>
+      <object id="11" name="MainStopLine" type="stopLine" s="55.0" t="-1.75" zOffset="0.0" hdg="0.0" length="0.45" width="3.5" height="0.02"/>
+      <object id="12" name="LeftTurnArrow" type="arrow" s="45.0" t="-1.75" zOffset="0.0" hdg="0.0" length="4.0" width="1.5" height="0.02"/>
+      <object id="13" name="Lamp1" type="streetLamp" s="25.0" t="-4.8" zOffset="0.0" hdg="0.0" length="0.5" width="0.5" height="6.8"/>
+      <object id="14" name="Guardrail1" type="guardrail" s="30.0" t="4.2" zOffset="0.0" hdg="0.0" length="24.0" width="0.25" height="0.85"/>
+      <object id="15" name="Barrier1" type="jerseyBarrier" s="85.0" t="-4.2" zOffset="0.0" hdg="0.0" length="16.0" width="0.55" height="0.95"/>
+    </objects>
+    <signals>
+      <signal id="20" name="MainTrafficLight" s="57.0" t="-4.5" dynamic="yes" orientation="+" zOffset="5.2" type="1000001" subtype="-1"/>
+      <signal id="21" name="SpeedLimit50" s="20.0" t="-4.6" dynamic="no" orientation="+" zOffset="2.2" type="274" subtype="50"/>
+    </signals>
+  </road>
+</OpenDRIVE>
+""",
+            encoding="utf-8",
+        )
+
+        raw_dir = self.tmp / "RichUrban_raw"
+        _run_cmd([str(self.map_converter), "--input", str(xodr_path), "--output", str(raw_dir), "--map-id", "RichUrban"])
+
+        rn = json.loads((raw_dir / "roads" / "road_network.json").read_text(encoding="utf-8"))
+        sv = rn.get("surface_variation", {})
+        self.assertGreaterEqual(sv.get("crosswalk_count", 0), 1)
+        self.assertGreaterEqual(sv.get("stopline_count", 0), 1)
+        self.assertGreaterEqual(sv.get("lane_arrow_count", 0), 1)
+        self.assertGreaterEqual(sv.get("prop_3d_count", 0), 5)
+
+        tile_glbs = sorted(
+            p for p in (raw_dir / "runtime" / "tiles").glob("*.glb")
+            if not any(p.name.endswith(s) for s in ("_lod1.glb", "_lod2.glb", "_collision.glb", "_ranging.glb"))
+        )
+        self.assertGreaterEqual(len(tile_glbs), 1)
+        all_tris = []
+        for g in tile_glbs:
+            _, tris = _read_glb_triangles(g)
+            all_tris.extend(tris)
+
+        sem_ids = {t.semantic_class_id for t in all_tris}
+        self.assertIn(2, sem_ids, "Expected lane marking/crosswalk/arrow semantic_class_id=2")
+        self.assertIn(4, sem_ids, "Expected guardrail/barrier semantic_class_id=4")
+        self.assertIn(6, sem_ids, "Expected streetlight/traffic-light/signpost semantic_class_id=6")
+
+        max_z = max(max(t.p0[2], t.p1[2], t.p2[2]) for t in all_tris)
+        self.assertGreaterEqual(max_z, 5.0, f"Expected elevated 3D streetlight/traffic-light geometry, got max_z={max_z}")
+        # Verify vertical segmentation invariant (every triangle z_span <= 2.5m so overpass_false_wall never trips)
+        max_z_span = max(max(t.p0[2], t.p1[2], t.p2[2]) - min(t.p0[2], t.p1[2], t.p2[2]) for t in all_tris)
+        self.assertLessEqual(max_z_span, 2.5, f"Triangle z_span exceeded 2.5m: {max_z_span}")
+
+        # Independent validator must pass with 0 defects
+        rep = validate_map_directory(raw_dir, write_report=False)
+        self.assertTrue(rep["passed"], f"RichUrban validation failed: {rep['defects']}")
+
+        # Package with empty asset library for fast verification of collision proxies retaining 3D props
+        empty_lib = self.tmp / "empty_lib"
+        empty_lib.mkdir()
+        pkg_dir = self.tmp / "RichUrban_pkg"
+        _run_cmd([
+            str(self.asset_compiler),
+            "--package-map", str(raw_dir),
+            "--output", str(pkg_dir),
+            "--map-id", "RichUrban",
+            "--asset-library", str(empty_lib),
+        ])
+        col_glbs = sorted((pkg_dir / "runtime" / "collision").glob("*_collision.glb"))
+        self.assertGreaterEqual(len(col_glbs), 1)
+        col_sems = set()
+        for cg in col_glbs:
+            _, ctris = _read_glb_triangles(cg)
+            col_sems.update(t.semantic_class_id for t in ctris)
+        self.assertNotIn(2, col_sems, "Flat lane markings (sem=2) should not pollute collision meshes")
+        self.assertTrue(4 in col_sems or 6 in col_sems, f"Expected 3D prop colliders (sem 4 or 6) in collision mesh, got {col_sems}")
+
+    def test_02_asset_compiler_real_pbr_asset_library_lookup_fallback_and_gstex_validation(self) -> None:
+        # Convert Map01 to raw dir
+        std_dir = self.tmp / "std"
+        _run_cmd([str(self.map_converter), "--generate-standard-maps", str(std_dir)])
+        raw_map01 = std_dir / "Map01"
+
+        # 1. Build a mini asset_library with real 64x64 aperiodic asphalt & concrete PBR PNGs
+        mini_lib = self.tmp / "mini_asset_lib"
+        asph_dir = mini_lib / "materials" / "asphalt" / "Asphalt020L" / "r1"
+        conc_dir = mini_lib / "materials" / "concrete" / "Concrete040" / "r1"
+
+        import random as _rnd
+
+        rng = _rnd.Random(2026)
+        noise_table = [[rng.randint(35, 115) for _ in range(64)] for _ in range(64)]
+        self._write_png_rgb(asph_dir / "Asphalt020L_BaseColor.png", 64, 64, lambda x, y: (noise_table[y][x], noise_table[y][x], noise_table[y][x]))
+        self._write_png_rgb(asph_dir / "Asphalt020L_Normal.png", 64, 64, lambda x, y: (128, 128, 255))
+        self._write_png_rgb(asph_dir / "Asphalt020L_Roughness.png", 64, 64, lambda x, y: (210, 210, 210))
+        self._write_png_rgb(asph_dir / "Asphalt020L_AO.png", 64, 64, lambda x, y: (240, 240, 240))
+        self._write_png_rgb(conc_dir / "Concrete040_BaseColor.png", 64, 64, lambda x, y: (150 + (noise_table[y][x] % 35), 148, 144))
+        self._write_png_rgb(conc_dir / "Concrete040_Normal.png", 64, 64, lambda x, y: (128, 128, 255))
+        self._write_png_rgb(conc_dir / "Concrete040_ARM.png", 64, 64, lambda x, y: (245, 220, 0))
+
+        pkg_real = self.tmp / "Map01_real_lib"
+        proc_real = _run_cmd([
+            str(self.asset_compiler),
+            "--package-map", str(raw_map01),
+            "--output", str(pkg_real),
+            "--map-id", "Map01",
+            "--asset-library", str(mini_lib),
+        ])
+        out_real = json.loads(proc_real.stdout)
+        self.assertGreater(out_real["asset_library_texture_count"], 0)
+
+        td_real = json.loads((pkg_real / "runtime" / "textures" / "texture_descriptors.json").read_text(encoding="utf-8"))
+        self.assertEqual(td_real["asset_library_texture_count"], out_real["asset_library_texture_count"])
+        lib_entries = [t for t in td_real["textures"] if t.get("texture_source") == "asset_library"]
+        self.assertGreater(len(lib_entries), 0)
+        self.assertTrue(all(t["gstex_width"] == 64 and t["gstex_height"] == 64 for t in lib_entries))
+
+        # Validator inspects baked .gstex directly -> surface_grid_source == "baked_gstex", 0 warnings!
+        rep_pkg = validate_map_directory(pkg_real, write_report=False)
+        self.assertTrue(rep_pkg["passed"], f"Packaged Map01 failed validation: {rep_pkg['defects']}")
+        self.assertEqual(rep_pkg["measured"]["surface_grid_source"], "baked_gstex")
+        self.assertIn("gstex_inspection", rep_pkg["measured"])
+        self.assertEqual(rep_pkg["warnings"], [])
+
+        # 2. Empty asset_library -> deterministic procedural_fallback
+        empty_lib = self.tmp / "empty_asset_lib"
+        empty_lib.mkdir()
+        pkg_fb = self.tmp / "Map01_fallback"
+        proc_fb = _run_cmd([
+            str(self.asset_compiler),
+            "--package-map", str(raw_map01),
+            "--output", str(pkg_fb),
+            "--map-id", "Map01",
+            "--asset-library", str(empty_lib),
+        ])
+        out_fb = json.loads(proc_fb.stdout)
+        self.assertEqual(out_fb["asset_library_texture_count"], 0)
+        td_fb = json.loads((pkg_fb / "runtime" / "textures" / "texture_descriptors.json").read_text(encoding="utf-8"))
+        self.assertTrue(all(t.get("texture_source") == "procedural_fallback" for t in td_fb["textures"]))
+
+    def test_03_calibrate_vehicle_real_cpp_14dof_cross_validation(self) -> None:
+        from tools.vehicle_calibration.calibrate_vehicle import validate_with_engine_binary
+
+        sedan_yaml = REPO_ROOT / "examples" / "calibration" / "sedan_calibration.yaml"
+        self.assertTrue(sedan_yaml.is_file())
+
+        # Missing binary must gracefully skip without raising
+        missing_res = validate_with_engine_binary(self.tmp / "nonexistent_gs_sim_nogpu", sedan_yaml)
+        self.assertFalse(missing_res["ok"])
+        self.assertTrue(missing_res.get("skipped"))
+
+        # Real C++ 14-DOF cross-validation when build/app/gs_sim_nogpu is compiled
+        nogpu_bin = REPO_ROOT / "build" / "app" / "gs_sim_nogpu"
+        if nogpu_bin.is_file():
+            res = validate_with_engine_binary(nogpu_bin, sedan_yaml, steps=20, initial_speed_mps=15.0)
+            self.assertTrue(res["ok"], f"C++ 14-DOF cross-validation failed: {res}")
+            self.assertTrue(res["cross_validation_passed"])
+            self.assertEqual(res["ego_model"], "calibrated/four_wheel_14dof")
+            self.assertEqual(res["steps_executed"], 20)
+            self.assertTrue(res["metrics_loaded"])
+            self.assertLess(res["rel_delta_pct"], 5.0)
+
+    def test_04_verify_rtx_gpu_script_syntax_and_cli_flags(self) -> None:
+        script = REPO_ROOT / "scripts" / "verify_rtx_gpu.sh"
+        self.assertTrue(script.is_file())
+        _run_cmd(["bash", "-n", str(script)])
+        help_proc = _run_cmd(["bash", str(script), "--help"])
+        for flag in ("--gpu-index", "--soak-steps", "--golden-dir", "--min-ssim", "--min-psnr"):
+            self.assertIn(flag, help_proc.stdout, f"Missing expected CLI flag {flag} in verify_rtx_gpu.sh --help")
+
+
 if __name__ == "__main__":
     unittest.main()

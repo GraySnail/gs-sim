@@ -617,6 +617,284 @@ def _default_surface_strip(seed: int = 42, rows: int = 16, cols: int = 32) -> Li
     return grid
 
 
+# ---------------------------------------------------------------------------
+# Pure-stdlib .gstex (BC7 Modes 0..7) Texture Strip Inspector
+# ---------------------------------------------------------------------------
+
+_BC7_WEIGHTS_2 = (0, 21, 43, 64)
+_BC7_WEIGHTS_3 = (0, 9, 18, 27, 37, 46, 55, 64)
+_BC7_WEIGHTS_4 = (0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64)
+
+_BC7_ANCHOR_2 = (
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15,  2,  8,  2,  2,  8,  8, 15,  2,  8,  2,  2,  8,  8,  2,  2,
+    15, 15,  6,  8,  2,  8, 15, 15,  2,  8,  2,  2,  2, 15, 15,  6,
+     6,  2,  6,  8, 15, 15,  2,  2, 15, 15, 15, 15, 15,  2,  2, 15,
+)
+
+_BC7_PART2_MASKS = (
+    0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80,
+    0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000,
+    0xF710, 0x008E, 0x7100, 0x08CE, 0x008C, 0x7310, 0x3100, 0x8CCE,
+    0x088C, 0x3110, 0x6666, 0x366C, 0x17E8, 0x0FF0, 0x718E, 0x399C,
+    0xAAAA, 0xF0F0, 0x5A5A, 0x33CC, 0x3C3C, 0x55AA, 0x9696, 0xA55A,
+    0x73CE, 0x13C8, 0x324C, 0x3BDC, 0x6996, 0xC33C, 0x9966, 0x0660,
+    0x0272, 0x04E4, 0x4E40, 0x2720, 0xC936, 0x936C, 0x39C6, 0x639C,
+    0x9336, 0x9CC6, 0x817E, 0xE718, 0xCCF0, 0x0FCC, 0x7744, 0xEE22,
+)
+
+
+def _bc7_unquant(val: int, bits: int) -> int:
+    v = (val << (8 - bits)) & 0xFF
+    return v | (v >> bits)
+
+
+def _bc7_interp(e0: int, e1: int, w: int) -> int:
+    return ((64 - w) * e0 + w * e1 + 32) >> 6
+
+
+def _decode_bc7_block_luma4x4(block: bytes) -> List[float]:
+    """Decode a 16-byte BC7 block (modes 0..7) into 16 Rec.709 luminance floats in [0, 1]."""
+    val = int.from_bytes(block, "little")
+    b0 = block[0]
+    if b0 == 0:
+        return [0.0] * 16
+    mode = (b0 & -b0).bit_length() - 1
+    pos = mode + 1
+
+    def read(n: int) -> int:
+        nonlocal pos
+        if n <= 0:
+            return 0
+        out = (val >> pos) & ((1 << n) - 1)
+        pos += n
+        return out
+
+    specs = (
+        (3, 4, 0, 0, 4, 0, 1, 0, 3, 0),  # Mode 0
+        (2, 6, 0, 0, 6, 0, 0, 1, 3, 0),  # Mode 1
+        (3, 6, 0, 0, 5, 0, 0, 0, 2, 0),  # Mode 2
+        (2, 6, 0, 0, 7, 0, 1, 0, 2, 0),  # Mode 3
+        (1, 0, 2, 1, 5, 6, 0, 0, 2, 3),  # Mode 4
+        (1, 0, 2, 0, 7, 8, 0, 0, 2, 2),  # Mode 5
+        (1, 0, 0, 0, 7, 7, 1, 0, 4, 0),  # Mode 6
+        (2, 6, 0, 0, 5, 5, 1, 0, 2, 0),  # Mode 7
+    )
+    ns, pb, rb, isb, cb, ab, epb, spb, ib, ib2 = specs[mode]
+    part = read(pb)
+    rot = read(rb)
+    idx_sel = read(isb)
+    n_ep = ns * 2
+
+    ep_r = [read(cb) for _ in range(n_ep)]
+    ep_g = [read(cb) for _ in range(n_ep)]
+    ep_b = [read(cb) for _ in range(n_ep)]
+    ep_a = [read(ab) for _ in range(n_ep)] if ab > 0 else [255] * n_ep
+
+    if epb:
+        pbits = [read(1) for _ in range(n_ep)]
+        for i in range(n_ep):
+            ep_r[i] = _bc7_unquant((ep_r[i] << 1) | pbits[i], cb + 1)
+            ep_g[i] = _bc7_unquant((ep_g[i] << 1) | pbits[i], cb + 1)
+            ep_b[i] = _bc7_unquant((ep_b[i] << 1) | pbits[i], cb + 1)
+            if ab > 0:
+                ep_a[i] = _bc7_unquant((ep_a[i] << 1) | pbits[i], ab + 1)
+    elif spb:
+        sp = [read(1) for _ in range(ns)]
+        for i in range(n_ep):
+            p = sp[i // 2]
+            ep_r[i] = _bc7_unquant((ep_r[i] << 1) | p, cb + 1)
+            ep_g[i] = _bc7_unquant((ep_g[i] << 1) | p, cb + 1)
+            ep_b[i] = _bc7_unquant((ep_b[i] << 1) | p, cb + 1)
+    else:
+        for i in range(n_ep):
+            ep_r[i] = _bc7_unquant(ep_r[i], cb)
+            ep_g[i] = _bc7_unquant(ep_g[i], cb)
+            ep_b[i] = _bc7_unquant(ep_b[i], cb)
+            if ab > 0:
+                ep_a[i] = _bc7_unquant(ep_a[i], ab)
+
+    if ns == 1:
+        subset_of = [0] * 16
+        anchors = {0}
+    elif ns == 2:
+        mask = _BC7_PART2_MASKS[part & 63]
+        subset_of = [(mask >> i) & 1 for i in range(16)]
+        anchors = {0, _BC7_ANCHOR_2[part & 63]}
+    else:
+        avg_r = sum(ep_r) / float(n_ep)
+        avg_g = sum(ep_g) / float(n_ep)
+        avg_b = sum(ep_b) / float(n_ep)
+        luma = (0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b) / 255.0
+        return [luma] * 16
+
+    idx1 = [read(ib - 1 if i in anchors else ib) for i in range(16)]
+    idx2 = [read(ib2 - 1 if i == 0 else ib2) for i in range(16)] if ib2 > 0 else None
+
+    wtab = {2: _BC7_WEIGHTS_2, 3: _BC7_WEIGHTS_3, 4: _BC7_WEIGHTS_4}[ib]
+    wtab2 = {2: _BC7_WEIGHTS_2, 3: _BC7_WEIGHTS_3, 4: _BC7_WEIGHTS_4}[ib2] if ib2 > 0 else None
+
+    out: List[float] = []
+    for i in range(16):
+        s = subset_of[i]
+        e0, e1 = s * 2, s * 2 + 1
+        if idx2 is not None:
+            if idx_sel == 0:
+                wc = wtab[idx1[i]]
+                wa = wtab2[idx2[i]]  # type: ignore[index]
+            else:
+                wc = wtab2[idx2[i]]  # type: ignore[index]
+                wa = wtab[idx1[i]]
+        else:
+            wc = wtab[idx1[i]]
+            wa = wc
+        r = _bc7_interp(ep_r[e0], ep_r[e1], wc)
+        g = _bc7_interp(ep_g[e0], ep_g[e1], wc)
+        b = _bc7_interp(ep_b[e0], ep_b[e1], wc)
+        a = _bc7_interp(ep_a[e0], ep_a[e1], wa)
+        if rot == 1:
+            r, a = a, r
+        elif rot == 2:
+            g, a = a, g
+        elif rot == 3:
+            b, a = a, b
+        out.append((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0)
+    return out
+
+
+def _extract_luminance_grid_from_gstex(
+    gstex_path: Path,
+    target_min_dim: int = 24,
+    target_max_dim: int = 64,
+) -> Optional[Tuple[List[List[float]], Dict[str, Any]]]:
+    """Decode an appropriate mip level of a BC7 .gstex file into a 2D luminance grid."""
+    try:
+        raw = gstex_path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) < 96 or raw[:4] != b"GSTX":
+        return None
+    version, fmt, width, height, mip_levels, payload_bytes = struct.unpack_from("<IIIIIQ", raw, 4)
+    if version != 1 or fmt not in (0, 1) or mip_levels == 0 or mip_levels > 32:
+        return None
+    mip_table_off = 96
+    payload_base = mip_table_off + mip_levels * 24
+    if len(raw) < payload_base + payload_bytes:
+        return None
+
+    mips: List[Tuple[int, int, int, int, int]] = []
+    for m in range(mip_levels):
+        off, size, mw, mh = struct.unpack_from("<QQII", raw, mip_table_off + m * 24)
+        mips.append((m, off, size, mw, mh))
+
+    chosen = None
+    for entry in mips:
+        _, _, _, mw, mh = entry
+        if target_min_dim <= min(mw, mh) and max(mw, mh) <= target_max_dim:
+            chosen = entry
+            break
+    if chosen is None:
+        cands = [e for e in mips if min(e[3], e[4]) >= 16]
+        chosen = cands[-1] if cands else mips[0]
+
+    mip_idx, off, size, mw, mh = chosen
+    bx_total = (mw + 3) // 4
+    by_total = (mh + 3) // 4
+    if size < bx_total * by_total * 16:
+        return None
+
+    out_w = min(mw, target_max_dim)
+    out_h = min(mh, target_max_dim)
+    bx_use = (out_w + 3) // 4
+    by_use = (out_h + 3) // 4
+
+    grid: List[List[float]] = [[0.0] * out_w for _ in range(out_h)]
+    mip_start = payload_base + off
+    for by in range(by_use):
+        for bx in range(bx_use):
+            blk_off = mip_start + (by * bx_total + bx) * 16
+            luma16 = _decode_bc7_block_luma4x4(raw[blk_off : blk_off + 16])
+            for ly in range(4):
+                py = by * 4 + ly
+                if py >= out_h:
+                    continue
+                row = grid[py]
+                base = ly * 4
+                for lx in range(4):
+                    px = bx * 4 + lx
+                    if px >= out_w:
+                        continue
+                    row[px] = luma16[base + lx]
+
+    meta = {
+        "gstex_width": width,
+        "gstex_height": height,
+        "gstex_format": "BC7_SRGB" if fmt == 0 else "BC7_UNORM",
+        "inspected_mip_level": mip_idx,
+        "inspected_grid_size": [out_w, out_h],
+    }
+    return grid, meta
+
+
+def _inspect_packaged_gstex_surface_grid(
+    root: Path,
+) -> Optional[Tuple[List[List[float]], Dict[str, Any]]]:
+    """Locate and decode the primary road/asphalt baked .gstex base color texture if present."""
+    tex_dir = root / "runtime" / "textures"
+    if not tex_dir.is_dir():
+        return None
+
+    candidates: List[Tuple[int, Path, str]] = []
+    desc_path = tex_dir / "texture_descriptors.json"
+    if desc_path.is_file():
+        try:
+            desc = json.loads(desc_path.read_text(encoding="utf-8"))
+            for td in desc.get("textures", []):
+                if not isinstance(td, dict):
+                    continue
+                fmt = str(td.get("compression_format", ""))
+                role = str(td.get("semantic_role", ""))
+                grel = str(td.get("gstex_path", ""))
+                if not grel or fmt not in ("BC7_SRGB", "BC7_UNORM"):
+                    continue
+                gpath = root / grel
+                if not gpath.is_file():
+                    continue
+                tid = str(td.get("texture_id", "")).lower()
+                tsrc = str(td.get("texture_source", ""))
+                score = 100
+                if role == "base_color":
+                    score -= 40
+                if "asphalt" in tid or "road" in tid:
+                    score -= 30
+                if tsrc == "asset_library":
+                    score -= 20
+                if "patch" in tid or "crack" in tid or "marking" in tid:
+                    score += 10
+                candidates.append((score, gpath, grel))
+        except Exception:
+            pass
+
+    if not candidates:
+        for gp in sorted(tex_dir.glob("*.gstex")):
+            name = gp.name.lower()
+            score = 100
+            if "base_color" in name:
+                score -= 40
+            if "asphalt" in name or "road" in name:
+                score -= 30
+            candidates.append((score, gp, str(gp.relative_to(root).as_posix())))
+
+    candidates.sort(key=lambda item: (item[0], item[2]))
+    for _, gpath, grel in candidates:
+        extracted = _extract_luminance_grid_from_gstex(gpath)
+        if extracted is not None:
+            grid, meta = extracted
+            meta["inspected_gstex_path"] = grel
+            return grid, meta
+    return None
+
+
 def _bbox_intersects(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> bool:
     return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
 
@@ -1044,6 +1322,7 @@ def validate_map_directory(
     warnings: List[Dict[str, Any]] = []
     surface_grid_path = root / "editor" / "surface_grid.json"
     surface_grid_source = "fallback_synthetic"
+    gstex_inspection_meta: Optional[Dict[str, Any]] = None
     grid: List[List[float]]
     if surface_grid_path.is_file():
         sg = json.loads(surface_grid_path.read_text(encoding="utf-8"))
@@ -1051,29 +1330,39 @@ def validate_map_directory(
             grid = sg["luminance_grid"]
             surface_grid_source = "editor_surface_grid"
         else:
+            gstex_res = _inspect_packaged_gstex_surface_grid(root)
+            if gstex_res is not None:
+                grid, gstex_inspection_meta = gstex_res
+                surface_grid_source = "baked_gstex"
+            else:
+                grid = _default_surface_strip()
+                warnings.append(
+                    {
+                        "warning_id": "WARN-SURFACE-GRID-FALLBACK",
+                        "category": "texture_repetition",
+                        "message": (
+                            "editor/surface_grid.json lacked a valid luminance_grid and no baked .gstex "
+                            "surface texture was found; evaluated texture_repetition_peak using fallback_synthetic strip"
+                        ),
+                    }
+                )
+    else:
+        gstex_res = _inspect_packaged_gstex_surface_grid(root)
+        if gstex_res is not None:
+            grid, gstex_inspection_meta = gstex_res
+            surface_grid_source = "baked_gstex"
+        else:
             grid = _default_surface_strip()
             warnings.append(
                 {
                     "warning_id": "WARN-SURFACE-GRID-FALLBACK",
                     "category": "texture_repetition",
                     "message": (
-                        "editor/surface_grid.json lacked a valid luminance_grid; "
-                        "evaluated texture_repetition_peak using fallback_synthetic strip"
+                        "editor/surface_grid.json and baked runtime/textures/*.gstex are absent; "
+                        "texture_repetition_peak evaluated using fallback_synthetic strip rather than measured surface texture"
                     ),
                 }
             )
-    else:
-        grid = _default_surface_strip()
-        warnings.append(
-            {
-                "warning_id": "WARN-SURFACE-GRID-FALLBACK",
-                "category": "texture_repetition",
-                "message": (
-                    "editor/surface_grid.json is absent; texture_repetition_peak evaluated "
-                    "using fallback_synthetic strip rather than measured surface texture"
-                ),
-            }
-        )
     repetition_peak = compute_nonzero_lag_autocorrelation(grid)
     if repetition_peak > th["max_texture_repetition_peak"]:
         add_defect(
@@ -1085,6 +1374,25 @@ def validate_map_directory(
         )
 
     passed = len(defects) == 0
+    measured_obj: Dict[str, Any] = {
+        "max_horizontal_error_m": round(max_horiz_err, 6),
+        "max_elevation_error_m": round(max_elev_err, 6),
+        "max_seam_discrepancy_m": round(max_seam_disc, 6),
+        "marking_mask_violations": mask_violations,
+        "texture_repetition_peak": round(repetition_peak, 6),
+        "surface_grid_source": surface_grid_source,
+        "overpass_checked": overpass_checked,
+        "overpass_min_separation_m": round(overpass_min_separation, 6)
+        if overpass_min_separation is not None
+        else None,
+        "self_contained": self_contained_ok,
+        "verified_file_count": checked_files,
+        "tile_count": len(tile_glbs),
+        "triangle_count": len(all_tris),
+    }
+    if gstex_inspection_meta is not None:
+        measured_obj["gstex_inspection"] = gstex_inspection_meta
+
     report = {
         "rule_version": RULE_VERSION,
         "map_id": map_id,
@@ -1092,22 +1400,7 @@ def validate_map_directory(
         "thresholds": th,
         "test_points": test_points,
         "checked_seams": checked_seams,
-        "measured": {
-            "max_horizontal_error_m": round(max_horiz_err, 6),
-            "max_elevation_error_m": round(max_elev_err, 6),
-            "max_seam_discrepancy_m": round(max_seam_disc, 6),
-            "marking_mask_violations": mask_violations,
-            "texture_repetition_peak": round(repetition_peak, 6),
-            "surface_grid_source": surface_grid_source,
-            "overpass_checked": overpass_checked,
-            "overpass_min_separation_m": round(overpass_min_separation, 6)
-            if overpass_min_separation is not None
-            else None,
-            "self_contained": self_contained_ok,
-            "verified_file_count": checked_files,
-            "tile_count": len(tile_glbs),
-            "triangle_count": len(all_tris),
-        },
+        "measured": measured_obj,
         "warnings": warnings,
         "defects": defects,
         "passed": passed,

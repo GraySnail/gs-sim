@@ -27,6 +27,7 @@ import csv
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1519,27 +1520,223 @@ def fit_calibration_to_csv(
     return best_cfg, summary
 
 
-def validate_with_engine_binary(engine_bin: Path, yaml_path: Path) -> Dict[str, Any]:
-    """Optional cross-validation hook invoking a compiled C++ engine binary with --help/smoke check."""
+def validate_with_engine_binary(
+    engine_bin: Path,
+    yaml_path: Path,
+    steps: int = 40,
+    initial_speed_mps: float = 15.0,
+) -> Dict[str, Any]:
+    """Cross-validate calibrated 14-DOF vehicle + .tir parameters against the compiled C++ engine binary.
+
+    Writes a temporary headless run/engine/rig/sensors config bundle referencing ``yaml_path``
+    and its resolved ``.tir`` file, runs ``gs_sim_nogpu`` (or ``gs_sim_server --backend mock``)
+    with ``--metrics-out``, parses real ``metrics.json`` and per-step ``ego_x`` telemetry, and
+    compares the C++ 14-DOF trajectory against the Python ``FourWheelSimulator``.
+    """
     if not engine_bin.exists():
-        return {"ok": False, "engine_bin": str(engine_bin), "error": "binary not found"}
-    try:
-        proc = subprocess.run(
-            [str(engine_bin), "--help"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
         return {
-            "ok": proc.returncode == 0,
+            "ok": False,
+            "skipped": True,
+            "cross_validation_passed": False,
+            "engine_bin": str(engine_bin),
+            "error": "binary not found",
+        }
+    if not yaml_path.exists():
+        return {
+            "ok": False,
+            "skipped": False,
+            "cross_validation_passed": False,
             "engine_bin": str(engine_bin),
             "config": str(yaml_path),
-            "returncode": proc.returncode,
-            "output_head": (proc.stdout or proc.stderr).splitlines()[:3],
+            "error": "calibration YAML not found",
         }
+
+    try:
+        cfg = load_yaml_file(yaml_path)
+        tir_rel = cfg["vehicle"]["tir_file"]
+        tir_path = (yaml_path.parent / tir_rel) if not os.path.isabs(tir_rel) else Path(tir_rel)
+        tir_path = tir_path.resolve()
+        yaml_abs = yaml_path.resolve()
+        tir = PacejkaTir.from_file(tir_path)
+
+        step_hz = 20
+        step_dt = 1.0 / float(step_hz)
+
+        with tempfile.TemporaryDirectory(prefix="gs_cal_engine_xval_") as tmpdir:
+            tmp = Path(tmpdir)
+            engine_yaml = tmp / "engine.yaml"
+            sensors_yaml = tmp / "sensors.yaml"
+            rig_yaml = tmp / "rig.yaml"
+            run_yaml = tmp / "run.yaml"
+            metrics_path = tmp / "metrics.json"
+
+            engine_yaml.write_text(
+                "schema_version: 1\n"
+                "engine:\n"
+                "  scheduler:\n"
+                "    time_representation: rational\n"
+                "    logical_tick: auto\n"
+                "  simulation:\n"
+                "    collision: true\n"
+                "    state_sampling:\n"
+                "      default_mode: interpolate\n"
+                "      on_unavailable: report_invalid\n"
+                "  sensor_backend: mock\n"
+                "  monitoring:\n"
+                "    enabled: true\n",
+                encoding="utf-8",
+            )
+            sensors_yaml.write_text(
+                "schema_version: 1\n"
+                "sensors:\n"
+                "  chassis:\n"
+                "    type: chassis\n"
+                "    frequency_hz: 100\n"
+                "    phase_s: 0\n"
+                "    measurement: ideal\n"
+                "    fields: all\n",
+                encoding="utf-8",
+            )
+            rig_yaml.write_text(
+                "schema_version: 1\n"
+                "rig:\n"
+                "  ego:\n"
+                "    id: ego\n"
+                "    model: calibrated/four_wheel_14dof\n"
+                f"    calibration_yaml: {json.dumps(str(yaml_abs))}\n"
+                f"    tir_file: {json.dumps(str(tir_path))}\n"
+                f"    speed_mps: {initial_speed_mps:.4f}\n"
+                "    dynamics_hz: 100\n"
+                "  sensor_config: sensors.yaml\n",
+                encoding="utf-8",
+            )
+            run_yaml.write_text(
+                "schema_version: 1\n"
+                "run:\n"
+                "  engine_config: engine.yaml\n"
+                "  rig_config: rig.yaml\n"
+                "  use_case: sil\n"
+                "  scene: builtin/straight_road\n"
+                "  map_package: builtin/straight_road_v1\n"
+                "  time:\n"
+                "    mode: synchronous\n"
+                f"    step_period: {{num: 1, den: {step_hz}}}\n"
+                "    completion: CallbackCompleted\n"
+                "    step_timeout_ms: 5000\n"
+                "  seed: 42\n",
+                encoding="utf-8",
+            )
+
+            cmd = [
+                str(engine_bin),
+                "--config",
+                str(run_yaml),
+                "--backend",
+                "mock",
+                "--steps",
+                str(steps),
+                "--metrics-out",
+                str(metrics_path),
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            model_match = re.search(r"ego_model='([^']+)'", stdout)
+            ego_model = model_match.group(1) if model_match else ""
+
+            step_pattern = re.compile(
+                r"Step\s+(\d+)\s+\[[^\]]+\]\s+samples=(\d+)\s+ego_commits=(\d+)\s+\(total=(\d+)\)\s+ego_x=([-+]?\d+(?:\.\d+)?)m"
+            )
+            cpp_x_by_step: List[float] = []
+            total_ego_commits = 0
+            for m in step_pattern.finditer(stdout):
+                total_ego_commits = int(m.group(4))
+                cpp_x_by_step.append(float(m.group(5)))
+
+            metrics_loaded = False
+            metrics_summary: Dict[str, Any] = {}
+            if metrics_path.is_file():
+                try:
+                    raw_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_metrics, dict):
+                        metrics_loaded = True
+                        metrics_summary = {
+                            "top_level_keys": sorted(raw_metrics.keys()),
+                            "num_entries": len(raw_metrics),
+                        }
+                except Exception as m_exc:
+                    metrics_summary = {"parse_error": str(m_exc)}
+
+        # Run matching Python 14-DOF coast-down simulation from identical initial speed.
+        sim = FourWheelSimulator(cfg, tir, road_mu=0.95)
+        sim.reset(initial_vx=initial_speed_mps)
+        py_x_by_step: List[float] = []
+        for _ in range(steps):
+            pt = sim.step(dt=step_dt, sw_cmd_rad=0.0, throttle_cmd=0.0, brake_cmd=0.0)
+            py_x_by_step.append(pt.x)
+
+        cpp_final_x = cpp_x_by_step[-1] if cpp_x_by_step else 0.0
+        py_final_x = py_x_by_step[-1] if py_x_by_step else 0.0
+        delta_x_m = abs(cpp_final_x - py_final_x)
+        rel_delta_pct = (delta_x_m / max(1e-6, abs(py_final_x))) * 100.0
+
+        n_cmp = min(len(cpp_x_by_step), len(py_x_by_step))
+        if n_cmp > 0:
+            sq_errs = [(cpp_x_by_step[i] - py_x_by_step[i]) ** 2 for i in range(n_cmp)]
+            step_rmse_x_m = math.sqrt(sum(sq_errs) / float(n_cmp))
+        else:
+            step_rmse_x_m = float("inf")
+
+        xval_passed = (
+            proc.returncode == 0
+            and ego_model == "calibrated/four_wheel_14dof"
+            and len(cpp_x_by_step) == steps
+            and total_ego_commits >= steps
+            and metrics_loaded
+            and cpp_final_x > 1.0
+            and rel_delta_pct <= 15.0
+        )
+
+        result: Dict[str, Any] = {
+            "ok": xval_passed,
+            "skipped": False,
+            "cross_validation_passed": xval_passed,
+            "engine_bin": str(engine_bin),
+            "config": str(yaml_abs),
+            "tir_file": str(tir_path),
+            "returncode": proc.returncode,
+            "ego_model": ego_model,
+            "steps_requested": steps,
+            "steps_executed": len(cpp_x_by_step),
+            "total_ego_commits": total_ego_commits,
+            "initial_speed_mps": initial_speed_mps,
+            "cpp_final_ego_x_m": round(cpp_final_x, 4),
+            "py_final_ego_x_m": round(py_final_x, 4),
+            "delta_x_m": round(delta_x_m, 4),
+            "rel_delta_pct": round(rel_delta_pct, 4),
+            "step_rmse_x_m": round(step_rmse_x_m, 4) if math.isfinite(step_rmse_x_m) else None,
+            "metrics_loaded": metrics_loaded,
+            "metrics_summary": metrics_summary,
+        }
+        if proc.returncode != 0:
+            result["stderr_tail"] = stderr.splitlines()[-10:]
+        return result
     except Exception as exc:
-        return {"ok": False, "engine_bin": str(engine_bin), "error": str(exc)}
+        return {
+            "ok": False,
+            "skipped": False,
+            "cross_validation_passed": False,
+            "engine_bin": str(engine_bin),
+            "config": str(yaml_path),
+            "error": str(exc),
+        }
 
 
 # ---------------------------------------------------------------------------

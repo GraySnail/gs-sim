@@ -13,7 +13,7 @@ void PrintUsage() {
         << "Usage:\n"
         << "  asset_compiler --validate-asset <file.glb> [--category <cat>] [--lod <n>] [--no-naming]\n"
         << "  asset_compiler --compile-asset <file.glb> --output <out_dir> [--category <cat>] [--lod <n>] [--no-naming]\n"
-        << "  asset_compiler --package-map <converted_dir> --output <map_out_dir> [--map-id <id>] [--revision <rev>] [--map-version <ver>]\n"
+        << "  asset_compiler --package-map <converted_dir> --output <map_out_dir> [--map-id <id>] [--revision <rev>] [--map-version <ver>] [--asset-library <dir>] [--max-texture-dim <N>]\n"
         << "  asset_compiler --export-slim <complete_map_dir> <slim_out_dir>\n"
         << "  asset_compiler --verify-map <map_dir> [--require-slim]\n";
 }
@@ -32,6 +32,8 @@ int main(int argc, char** argv) {
     std::string map_id;
     std::string revision = "r1";
     std::string map_version = "1.0.0";
+    std::string asset_library_dir;
+    uint32_t max_texture_dim = gs::tools::MapPackageOptions{}.max_texture_dim;
     uint32_t lod_level = 0;
     bool enforce_naming = true;
     bool require_slim = false;
@@ -61,6 +63,10 @@ int main(int argc, char** argv) {
             revision = argv[++i];
         } else if (arg == "--map-version" && i + 1 < argc) {
             map_version = argv[++i];
+        } else if (arg == "--asset-library" && i + 1 < argc) {
+            asset_library_dir = argv[++i];
+        } else if (arg == "--max-texture-dim" && i + 1 < argc) {
+            max_texture_dim = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--no-naming") {
             enforce_naming = false;
         } else if (arg == "--require-slim") {
@@ -126,6 +132,8 @@ int main(int argc, char** argv) {
         opts.map_id = map_id;
         opts.revision = revision;
         opts.map_version = map_version;
+        opts.asset_library_dir = asset_library_dir;
+        opts.max_texture_dim = max_texture_dim;
         auto pr = gs::tools::PackageStandaloneMap(package_map, output_dir, opts);
         if (!pr.ok) {
             std::cerr << "Map packaging failed: " << pr.error << "\n";
@@ -139,6 +147,7 @@ int main(int argc, char** argv) {
             {"deduplicated_asset_count", pr.deduplicated_asset_count},
             {"total_triangles", pr.total_triangles},
             {"packed_texture_count", pr.packed_texture_count},
+            {"asset_library_texture_count", pr.asset_library_texture_count},
         };
         std::cout << out.dump(2) << "\n";
         return 0;

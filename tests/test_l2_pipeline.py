@@ -1058,6 +1058,91 @@ class TestLevel2MapPipeline(unittest.TestCase):
         self.assertEqual(ctx_fail.exception.category, "blender_stage_error")
         self.assertIn("non-ok", str(ctx_fail.exception))
 
+    def test_11_wave2_non_whitebox_props_and_baked_gstex_validation(self) -> None:
+        ws = self.tmp_root / "w2_non_whitebox_ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        xodr_path = ws / "MapW2Rich.xodr"
+        xodr_path.write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="7" name="MapW2Rich" version="1.0"/>
+  <road name="Boulevard" length="160.0" id="1" junction="-1">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="160.0">
+        <line/>
+      </geometry>
+    </planView>
+    <elevationProfile>
+      <elevation s="0.0" a="0.0" b="0.0" c="0.0" d="0.0"/>
+    </elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk" level="false">
+            <width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          </lane>
+          <lane id="1" type="driving" level="false">
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+            <roadMark sOffset="0.0" type="broken solid" color="white" width="0.15"/>
+          </lane>
+        </left>
+        <center>
+          <lane id="0" type="none" level="false">
+            <roadMark sOffset="0.0" type="solid solid" color="yellow" width="0.15"/>
+          </lane>
+        </center>
+        <right>
+          <lane id="-1" type="driving" level="false">
+            <width sOffset="0.0" a="3.5" b="0.0" c="0.0" d="0.0"/>
+            <roadMark sOffset="0.0" type="solid" color="white" width="0.15"/>
+          </lane>
+          <lane id="-2" type="sidewalk" level="false">
+            <width sOffset="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <objects>
+      <object id="101" name="Zebra1" type="crosswalk" s="80.0" t="0.0" zOffset="0.0" hdg="0.0" length="3.5" width="7.0" height="0.02"/>
+      <object id="102" name="StopLine1" type="stopLine" s="75.0" t="-1.75" zOffset="0.0" hdg="0.0" length="0.45" width="3.5" height="0.02"/>
+      <object id="103" name="Lamp1" type="streetLamp" s="40.0" t="-4.8" zOffset="0.0" hdg="0.0" length="0.5" width="0.5" height="6.5"/>
+      <object id="104" name="Guardrail1" type="guardrail" s="45.0" t="4.2" zOffset="0.0" hdg="0.0" length="20.0" width="0.25" height="0.85"/>
+    </objects>
+    <signals>
+      <signal id="201" name="Signal1" s="77.0" t="-4.5" dynamic="yes" orientation="+" zOffset="5.2" type="1000001" subtype="-1"/>
+    </signals>
+  </road>
+</OpenDRIVE>
+""",
+            encoding="utf-8",
+        )
+
+        res = run_level2_build(
+            Level2BuildConfig(
+                map_id="MapW2Rich",
+                xodr_path=xodr_path,
+                workspace_dir=ws / "build",
+                map_seed=42,
+            )
+        )
+        self.assertEqual(res["status"], "passed", f"L2 build failed: {res}")
+
+        full_dir = Path(res["full_package_dir"])
+        slim_dir = Path(res["slim_package_dir"])
+        rn = json.loads((full_dir / "runtime" / "roads" / "road_network.json").read_text(encoding="utf-8"))
+        sv = rn.get("surface_variation", {})
+        self.assertGreaterEqual(sv.get("crosswalk_count", 0), 1)
+        self.assertGreaterEqual(sv.get("stopline_count", 0), 1)
+        self.assertGreaterEqual(sv.get("prop_3d_count", 0), 3)
+
+        # In slim runtime package (where editor/surface_grid.json is stripped), validator MUST
+        # inspect real baked .gstex textures directly instead of falling back to fallback_synthetic!
+        rep_slim = validate_map_directory(slim_dir, write_report=False)
+        self.assertTrue(rep_slim["passed"], f"Slim package validation failed: {rep_slim['defects']}")
+        self.assertEqual(rep_slim["measured"]["surface_grid_source"], "baked_gstex")
+        self.assertIn("gstex_inspection", rep_slim["measured"])
+        self.assertEqual(rep_slim["warnings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

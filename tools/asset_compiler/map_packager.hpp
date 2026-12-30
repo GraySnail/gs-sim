@@ -35,6 +35,7 @@ struct PackedTextureDescriptor {
     std::string source_sha256;
     std::string gstex_path;             // Relative path to encoded BC5/BC7 .gstex binary
     std::string gstex_sha256;           // SHA-256 of the saved .gstex file
+    std::string texture_source = "procedural_fallback";  // "asset_library", "bundled_asset", or "procedural_fallback"
     TextureSemanticRole semantic_role = TextureSemanticRole::kBaseColor;
     TextureCompressionFormat format = TextureCompressionFormat::kBC7_SRGB;
     std::string color_space = "sRGB";  // "sRGB" for color/emissive, "linear" for normal/ORM
@@ -59,6 +60,8 @@ struct MapPackageOptions {
     std::string revision = "r1";
     std::string map_version = "1.0.0";
     std::string acceptance_status = "offline_candidate";
+    std::string asset_library_dir;     // Optional path to asset_library/ (auto-discovered if empty)
+    uint32_t max_texture_dim = 1024;   // Max dimension for real PBR textures (1024=1K default; 2048=2K; 0=native)
 };
 
 struct MapPackageResult {
@@ -71,6 +74,7 @@ struct MapPackageResult {
     size_t total_triangles = 0;
     size_t packed_texture_count = 0;
     size_t gstex_file_count = 0;
+    size_t asset_library_texture_count = 0;
     uint64_t total_gstex_compressed_bytes = 0;
 };
 
