@@ -1102,4 +1102,247 @@ TEST(E2EAcceptanceTest, CheckpointRestoreRoundTripAndCleanReset) {
     EXPECT_GT(app.Now(), RationalTime(0, 1));
 }
 
+// ============================================================================
+// 13. Regression: Bounded Retention Soak Prevents Unbounded RAM Leak (T1-1)
+// ============================================================================
+
+TEST(E2EAcceptanceTest, BoundedRetentionSoakPreventsUnboundedRamLeak) {
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/2);
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "mock";
+    opts.store_mock_camera_payloads = false;
+    opts.max_retained_samples = 32;
+    opts.max_retained_trajectory_points = 64;
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+
+    // 125 steps at 30 Hz (2 cameras @ 30 Hz + chassis @ 100 Hz) produces >650 samples.
+    auto summaries = app.RunSteps(125);
+    ASSERT_EQ(summaries.size(), 125u);
+
+    EXPECT_LE(app.AllDeliveredSamples().size(), 32u)
+        << "Retained delivered samples exceeded configured cap";
+    EXPECT_GT(app.TotalDeliveredSamples(), 500u)
+        << "Monotonic TotalDeliveredSamples counter must track full sample volume";
+    EXPECT_LE(app.EgoTrajectory().size(), 64u)
+        << "Retained Ego trajectory points exceeded configured cap";
+    EXPECT_LE(app.ChassisSamples().size(), 64u)
+        << "Retained chassis samples exceeded configured cap";
+
+    bool saw_camera_record = false;
+    for (const auto& rec : app.AllDeliveredSamples()) {
+        if (rec.sensor_type == SensorType::kCamera) {
+            saw_camera_record = true;
+            EXPECT_TRUE(rec.payload.empty())
+                << "store_mock_camera_payloads=false should avoid allocating synthetic camera byte buffers";
+        }
+    }
+    EXPECT_TRUE(saw_camera_record);
+
+    // Clean Reset must zero monotonic counters and clear bounded rings.
+    ASSERT_EQ(app.Pause(), SimErrorCode::kOk);
+    ASSERT_EQ(app.Reset(), SimErrorCode::kOk);
+    EXPECT_EQ(app.TotalDeliveredSamples(), 0u);
+    EXPECT_TRUE(app.AllDeliveredSamples().empty());
+    EXPECT_TRUE(app.EgoTrajectory().empty());
+    EXPECT_TRUE(app.ChassisSamples().empty());
+}
+
+// ============================================================================
+// 14. Regression: No-GPU Jolt BVH Raycast, CollisionChunkStreamer & 14-DOF Ground
+// ============================================================================
+
+TEST(E2EAcceptanceTest, NoGpuJoltBvhRaycastAndCollisionChunkStreaming) {
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/0);
+    cfg.rig.ego.model = "builtin/four_wheel_14dof";
+    cfg.engine.map_streaming_enabled = true;
+
+    SensorConfig lidar{};
+    lidar.id = "lidar_top";
+    lidar.type = SensorType::kLidar;
+    lidar.frequency_hz = 10.0;
+    lidar.frequency_num = 10;
+    lidar.frequency_den = 1;
+    lidar.rotation_hz = 10.0;
+    lidar.horizontal_fov_deg = 360.0;
+    lidar.measurement = MeasurementMode::kIdeal;
+    cfg.sensors.id_to_index[lidar.id] = cfg.sensors.sensors.size();
+    cfg.sensors.sensors.push_back(lidar);
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "mock";
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+
+    // Single-path discipline: Jolt Physics is the sole physics & no-GPU raycast backend.
+    ASSERT_NE(app.PhysicsBackend(), nullptr);
+    EXPECT_EQ(app.PhysicsBackend()->Kind(), BackendKind::kJoltAdapter);
+    ASSERT_NE(app.JoltPhysics(), nullptr);
+    EXPECT_GT(app.JoltPhysics()->RegisteredProxyCount(), 0u);
+
+    // Async CollisionChunkStreamer must run without Vulkan (no-GPU parity).
+    ASSERT_NE(app.CollisionStreamer(), nullptr);
+
+    // Add a target vehicle ahead of Ego and step so collision streaming + LiDAR + 14-DOF execute.
+    ActorSnapshot target{};
+    target.mesh_id = BuiltinMeshId::kSedanVehicle;
+    target.material = {BuiltinMaterialId::kCarPaint, 1};
+    target.semantic_class_id = SemanticClassId::kVehicle;
+    target.pose = Transform3f{{18.0f, 0.0f, 0.0f}, Quatf::Identity()};
+    target.half_extents = {2.25f, 0.95f, 0.75f};
+    target.is_static = true;
+    app.AddStaticProp("jolt_target_sedan", target, /*enable_collision=*/true);
+
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+    auto summaries = app.RunSteps(5);
+    ASSERT_EQ(summaries.size(), 5u);
+
+    // CollisionChunkStreamer should have mounted at least one streamed static-mesh collider chunk.
+    const auto stream_stats = app.CollisionStreamer()->Stats();
+    EXPECT_GE(stream_stats.active_colliders, 1u);
+
+    // Verify Jolt BVH raycast hits both the road surface downward and the target sedan ahead.
+    RayQuery down_ray{};
+    down_ray.origin = {app.EgoDynamics()->State().pose_enu.translation.x, 0.0f, 2.0f};
+    down_ray.direction = {0.0f, 0.0f, -1.0f};
+    down_ray.t_min = 0.05f;
+    down_ray.t_max = 10.0f;
+    down_ray.layer = RayProxyLayer::kRanging;
+    down_ray.instance_mask = 0xFFu;
+    RayHit road_hit = app.ActiveRaycastBackend().TraceRay(down_ray);
+    ASSERT_TRUE(road_hit.hit);
+    EXPECT_NEAR(road_hit.position.z, 0.0f, 0.15f);
+
+    RayQuery fwd_ray{};
+    fwd_ray.origin = {10.0f, 0.0f, 0.75f};
+    fwd_ray.direction = {1.0f, 0.0f, 0.0f};
+    fwd_ray.t_min = 0.1f;
+    fwd_ray.t_max = 50.0f;
+    fwd_ray.layer = RayProxyLayer::kRanging;
+    fwd_ray.instance_mask = 0xFFu;
+    RayHit target_hit = app.ActiveRaycastBackend().TraceRay(fwd_ray);
+    ASSERT_TRUE(target_hit.hit);
+    EXPECT_GT(target_hit.distance, 4.0f);
+    EXPECT_LT(target_hit.distance, 12.0f);
+
+    // LiDAR must complete at least one scan with real hits via Jolt BVH.
+    ASSERT_FALSE(app.LidarScans().empty());
+    EXPECT_GT(app.LidarScans().back().points.size(), 0u);
+
+    // 14-DOF Ego terrain query must keep vehicle grounded cleanly near z = 0.
+    const float ego_z = app.EgoDynamics()->State().pose_enu.translation.z;
+    EXPECT_NEAR(ego_z, 0.0f, 0.25f);
+}
+
+// ============================================================================
+// 15. Regression: Dynamic Traffic Signal Phase Sync Propagates to Visual State
+// ============================================================================
+
+TEST(E2EAcceptanceTest, DynamicTrafficSignalPhaseSyncPropagatesToVisualState) {
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/0);
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "mock";
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+    ASSERT_FALSE(app.ActiveTrafficSignalId().empty());
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+
+    // Initial phase from default cyclic signal at t=0 is Green.
+    app.Step();
+    EXPECT_EQ(app.ActiveTrafficSignalPhase(), SignalPhase::kGreen);
+    const uint32_t green_mesh = app.ActiveTrafficSignalMeshId();
+
+    // Override to Yellow effective now and verify live sync updates phase & visual gantry mesh ID.
+    app.Road().MutableSignals().SetScenarioOverride(
+        app.ActiveTrafficSignalId(), SignalPhase::kYellow, app.Now());
+    app.Step();
+    EXPECT_EQ(app.ActiveTrafficSignalPhase(), SignalPhase::kYellow);
+    const uint32_t yellow_mesh = app.ActiveTrafficSignalMeshId();
+    EXPECT_NE(yellow_mesh, green_mesh);
+
+    // Override to Red effective now and verify distinct Red gantry mesh ID.
+    app.Road().MutableSignals().SetScenarioOverride(
+        app.ActiveTrafficSignalId(), SignalPhase::kRed, app.Now());
+    app.Step();
+    EXPECT_EQ(app.ActiveTrafficSignalPhase(), SignalPhase::kRed);
+    const uint32_t red_mesh = app.ActiveTrafficSignalMeshId();
+    EXPECT_NE(red_mesh, green_mesh);
+    EXPECT_NE(red_mesh, yellow_mesh);
+
+    // Override to Off effective now and verify distinct Off gantry mesh ID.
+    app.Road().MutableSignals().SetScenarioOverride(
+        app.ActiveTrafficSignalId(), SignalPhase::kOff, app.Now());
+    app.Step();
+    EXPECT_EQ(app.ActiveTrafficSignalPhase(), SignalPhase::kOff);
+    const uint32_t off_mesh = app.ActiveTrafficSignalMeshId();
+    EXPECT_NE(off_mesh, green_mesh);
+    EXPECT_NE(off_mesh, red_mesh);
+}
+
+// ============================================================================
+// 16. Regression: Rolling Shutter Unit Contract & Motion Blur CameraView Wiring
+// ============================================================================
+
+TEST(E2EAcceptanceTest, RollingShutterAndMotionBlurCameraViewUnitContract) {
+#ifndef GS_ENABLE_VULKAN
+    GTEST_SKIP() << "Built without GS_ENABLE_VULKAN; PhotorealCameraView inspection skipped.";
+#else
+    EffectiveConfig cfg = BuildCutInConfig(SteppingMode::kSynchronous, /*num_cameras=*/2);
+    // Camera 0 ("front"): per-row readout time = 15 us (1.5e-5 s/row) -> at 180 rows => 2.7 ms frame readout.
+    for (auto& sc : cfg.sensors.sensors) {
+        if (sc.id == "front") {
+            sc.enable_rolling_shutter = true;
+            sc.row_readout_time_s = 1.5e-5;
+        } else if (sc.id == "cam_1") {
+            // Camera 1 ("cam_1"): legacy total frame readout = 15 ms (0.015 s) -> must NOT be multiplied by height!
+            sc.enable_rolling_shutter = true;
+            sc.row_readout_time_s = 0.015;
+        }
+    }
+
+    SimEngineAppOptions opts{};
+    opts.backend_override = "mock";
+    opts.render_scale = 0.1666667f;  // 1080 * 0.1666667 = 180 px height
+    opts.enable_motion_blur = true;
+    opts.exposure_time_s = 0.008f;
+
+    SimEngineApp app(opts);
+    ASSERT_EQ(app.InitializeWithConfig(cfg), SimErrorCode::kOk);
+    ASSERT_EQ(app.Start(), SimErrorCode::kOk);
+    app.RunSteps(2);
+
+    const RationalTime t = app.Now();
+
+    auto front_view = app.InspectPhotorealCameraView("front", t);
+    ASSERT_TRUE(front_view.has_value());
+    EXPECT_TRUE(front_view->shutter.enable_rolling_shutter);
+    EXPECT_TRUE(front_view->shutter.enable_motion_blur);
+    EXPECT_NEAR(front_view->shutter.exposure_time_s, 0.008f, 1e-5f);
+    EXPECT_NEAR(front_view->shutter.row_readout_time_s, 1.5e-5f, 1e-7f);
+    const float expected_front_frame_readout =
+        1.5e-5f * static_cast<float>(front_view->height);
+    EXPECT_NEAR(front_view->shutter.frame_readout_time_s, expected_front_frame_readout, 1e-5f);
+    // Ego travels +X at 12 m/s, so t_world_cam_end.x must advance by v * (frame_readout + exposure).
+    const float front_dx =
+        front_view->shutter.t_world_cam_end.translation.x - front_view->t_world_cam.translation.x;
+    EXPECT_NEAR(front_dx, 12.0f * (expected_front_frame_readout + 0.008f), 0.01f);
+
+    auto cam1_view = app.InspectPhotorealCameraView("cam_1", t);
+    ASSERT_TRUE(cam1_view.has_value());
+    EXPECT_TRUE(cam1_view->shutter.enable_rolling_shutter);
+    // Legacy 0.015 s must be interpreted as total frame readout (~15 ms), NEVER 0.015 * height!
+    EXPECT_NEAR(cam1_view->shutter.frame_readout_time_s, 0.015f, 1e-5f);
+    EXPECT_LT(cam1_view->shutter.frame_readout_time_s, 0.05f);
+    EXPECT_NEAR(cam1_view->shutter.row_readout_time_s,
+                0.015f / static_cast<float>(cam1_view->height), 1e-6f);
+#endif
+}
+
+
 

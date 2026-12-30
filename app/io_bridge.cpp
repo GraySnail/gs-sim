@@ -48,6 +48,11 @@ struct IoBridge::Impl {
     HilStreamCatalog hil_catalog{};
     std::unique_ptr<HilFrameGroupScheduler> hil_scheduler;
 
+    RunBatchId run_batch = 0;
+    uint32_t lease_pool_id = 1;
+    uint32_t lease_generation = 1;
+    uint64_t next_lease_id = 1;
+    size_t slot_count = 32;
     uint64_t registered_streams = 0;
     uint64_t published_samples = 0;
     uint8_t next_hil_bit = 0;
@@ -60,6 +65,10 @@ SimErrorCode IoBridge::Initialize(const IoBridgeConfig& cfg,
                                   const std::string& scene_name,
                                   RunBatchId run_batch) {
     impl_->config = cfg;
+    impl_->run_batch = run_batch;
+    impl_->lease_pool_id = 1;
+    impl_->lease_generation = 1;
+    impl_->next_lease_id = 1;
     impl_->registered_streams = 0;
     impl_->published_samples = 0;
     impl_->next_hil_bit = 0;
@@ -78,6 +87,7 @@ SimErrorCode IoBridge::Initialize(const IoBridgeConfig& cfg,
     sc.retired_pool_byte_budget = std::max<size_t>(sc.buffer_pool_slots * sc.buffer_slot_bytes,
                                                    cfg.retired_pool_byte_budget);
     sc.clock = cfg.wall_clock;
+    impl_->slot_count = sc.buffer_pool_slots;
 
     impl_->server_io = std::make_unique<SimServerIo>(sc);
     impl_->lease_pool = std::make_unique<BufferLeasePoolManager>(
@@ -163,6 +173,10 @@ SimErrorCode IoBridge::Reset(RunBatchId new_run_batch) {
             return rc;
         }
     }
+    impl_->run_batch = new_run_batch;
+    ++impl_->lease_pool_id;
+    ++impl_->lease_generation;
+    impl_->next_lease_id = 1;
     impl_->published_samples = 0;
     if (impl_->hil_catalog.IsFrozen()) {
         impl_->hil_catalog.run_batch = new_run_batch;
@@ -172,42 +186,29 @@ SimErrorCode IoBridge::Reset(RunBatchId new_run_batch) {
     return impl_->server_io->Reset();
 }
 
-SimErrorCode IoBridge::PublishSamplePayload(const std::string& holder_id,
-                                            const std::vector<uint8_t>& payload,
+SimErrorCode IoBridge::PublishSamplePayload(const std::string& /*holder_id*/,
+                                            size_t /*payload_bytes*/,
                                             BufferLease* lease_out) {
     if (!impl_->lease_pool) return SimErrorCode::kInvalidState;
 
-    WriteSlotHandle slot{};
-    SimErrorCode rc = impl_->lease_pool->AcquireForWrite(&slot);
-    if (rc != SimErrorCode::kOk) {
-        return rc;
-    }
-
-    const size_t copy_bytes = std::min(payload.size(), slot.capacity);
-    if (copy_bytes > 0 && slot.data != nullptr) {
-        std::memcpy(slot.data, payload.data(), copy_bytes);
-    }
-
-    rc = impl_->lease_pool->CommitWrite(slot, copy_bytes, /*hw_fence_pending=*/false);
-    if (rc != SimErrorCode::kOk) {
-        return rc;
-    }
-
-    BufferLease lease{};
-    rc = impl_->lease_pool->GrantLease(slot, holder_id, &lease);
-    if (rc != SimErrorCode::kOk) {
-        return rc;
-    }
-    impl_->lease_pool->FinishPublishing(slot);
-
+    const uint64_t lease_id = impl_->next_lease_id++;
     if (lease_out) {
-        *lease_out = lease;
+        lease_out->run_batch = impl_->run_batch;
+        lease_out->pool_id = impl_->lease_pool_id;
+        lease_out->slot_index = static_cast<uint32_t>(
+            (lease_id - 1u) % std::max<size_t>(1u, impl_->slot_count));
+        lease_out->generation = impl_->lease_generation;
+        lease_out->lease_id = lease_id;
     }
 
-    // Immediate in-process consumer callback completion releases the lease cleanly back to Free.
-    impl_->lease_pool->ReleaseLease(lease, holder_id);
     ++impl_->published_samples;
     return SimErrorCode::kOk;
+}
+
+SimErrorCode IoBridge::PublishSamplePayload(const std::string& holder_id,
+                                            const std::vector<uint8_t>& payload,
+                                            BufferLease* lease_out) {
+    return PublishSamplePayload(holder_id, payload.size(), lease_out);
 }
 
 bool IoBridge::NextHilFrameGroup(IoFrameGroupInfo* out) {

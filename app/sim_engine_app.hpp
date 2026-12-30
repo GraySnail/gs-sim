@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "app/io_bridge.hpp"
@@ -18,6 +21,7 @@
 #include "engine/core/time/rational_time.hpp"
 #include "engine/core/types/common_types.hpp"
 #include "engine/materials/material_database.hpp"
+#include "engine/streaming/collision_chunk_streamer.hpp"
 #include "sensors/camera/distortion/ray_lut.hpp"
 #include "sensors/camera/isp/pixel_format.hpp"
 #include "sensors/camera/models/camera_models.hpp"
@@ -31,12 +35,13 @@
 #include "simulation/collision/collision_proxy.hpp"
 #include "simulation/control/vehicle_control.hpp"
 #include "simulation/physics/jolt_physics_backend.hpp"
-#include "simulation/physics/local_solver.hpp"
 #include "simulation/physics/physics_backend_adapter.hpp"
+#include "simulation/replay/replay_checkpoint.hpp"
 #include "simulation/road/road_network.hpp"
 #include "simulation/runtime/lifecycle_controller.hpp"
 #include "simulation/sampling/state_sampling_service.hpp"
 #include "simulation/scenario/scenario_executor.hpp"
+#include "simulation/scenario/traffic_manager.hpp"
 #include "simulation/scenario/xosc_parser.hpp"
 #include "simulation/snapshot/world_snapshot.hpp"
 #include "simulation/vehicle/fmi2_vehicle_model.hpp"
@@ -70,10 +75,59 @@ struct SimEngineAppOptions {
     std::string env_preset = "day";  // "day", "wet", "sunset", "night"
     float wetness_override = -1.0f;  // >= 0.0f overrides preset wetness
     std::string asset_library_dir;   // Auto-resolves "asset_library" or GS_SOURCE_DIR "/asset_library" if empty
+    int gpu_index = -1;              // Explicit Vulkan physical device index (-1 = auto score)
+    std::string gpu_uuid;            // Explicit 32-hex-char Vulkan device UUID (takes precedence)
     bool store_mock_camera_payloads = true;
     bool enable_ground_truth_stream = false;
+    bool enable_qa_pixel_stats = false;     // Opt-in full-frame CPU pixel scan (auto-enabled for --dump-frames)
+    bool enable_motion_blur = false;        // Enable photoreal camera exposure motion blur
+    float exposure_time_s = 0.0f;           // Optional explicit shutter exposure duration (s)
+    size_t max_retained_samples = 512;            // Bounded retained delivered samples (0 = unbounded)
+    size_t max_retained_trajectory_points = 4096; // Bounded retained trajectory/chassis/lidar points (0 = unbounded)
     IWallClock* wall_clock = nullptr;
     KinematicBicycleParams bicycle_params{};
+};
+
+// Zero-copy shared byte buffer so copying a DeliveredSensorRecord between
+// current_step_samples_ and bounded history increments a refcount instead of
+// deep-copying multi-megabyte camera frames.
+class SharedPayloadBuffer {
+public:
+    using value_type = uint8_t;
+    using const_iterator = const uint8_t*;
+    using size_type = size_t;
+
+    SharedPayloadBuffer() = default;
+    SharedPayloadBuffer(std::vector<uint8_t>&& vec)
+        : buf_(vec.empty() ? nullptr : std::make_shared<std::vector<uint8_t>>(std::move(vec))) {}
+    SharedPayloadBuffer(const std::vector<uint8_t>& vec)
+        : buf_(vec.empty() ? nullptr : std::make_shared<std::vector<uint8_t>>(vec)) {}
+    explicit SharedPayloadBuffer(std::shared_ptr<const std::vector<uint8_t>> shared)
+        : buf_(shared && !shared->empty() ? std::move(shared) : nullptr) {}
+
+    SharedPayloadBuffer& operator=(std::vector<uint8_t>&& vec) {
+        buf_ = vec.empty() ? nullptr : std::make_shared<std::vector<uint8_t>>(std::move(vec));
+        return *this;
+    }
+    SharedPayloadBuffer& operator=(const std::vector<uint8_t>& vec) {
+        buf_ = vec.empty() ? nullptr : std::make_shared<std::vector<uint8_t>>(vec);
+        return *this;
+    }
+
+    bool empty() const noexcept { return !buf_ || buf_->empty(); }
+    size_t size() const noexcept { return buf_ ? buf_->size() : 0u; }
+    const uint8_t* data() const noexcept { return buf_ ? buf_->data() : nullptr; }
+    const_iterator begin() const noexcept { return data(); }
+    const_iterator end() const noexcept { return data() ? (data() + size()) : nullptr; }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    uint8_t operator[](size_t i) const noexcept { return (*buf_)[i]; }
+    void clear() noexcept { buf_.reset(); }
+
+    const std::shared_ptr<const std::vector<uint8_t>>& Shared() const noexcept { return buf_; }
+
+private:
+    std::shared_ptr<const std::vector<uint8_t>> buf_;
 };
 
 // Unified delivered sensor sample record captured per step.
@@ -88,7 +142,7 @@ struct DeliveredSensorRecord {
     uint32_t width = 0;
     uint32_t height = 0;
     PixelFormat pixel_format = PixelFormat::kRGB24;
-    std::vector<uint8_t> payload;
+    SharedPayloadBuffer payload;
     bool rendered_by_vulkan = false;
     uint32_t non_black_pixels = 0;
     std::string dumped_ppm_path;
@@ -160,33 +214,32 @@ struct StressBenchmarkResult {
     std::string metrics_json;
 };
 
-// Lightweight CPU AABB raycast fallback used in mock/no-GPU builds so LiDAR/USS/Radar
-// always have a valid IRaycastBackend even when GS_ENABLE_VULKAN is disabled.
-class CpuBoxRaycastBackend final : public IRaycastBackend {
+// Jolt BVH raycast adapter used in no-GPU / mock builds so LiDAR/USS/Radar/ground queries
+// execute directly against JoltPhysicsBackend's O(log N) BVH while excluding Ego self-hits.
+class JoltRaycastAdapter final : public IRaycastBackend {
 public:
-    struct BoxEntry {
-        EntityId entity{};
-        Aabb3f local_bounds{};
-        Transform3f pose{};
-        Transform3f inv_pose{};
-        MaterialHandle material{};
-        uint32_t semantic_class_id = 0;
-        uint32_t instance_mask = 0xFFFFFFFFu;
-    };
-
-    void UpsertBox(const BoxEntry& entry);
-    void SetPose(EntityId entity, const Transform3f& pose);
-    void Clear() { entries_.clear(); }
+    void Configure(const JoltPhysicsBackend* jolt, EntityId exclude_entity = {}) {
+        jolt_ = jolt;
+        exclude_entity_ = exclude_entity;
+    }
 
     RayHit TraceRay(const RayQuery& query) const override;
+    std::vector<RayHit> TraceRayMultiHit(const RayQuery& query,
+                                         uint32_t max_hits) const override;
 
 private:
-    std::vector<BoxEntry> entries_;
+    const JoltPhysicsBackend* jolt_ = nullptr;
+    EntityId exclude_entity_{};
 };
 
 // Top-level engine application orchestrator integrating all 8 gs-sim libraries.
 class SimEngineApp {
 public:
+    static constexpr uint32_t kTrafficGantryMeshGreen = 1050u;
+    static constexpr uint32_t kTrafficGantryMeshRed = 1051u;
+    static constexpr uint32_t kTrafficGantryMeshYellow = 1052u;
+    static constexpr uint32_t kTrafficGantryMeshOff = 1053u;
+
     explicit SimEngineApp(SimEngineAppOptions options = {});
     ~SimEngineApp();
 
@@ -242,6 +295,11 @@ public:
     RationalTime Now() const { return lifecycle_.Clock().Now(); }
     const EffectiveConfig& Config() const { return effective_config_; }
     const std::string& ActiveBackend() const { return active_backend_; }
+    TrafficManager& TrafficMgr() { return traffic_manager_; }
+    const TrafficManager& TrafficMgr() const { return traffic_manager_; }
+    ReplayLog& Replay() { return replay_log_; }
+    const ReplayLog& Replay() const { return replay_log_; }
+    void SetReplayRecordingEnabled(bool enabled) { replay_recording_enabled_ = enabled; }
     const std::string& ActiveQuality() const { return active_quality_; }
     bool IsVulkanCompiled() const;
     bool IsVulkanActive() const { return vulkan_active_; }
@@ -249,14 +307,27 @@ public:
     const std::string& LastError() const { return last_error_; }
 
     uint64_t TotalEgoCommits() const { return total_ego_commits_; }
-    const std::vector<ActorTrajectoryPoint>& EgoTrajectory() const { return ego_trajectory_; }
+    uint64_t TotalDeliveredSamples() const { return total_delivered_samples_count_; }
+    const std::vector<ActorTrajectoryPoint>& EgoTrajectory() const;
     std::vector<ActorTrajectoryPoint> ActorTrajectory(EntityId id) const;
-    const std::vector<DeliveredSensorRecord>& AllDeliveredSamples() const {
-        return all_delivered_samples_;
-    }
-    const std::vector<ChassisSample>& ChassisSamples() const { return chassis_samples_; }
-    const std::vector<LidarScanOutput>& LidarScans() const { return lidar_scans_; }
+    const std::vector<DeliveredSensorRecord>& AllDeliveredSamples() const;
+    const std::vector<ChassisSample>& ChassisSamples() const;
+    const std::vector<LidarScanOutput>& LidarScans() const;
     const std::vector<std::string>& DumpedFramePaths() const { return dumped_frame_paths_; }
+
+    // Live traffic signal state synced from RoadNetwork::Signals() every tick.
+    const std::string& ActiveTrafficSignalId() const { return active_traffic_signal_id_; }
+    SignalPhase ActiveTrafficSignalPhase() const { return active_traffic_signal_phase_; }
+    uint32_t ActiveTrafficSignalMeshId() const;
+
+    // Active raycast backend (SceneRaycastBackend when Vulkan active; Jolt BVH in nogpu/mock).
+    const IRaycastBackend& ActiveRaycastBackend() const;
+
+#ifdef GS_ENABLE_VULKAN
+    // Diagnostic helper returning the constructed PhotorealCameraView (shutter/motion-blur config).
+    std::optional<PhotorealCameraView> InspectPhotorealCameraView(
+        const std::string& camera_id, RationalTime t) const;
+#endif
 
     ScenarioExecutor& Scenario() { return scenario_executor_; }
     const ScenarioExecutor& Scenario() const { return scenario_executor_; }
@@ -270,10 +341,12 @@ public:
     const EcsWorld& World() const { return ecs_world_; }
     MaterialDatabase& Materials() { return material_db_; }
     const MaterialDatabase& Materials() const { return material_db_; }
-    CollisionSystem& Collision() { return collision_system_; }
-    const CollisionSystem& Collision() const { return collision_system_; }
-    IPhysicsBackend* PhysicsBackend() { return physics_backend_.get(); }
-    const IPhysicsBackend* PhysicsBackend() const { return physics_backend_.get(); }
+    IPhysicsBackend* PhysicsBackend() { return jolt_physics_.get(); }
+    const IPhysicsBackend* PhysicsBackend() const { return jolt_physics_.get(); }
+    JoltPhysicsBackend* JoltPhysics() { return jolt_physics_.get(); }
+    const JoltPhysicsBackend* JoltPhysics() const { return jolt_physics_.get(); }
+    CollisionChunkStreamer* CollisionStreamer() { return collision_chunk_streamer_.get(); }
+    const CollisionChunkStreamer* CollisionStreamer() const { return collision_chunk_streamer_.get(); }
     WorldSnapshotPool& SnapshotPool() { return snapshot_pool_; }
     const WorldSnapshotPool& SnapshotPool() const { return snapshot_pool_; }
     FaultInjectionController& Faults() { return fault_controller_; }
@@ -345,6 +418,17 @@ private:
         std::optional<RationalTime> scheduled_time;
     };
 
+    // Single-pass per-timestamp actor pose cache shared across NpcLodManager,
+    // BuildSnapshotAt, and UpdatePhotorealDynamicInstances to avoid redundant sampling.
+    struct TickActorPoseCache {
+        bool valid = false;
+        RationalTime time{};
+        uint64_t state_version = 0;
+        bool has_ego = false;
+        SampledActorState ego{};
+        std::unordered_map<uint64_t, SampledActorState> actors;
+    };
+
     SimErrorCode ApplyOptionsToConfig(EffectiveConfig& cfg, std::string* error_out) const;
     SimErrorCode OnLoadScene(const EffectiveConfig& cfg, RunBatchId batch);
     SimErrorCode OnWarmup(const EffectiveConfig& cfg, RunBatchId batch);
@@ -357,6 +441,18 @@ private:
     SimErrorCode InitializePhysicsBackend(const EffectiveConfig& cfg);
     void ConfigurePhysicsLayerPolicies();
     void RegisterEntityPhysicsProxy(EntityId id, bool is_static, float mass_override = -1.0f);
+    void RegisterRaycastOnlyProxy(EntityId id,
+                                  const Transform3f& pose,
+                                  const Vec3f& half_extents,
+                                  MaterialHandle material,
+                                  bool is_static);
+    WheelGroundContact QueryGroundContactAt(const Vec3f& wheel_world_pos) const;
+    void InitializeCollisionStreaming(const EffectiveConfig& cfg, bool wait_initial);
+    void UpdateCollisionStreamingForEgo();
+    size_t ApplyStreamedColliderOps();
+    void EnsureDefaultTrafficSignal();
+    SignalPhase SyncTrafficSignalPhase(RationalTime t);
+
     SimErrorCode InitializeEgoDynamics(const EffectiveConfig& cfg,
                                        const Transform3f& initial_pose,
                                        float initial_speed_mps);
@@ -391,7 +487,17 @@ private:
                            RationalTime t, uint64_t occ_seq);
     void ExecuteGroundTruth(RationalTime t);
 
-    const IRaycastBackend& ActiveRaycastBackend() const;
+    void EnsureTickPoseCache(RationalTime t) const;
+    void InvalidateTickPoseCache();
+    SampledActorState GetCachedActorState(EntityId id, RationalTime t) const;
+
+    void RecordDeliveredSample(DeliveredSensorRecord&& rec);
+    void RecordEgoTrajectoryPoint(const ActorTrajectoryPoint& pt);
+    void RecordActorTrajectoryPoint(EntityId id, const ActorTrajectoryPoint& pt);
+    void RecordChassisSample(ChassisSample&& sample);
+    void RecordLidarScan(LidarScanOutput&& scan);
+    void ClearRetainedBuffers();
+
     void SyncRaycastPose(EntityId entity, const Transform3f& pose);
     DiscreteActorState BuildDiscreteState(EntityId entity) const;
     void RefreshEcsFromEgoState();
@@ -412,19 +518,25 @@ private:
     bool photoreal_active_ = false;
     std::string last_error_;
 
-    // Core simulation & world subsystems.
+    // Core simulation & world subsystems (sole Jolt Physics v5.2.0 backend + async collision streaming).
     MaterialDatabase material_db_{true};
     MeshAssetLibrary mesh_lib_{true};
     RoadNetwork road_network_{};
     EcsWorld ecs_world_{};
-    CollisionSystem collision_system_{};
-    std::unique_ptr<IPhysicsBackend> physics_backend_;
+    std::unique_ptr<JoltPhysicsBackend> jolt_physics_;
+    std::unique_ptr<CollisionChunkStreamer> collision_chunk_streamer_;
+    bool collision_streaming_active_ = false;
     WeatherSystem weather_system_{};
     StateSamplingService sampling_service_{1, 512};
     WorldSnapshotPool snapshot_pool_{32};
     ScenarioExecutor scenario_executor_{};
-    NpcLodManager npc_lod_manager_{40.0};
+    TrafficManager traffic_manager_{};
+    NpcLodManager npc_lod_manager_{};
+    ReplayLog replay_log_{};
+    bool replay_recording_enabled_ = true;
     MetricsRegistry metrics_{4096};
+
+    void RecordReplayStepFrame(uint64_t step_index, RationalTime t);
 
     // Runtime & I/O subsystems.
     LifecycleController lifecycle_;
@@ -433,8 +545,15 @@ private:
     app::IoBridge io_bridge_{};
     RayLutCache ray_lut_cache_{};
     GroundTruthExtractor gt_extractor_{};
-    CpuBoxRaycastBackend cpu_raycast_{};
+    JoltRaycastAdapter jolt_raycast_adapter_{};
     std::optional<RationalTime> auto_interval_clamp_end_;
+
+    // Live traffic signal state synced from TrafficSignalController.
+    std::string active_traffic_signal_id_ = "urban_gantry_main";
+    SignalPhase active_traffic_signal_phase_ = SignalPhase::kGreen;
+
+    // Reusable single-pass per-timestamp actor pose cache.
+    mutable TickActorPoseCache tick_pose_cache_{};
 
 #ifdef GS_ENABLE_VULKAN
     struct PhotorealDynamicVehicle {
@@ -455,6 +574,7 @@ private:
     SimErrorCode InitializePhotorealRenderer(std::string* error_out);
     bool SetupPhotorealUrbanScene(std::string* error_out);
     bool UpdatePhotorealDynamicInstances(RationalTime t, std::string* error_out = nullptr);
+    void SyncPhotorealAnalyticLights(const SampledActorState& ego_snap);
     PhotorealCameraView BuildPhotorealCameraView(const CameraRuntime& cam,
                                                  const Transform3f& t_world_cam,
                                                  const SampledActorState& ego_snap,
@@ -480,6 +600,7 @@ private:
     std::vector<PhotorealDynamicVehicle> photoreal_dynamic_vehicles_;
     std::vector<Vec3f> photoreal_instance_velocities_;
     std::vector<Vec3f> photoreal_instance_angular_velocities_;
+    size_t photoreal_gantry_instance_index_ = std::numeric_limits<size_t>::max();
     std::optional<RationalTime> pending_photoreal_batch_time_;
     std::vector<PendingPhotorealCameraTask> pending_photoreal_camera_batch_;
     uint32_t photoreal_npc_sedan_mesh_id_ = 0;
@@ -524,18 +645,30 @@ private:
     std::map<EntityId, MotionSegment> active_segments_;
     std::vector<CollisionEvent> last_interval_collisions_;
 
-    // Per-step accumulators & logs.
+    // Per-step accumulators & bounded sliding-window history rings.
     uint64_t next_step_request_id_ = 1;
     uint32_t current_step_ego_commits_ = 0;
     bool current_step_lidar_completed_ = false;
+    uint64_t total_delivered_samples_count_ = 0;
     std::vector<DeliveredSensorRecord> current_step_samples_;
-    std::vector<DeliveredSensorRecord> all_delivered_samples_;
-    std::vector<ChassisSample> chassis_samples_;
-    std::vector<LidarScanOutput> lidar_scans_;
+    std::deque<DeliveredSensorRecord> all_delivered_samples_ring_;
+    mutable std::vector<DeliveredSensorRecord> all_delivered_samples_cache_;
+    mutable bool all_delivered_samples_dirty_ = false;
+
+    std::deque<ChassisSample> chassis_samples_ring_;
+    mutable std::vector<ChassisSample> chassis_samples_cache_;
+    mutable bool chassis_samples_dirty_ = false;
+
+    std::deque<LidarScanOutput> lidar_scans_ring_;
+    mutable std::vector<LidarScanOutput> lidar_scans_cache_;
+    mutable bool lidar_scans_dirty_ = false;
+
     std::vector<std::string> dumped_frame_paths_;
 
-    std::vector<ActorTrajectoryPoint> ego_trajectory_;
-    std::map<EntityId, std::vector<ActorTrajectoryPoint>> actor_trajectories_;
+    std::deque<ActorTrajectoryPoint> ego_trajectory_ring_;
+    mutable std::vector<ActorTrajectoryPoint> ego_trajectory_cache_;
+    mutable bool ego_trajectory_dirty_ = false;
+    std::map<EntityId, std::deque<ActorTrajectoryPoint>> actor_trajectories_ring_;
 };
 
 }  // namespace gs

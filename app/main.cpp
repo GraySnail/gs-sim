@@ -26,6 +26,8 @@ void PrintUsage(const char* prog_name) {
               << "  --config <path>              Path to run.yaml (e.g. docs/examples/run.yaml)\n"
               << "  --steps <N>                  Number of simulation steps to run (default: 3)\n"
               << "  --backend <mock|vulkan>      Override sensor backend\n"
+              << "  --gpu-index <N>              Select Vulkan physical device index (-1 = auto)\n"
+              << "  --gpu-uuid <UUID>            Select Vulkan physical device by UUID (32 hex chars or dashed UUID)\n"
               << "  --quality <fast|photoreal>   Vulkan render quality (default: fast)\n"
               << "  --rt-spp <N>                 Path-tracing samples per pixel for photoreal (default: 8)\n"
               << "  --preset <day|wet|sunset|night>\n"
@@ -38,6 +40,9 @@ void PrintUsage(const char* prog_name) {
               << "  --dump-frames <dir>          Dump rendered Vulkan camera frames as PPM files\n"
               << "  --dump-lidar <dir>           Dump completed LiDAR scans as .pcd point clouds\n"
               << "  --render-scale <float>       Camera resolution scale factor (default: 1.0)\n"
+              << "  --max-retained-samples <N>   Max retained delivered samples in RAM (default: 512, 0 = unbounded)\n"
+              << "  --no-mock-camera-payloads    Skip allocating synthetic camera byte buffers in mock/nogpu mode\n"
+              << "  --qa-pixel-stats             Enable full-frame CPU non-black pixel QA scan on camera frames\n"
               << "  --metrics-out <path>         Export MetricsRegistry JSON summary to file\n"
               << "  --benchmark-stress           Run built-in 1 km x 1 km stress benchmark\n"
               << "  --serve-uds <socket_path>    Run cross-process IPC server on Linux AF_UNIX socket\n"
@@ -68,6 +73,8 @@ int main(int argc, char** argv) {
     std::string config_path;
     uint32_t num_steps = 3;
     std::string backend_override;
+    int gpu_index = -1;
+    std::string gpu_uuid;
     std::string quality = "fast";
     uint32_t rt_spp = 8;
     std::string env_preset = "day";
@@ -77,6 +84,9 @@ int main(int argc, char** argv) {
     std::string dump_frames_dir;
     std::string dump_lidar_dir;
     float render_scale = 1.0f;
+    size_t max_retained_samples = 512;
+    bool store_mock_camera_payloads = true;
+    bool enable_qa_pixel_stats = false;
     std::string metrics_out_path;
     bool run_stress = false;
     std::string serve_uds_path;
@@ -114,6 +124,20 @@ int main(int argc, char** argv) {
             const char* v = require_val(arg);
             if (!v) return 2;
             backend_override = v;
+        } else if (arg == "--gpu-index") {
+            const char* v = require_val(arg);
+            if (!v) return 2;
+            char* end = nullptr;
+            long idx = std::strtol(v, &end, 10);
+            if (!end || *end != '\0' || idx < -1) {
+                std::cerr << "Error: --gpu-index must be an integer >= -1\n";
+                return 2;
+            }
+            gpu_index = static_cast<int>(idx);
+        } else if (arg == "--gpu-uuid") {
+            const char* v = require_val(arg);
+            if (!v) return 2;
+            gpu_uuid = v;
         } else if (arg == "--quality") {
             const char* v = require_val(arg);
             if (!v) return 2;
@@ -175,6 +199,20 @@ int main(int argc, char** argv) {
                 std::cerr << "Error: --render-scale must be > 0\n";
                 return 2;
             }
+        } else if (arg == "--max-retained-samples") {
+            const char* v = require_val(arg);
+            if (!v) return 2;
+            char* end = nullptr;
+            long n = std::strtol(v, &end, 10);
+            if (!end || *end != '\0' || n < 0) {
+                std::cerr << "Error: --max-retained-samples must be >= 0\n";
+                return 2;
+            }
+            max_retained_samples = static_cast<size_t>(n);
+        } else if (arg == "--no-mock-camera-payloads") {
+            store_mock_camera_payloads = false;
+        } else if (arg == "--qa-pixel-stats") {
+            enable_qa_pixel_stats = true;
         } else if (arg == "--metrics-out") {
             const char* v = require_val(arg);
             if (!v) return 2;
@@ -230,6 +268,8 @@ int main(int argc, char** argv) {
         scfg.max_sessions = max_sessions;
         scfg.initial_config_path = config_path;
         scfg.app_options.backend_override = backend_override;
+        scfg.app_options.gpu_index = gpu_index;
+        scfg.app_options.gpu_uuid = gpu_uuid;
         scfg.app_options.quality = quality;
         scfg.app_options.rt_spp = rt_spp;
         scfg.app_options.env_preset = env_preset;
@@ -238,6 +278,9 @@ int main(int argc, char** argv) {
         scfg.app_options.render_scale = render_scale;
         scfg.app_options.dump_frames_dir = dump_frames_dir;
         scfg.app_options.dump_lidar_dir = dump_lidar_dir;
+        scfg.app_options.max_retained_samples = max_retained_samples;
+        scfg.app_options.store_mock_camera_payloads = store_mock_camera_payloads;
+        scfg.app_options.enable_qa_pixel_stats = enable_qa_pixel_stats;
         if (!mode_str.empty()) {
             gs::SteppingMode mode{};
             if (!ParseSteppingMode(mode_str, mode)) {
@@ -323,6 +366,8 @@ int main(int argc, char** argv) {
 
     gs::SimEngineAppOptions opts{};
     opts.backend_override = backend_override;
+    opts.gpu_index = gpu_index;
+    opts.gpu_uuid = gpu_uuid;
     opts.quality = quality;
     opts.rt_spp = rt_spp;
     opts.env_preset = env_preset;
@@ -331,6 +376,9 @@ int main(int argc, char** argv) {
     opts.render_scale = render_scale;
     opts.dump_frames_dir = dump_frames_dir;
     opts.dump_lidar_dir = dump_lidar_dir;
+    opts.max_retained_samples = max_retained_samples;
+    opts.store_mock_camera_payloads = store_mock_camera_payloads;
+    opts.enable_qa_pixel_stats = enable_qa_pixel_stats;
     if (!mode_str.empty()) {
         gs::SteppingMode mode{};
         if (!ParseSteppingMode(mode_str, mode)) {

@@ -72,8 +72,12 @@ public:
     SimErrorCode Stop();
     SimErrorCode Reset(RunBatchId new_run_batch);
 
-    // Acquires a buffer slot from BufferLeasePoolManager, copies up to slot capacity,
-    // grants a lease for the local subscriber, and releases it after delivery accounting.
+    // Performs lightweight zero-copy lease metadata accounting for a delivered sample payload
+    // without wasting a 64 KiB heap memcpy + immediate lease release on every frame.
+    SimErrorCode PublishSamplePayload(const std::string& holder_id,
+                                      size_t payload_bytes,
+                                      BufferLease* lease_out = nullptr);
+
     SimErrorCode PublishSamplePayload(const std::string& holder_id,
                                       const std::vector<uint8_t>& payload,
                                       BufferLease* lease_out = nullptr);

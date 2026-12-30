@@ -236,52 +236,8 @@ uint32_t ScaleDimEven(int32_t dim, float scale) {
     return static_cast<uint32_t>(v);
 }
 
-bool RayIntersectsLocalAabb(const Vec3f& ro, const Vec3f& rd,
-                            const Aabb3f& box, float t_min, float t_max,
-                            float& out_t, Vec3f& out_normal) {
-    float t0 = t_min;
-    float t1 = t_max;
-    Vec3f hit_n{0.0f, 0.0f, 1.0f};
-
-    const float orig[3] = {ro.x, ro.y, ro.z};
-    const float dir[3] = {rd.x, rd.y, rd.z};
-    const float bmin[3] = {box.min.x, box.min.y, box.min.z};
-    const float bmax[3] = {box.max.x, box.max.y, box.max.z};
-
-    for (int axis = 0; axis < 3; ++axis) {
-        if (std::abs(dir[axis]) < 1e-8f) {
-            if (orig[axis] < bmin[axis] || orig[axis] > bmax[axis]) {
-                return false;
-            }
-            continue;
-        }
-        float inv_d = 1.0f / dir[axis];
-        float ta = (bmin[axis] - orig[axis]) * inv_d;
-        float tb = (bmax[axis] - orig[axis]) * inv_d;
-        float n_sign = -1.0f;
-        if (ta > tb) {
-            std::swap(ta, tb);
-            n_sign = 1.0f;
-        }
-        if (ta > t0) {
-            t0 = ta;
-            hit_n = {0.0f, 0.0f, 0.0f};
-            if (axis == 0) hit_n.x = n_sign;
-            else if (axis == 1) hit_n.y = n_sign;
-            else hit_n.z = n_sign;
-        }
-        t1 = std::min(t1, tb);
-        if (t0 > t1) {
-            return false;
-        }
-    }
-
-    if (t0 < t_min || t0 > t_max) {
-        return false;
-    }
-    out_t = t0;
-    out_normal = hit_n;
-    return true;
+uint64_t PackEntityKey(EntityId id) {
+    return (static_cast<uint64_t>(id.id) << 32u) | static_cast<uint64_t>(id.generation);
 }
 
 Transform3f DefaultCameraMount(const SensorConfig& scfg) {
@@ -302,6 +258,49 @@ Transform3f DefaultCameraMount(const SensorConfig& scfg) {
 }
 
 #ifdef GS_ENABLE_VULKAN
+MeshAsset BuildTrafficGantryVariant(float arm_length_m, SignalPhase phase) {
+    if (phase == SignalPhase::kGreen) {
+        return MeshAssetLibrary::BuildDetailedTrafficLightGantryMesh(arm_length_m, true);
+    }
+    MeshAsset asset = MeshAssetLibrary::BuildDetailedTrafficLightGantryMesh(arm_length_m, false);
+    if (phase == SignalPhase::kRed || asset.visual_lods.empty()) {
+        return asset;
+    }
+
+    auto& geom = asset.visual_lods[0].geometry;
+    const uint32_t mat_red = ToMaterialId(PhotorealMaterialSlot::kEmissiveRed);
+    const uint32_t mat_yellow = ToMaterialId(PhotorealMaterialSlot::kEmissiveYellow);
+    const uint32_t mat_off = ToMaterialId(PhotorealMaterialSlot::kCarGlass);
+    const bool want_yellow = (phase == SignalPhase::kYellow || phase == SignalPhase::kFlashingYellow);
+
+    // Overhead signal heads sit at z = 5.60 m (pole_h 6.20 - 0.60); lower pole head sits at z = 3.20 m.
+    // Middle amber lens sits centered at head.z (+/- 0.12 m), while top red is +0.30 m and bottom green -0.30 m.
+    const size_t tri_count = geom.primitive_mappings.size();
+    for (size_t ti = 0; ti < tri_count; ++ti) {
+        auto& pm = geom.primitive_mappings[ti];
+        if (pm.material_id == mat_red) {
+            pm.material_id = mat_off;
+            continue;
+        }
+        if (want_yellow && pm.material_id == mat_off && (ti * 3u + 2u) < geom.indices.size()) {
+            const uint32_t i0 = geom.indices[ti * 3u + 0u];
+            const uint32_t i1 = geom.indices[ti * 3u + 1u];
+            const uint32_t i2 = geom.indices[ti * 3u + 2u];
+            if (i0 < geom.vertices.size() && i1 < geom.vertices.size() && i2 < geom.vertices.size()) {
+                const float z_avg = (geom.vertices[i0].position.z +
+                                     geom.vertices[i1].position.z +
+                                     geom.vertices[i2].position.z) / 3.0f;
+                const bool is_mid_lens = (std::abs(z_avg - 5.60f) < 0.15f) ||
+                                         (std::abs(z_avg - 3.20f) < 0.15f);
+                if (is_mid_lens) {
+                    pm.material_id = mat_yellow;
+                }
+            }
+        }
+    }
+    return asset;
+}
+
 std::string ResolveAssetLibraryDir(const std::string& requested) {
     if (!requested.empty()) {
         return requested;
@@ -430,56 +429,39 @@ bool DecodePhotorealOutputToRgb24(const PhotorealRenderOutput& pout,
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// CpuBoxRaycastBackend
+// JoltRaycastAdapter
 // ---------------------------------------------------------------------------
 
-void CpuBoxRaycastBackend::UpsertBox(const BoxEntry& entry) {
-    BoxEntry stored = entry;
-    stored.inv_pose = stored.pose.Inverse();
-    for (auto& existing : entries_) {
-        if (existing.entity == stored.entity) {
-            existing = stored;
-            return;
-        }
+RayHit JoltRaycastAdapter::TraceRay(const RayQuery& query) const {
+    if (!jolt_) return RayHit{};
+    if (!exclude_entity_.IsValid()) {
+        return jolt_->TraceRay(query);
     }
-    entries_.push_back(stored);
+    auto hits = jolt_->TraceRayMultiHit(query, 4u);
+    for (const auto& h : hits) {
+        if (!h.hit) continue;
+        if (h.entity == exclude_entity_) continue;
+        return h;
+    }
+    return RayHit{};
 }
 
-void CpuBoxRaycastBackend::SetPose(EntityId entity, const Transform3f& pose) {
-    for (auto& e : entries_) {
-        if (e.entity == entity) {
-            e.pose = pose;
-            e.inv_pose = pose.Inverse();
-            return;
-        }
+std::vector<RayHit> JoltRaycastAdapter::TraceRayMultiHit(const RayQuery& query,
+                                                         uint32_t max_hits) const {
+    std::vector<RayHit> out;
+    if (!jolt_ || max_hits == 0u) return out;
+    if (!exclude_entity_.IsValid()) {
+        return jolt_->TraceRayMultiHit(query, max_hits);
     }
-}
-
-RayHit CpuBoxRaycastBackend::TraceRay(const RayQuery& query) const {
-    RayHit best{};
-    float best_t = query.t_max;
-    Vec3f rd_world = query.direction.Normalized();
-
-    for (const auto& e : entries_) {
-        if ((e.instance_mask & query.instance_mask) == 0u) continue;
-        Vec3f ro_local = e.inv_pose.TransformPoint(query.origin);
-        Vec3f rd_local = e.inv_pose.TransformDirection(rd_world);
-        float t = 0.0f;
-        Vec3f n_local{};
-        if (RayIntersectsLocalAabb(ro_local, rd_local, e.local_bounds,
-                                   query.t_min, best_t, t, n_local)) {
-            best_t = t;
-            best.hit = true;
-            best.entity = e.entity;
-            best.material = e.material;
-            best.semantic_class_id = e.semantic_class_id;
-            best.distance = t;
-            best.position = query.origin + rd_world * t;
-            best.normal = e.pose.TransformDirection(n_local).Normalized();
-            best.is_transparent = false;
-        }
+    auto hits = jolt_->TraceRayMultiHit(query, max_hits + 2u);
+    out.reserve(std::min<size_t>(hits.size(), max_hits));
+    for (auto& h : hits) {
+        if (!h.hit) continue;
+        if (h.entity == exclude_entity_) continue;
+        out.push_back(std::move(h));
+        if (out.size() >= max_hits) break;
     }
-    return best;
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -488,7 +470,6 @@ RayHit CpuBoxRaycastBackend::TraceRay(const RayQuery& query) const {
 
 SimEngineApp::SimEngineApp(SimEngineAppOptions options)
     : options_(std::move(options)),
-      collision_system_(SolverConfig{}, &material_db_),
       lifecycle_(options_.wall_clock) {
     RuntimeHooks hooks{};
     hooks.on_load_scene = [this](const EffectiveConfig& cfg, RunBatchId batch) {
@@ -523,6 +504,10 @@ SimEngineApp::SimEngineApp(SimEngineAppOptions options)
 }
 
 SimEngineApp::~SimEngineApp() {
+    if (collision_chunk_streamer_) {
+        collision_chunk_streamer_->Shutdown();
+        collision_chunk_streamer_.reset();
+    }
 #ifdef GS_ENABLE_VULKAN
     if (map_streaming_bridge_) {
         map_streaming_bridge_->Reset();
@@ -762,35 +747,31 @@ SimErrorCode SimEngineApp::RestoreCheckpoint(const CheckpointData& cp) {
 
 SimErrorCode SimEngineApp::InitializePhysicsBackend(const EffectiveConfig& cfg) {
     std::string pb = ToLowerAscii(cfg.engine.physics_backend);
-    BackendKind kind = BackendKind::kJoltAdapter;
-    if (pb == "native" || pb == "gs_native") {
-        kind = BackendKind::kGsNative;
-    } else if (pb == "physx" || pb == "physx_adapter") {
-        kind = BackendKind::kPhysxAdapter;
-    } else {
-        kind = BackendKind::kJoltAdapter;
+    if (pb == "physx" || pb == "physx_adapter") {
+        last_error_ = "Physics backend '" + cfg.engine.physics_backend + "' is not available on this host";
+        return SimErrorCode::kHardwareCapabilityMissing;
     }
 
-    SimErrorCode err = SimErrorCode::kOk;
-    physics_backend_ = CreatePhysicsBackend(kind, SolverConfig{}, &material_db_, &err);
-    if (!physics_backend_) {
-        last_error_ = "Failed to initialize physics backend '" + cfg.engine.physics_backend + "'";
-        return err != SimErrorCode::kOk ? err : SimErrorCode::kHardwareCapabilityMissing;
-    }
+    // Single-Path Discipline: Jolt Physics v5.2.0 is the sole rigid-body & BVH raycast backend.
+    jolt_physics_ = std::make_unique<JoltPhysicsBackend>(SolverConfig{}, &material_db_);
+    jolt_raycast_adapter_.Configure(jolt_physics_.get(), ego_entity_);
     ConfigurePhysicsLayerPolicies();
     return SimErrorCode::kOk;
 }
 
 void SimEngineApp::ConfigurePhysicsLayerPolicies() {
+    if (!jolt_physics_) return;
     auto set_policy = [&](uint32_t a, uint32_t b, CollisionPolicy p) {
-        if (physics_backend_) {
-            physics_backend_->SetLayerPolicy(a, b, p);
-        }
-        collision_system_.Registry().PairMatrix().SetLayerPolicy(a, b, p);
+        jolt_physics_->SetLayerPolicy(a, b, p);
     };
     set_policy(CollisionLayer::kRoadSurface, CollisionLayer::kVehicleBody, CollisionPolicy::kIgnore);
     set_policy(CollisionLayer::kRoadSurface, CollisionLayer::kPedestrian, CollisionPolicy::kIgnore);
     set_policy(CollisionLayer::kRoadSurface, CollisionLayer::kStaticWorld, CollisionPolicy::kIgnore);
+    set_policy(CollisionLayer::kTriggerZone, CollisionLayer::kVehicleBody, CollisionPolicy::kIgnore);
+    set_policy(CollisionLayer::kTriggerZone, CollisionLayer::kPedestrian, CollisionPolicy::kIgnore);
+    set_policy(CollisionLayer::kTriggerZone, CollisionLayer::kStaticWorld, CollisionPolicy::kIgnore);
+    set_policy(CollisionLayer::kTriggerZone, CollisionLayer::kRoadSurface, CollisionPolicy::kIgnore);
+    set_policy(CollisionLayer::kTriggerZone, CollisionLayer::kTriggerZone, CollisionPolicy::kIgnore);
     set_policy(CollisionLayer::kVehicleBody, CollisionLayer::kVehicleBody, CollisionPolicy::kTwoWayResponse);
     set_policy(CollisionLayer::kVehicleBody, CollisionLayer::kStaticWorld, CollisionPolicy::kOneWayResponse);
     set_policy(CollisionLayer::kVehicleBody, CollisionLayer::kPedestrian, CollisionPolicy::kTwoWayResponse);
@@ -798,30 +779,300 @@ void SimEngineApp::ConfigurePhysicsLayerPolicies() {
 }
 
 void SimEngineApp::RegisterEntityPhysicsProxy(EntityId id, bool is_static, float mass_override) {
-    if (!effective_config_.engine.collision_enabled) return;
+    if (!jolt_physics_) return;
     const auto* tf = ecs_world_.Transforms().Get(id);
     const auto* col = ecs_world_.Collisions().Get(id);
     const auto* mat = ecs_world_.Materials().Get(id);
     const auto* dyn = ecs_world_.Dynamics().Get(id);
-    if (!tf || !col || !col->enabled) return;
+    if (!tf) return;
+
+    const MaterialHandle mat_handle =
+        mat ? mat->material : MaterialHandle{BuiltinMaterialId::kConcrete, 1};
+    const Vec3f half_ext = col ? col->half_extents : Vec3f{1.0f, 1.0f, 0.75f};
+
+    if (!effective_config_.engine.collision_enabled || !col || !col->enabled) {
+        RegisterRaycastOnlyProxy(id, tf->pose, half_ext, mat_handle, is_static);
+        return;
+    }
 
     CollisionProxy proxy{};
     proxy.entity = id;
     proxy.part_id = 0;
     proxy.shape_type = ShapeType::kObb;
     proxy.half_extents = col->half_extents;
-    proxy.local_transform = Transform3f{{0.0f, 0.0f, col->half_extents.z}, Quatf::Identity()};
+    // Road surfaces extend downward from z = 0 so their top surface aligns cleanly at z = 0.0 m.
+    const float z_offset = (col->collision_layer == CollisionLayer::kRoadSurface)
+                               ? -col->half_extents.z
+                               : col->half_extents.z;
+    proxy.local_transform = Transform3f{{0.0f, 0.0f, z_offset}, Quatf::Identity()};
     proxy.collision_layer = col->collision_layer;
     proxy.collision_mask = col->collision_mask;
-    proxy.material = mat ? mat->material : MaterialHandle{BuiltinMaterialId::kConcrete, 1};
+    proxy.material = mat_handle;
     proxy.SetStatic(is_static);
     float mass = is_static ? 0.0f : (mass_override >= 0.0f ? mass_override : (dyn ? dyn->mass_kg : 1600.0f));
     proxy.SetMass(mass);
 
-    if (physics_backend_) {
-        physics_backend_->RegisterProxy(proxy, tf->pose);
+    jolt_physics_->RegisterProxy(proxy, tf->pose);
+}
+
+void SimEngineApp::RegisterRaycastOnlyProxy(EntityId id,
+                                            const Transform3f& pose,
+                                            const Vec3f& half_extents,
+                                            MaterialHandle material,
+                                            bool is_static) {
+    if (!jolt_physics_ || !id.IsValid()) return;
+    CollisionProxy proxy{};
+    proxy.entity = id;
+    proxy.part_id = 0;
+    proxy.shape_type = ShapeType::kObb;
+    proxy.half_extents = {
+        std::max(0.05f, half_extents.x),
+        std::max(0.05f, half_extents.y),
+        std::max(0.05f, half_extents.z),
+    };
+    proxy.local_transform = Transform3f{{0.0f, 0.0f, proxy.half_extents.z}, Quatf::Identity()};
+    proxy.collision_layer = CollisionLayer::kTriggerZone;
+    proxy.collision_mask = CollisionLayer::kNone;
+    proxy.material = material.IsValid() ? material : MaterialHandle{BuiltinMaterialId::kConcrete, 1};
+    proxy.SetStatic(is_static);
+    proxy.SetMass(is_static ? 0.0f : 1500.0f);
+    jolt_physics_->RegisterProxy(proxy, pose);
+    jolt_physics_->SetEntityMaxPolicy(id, CollisionPolicy::kIgnore);
+}
+
+WheelGroundContact SimEngineApp::QueryGroundContactAt(const Vec3f& wheel_world_pos) const {
+    WheelGroundContact contact{};
+    MaterialHandle surf_mat{BuiltinMaterialId::kAsphalt, 1};
+    bool hit_jolt = false;
+
+    // 1. Primary fast path: Jolt BVH raycast against streamed static road meshes & road proxies.
+    if (jolt_physics_) {
+        RayQuery rq{};
+        rq.origin = {wheel_world_pos.x, wheel_world_pos.y, wheel_world_pos.z + 2.0f};
+        rq.direction = {0.0f, 0.0f, -1.0f};
+        rq.t_min = 0.01f;
+        rq.t_max = 12.0f;
+        rq.layer = RayProxyLayer::kRanging;
+        rq.instance_mask = CollisionLayer::kRoadSurface;
+        RayHit hit = jolt_physics_->TraceRay(rq);
+        if (hit.hit) {
+            contact.height_m = hit.position.z;
+            contact.normal_enu = hit.normal.LengthSq() > 1e-6f
+                                     ? hit.normal.Normalized()
+                                     : Vec3f{0.0f, 0.0f, 1.0f};
+            if (contact.normal_enu.z < 0.0f) {
+                contact.normal_enu = contact.normal_enu * -1.0f;
+            }
+            if (hit.material.IsValid()) {
+                surf_mat = hit.material;
+            }
+            contact.hit = true;
+            hit_jolt = true;
+        }
     }
-    collision_system_.RegisterProxy(proxy, tf->pose);
+
+    // 2. Fallback to analytical RoadNetwork::QueryPosition only when no Jolt road mesh is hit.
+    if (!hit_jolt) {
+        RoadQueryResult rq = road_network_.QueryPosition(wheel_world_pos, std::nullopt, 25.0f, 10.0f);
+        if (rq.ok && rq.Best() != nullptr) {
+            const auto& best = *rq.Best();
+            contact.height_m = static_cast<float>(best.road_z_m);
+            contact.normal_enu =
+                best.pose.pose_enu.TransformDirection({0.0f, 0.0f, 1.0f}).Normalized();
+            if (best.pose.surface_material.IsValid()) {
+                surf_mat = best.pose.surface_material;
+            }
+            contact.hit = true;
+        } else {
+            contact.height_m = 0.0f;
+            contact.normal_enu = {0.0f, 0.0f, 1.0f};
+            contact.hit = true;
+        }
+    }
+
+    const DynamicSurfaceState s = weather_system_.QuerySurfaceStateAt(wheel_world_pos, Now());
+    MaterialQuery mq{};
+    mq.domain = MaterialDomain::kContact;
+    const MaterialEvalResult eval = material_db_.Evaluate(surf_mat, s, mq);
+    if (eval.valid && eval.dynamic_friction > 0.05f) {
+        contact.friction_scale = std::clamp(eval.dynamic_friction, 0.15f, 1.2f);
+    } else if (s.icing) {
+        contact.friction_scale = 0.25f;
+    } else if (s.snow_accumulation_mm > 2.0f) {
+        contact.friction_scale = 0.35f;
+    } else {
+        float w = std::clamp(s.wetness, 0.0f, 1.0f);
+        float water_pen = std::clamp(s.water_film_thickness_mm * 0.05f, 0.0f, 0.25f);
+        contact.friction_scale = std::clamp(0.95f - 0.40f * w - water_pen, 0.25f, 1.0f);
+    }
+    return contact;
+}
+
+void SimEngineApp::InitializeCollisionStreaming(const EffectiveConfig& cfg, bool wait_initial) {
+    collision_streaming_active_ = false;
+    if (!cfg.engine.map_streaming_enabled || !jolt_physics_) {
+        if (collision_chunk_streamer_) {
+            collision_chunk_streamer_->Reset();
+            ApplyStreamedColliderOps();
+        }
+        return;
+    }
+
+    if (!collision_chunk_streamer_) {
+        collision_chunk_streamer_ = std::make_unique<CollisionChunkStreamer>();
+    } else {
+        collision_chunk_streamer_->Reset();
+        ApplyStreamedColliderOps();
+    }
+
+    bool loaded = false;
+    std::string stream_err;
+    if (!cfg.map_package.chunks.empty()) {
+        loaded = collision_chunk_streamer_->LoadManifest(cfg.map_package, &stream_err);
+    } else if (!cfg.run.map_package.empty()) {
+        std::string base_dir = !cfg.run.source_file.empty()
+                                   ? fs::path(cfg.run.source_file).parent_path().string()
+                                   : cfg.map_package.root_directory;
+        loaded = collision_chunk_streamer_->LoadMapPackage(
+            cfg.run.map_package, base_dir, cfg.run.expected_map_version, &stream_err);
+    }
+    if (!loaded) {
+        return;
+    }
+
+    collision_streaming_active_ = true;
+    const Vec3f ego_pos = ego_dynamics_ ? ego_dynamics_->State().pose_enu.translation : Vec3f{};
+    const Vec3f ego_vel = ego_dynamics_ ? ego_dynamics_->State().velocity_enu : Vec3f{};
+    collision_chunk_streamer_->UpdateForEgo(
+        Vec3d{ego_pos.x, ego_pos.y, ego_pos.z}, ego_vel, ecs_world_.StateVersion(), 5.0f);
+    if (wait_initial) {
+        collision_chunk_streamer_->WaitForPendingLoads(2000);
+        collision_chunk_streamer_->PollReady(ecs_world_.StateVersion());
+    }
+    ApplyStreamedColliderOps();
+}
+
+void SimEngineApp::UpdateCollisionStreamingForEgo() {
+    if (!collision_streaming_active_ || !collision_chunk_streamer_ || !jolt_physics_) {
+        return;
+    }
+    const Vec3f ego_pos = ego_dynamics_ ? ego_dynamics_->State().pose_enu.translation : Vec3f{};
+    const Vec3f ego_vel = ego_dynamics_ ? ego_dynamics_->State().velocity_enu : Vec3f{};
+    collision_chunk_streamer_->UpdateForEgo(
+        Vec3d{ego_pos.x, ego_pos.y, ego_pos.z}, ego_vel, ecs_world_.StateVersion(), 5.0f);
+    ApplyStreamedColliderOps();
+}
+
+size_t SimEngineApp::ApplyStreamedColliderOps() {
+    if (!collision_chunk_streamer_ || !jolt_physics_) {
+        return 0u;
+    }
+    auto ops = collision_chunk_streamer_->DrainPendingColliderOps();
+    if (ops.empty()) {
+        return 0u;
+    }
+
+    for (const auto& op : ops) {
+        const EntityId chunk_ent{op.proxy_id, 1u};
+        if (op.kind == ColliderOpKind::kRegister) {
+            if (op.mesh.Empty()) continue;
+            CollisionProxy proxy{};
+            proxy.entity = chunk_ent;
+            proxy.part_id = 0u;
+            proxy.shape_type = ShapeType::kStaticMesh;
+            proxy.collision_layer = CollisionLayer::kRoadSurface;
+            proxy.collision_mask = CollisionLayer::kAll;
+            proxy.material = MaterialHandle{BuiltinMaterialId::kAsphalt, 1};
+            proxy.SetStatic(true);
+            proxy.SetMass(0.0f);
+
+            const size_t tri_count = op.mesh.TriangleCount();
+            proxy.static_triangles.reserve(tri_count);
+            for (size_t ti = 0; ti < tri_count; ++ti) {
+                const uint32_t i0 = op.mesh.indices[ti * 3u + 0u];
+                const uint32_t i1 = op.mesh.indices[ti * 3u + 1u];
+                const uint32_t i2 = op.mesh.indices[ti * 3u + 2u];
+                if (i0 < op.mesh.vertices.size() &&
+                    i1 < op.mesh.vertices.size() &&
+                    i2 < op.mesh.vertices.size()) {
+                    proxy.static_triangles.push_back(
+                        Triangle3f{op.mesh.vertices[i0], op.mesh.vertices[i1], op.mesh.vertices[i2]});
+                }
+            }
+            if (!proxy.static_triangles.empty()) {
+                jolt_physics_->RegisterProxy(proxy, Transform3f::Identity());
+            }
+        } else if (op.kind == ColliderOpKind::kUnregister) {
+            jolt_physics_->UnregisterProxy(ProxyKey{chunk_ent, 0u});
+        }
+    }
+
+    jolt_physics_->FlushPendingChanges();
+
+    const CollisionStreamingStats st = collision_chunk_streamer_->Stats();
+    metrics_.SetGauge("streaming.collision.manifest_chunks", static_cast<double>(st.manifest_chunks));
+    metrics_.SetGauge("streaming.collision.active_colliders", static_cast<double>(st.active_colliders));
+    metrics_.SetGauge("streaming.collision.total_loaded", static_cast<double>(st.total_loaded));
+    metrics_.SetGauge("streaming.collision.total_evicted", static_cast<double>(st.total_evicted));
+    return ops.size();
+}
+
+void SimEngineApp::EnsureDefaultTrafficSignal() {
+    active_traffic_signal_id_ = "urban_gantry_main";
+    if (road_network_.Signals().FindSignal(active_traffic_signal_id_) == nullptr) {
+        TrafficSignalDef def{};
+        def.signal_id = active_traffic_signal_id_;
+        def.group_id = "urban_corridor_main";
+        def.road_id = 1;
+        def.s = 30.0;
+        def.t = -7.6;
+        def.z_offset = 5.6;
+        def.orientation = "-";
+        def.stop_line_s = 28.0;
+        def.controlled_lanes = {-1, -2};
+        def.allowed_movements = {"straight"};
+        def.position_enu = {30.0f, -7.6f, 5.6f};
+        def.default_cycle = {
+            {SignalPhase::kGreen, 25.0},
+            {SignalPhase::kYellow, 4.0},
+            {SignalPhase::kRed, 25.0},
+        };
+        def.cycle_phase_offset_s = 0.0;
+        road_network_.RegisterSignal(def);
+    }
+    SyncTrafficSignalPhase(RationalTime(0, 1));
+}
+
+SignalPhase SimEngineApp::SyncTrafficSignalPhase(RationalTime t) {
+    TrafficSignalState st = road_network_.Signals().Evaluate(active_traffic_signal_id_, t);
+    if (st.valid) {
+        SignalPhase phase = st.phase;
+        if (phase == SignalPhase::kFlashingYellow) {
+            const int64_t half_sec = static_cast<int64_t>(std::floor(t.ToSecondsDouble() * 2.0));
+            phase = ((half_sec & 1) == 0) ? SignalPhase::kYellow : SignalPhase::kOff;
+        }
+        active_traffic_signal_phase_ = phase;
+    } else {
+        active_traffic_signal_phase_ = SignalPhase::kGreen;
+    }
+    metrics_.SetGauge("world.traffic_signal_phase",
+                      static_cast<double>(static_cast<uint8_t>(active_traffic_signal_phase_)));
+    return active_traffic_signal_phase_;
+}
+
+uint32_t SimEngineApp::ActiveTrafficSignalMeshId() const {
+    switch (active_traffic_signal_phase_) {
+        case SignalPhase::kGreen:
+            return kTrafficGantryMeshGreen;
+        case SignalPhase::kRed:
+            return kTrafficGantryMeshRed;
+        case SignalPhase::kYellow:
+        case SignalPhase::kFlashingYellow:
+            return kTrafficGantryMeshYellow;
+        case SignalPhase::kOff:
+        default:
+            return kTrafficGantryMeshOff;
+    }
 }
 
 void SimEngineApp::SyncWeatherFromOptions() {
@@ -889,6 +1140,9 @@ SimErrorCode SimEngineApp::InitializeEgoDynamics(const EffectiveConfig& cfg,
             last_error_ = "FMI 2.0 ego dynamics initialization failed: " + fmi_err;
             return SimErrorCode::kInvalidArgument;
         }
+        fmi->SetGroundQueryCallback([this](const Vec3f& wheel_world_pos) -> WheelGroundContact {
+            return QueryGroundContactAt(wheel_world_pos);
+        });
         ego_dynamics_ = std::move(fmi);
     } else if (want_14dof) {
         VehicleCalibrationProfile profile = VehicleCalibrationProfile::DefaultPassengerSedan();
@@ -923,39 +1177,7 @@ SimErrorCode SimEngineApp::InitializeEgoDynamics(const EffectiveConfig& cfg,
         auto fw = std::make_unique<CalibratedFourWheelModel>(
             ego_entity_, profile, tir, initial_pose, initial_speed_mps);
         fw->SetGroundQueryCallback([this](const Vec3f& wheel_world_pos) -> WheelGroundContact {
-            WheelGroundContact contact{};
-            RoadQueryResult rq = road_network_.QueryPosition(wheel_world_pos, std::nullopt, 25.0f, 10.0f);
-            MaterialHandle surf_mat{BuiltinMaterialId::kAsphalt, 1};
-            if (rq.ok && rq.Best() != nullptr) {
-                const auto& best = *rq.Best();
-                contact.height_m = static_cast<float>(best.road_z_m);
-                contact.normal_enu =
-                    best.pose.pose_enu.TransformDirection({0.0f, 0.0f, 1.0f}).Normalized();
-                if (best.pose.surface_material.IsValid()) {
-                    surf_mat = best.pose.surface_material;
-                }
-                contact.hit = true;
-            } else {
-                contact.height_m = 0.0f;
-                contact.normal_enu = {0.0f, 0.0f, 1.0f};
-                contact.hit = true;
-            }
-            const DynamicSurfaceState s = weather_system_.QuerySurfaceStateAt(wheel_world_pos, Now());
-            MaterialQuery mq{};
-            mq.domain = MaterialDomain::kContact;
-            const MaterialEvalResult eval = material_db_.Evaluate(surf_mat, s, mq);
-            if (eval.valid && eval.dynamic_friction > 0.05f) {
-                contact.friction_scale = std::clamp(eval.dynamic_friction, 0.15f, 1.2f);
-            } else if (s.icing) {
-                contact.friction_scale = 0.25f;
-            } else if (s.snow_accumulation_mm > 2.0f) {
-                contact.friction_scale = 0.35f;
-            } else {
-                float w = std::clamp(s.wetness, 0.0f, 1.0f);
-                float water_pen = std::clamp(s.water_film_thickness_mm * 0.05f, 0.0f, 0.25f);
-                contact.friction_scale = std::clamp(0.95f - 0.40f * w - water_pen, 0.25f, 1.0f);
-            }
-            return contact;
+            return QueryGroundContactAt(wheel_world_pos);
         });
         ego_dynamics_ = std::move(fw);
     } else if (model_lower == "builtin/kinematic_bicycle" || model_lower == "kinematic_bicycle") {
@@ -994,6 +1216,7 @@ SimErrorCode SimEngineApp::InitializeEgoDynamics(const EffectiveConfig& cfg,
 
     RefreshEcsFromEgoState();
     SyncRaycastPose(ego_entity_, ego_dynamics_->State().pose_enu);
+    InvalidateTickPoseCache();
     return SimErrorCode::kOk;
 }
 
@@ -1028,6 +1251,7 @@ SimErrorCode SimEngineApp::LoadXoscScenarioIfConfigured(const EffectiveConfig& c
                 return rlr.error_code != SimErrorCode::kOk ? rlr.error_code
                                                            : SimErrorCode::kInvalidArgument;
             }
+            EnsureDefaultTrafficSignal();
         }
     }
 
@@ -1044,15 +1268,15 @@ SimErrorCode SimEngineApp::LoadXoscScenarioIfConfigured(const EffectiveConfig& c
             // Rebind ego_entity_ directly to the XOSC-spawned ECS entity so XOSC trigger
             // conditions and Ego dynamics/sampling/physics reference the exact same EntityId.
             if (ego_entity_.IsValid() && ego_entity_ != binding.entity_id) {
-                if (physics_backend_) {
-                    physics_backend_->DestroyEntity(RunBatch(), ego_entity_, RationalTime(0, 1));
+                if (jolt_physics_) {
+                    jolt_physics_->DestroyEntity(RunBatch(), ego_entity_, RationalTime(0, 1));
                 }
-                collision_system_.DestroyEntity(RunBatch(), ego_entity_, RationalTime(0, 1));
                 ecs_world_.QueueDestroy(ego_entity_);
                 ecs_world_.CommitStructuralChanges(
                     ExecutionPhase::k08_StructuralChanges, RationalTime(0, 1));
             }
             ego_entity_ = binding.entity_id;
+            jolt_raycast_adapter_.Configure(jolt_physics_.get(), ego_entity_);
 
             // Populate visual/semantic components expected by rendering & snapshots on the XOSC Ego.
             if (!ecs_world_.Meshes().Has(ego_entity_)) {
@@ -1079,8 +1303,9 @@ SimErrorCode SimEngineApp::LoadXoscScenarioIfConfigured(const EffectiveConfig& c
             if (ego_rc != SimErrorCode::kOk) {
                 return ego_rc;
             }
-            if (effective_config_.engine.collision_enabled) {
-                RegisterEntityPhysicsProxy(ego_entity_, false);
+            RegisterEntityPhysicsProxy(ego_entity_, false);
+            if (jolt_physics_) {
+                jolt_physics_->FlushPendingChanges();
             }
             const auto& st = ego_dynamics_->State();
             sampling_service_.SetActorRole(ego_entity_, "ego");
@@ -1123,6 +1348,7 @@ SimErrorCode SimEngineApp::LoadXoscScenarioIfConfigured(const EffectiveConfig& c
         }
     }
 
+    InvalidateTickPoseCache();
     metrics_.SetGauge("scenario.xosc_loaded", 1.0);
     metrics_.SetGauge("scenario.xosc_triggers",
                       static_cast<double>(loaded.registered_trigger_names.size()));
@@ -1148,8 +1374,10 @@ SimErrorCode SimEngineApp::OnLoadScene(const EffectiveConfig& cfg, RunBatchId ba
 
     // 1. Reset world, physics backend, weather, sampling, snapshot pool, scenario, stream registry.
     ecs_world_.Reset();
-    collision_system_.Reset();
-    collision_system_.SetMaterialDatabase(&material_db_);
+    if (collision_chunk_streamer_) {
+        collision_chunk_streamer_->Reset();
+    }
+    collision_streaming_active_ = false;
     weather_system_.Reset();
     SyncWeatherFromOptions();
     sampling_service_.Reset(batch);
@@ -1159,7 +1387,6 @@ SimErrorCode SimEngineApp::OnLoadScene(const EffectiveConfig& cfg, RunBatchId ba
     stream_registry_.ResetForRunBatch(batch);
     fault_controller_.Clear();
     metrics_.Reset();
-    cpu_raycast_.Clear();
     npcs_.clear();
     static_props_.clear();
     cameras_.clear();
@@ -1175,6 +1402,8 @@ SimErrorCode SimEngineApp::OnLoadScene(const EffectiveConfig& cfg, RunBatchId ba
     pending_commit_time_.reset();
     last_interval_collisions_.clear();
     dumped_frame_paths_.clear();
+    ClearRetainedBuffers();
+    InvalidateTickPoseCache();
 #ifdef GS_ENABLE_VULKAN
     pending_photoreal_batch_time_.reset();
     pending_photoreal_camera_batch_.clear();
@@ -1183,6 +1412,7 @@ SimErrorCode SimEngineApp::OnLoadScene(const EffectiveConfig& cfg, RunBatchId ba
     photoreal_ddgi_initialized_ = false;
     photoreal_scene_uploaded_ = false;
     photoreal_map_streaming_active_ = false;
+    photoreal_gantry_instance_index_ = std::numeric_limits<size_t>::max();
     photoreal_dynamic_vehicles_.clear();
     photoreal_instance_velocities_.clear();
     photoreal_instance_angular_velocities_.clear();
@@ -1232,6 +1462,15 @@ SimErrorCode SimEngineApp::OnLoadScene(const EffectiveConfig& cfg, RunBatchId ba
     if (cfg.map_package.enu_origin.has_georef) {
         road_network_.SetOrigin(cfg.map_package.enu_origin);
     }
+    EnsureDefaultTrafficSignal();
+    traffic_manager_.SetRoadNetwork(&road_network_);
+    traffic_manager_.SetSeed(cfg.run.seed);
+    replay_log_.Clear();
+    replay_log_.scenario_seed = cfg.run.seed;
+    replay_log_.run_batch = batch;
+    replay_log_.stepping_mode = cfg.run.time.mode;
+    replay_log_.SetMaxFrames(options_.max_retained_trajectory_points);
+    replay_log_.SetMaxRecords(options_.max_retained_trajectory_points);
     metrics_.SetGauge("map.road_count", static_cast<double>(road_network_.Geometry().Roads().size()));
 
     // 3. Initialize IO Bridge (SimServerIo + BufferLeasePoolManager + HilFrameGroupScheduler).
@@ -1240,14 +1479,14 @@ SimErrorCode SimEngineApp::OnLoadScene(const EffectiveConfig& cfg, RunBatchId ba
     io_cfg.step_period = cfg.run.time.step_period.value_or(RationalTime(1, 30));
     io_cfg.completion_level = cfg.run.time.completion;
     io_cfg.buffer_pool_slots = 64;
-    io_cfg.buffer_slot_bytes = 65536;
-    io_cfg.retired_pool_byte_budget = 16 * 1024 * 1024;
+    io_cfg.buffer_slot_bytes = 256;
+    io_cfg.retired_pool_byte_budget = 1024 * 1024;
     io_cfg.hil_strict_mode = cfg.run.time.strict;
     io_cfg.wall_clock = options_.wall_clock;
     io_bridge_.Initialize(io_cfg, cfg.run.scene.empty() ? "builtin/straight_road" : cfg.run.scene,
                           batch);
 
-    // 4. Build initial world scene (road, roadside props, ego entity & dynamics).
+    // 4. Build initial world scene (road, roadside props, ego entity & dynamics, collision streaming).
     SimErrorCode scene_rc = BuildInitialWorldScene(cfg, batch);
     if (scene_rc != SimErrorCode::kOk) {
         return scene_rc;
@@ -1358,37 +1597,15 @@ SimErrorCode SimEngineApp::BuildInitialWorldScene(const EffectiveConfig& cfg, Ru
         }
     }
 
-    // Register static props & ego in IPhysicsBackend, CollisionSystem, and CPU raycast backend.
-    auto register_entity_proxies = [&](EntityId id, bool is_static) {
-        const auto* tf = ecs_world_.Transforms().Get(id);
-        const auto* mesh = ecs_world_.Meshes().Get(id);
-        const auto* mat = ecs_world_.Materials().Get(id);
-        const auto* sem = ecs_world_.Semantics().Get(id);
-        if (!tf) return;
-
-        RegisterEntityPhysicsProxy(id, is_static);
-
-        if (mesh) {
-            const MeshAsset* asset = mesh_lib_.FindById(mesh->mesh_id);
-            Aabb3f local_b = (asset && !asset->visual_lods.empty())
-                                 ? asset->visual_lods[0].geometry.bounds
-                                 : Aabb3f{{-1.0f, -1.0f, 0.0f}, {1.0f, 1.0f, 1.5f}};
-            CpuBoxRaycastBackend::BoxEntry be{};
-            be.entity = id;
-            be.local_bounds = local_b;
-            be.pose = tf->pose;
-            be.material = mat ? mat->material : MaterialHandle{BuiltinMaterialId::kConcrete, 1};
-            be.semantic_class_id = sem ? sem->semantic_class_id : 0u;
-            // Mask out ego from LiDAR/USS self-hits using bit 1 vs world bit 0.
-            be.instance_mask = (id == ego_entity_) ? 0x00000002u : 0xFFFFFFFDu;
-            cpu_raycast_.UpsertBox(be);
-        }
-    };
-
+    // Register static props & ego solely in JoltPhysicsBackend (single collision & BVH raycast path).
     for (EntityId sid : static_props_) {
-        register_entity_proxies(sid, true);
+        RegisterEntityPhysicsProxy(sid, true);
     }
-    register_entity_proxies(ego_entity_, false);
+    RegisterEntityPhysicsProxy(ego_entity_, false);
+    jolt_raycast_adapter_.Configure(jolt_physics_.get(), ego_entity_);
+    if (jolt_physics_) {
+        jolt_physics_->FlushPendingChanges();
+    }
 
     // Create Ego Control Manager & Vehicle Dynamics Model (14-DOF / FMI2 / Bicycle / ConstVel).
     VehicleControlCapabilities vcaps{};
@@ -1399,6 +1616,9 @@ SimErrorCode SimEngineApp::BuildInitialWorldScene(const EffectiveConfig& cfg, Ru
     if (ego_rc != SimErrorCode::kOk) {
         return ego_rc;
     }
+
+    // Initialize GPU-independent async map collision streaming (active in both gs_sim_server & gs_sim_nogpu).
+    InitializeCollisionStreaming(cfg, /*wait_initial=*/true);
 
     sampling_service_.SetActorRole(ego_entity_, "ego");
     for (EntityId sid : static_props_) {
@@ -1760,6 +1980,8 @@ SimErrorCode SimEngineApp::OnWarmup(const EffectiveConfig& cfg, RunBatchId /*bat
         vk_cfg.app_name = "gs_sim_server";
         vk_cfg.require_hardware_rt = want_photoreal;
         vk_cfg.vram_profile = VramBudgetProfile::kRtx5070_10GB;
+        vk_cfg.gpu_index = options_.gpu_index;
+        vk_cfg.gpu_uuid = options_.gpu_uuid;
         VulkanInitResult init = vulkan_renderer_->Initialize(vk_cfg);
         if (!init.ok) {
             last_error_ = "Vulkan initialization failed: " + init.message;
@@ -1909,6 +2131,7 @@ SimErrorCode SimEngineApp::InitializePhotorealRenderer(std::string* error_out) {
         if (error_out) *error_out = "PhotorealVulkanRenderer::SetEnvironment failed: " + env_err;
         return SimErrorCode::kHardwareCapabilityMissing;
     }
+    photoreal_renderer_->SetAutoGenerateVehicleLights(true);
 
     // Wire MapStreamingSceneBridge when an offline compiled map.json with tiles is loaded.
     photoreal_map_streaming_active_ = false;
@@ -2204,19 +2427,27 @@ bool SimEngineApp::SetupPhotorealUrbanScene(std::string* error_out) {
         }
     }
 
-    // 5. Traffic Light Gantry at x = 30.0 m, y = -7.6 m spanning over right-hand driving lanes
-    //    with glowing green LED lenses.
-    constexpr uint32_t kMeshGantry = 1050u;
+    // 5. Traffic Light Gantry at x = 30.0 m, y = -7.6 m spanning over right-hand driving lanes:
+    //    Pre-upload all 4 live signal-phase BLAS variants (Green / Red / Yellow / Off) and bind
+    //    initial phase dynamically from RoadNetwork::Signals() (no hardcoded green_on = true!).
     meshes.push_back(to_mesh_input(
-        kMeshGantry, MeshAssetLibrary::BuildDetailedTrafficLightGantryMesh(7.5f, true)));
+        kTrafficGantryMeshGreen, BuildTrafficGantryVariant(7.5f, SignalPhase::kGreen)));
+    meshes.push_back(to_mesh_input(
+        kTrafficGantryMeshRed, BuildTrafficGantryVariant(7.5f, SignalPhase::kRed)));
+    meshes.push_back(to_mesh_input(
+        kTrafficGantryMeshYellow, BuildTrafficGantryVariant(7.5f, SignalPhase::kYellow)));
+    meshes.push_back(to_mesh_input(
+        kTrafficGantryMeshOff, BuildTrafficGantryVariant(7.5f, SignalPhase::kOff)));
     {
+        SyncTrafficSignalPhase(Now());
         PhotorealInstanceInput inst{};
-        inst.mesh_id = kMeshGantry;
+        inst.mesh_id = ActiveTrafficSignalMeshId();
         inst.instance_id = 400u;
         inst.transform = Transform3f{{30.0f, -7.6f, 0.16f}, Quatf::Identity()};
         inst.scale = {1.0f, 1.0f, 1.0f};
         inst.material_override = 0u;
         inst.semantic_override = 0u;
+        photoreal_gantry_instance_index_ = photoreal_base_instances_.size();
         photoreal_base_instances_.push_back(inst);
     }
 
@@ -2310,19 +2541,98 @@ bool SimEngineApp::SetupPhotorealUrbanScene(std::string* error_out) {
     return true;
 }
 
+void SimEngineApp::SyncPhotorealAnalyticLights(const SampledActorState& ego_snap) {
+    if (!photoreal_renderer_ || !photoreal_renderer_->IsInitialized()) {
+        return;
+    }
+
+    const bool is_night_or_dusk =
+        (options_.env_preset == "night" || options_.env_preset == "sunset" ||
+         weather_system_.CurrentPreset() == WeatherPreset::kNight);
+    const uint32_t ego_lights_mask = ego_snap.discrete_state.lighting_mask;
+    const bool headlights_on = is_night_or_dusk || ((ego_lights_mask & 0x03u) != 0u);
+    const bool brake_lights_on = ((ego_lights_mask & 0x10u) != 0u);
+
+    std::vector<PhotorealAnalyticLight> lights;
+    if (headlights_on) {
+        const Vec3f fwd = ego_snap.pose.TransformDirection({1.0f, 0.0f, 0.0f}).Normalized();
+        const Vec3f beam_dir = (fwd + Vec3f{0.0f, 0.0f, -0.08f}).Normalized();
+        for (float side_y : {-0.72f, 0.72f}) {
+            PhotorealAnalyticLight hl{};
+            hl.position = ego_snap.pose.TransformPoint({2.20f, side_y, 0.74f});
+            hl.direction = beam_dir;
+            hl.type = AnalyticLightType::kHeadlight;
+            hl.color = {1.0f, 0.96f, 0.88f};
+            hl.intensity = is_night_or_dusk ? 38.0f : 18.0f;
+            hl.range_m = 75.0f;
+            hl.inner_cone_rad = 0.24f;
+            hl.outer_cone_rad = 0.56f;
+            hl.source_radius_m = 0.14f;
+            lights.push_back(hl);
+        }
+    }
+    if (brake_lights_on) {
+        const Vec3f rear = ego_snap.pose.TransformDirection({-1.0f, 0.0f, 0.0f}).Normalized();
+        for (float side_y : {-0.72f, 0.72f}) {
+            PhotorealAnalyticLight tl{};
+            tl.position = ego_snap.pose.TransformPoint({-2.20f, side_y, 0.82f});
+            tl.direction = rear;
+            tl.type = AnalyticLightType::kTaillight;
+            tl.color = {1.0f, 0.08f, 0.05f};
+            tl.intensity = 10.0f;
+            tl.range_m = 22.0f;
+            tl.inner_cone_rad = 0.55f;
+            tl.outer_cone_rad = 1.05f;
+            tl.source_radius_m = 0.12f;
+            lights.push_back(tl);
+        }
+    }
+    if (is_night_or_dusk) {
+        // Warm overhead streetlamps along the urban corridor for ReSTIR DI night lighting.
+        const std::array<float, 4> lamp_xs = {-4.0f, 18.0f, 40.0f, 62.0f};
+        for (float lx : lamp_xs) {
+            for (float ly : {-6.2f, 6.2f}) {
+                PhotorealAnalyticLight sl{};
+                sl.position = {lx, ly, 6.4f};
+                sl.direction = {0.0f, 0.0f, -1.0f};
+                sl.type = AnalyticLightType::kStreetlight;
+                sl.color = {1.0f, 0.74f, 0.38f};
+                sl.intensity = 28.0f;
+                sl.range_m = 28.0f;
+                sl.inner_cone_rad = 0.60f;
+                sl.outer_cone_rad = 1.15f;
+                sl.source_radius_m = 0.22f;
+                lights.push_back(sl);
+            }
+        }
+    }
+
+    if (!lights.empty()) {
+        photoreal_renderer_->SetAnalyticLights(lights);
+    } else {
+        photoreal_renderer_->ClearAnalyticLights();
+    }
+}
+
 bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t, std::string* error_out) {
     if (!photoreal_renderer_ || !photoreal_scene_uploaded_) {
         return false;
     }
 
+    // Share one per-tick sampled actor pose table across NpcLodManager, BuildSnapshotAt, and RT TLAS sync.
+    EnsureTickPoseCache(t);
+    const SampledActorState ego_snap = GetCachedActorState(ego_entity_, t);
+    SyncTrafficSignalPhase(t);
+    SyncPhotorealAnalyticLights(ego_snap);
+
     if (photoreal_map_streaming_active_ && map_streaming_bridge_) {
-        auto ego_snap = SampleActorAt(ego_entity_, t);
         std::vector<PhotorealInstanceInput> dyn_instances;
         std::vector<Vec3f> dyn_vels;
         std::vector<Vec3f> dyn_ang_vels;
         uint32_t npc_inst_id = 600u;
         for (const auto& [nid, npc] : npcs_) {
-            SampledActorState ns = SampleActorAt(nid, t);
+            (void)npc;
+            SampledActorState ns = GetCachedActorState(nid, t);
             if (!ns.IsAvailable()) continue;
             PhotorealInstanceInput inst{};
             inst.mesh_id = photoreal_npc_sedan_mesh_id_;
@@ -2332,6 +2642,8 @@ bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t, std::string* 
             inst.material_override = 0u;
             inst.semantic_override = 0u;
             inst.paint_tint_rgba = {0.76f, 0.12f, 0.08f, 1.0f};
+            inst.linear_velocity_mps = ns.velocity;
+            inst.angular_velocity_rps = ns.angular_velocity;
             dyn_instances.push_back(inst);
             dyn_vels.push_back(ns.velocity);
             dyn_ang_vels.push_back(ns.angular_velocity);
@@ -2362,15 +2674,22 @@ bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t, std::string* 
     photoreal_instance_velocities_.assign(frame_instances.size(), Vec3f{});
     photoreal_instance_angular_velocities_.assign(frame_instances.size(), Vec3f{});
 
-    // Advance ECS-aligned urban traffic vehicles smoothly with simulation time.
+    // Sync live dynamic traffic light gantry BLAS (Red / Yellow / Green / Off) every tick.
+    if (photoreal_gantry_instance_index_ < frame_instances.size()) {
+        frame_instances[photoreal_gantry_instance_index_].mesh_id = ActiveTrafficSignalMeshId();
+    }
+
+    // Advance ECS-aligned urban traffic vehicles smoothly with simulation time + dynamic velocities.
     std::set<EntityId> urban_bound_npcs;
     for (const auto& dv : photoreal_dynamic_vehicles_) {
         if (dv.instance_index >= frame_instances.size()) continue;
         if (dv.entity.IsValid()) {
             urban_bound_npcs.insert(dv.entity);
-            SampledActorState ns = SampleActorAt(dv.entity, t);
+            SampledActorState ns = GetCachedActorState(dv.entity, t);
             if (ns.IsAvailable()) {
                 frame_instances[dv.instance_index].transform = ns.pose;
+                frame_instances[dv.instance_index].linear_velocity_mps = ns.velocity;
+                frame_instances[dv.instance_index].angular_velocity_rps = ns.angular_velocity;
                 photoreal_instance_velocities_[dv.instance_index] = ns.velocity;
                 photoreal_instance_angular_velocities_[dv.instance_index] = ns.angular_velocity;
                 continue;
@@ -2381,6 +2700,8 @@ bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t, std::string* 
         pose.translation.y += dv.velocity.y * sim_s;
         pose.translation.z += dv.velocity.z * sim_s;
         frame_instances[dv.instance_index].transform = pose;
+        frame_instances[dv.instance_index].linear_velocity_mps = dv.velocity;
+        frame_instances[dv.instance_index].angular_velocity_rps = Vec3f{};
         photoreal_instance_velocities_[dv.instance_index] = dv.velocity;
         photoreal_instance_angular_velocities_[dv.instance_index] = Vec3f{};
     }
@@ -2388,8 +2709,9 @@ bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t, std::string* 
     // Also include any dynamic scenario NPCs registered via AddNpcActor() at their exact sampled pose!
     uint32_t npc_inst_id = 600u;
     for (const auto& [nid, npc] : npcs_) {
+        (void)npc;
         if (urban_bound_npcs.count(nid) > 0) continue;
-        SampledActorState ns = SampleActorAt(nid, t);
+        SampledActorState ns = GetCachedActorState(nid, t);
         if (!ns.IsAvailable()) continue;
         PhotorealInstanceInput inst{};
         inst.mesh_id = photoreal_npc_sedan_mesh_id_;
@@ -2399,6 +2721,8 @@ bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t, std::string* 
         inst.material_override = 0u;
         inst.semantic_override = 0u;
         inst.paint_tint_rgba = {0.76f, 0.12f, 0.08f, 1.0f};
+        inst.linear_velocity_mps = ns.velocity;
+        inst.angular_velocity_rps = ns.angular_velocity;
         frame_instances.push_back(inst);
         photoreal_instance_velocities_.push_back(ns.velocity);
         photoreal_instance_angular_velocities_.push_back(ns.angular_velocity);
@@ -2440,26 +2764,58 @@ PhotorealCameraView SimEngineApp::BuildPhotorealCameraView(const CameraRuntime& 
     pview.has_ego_pos = true;
     pview.ego_pos_world = ego_snap.pose.translation;
 
-    // Wire ShutterConfig from CameraSensorConfig / SensorConfig fields.
+    // Wire ShutterConfig cleanly with consistent seconds units (no 1000x per-row vs frame mismatch).
+    // Values < 5 ms in row_readout_time_s are per-row readout times (multiplied by render_height);
+    // values >= 5 ms are treated as explicit total frame readout duration for backward compatibility.
     const bool rs_en = cam.cfg.enable_rolling_shutter || cam.cfg.camera.enable_rolling_shutter;
-    const double rs_row = cam.cfg.row_readout_time_s > 0.0 ? cam.cfg.row_readout_time_s
-                                                            : cam.cfg.camera.row_readout_time_s;
+    const double raw_rs = cam.cfg.row_readout_time_s > 0.0 ? cam.cfg.row_readout_time_s
+                                                           : cam.cfg.camera.row_readout_time_s;
     const bool ae_en = cam.cfg.enable_auto_exposure || cam.cfg.camera.enable_auto_exposure;
     const double ev = (cam.cfg.exposure_ev != 0.0) ? cam.cfg.exposure_ev
                                                    : cam.cfg.camera.exposure_ev;
+    const double frame_dur_s =
+        (cam.cfg.frequency_hz > 1e-3) ? (1.0 / cam.cfg.frequency_hz) : (1.0 / 30.0);
+
+    double total_readout_s = 0.0;
+    double per_row_readout_s = 0.0;
+    if (rs_en && raw_rs > 0.0 && cam.render_height > 0u) {
+        if (raw_rs >= 5e-3) {
+            total_readout_s = std::clamp(raw_rs, 0.0, 1.0);
+            per_row_readout_s = total_readout_s / static_cast<double>(cam.render_height);
+        } else {
+            per_row_readout_s = raw_rs;
+            total_readout_s = std::clamp(raw_rs * static_cast<double>(cam.render_height), 0.0, 1.0);
+        }
+    }
+
+    const bool mb_en = options_.enable_motion_blur || (options_.exposure_time_s > 0.0f);
+    const double exposure_s = mb_en
+                                  ? std::clamp(static_cast<double>(
+                                                   options_.exposure_time_s > 0.0f
+                                                       ? options_.exposure_time_s
+                                                       : static_cast<float>(0.5 * frame_dur_s)),
+                                               0.0, 1.0)
+                                  : 0.0;
+
     pview.shutter.enable_rolling_shutter = rs_en;
-    pview.shutter.row_readout_time_s = static_cast<float>(rs_row);
+    pview.shutter.row_readout_time_s = static_cast<float>(per_row_readout_s);
+    pview.shutter.frame_readout_time_s = static_cast<float>(total_readout_s);
+    pview.shutter.enable_motion_blur = mb_en;
+    pview.shutter.exposure_time_s = static_cast<float>(exposure_s);
+    pview.shutter.frame_duration_s = static_cast<float>(frame_dur_s);
     pview.shutter.enable_auto_exposure = ae_en;
-    if (rs_en && rs_row > 0.0 && cam.render_height > 0u) {
-        const double readout_s = rs_row * static_cast<double>(cam.render_height);
+
+    const double shutter_window_s = (rs_en ? total_readout_s : 0.0) + (mb_en ? exposure_s : 0.0);
+    if (shutter_window_s > 1e-7) {
         const RationalTime t_shutter_end =
-            t + RationalTime::FromNanoseconds(static_cast<int64_t>(std::llround(readout_s * 1e9)));
+            t + RationalTime::FromNanoseconds(
+                    static_cast<int64_t>(std::llround(shutter_window_s * 1e9)));
         auto ego_end = SampleActorAt(ego_entity_, t_shutter_end);
         if (ego_end.IsAvailable()) {
             pview.shutter.t_world_cam_end = ego_end.pose * cam.t_vehicle_cam;
         } else {
             // Non-analytic models return kWaitingForFutureState past last commit; extrapolate
-            // linearly over the rolling-shutter readout window (t_shutter_end - t).
+            // linearly over the active shutter/exposure window (t_shutter_end - t).
             const float dt = static_cast<float>((t_shutter_end - t).ToSecondsDouble());
             Transform3f ego_extrap = ego_snap.pose;
             ego_extrap.translation = ego_snap.pose.translation + ego_snap.velocity * dt;
@@ -2481,6 +2837,17 @@ PhotorealCameraView SimEngineApp::BuildPhotorealCameraView(const CameraRuntime& 
             std::clamp(0.22f * std::pow(2.0f, static_cast<float>(ev)), 0.02f, 0.90f);
     }
     return pview;
+}
+
+std::optional<PhotorealCameraView> SimEngineApp::InspectPhotorealCameraView(
+    const std::string& camera_id, RationalTime t) const {
+    auto it = cameras_.find(camera_id);
+    if (it == cameras_.end()) {
+        return std::nullopt;
+    }
+    const SampledActorState ego_snap = SampleActorAt(ego_entity_, t);
+    const Transform3f t_world_cam = ego_snap.pose * it->second.t_vehicle_cam;
+    return BuildPhotorealCameraView(it->second, t_world_cam, ego_snap, t);
 }
 
 void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
@@ -2507,27 +2874,70 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
         rec.height = pout.height;
         rec.rendered_by_vulkan = true;
 
-        uint32_t non_black = 0;
+        // Avoid unconditional full-frame CPU pixel scans (~680M px/s @ Config C):
+        // perform exact scan only when --dump-frames or enable_qa_pixel_stats is opted in;
+        // otherwise compute an O(1) 64-sample sparse probe for sanity telemetry.
         const size_t total_px = static_cast<size_t>(pout.width) * pout.height;
-        if (cam.cfg.pixel_format == PixelFormat::kRGB24 && pout.encoded_color.size() >= total_px * 3u) {
-            const uint8_t* p = pout.encoded_color.data();
-            for (size_t i = 0; i < total_px; ++i) {
-                if (static_cast<uint32_t>(p[i * 3 + 0]) + p[i * 3 + 1] + p[i * 3 + 2] > 15u) {
-                    ++non_black;
+        const bool full_qa_scan = options_.enable_qa_pixel_stats || !options_.dump_frames_dir.empty();
+        uint32_t non_black = 0;
+        if (total_px > 0u) {
+            if (full_qa_scan) {
+                if (cam.cfg.pixel_format == PixelFormat::kRGB24 &&
+                    pout.encoded_color.size() >= total_px * 3u) {
+                    const uint8_t* p = pout.encoded_color.data();
+                    for (size_t i = 0; i < total_px; ++i) {
+                        if (static_cast<uint32_t>(p[i * 3 + 0]) + p[i * 3 + 1] + p[i * 3 + 2] > 15u) {
+                            ++non_black;
+                        }
+                    }
+                } else if (cam.cfg.pixel_format == PixelFormat::kRGBA32 &&
+                           pout.encoded_color.size() >= total_px * 4u) {
+                    const uint8_t* p = pout.encoded_color.data();
+                    for (size_t i = 0; i < total_px; ++i) {
+                        if (static_cast<uint32_t>(p[i * 4 + 0]) + p[i * 4 + 1] + p[i * 4 + 2] > 15u) {
+                            ++non_black;
+                        }
+                    }
+                } else if (pout.encoded_color.size() >= total_px) {
+                    const uint8_t* y_plane = pout.encoded_color.data();
+                    for (size_t i = 0; i < total_px; ++i) {
+                        if (y_plane[i] > 16u) {
+                            ++non_black;
+                        }
+                    }
                 }
-            }
-        } else if (cam.cfg.pixel_format == PixelFormat::kRGBA32 && pout.encoded_color.size() >= total_px * 4u) {
-            const uint8_t* p = pout.encoded_color.data();
-            for (size_t i = 0; i < total_px; ++i) {
-                if (static_cast<uint32_t>(p[i * 4 + 0]) + p[i * 4 + 1] + p[i * 4 + 2] > 15u) {
-                    ++non_black;
+            } else {
+                constexpr size_t kSparseSamples = 64u;
+                const size_t step = std::max<size_t>(1u, total_px / kSparseSamples);
+                size_t sampled = 0;
+                size_t hits = 0;
+                if (cam.cfg.pixel_format == PixelFormat::kRGB24 &&
+                    pout.encoded_color.size() >= total_px * 3u) {
+                    const uint8_t* p = pout.encoded_color.data();
+                    for (size_t i = 0; i < total_px && sampled < kSparseSamples; i += step, ++sampled) {
+                        if (static_cast<uint32_t>(p[i * 3 + 0]) + p[i * 3 + 1] + p[i * 3 + 2] > 15u) {
+                            ++hits;
+                        }
+                    }
+                } else if (cam.cfg.pixel_format == PixelFormat::kRGBA32 &&
+                           pout.encoded_color.size() >= total_px * 4u) {
+                    const uint8_t* p = pout.encoded_color.data();
+                    for (size_t i = 0; i < total_px && sampled < kSparseSamples; i += step, ++sampled) {
+                        if (static_cast<uint32_t>(p[i * 4 + 0]) + p[i * 4 + 1] + p[i * 4 + 2] > 15u) {
+                            ++hits;
+                        }
+                    }
+                } else if (pout.encoded_color.size() >= total_px) {
+                    const uint8_t* y_plane = pout.encoded_color.data();
+                    for (size_t i = 0; i < total_px && sampled < kSparseSamples; i += step, ++sampled) {
+                        if (y_plane[i] > 16u) {
+                            ++hits;
+                        }
+                    }
                 }
-            }
-        } else if (pout.encoded_color.size() >= total_px) {
-            const uint8_t* y_plane = pout.encoded_color.data();
-            for (size_t i = 0; i < total_px; ++i) {
-                if (y_plane[i] > 16u) {
-                    ++non_black;
+                if (sampled > 0u) {
+                    non_black = static_cast<uint32_t>(
+                        std::min<size_t>(total_px, (hits * total_px) / sampled));
                 }
             }
         }
@@ -2578,11 +2988,10 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
         fault_controller_.RecordRealFrameDrop(cam.cfg.id, t);
     }
 
-    io_bridge_.PublishSamplePayload(cam.cfg.id, rec.payload, &rec.header.lease);
+    io_bridge_.PublishSamplePayload(cam.cfg.id, rec.payload.size(), &rec.header.lease);
     ++cam.frame_seq;
 
-    current_step_samples_.push_back(rec);
-    all_delivered_samples_.push_back(std::move(rec));
+    RecordDeliveredSample(std::move(rec));
     metrics_.IncrementCounter("sensors.camera.samples");
     metrics_.IncrementCounter("sensors." + cam.cfg.id + ".samples");
 }
@@ -2608,7 +3017,7 @@ void SimEngineApp::FlushPhotorealCameraBatch(RationalTime t) {
     } snap_guard{snapshot_pool_, snapshot ? snapshot->SnapshotId() : 0u,
                  vulkan_active_ && snapshot != nullptr};
 
-    auto ego_snap = SampleActorAt(ego_entity_, t);
+    const SampledActorState ego_snap = GetCachedActorState(ego_entity_, t);
 
     if (!snapshot || !photoreal_renderer_) {
         if (!snapshot) {
@@ -2739,11 +3148,11 @@ SimErrorCode SimEngineApp::OnResetInitialState(RunBatchId batch) {
     next_step_request_id_ = 1;
 
     current_step_samples_.clear();
-    all_delivered_samples_.clear();
-    chassis_samples_.clear();
-    lidar_scans_.clear();
-    ego_trajectory_.clear();
-    actor_trajectories_.clear();
+    ClearRetainedBuffers();
+    replay_log_.Clear();
+    replay_log_.run_batch = batch;
+    traffic_manager_.ClearExternalObstacles();
+    InvalidateTickPoseCache();
     pending_segments_.clear();
     active_segments_.clear();
     pending_commit_time_.reset();
@@ -2753,12 +3162,10 @@ SimErrorCode SimEngineApp::OnResetInitialState(RunBatchId batch) {
     snapshot_pool_.RetireAllForReset();
     sampling_service_.Reset(batch);
 
-    // Reset physics backend & re-register all alive entities cleanly.
-    if (physics_backend_) {
-        physics_backend_->Reset();
+    // Reset sole Jolt physics backend & re-register all alive entities cleanly.
+    if (jolt_physics_) {
+        jolt_physics_->Reset();
     }
-    collision_system_.Reset();
-    collision_system_.SetMaterialDatabase(&material_db_);
     ConfigurePhysicsLayerPolicies();
 
     // Reset ego control & ego dynamics back to clean initial t=0 state.
@@ -2785,6 +3192,7 @@ SimErrorCode SimEngineApp::OnResetInitialState(RunBatchId batch) {
     if (ego_entity_.IsValid()) {
         RegisterEntityPhysicsProxy(ego_entity_, false);
     }
+    jolt_raycast_adapter_.Configure(jolt_physics_.get(), ego_entity_);
 
 #ifdef GS_ENABLE_VULKAN
     pending_photoreal_batch_time_.reset();
@@ -2847,8 +3255,10 @@ SimErrorCode SimEngineApp::OnResetInitialState(RunBatchId batch) {
                               : (npc.visual.semantic_class_id == SemanticClassId::kPedestrian
                                      ? 75.0f
                                      : 1500.0f));
-            if (physics_backend_) physics_backend_->RegisterProxy(proxy, npc.initial_pose);
-            collision_system_.RegisterProxy(proxy, npc.initial_pose);
+            if (jolt_physics_) jolt_physics_->RegisterProxy(proxy, npc.initial_pose);
+        } else {
+            RegisterRaycastOnlyProxy(
+                nid, npc.initial_pose, npc.visual.half_extents, npc.visual.material, npc.visual.is_static);
         }
 
         DiscreteActorState ds{};
@@ -2869,6 +3279,13 @@ SimErrorCode SimEngineApp::OnResetInitialState(RunBatchId batch) {
         ScheduleNpcNextUpdate(npc);
     }
 
+    if (jolt_physics_) {
+        jolt_physics_->FlushPendingChanges();
+    }
+    InitializeCollisionStreaming(effective_config_, /*wait_initial=*/true);
+    SyncTrafficSignalPhase(RationalTime(0, 1));
+    InvalidateTickPoseCache();
+
     return SimErrorCode::kOk;
 }
 
@@ -2882,17 +3299,17 @@ void SimEngineApp::OnStopBatch(RunBatchId /*batch*/, const std::string& /*reason
 #endif
 }
 
-std::string SimEngineApp::OnSerializeWorldState(RunBatchId /*batch*/) {
-    nlohmann::json j;
-    j["schema_version"] = 1;
-    j["ego_last_commit_num"] = ego_last_commit_time_.num;
-    j["ego_last_commit_den"] = ego_last_commit_time_.den;
-    j["total_ego_commits"] = total_ego_commits_;
-    j["next_step_request_id"] = next_step_request_id_;
+std::string SimEngineApp::OnSerializeWorldState(RunBatchId batch) {
+    nlohmann::json legacy;
+    legacy["schema_version"] = 1;
+    legacy["ego_last_commit_num"] = ego_last_commit_time_.num;
+    legacy["ego_last_commit_den"] = ego_last_commit_time_.den;
+    legacy["total_ego_commits"] = total_ego_commits_;
+    legacy["next_step_request_id"] = next_step_request_id_;
 
     if (ego_dynamics_) {
         const auto& st = ego_dynamics_->State();
-        j["ego"] = {
+        legacy["ego"] = {
             {"pos", {st.pose_enu.translation.x, st.pose_enu.translation.y, st.pose_enu.translation.z}},
             {"rot", {st.pose_enu.rotation.x, st.pose_enu.rotation.y, st.pose_enu.rotation.z, st.pose_enu.rotation.w}},
             {"vel", {st.velocity_enu.x, st.velocity_enu.y, st.velocity_enu.z}},
@@ -2909,7 +3326,7 @@ std::string SimEngineApp::OnSerializeWorldState(RunBatchId /*batch*/) {
     }
 
     const DynamicSurfaceState& ws = weather_system_.GlobalSurfaceState();
-    j["weather"] = {
+    legacy["weather"] = {
         {"preset", static_cast<uint8_t>(weather_system_.CurrentPreset())},
         {"wetness", ws.wetness},
         {"water_film_mm", ws.water_film_thickness_mm},
@@ -2933,34 +3350,64 @@ std::string SimEngineApp::OnSerializeWorldState(RunBatchId /*batch*/) {
             {"ang_vel", {npc.visual.angular_velocity.x, npc.visual.angular_velocity.y, npc.visual.angular_velocity.z}},
         });
     }
-    j["npcs"] = std::move(npcs_j);
+    legacy["npcs"] = std::move(npcs_j);
 
     nlohmann::json lidars_j = nlohmann::json::object();
     for (const auto& [sid, lr] : lidars_) {
         lidars_j[sid] = {{"last_num", lr.last_acq_time.num}, {"last_den", lr.last_acq_time.den}};
     }
-    j["lidars"] = std::move(lidars_j);
+    legacy["lidars"] = std::move(lidars_j);
 
     nlohmann::json cams_j = nlohmann::json::object();
     for (const auto& [cid, cam] : cameras_) {
         cams_j[cid] = cam.frame_seq;
     }
-    j["cameras"] = std::move(cams_j);
+    legacy["cameras"] = std::move(cams_j);
 
-    return j.dump();
+    WorldCheckpoint wcp{};
+    wcp.run_batch = batch;
+    wcp.sim_time = Now();
+    wcp.weather_surface = ws;
+    wcp.legacy_fields = std::move(legacy);
+    if (auto* fw = dynamic_cast<CalibratedFourWheelModel*>(ego_dynamics_.get())) {
+        wcp.ego_four_wheel = fw->ExportCheckpointState();
+    } else if (auto* fmu = dynamic_cast<Fmi2VehicleDynamicsModel*>(ego_dynamics_.get())) {
+        wcp.ego_fmi2 = fmu->ExportCheckpointState();
+    }
+    if (ego_control_) {
+        wcp.ego_control = ego_control_->ExportCheckpointState();
+    }
+    wcp.scenario_executor = scenario_executor_.ExportCheckpointState();
+    wcp.npc_lod = npc_lod_manager_.ExportCheckpointState();
+    if (traffic_manager_.ActorCount() > 0) {
+        wcp.traffic_manager = traffic_manager_.ExportCheckpointState();
+    }
+    return wcp.ToJson();
 }
 
 SimErrorCode SimEngineApp::OnDeserializeWorldState(RunBatchId batch, const std::string& blob) {
     if (blob.empty()) {
         return SimErrorCode::kOk;
     }
-    nlohmann::json j;
+    nlohmann::json parsed_root;
     try {
-        j = nlohmann::json::parse(blob);
+        parsed_root = nlohmann::json::parse(blob);
     } catch (...) {
         last_error_ = "Malformed world_state_blob JSON during RestoreCheckpoint";
         return SimErrorCode::kInvalidArgument;
     }
+
+    std::optional<WorldCheckpoint> wcp;
+    if (parsed_root.is_object() && parsed_root.value("schema_version", 1u) >= 2u) {
+        std::string cp_err;
+        wcp = WorldCheckpoint::FromJsonObject(parsed_root, &cp_err);
+        if (!wcp.has_value()) {
+            last_error_ = "Invalid WorldCheckpoint blob: " + cp_err;
+            return SimErrorCode::kInvalidArgument;
+        }
+    }
+    const nlohmann::json& j =
+        (wcp.has_value() && wcp->legacy_fields.is_object()) ? wcp->legacy_fields : parsed_root;
 
     ego_last_commit_time_ = RationalTime(
         j.value("ego_last_commit_num", int64_t{0}),
@@ -2977,6 +3424,7 @@ SimErrorCode SimEngineApp::OnDeserializeWorldState(RunBatchId batch, const std::
     last_gpu_radar_frames_.clear();
     snapshot_pool_.RetireAllForReset();
     sampling_service_.Reset(batch);
+    InvalidateTickPoseCache();
 
     if (j.contains("weather") && j["weather"].is_object()) {
         const auto& wj = j["weather"];
@@ -2995,33 +3443,61 @@ SimErrorCode SimEngineApp::OnDeserializeWorldState(RunBatchId batch, const std::
     }
 
     if (ego_control_) {
-        ego_control_->Reset(batch, ego_entity_);
+        if (wcp.has_value() && wcp->ego_control.has_value()) {
+            ego_control_->ImportCheckpointState(*wcp->ego_control, batch);
+        } else {
+            ego_control_->Reset(batch, ego_entity_);
+        }
     }
 
-    if (ego_dynamics_ && j.contains("ego") && j["ego"].is_object()) {
-        const auto& ej = j["ego"];
-        Transform3f pose = Transform3f::Identity();
-        if (ej.contains("pos") && ej["pos"].size() == 3) {
-            pose.translation = {ej["pos"][0].get<float>(), ej["pos"][1].get<float>(), ej["pos"][2].get<float>()};
+    if (wcp.has_value() && wcp->scenario_executor.has_value()) {
+        scenario_executor_.ImportCheckpointState(*wcp->scenario_executor);
+    }
+    if (wcp.has_value() && wcp->npc_lod.has_value()) {
+        npc_lod_manager_.ImportCheckpointState(*wcp->npc_lod);
+    }
+    if (wcp.has_value() && wcp->traffic_manager.has_value()) {
+        traffic_manager_.ImportCheckpointState(*wcp->traffic_manager);
+    }
+
+    if (ego_dynamics_) {
+        bool restored_full_dynamics = false;
+        if (wcp.has_value() && wcp->ego_four_wheel.has_value()) {
+            if (auto* fw = dynamic_cast<CalibratedFourWheelModel*>(ego_dynamics_.get())) {
+                fw->ImportCheckpointState(*wcp->ego_four_wheel);
+                restored_full_dynamics = true;
+            }
+        } else if (wcp.has_value() && wcp->ego_fmi2.has_value()) {
+            if (auto* fmu = dynamic_cast<Fmi2VehicleDynamicsModel*>(ego_dynamics_.get())) {
+                fmu->ImportCheckpointState(*wcp->ego_fmi2);
+                restored_full_dynamics = true;
+            }
         }
-        if (ej.contains("rot") && ej["rot"].size() == 4) {
-            pose.rotation = Quatf{ej["rot"][0].get<float>(), ej["rot"][1].get<float>(),
-                                  ej["rot"][2].get<float>(), ej["rot"][3].get<float>()}.Normalized();
+        if (!restored_full_dynamics && j.contains("ego") && j["ego"].is_object()) {
+            const auto& ej = j["ego"];
+            Transform3f pose = Transform3f::Identity();
+            if (ej.contains("pos") && ej["pos"].size() == 3) {
+                pose.translation = {ej["pos"][0].get<float>(), ej["pos"][1].get<float>(), ej["pos"][2].get<float>()};
+            }
+            if (ej.contains("rot") && ej["rot"].size() == 4) {
+                pose.rotation = Quatf{ej["rot"][0].get<float>(), ej["rot"][1].get<float>(),
+                                      ej["rot"][2].get<float>(), ej["rot"][3].get<float>()}.Normalized();
+            }
+            Vec3f vel{};
+            if (ej.contains("vel") && ej["vel"].size() == 3) {
+                vel = {ej["vel"][0].get<float>(), ej["vel"][1].get<float>(), ej["vel"][2].get<float>()};
+            }
+            Vec3f ang_vel{};
+            if (ej.contains("ang_vel") && ej["ang_vel"].size() == 3) {
+                ang_vel = {ej["ang_vel"][0].get<float>(), ej["ang_vel"][1].get<float>(), ej["ang_vel"][2].get<float>()};
+            }
+            ego_dynamics_->CommitSolvedState(pose, vel, ang_vel);
         }
-        Vec3f vel{};
-        if (ej.contains("vel") && ej["vel"].size() == 3) {
-            vel = {ej["vel"][0].get<float>(), ej["vel"][1].get<float>(), ej["vel"][2].get<float>()};
-        }
-        Vec3f ang_vel{};
-        if (ej.contains("ang_vel") && ej["ang_vel"].size() == 3) {
-            ang_vel = {ej["ang_vel"][0].get<float>(), ej["ang_vel"][1].get<float>(), ej["ang_vel"][2].get<float>()};
-        }
-        ego_dynamics_->CommitSolvedState(pose, vel, ang_vel);
         SyncEgoDynamicsSurfaceState();
         RefreshEcsFromEgoState();
-        SyncRaycastPose(ego_entity_, pose);
-
         const auto& st = ego_dynamics_->State();
+        SyncRaycastPose(ego_entity_, st.pose_enu);
+
         sampling_service_.SetActorRole(ego_entity_, "ego");
         sampling_service_.RecordPointState(
             ego_entity_, ego_last_commit_time_, st.pose_enu, st.velocity_enu,
@@ -3030,11 +3506,9 @@ SimErrorCode SimEngineApp::OnDeserializeWorldState(RunBatchId batch, const std::
             BuildDiscreteState(ego_entity_), BreakpointReason::kSpawn, true);
     }
 
-    if (physics_backend_) {
-        physics_backend_->Reset();
+    if (jolt_physics_) {
+        jolt_physics_->Reset();
     }
-    collision_system_.Reset();
-    collision_system_.SetMaterialDatabase(&material_db_);
     ConfigurePhysicsLayerPolicies();
 
     for (EntityId sid : static_props_) {
@@ -3048,6 +3522,7 @@ SimErrorCode SimEngineApp::OnDeserializeWorldState(RunBatchId batch, const std::
     if (ego_entity_.IsValid()) {
         RegisterEntityPhysicsProxy(ego_entity_, false);
     }
+    jolt_raycast_adapter_.Configure(jolt_physics_.get(), ego_entity_);
 
     if (j.contains("npcs") && j["npcs"].is_array()) {
         for (const auto& nj : j["npcs"]) {
@@ -3092,8 +3567,10 @@ SimErrorCode SimEngineApp::OnDeserializeWorldState(RunBatchId batch, const std::
                 proxy.material = npc.visual.material;
                 proxy.SetStatic(npc.visual.is_static);
                 proxy.SetMass(npc.visual.is_static ? 0.0f : 1500.0f);
-                if (physics_backend_) physics_backend_->RegisterProxy(proxy, pose);
-                collision_system_.RegisterProxy(proxy, pose);
+                if (jolt_physics_) jolt_physics_->RegisterProxy(proxy, pose);
+            } else {
+                RegisterRaycastOnlyProxy(
+                    eid, pose, npc.visual.half_extents, npc.visual.material, npc.visual.is_static);
             }
             DiscreteActorState ds{};
             ds.alive = true;
@@ -3112,6 +3589,12 @@ SimErrorCode SimEngineApp::OnDeserializeWorldState(RunBatchId batch, const std::
             ScheduleNpcNextUpdate(npc);
         }
     }
+
+    if (jolt_physics_) {
+        jolt_physics_->FlushPendingChanges();
+    }
+    InitializeCollisionStreaming(effective_config_, /*wait_initial=*/true);
+    SyncTrafficSignalPhase(Now());
 
     if (j.contains("lidars") && j["lidars"].is_object()) {
         for (auto& [sid, lr] : lidars_) {
@@ -3260,29 +3743,22 @@ EntityId SimEngineApp::AddNpcActor(const std::string& name,
         proxy.SetMass(vis.is_static
                           ? 0.0f
                           : (vis.semantic_class_id == SemanticClassId::kPedestrian ? 75.0f : 1500.0f));
-        if (physics_backend_) {
-            physics_backend_->RegisterProxy(proxy, vis.pose);
+        if (jolt_physics_) {
+            jolt_physics_->RegisterProxy(proxy, vis.pose);
         }
-        collision_system_.RegisterProxy(proxy, vis.pose);
+    } else {
+        RegisterRaycastOnlyProxy(record_id, vis.pose, vis.half_extents, vis.material, vis.is_static);
+    }
+    if (jolt_physics_) {
+        jolt_physics_->FlushPendingChanges();
     }
 
-    const MeshAsset* asset = mesh_lib_.FindById(vis.mesh_id);
-    Aabb3f local_b = (asset && !asset->visual_lods.empty())
-                         ? asset->visual_lods[0].geometry.bounds
-                         : Aabb3f{-vis.half_extents, vis.half_extents};
-    CpuBoxRaycastBackend::BoxEntry be{};
-    be.entity = record_id;
-    be.local_bounds = local_b;
-    be.pose = vis.pose;
-    be.material = vis.material;
-    be.semantic_class_id = vis.semantic_class_id;
-    be.instance_mask = 0xFFFFFFFDu;
-    cpu_raycast_.UpsertBox(be);
-
 #ifdef GS_ENABLE_VULKAN
-    if (vulkan_active_ && vulkan_renderer_ && asset) {
-        vulkan_renderer_->RaycastBackend().UpsertFromMeshAsset(
-            record_id, *asset, vis.pose, vis.material, vis.semantic_class_id, false, 0xFFFFFFFDu);
+    if (vulkan_active_ && vulkan_renderer_) {
+        if (const MeshAsset* asset = mesh_lib_.FindById(vis.mesh_id)) {
+            vulkan_renderer_->RaycastBackend().UpsertFromMeshAsset(
+                record_id, *asset, vis.pose, vis.material, vis.semantic_class_id, false, 0xFFFFFFFDu);
+        }
     }
 #endif
 
@@ -3333,6 +3809,7 @@ EntityId SimEngineApp::AddNpcActor(const std::string& name,
 
     auto [it, inserted] = npcs_.emplace(record_id, std::move(runtime));
     ScheduleNpcNextUpdate(it->second);
+    InvalidateTickPoseCache();
     return record_id;
 }
 
@@ -3361,34 +3838,25 @@ EntityId SimEngineApp::AddStaticProp(const std::string& name,
     EntityId id = rep.spawned.back().entity;
     static_props_.push_back(id);
 
-    if (enable_collision && effective_config_.engine.collision_enabled) {
-        RegisterEntityPhysicsProxy(id, /*is_static=*/true, 0.0f);
+    RegisterEntityPhysicsProxy(id, /*is_static=*/true, 0.0f);
+    if (jolt_physics_) {
+        jolt_physics_->FlushPendingChanges();
     }
 
-    const MeshAsset* asset = mesh_lib_.FindById(spec.mesh->mesh_id);
-    Aabb3f local_b = (asset && !asset->visual_lods.empty())
-                         ? asset->visual_lods[0].geometry.bounds
-                         : Aabb3f{-prop_desc.half_extents, prop_desc.half_extents};
-    CpuBoxRaycastBackend::BoxEntry be{};
-    be.entity = id;
-    be.local_bounds = local_b;
-    be.pose = prop_desc.pose;
-    be.material = spec.material->material;
-    be.semantic_class_id = spec.semantic->semantic_class_id;
-    be.instance_mask = 0xFFFFFFFDu;
-    cpu_raycast_.UpsertBox(be);
-
 #ifdef GS_ENABLE_VULKAN
-    if (vulkan_active_ && vulkan_renderer_ && asset) {
-        vulkan_renderer_->RaycastBackend().UpsertFromMeshAsset(
-            id, *asset, prop_desc.pose, spec.material->material,
-            spec.semantic->semantic_class_id, false, 0xFFFFFFFDu);
+    if (vulkan_active_ && vulkan_renderer_) {
+        if (const MeshAsset* asset = mesh_lib_.FindById(spec.mesh->mesh_id)) {
+            vulkan_renderer_->RaycastBackend().UpsertFromMeshAsset(
+                id, *asset, prop_desc.pose, spec.material->material,
+                spec.semantic->semantic_class_id, false, 0xFFFFFFFDu);
+        }
     }
 #endif
 
     sampling_service_.RecordPointState(
         id, Now(), prop_desc.pose, Vec3f{}, Vec3f{}, Vec3f{},
         0.0f, 0.0f, BuildDiscreteState(id), BreakpointReason::kSpawn, true);
+    InvalidateTickPoseCache();
     return id;
 }
 
@@ -3614,16 +4082,13 @@ void SimEngineApp::ExecuteStage03And04Commit(RationalTime t) {
         DynamicSurfaceState solve_surface =
             weather_system_.QuerySurfaceState(ego_entity_, query_pos, t);
 
-        if (physics_backend_) {
-            ReCheckSchedule recheck = physics_backend_->QueryEarliestRecheck(solve_segments);
+        if (jolt_physics_) {
+            ReCheckSchedule recheck = jolt_physics_->QueryEarliestRecheck(solve_segments);
             metrics_.IncrementCounter("collision.recheck_queries");
             if (recheck.has_recheck) {
                 metrics_.IncrementCounter("collision.recheck_hits");
             }
-            solve_res = physics_backend_->SolveContacts(
-                RunBatch(), solve_segments, t, solve_surface);
-        } else {
-            solve_res = collision_system_.StepSolve(
+            solve_res = jolt_physics_->SolveContacts(
                 RunBatch(), solve_segments, t, solve_surface);
         }
 
@@ -3687,8 +4152,8 @@ void SimEngineApp::ExecuteStage03And04Commit(RationalTime t) {
 
             SyncRaycastPose(ego_entity_, st.pose_enu);
             ActorTrajectoryPoint pt{t, ego_entity_, st.pose_enu, st.velocity_enu, st.speed_mps};
-            ego_trajectory_.push_back(pt);
-            actor_trajectories_[ego_entity_].push_back(pt);
+            RecordEgoTrajectoryPoint(pt);
+            RecordActorTrajectoryPoint(ego_entity_, pt);
             active_segments_[ego_entity_] = seg;
         } else {
             auto nit = npcs_.find(seg.entity);
@@ -3717,7 +4182,7 @@ void SimEngineApp::ExecuteStage03And04Commit(RationalTime t) {
                 SyncRaycastPose(seg.entity, seg.pose_end);
                 ActorTrajectoryPoint pt{
                     t, seg.entity, seg.pose_end, seg.vel_end, seg.vel_end.Length()};
-                actor_trajectories_[seg.entity].push_back(pt);
+                RecordActorTrajectoryPoint(seg.entity, pt);
                 if (!vis.is_static) {
                     active_segments_[seg.entity] = seg;
                 }
@@ -3767,8 +4232,8 @@ void SimEngineApp::ExecuteStage03And04Commit(RationalTime t) {
 
             SyncRaycastPose(ego_entity_, st.pose_enu);
             ActorTrajectoryPoint pt{t, ego_entity_, st.pose_enu, st.velocity_enu, st.speed_mps};
-            ego_trajectory_.push_back(pt);
-            actor_trajectories_[ego_entity_].push_back(pt);
+            RecordEgoTrajectoryPoint(pt);
+            RecordActorTrajectoryPoint(ego_entity_, pt);
             active_segments_[ego_entity_] = cseg;
         } else {
             auto nit = npcs_.find(ps.entity);
@@ -3802,7 +4267,7 @@ void SimEngineApp::ExecuteStage03And04Commit(RationalTime t) {
 
                 SyncRaycastPose(ps.entity, ps.pose);
                 ActorTrajectoryPoint pt{t, ps.entity, ps.pose, ps.velocity, ps.velocity.Length()};
-                actor_trajectories_[ps.entity].push_back(pt);
+                RecordActorTrajectoryPoint(ps.entity, pt);
                 if (!vis.is_static) {
                     active_segments_[ps.entity] = cseg;
                 }
@@ -3812,12 +4277,16 @@ void SimEngineApp::ExecuteStage03And04Commit(RationalTime t) {
 
     // Ensure Ego ECS reflects any continuous state update even if only NPCs committed.
     RefreshEcsFromEgoState();
+    InvalidateTickPoseCache();
 
     pending_segments_.clear();
     pending_commit_time_.reset();
 }
 
 void SimEngineApp::ExecuteStage06Scenario(RationalTime t) {
+    // Sync live dynamic traffic signal phase from TrafficSignalController every tick.
+    SyncTrafficSignalPhase(t);
+
     std::map<EntityId, IMotionModel*> model_ptrs;
     for (auto& [id, npc] : npcs_) {
         if (npc.model) {
@@ -3842,31 +4311,38 @@ void SimEngineApp::ExecuteStage06Scenario(RationalTime t) {
     }
 
     // Evaluate tiered NPC LOD risk/rate promotions & demotions strictly in Stage 06
-    // (deterministic across modes and camera counts).
+    // using the single-pass per-tick actor pose cache (zero temporary std::map allocations).
     if (!npcs_.empty() && ego_entity_.IsValid()) {
-        std::map<EntityId, ActorKinematicSummary> kin_map;
-        if (ego_dynamics_) {
-            const auto& st = ego_dynamics_->State();
+        EnsureTickPoseCache(t);
+        npc_lod_manager_.BeginTickCache(t);
+
+        if (tick_pose_cache_.has_ego) {
             ActorKinematicSummary ek{};
             ek.actor_id = ego_entity_;
-            ek.position = st.pose_enu.translation;
-            ek.velocity = st.velocity_enu;
+            ek.position = tick_pose_cache_.ego.pose.translation;
+            ek.velocity = tick_pose_cache_.ego.velocity;
             ek.is_static = false;
             ek.last_commit_time = ego_last_commit_time_;
-            kin_map[ego_entity_] = ek;
+            npc_lod_manager_.CacheActorState(ek);
         }
         for (const auto& [id, npc] : npcs_) {
             ActorKinematicSummary nk{};
             nk.actor_id = id;
-            nk.position = npc.visual.pose.translation;
-            nk.velocity = npc.visual.velocity;
+            auto cit = tick_pose_cache_.actors.find(PackEntityKey(id));
+            if (cit != tick_pose_cache_.actors.end() && cit->second.IsAvailable()) {
+                nk.position = cit->second.pose.translation;
+                nk.velocity = cit->second.velocity;
+            } else {
+                nk.position = npc.visual.pose.translation;
+                nk.velocity = npc.visual.velocity;
+            }
             nk.is_static = npc.visual.is_static;
             nk.last_commit_time = npc.model ? npc.model->LastCommitTime() : RationalTime(0, 1);
-            kin_map[id] = nk;
+            npc_lod_manager_.CacheActorState(nk);
         }
 
-        auto transitions = npc_lod_manager_.EvaluateRiskAndUpdate(
-            t, ego_entity_, kin_map, &model_ptrs);
+        auto transitions = npc_lod_manager_.EvaluateRiskAndUpdateFromCache(
+            t, ego_entity_, &model_ptrs);
         if (!transitions.empty()) {
             metrics_.IncrementCounter("npc.lod_transitions", transitions.size());
             need_reschedule_check = true;
@@ -3913,7 +4389,7 @@ void SimEngineApp::ExecuteChassisSensor(const SensorConfig& scfg, uint32_t strea
     sample.header = *hdr_opt;
 
     std::vector<uint8_t> payload = SerializeChassisPayload(sample);
-    io_bridge_.PublishSamplePayload(scfg.id, payload, &sample.header.lease);
+    io_bridge_.PublishSamplePayload(scfg.id, payload.size(), &sample.header.lease);
 
     DeliveredSensorRecord rec{};
     rec.header = sample.header;
@@ -3923,9 +4399,8 @@ void SimEngineApp::ExecuteChassisSensor(const SensorConfig& scfg, uint32_t strea
     rec.payload = std::move(payload);
     rec.chassis = sample;
 
-    chassis_samples_.push_back(std::move(sample));
-    current_step_samples_.push_back(rec);
-    all_delivered_samples_.push_back(std::move(rec));
+    RecordChassisSample(std::move(sample));
+    RecordDeliveredSample(std::move(rec));
     metrics_.IncrementCounter("sensors.chassis.samples");
 }
 
@@ -3967,7 +4442,7 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
             }
         } snap_guard{snapshot_pool_, snapshot ? snapshot->SnapshotId() : 0u, snapshot != nullptr};
 
-        auto ego_snap = SampleActorAt(ego_entity_, t);
+        const SampledActorState ego_snap = GetCachedActorState(ego_entity_, t);
         Transform3f t_world_cam = ego_snap.pose * cam.t_vehicle_cam;
 
         if (!snapshot) {
@@ -4013,7 +4488,7 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
     rec.height = cam.render_height;
     rec.pixel_format = cam.cfg.pixel_format;
 
-    auto ego_snap = SampleActorAt(ego_entity_, t);
+    const SampledActorState ego_snap = GetCachedActorState(ego_entity_, t);
     Transform3f t_world_cam = ego_snap.pose * cam.t_vehicle_cam;
 
 #ifdef GS_ENABLE_VULKAN
@@ -4062,17 +4537,39 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
 
             auto render_res = vulkan_renderer_->RenderFrameGroup(*snapshot, {vd}, ch, &metrics_);
             if (render_res.ok && !render_res.views.empty()) {
-                const auto& rv = render_res.views[0];
+                auto& rv = render_res.views[0];
                 rec.width = rv.width;
                 rec.height = rv.height;
-                rec.payload = rv.encoded_color;
                 rec.rendered_by_vulkan = true;
                 rendered_vk = true;
 
+                const bool full_qa_scan =
+                    options_.enable_qa_pixel_stats || !options_.dump_frames_dir.empty();
                 uint32_t non_black = 0;
-                for (const auto& px : rv.hdr_color) {
-                    if (px.x + px.y + px.z > 0.02f) {
-                        ++non_black;
+                const size_t total_px = rv.hdr_color.size();
+                if (total_px > 0u) {
+                    if (full_qa_scan) {
+                        for (const auto& px : rv.hdr_color) {
+                            if (px.x + px.y + px.z > 0.02f) {
+                                ++non_black;
+                            }
+                        }
+                    } else {
+                        constexpr size_t kSparseSamples = 64u;
+                        const size_t step = std::max<size_t>(1u, total_px / kSparseSamples);
+                        size_t sampled = 0;
+                        size_t hits = 0;
+                        for (size_t i = 0; i < total_px && sampled < kSparseSamples;
+                             i += step, ++sampled) {
+                            const auto& px = rv.hdr_color[i];
+                            if (px.x + px.y + px.z > 0.02f) {
+                                ++hits;
+                            }
+                        }
+                        if (sampled > 0u) {
+                            non_black = static_cast<uint32_t>(
+                                std::min<size_t>(total_px, (hits * total_px) / sampled));
+                        }
                     }
                 }
                 rec.non_black_pixels = non_black;
@@ -4102,6 +4599,7 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
                         dumped_frame_paths_.push_back(out_path.string());
                     }
                 }
+                rec.payload = std::move(rv.encoded_color);
             }
         }
 
@@ -4115,11 +4613,10 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
             fault_controller_.RecordRealFrameDrop(cam.cfg.id, t);
         }
 
-        io_bridge_.PublishSamplePayload(cam.cfg.id, rec.payload, &rec.header.lease);
+        io_bridge_.PublishSamplePayload(cam.cfg.id, rec.payload.size(), &rec.header.lease);
         ++cam.frame_seq;
 
-        current_step_samples_.push_back(rec);
-        all_delivered_samples_.push_back(std::move(rec));
+        RecordDeliveredSample(std::move(rec));
         metrics_.IncrementCounter("sensors.camera.samples");
         metrics_.IncrementCounter("sensors." + cam.cfg.id + ".samples");
         return;
@@ -4131,15 +4628,16 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
     (void)snapshot;
     (void)t_world_cam;
     if (options_.store_mock_camera_payloads && cam.pixel_layout.total_bytes > 0) {
+        std::vector<uint8_t> mock_payload;
         GenerateMockCameraPayload(cam.pixel_layout, occ_seq, effective_config_.run.seed,
-                                  rec.payload);
+                                  mock_payload);
+        rec.payload = std::move(mock_payload);
     }
 
-    io_bridge_.PublishSamplePayload(cam.cfg.id, rec.payload, &rec.header.lease);
+    io_bridge_.PublishSamplePayload(cam.cfg.id, rec.payload.size(), &rec.header.lease);
     ++cam.frame_seq;
 
-    current_step_samples_.push_back(rec);
-    all_delivered_samples_.push_back(std::move(rec));
+    RecordDeliveredSample(std::move(rec));
     metrics_.IncrementCounter("sensors.camera.samples");
     metrics_.IncrementCounter("sensors." + cam.cfg.id + ".samples");
 }
@@ -4162,7 +4660,7 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
         auto completed = lifecycle_.Acquisitions().AdvanceDevice(
             sid, lr.last_acq_time, t_end, ecs_world_.StateVersion());
 
-        auto ego_snap = SampleActorAt(ego_entity_, t_end);
+        const SampledActorState ego_snap = GetCachedActorState(ego_entity_, t_end);
         LidarScanOutput partial{};
         if (!gpu_lidar_available) {
             double span_s = (t_end - lr.last_acq_time).ToSecondsDouble();
@@ -4210,7 +4708,7 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
                 bindings.inst_count = photoreal_renderer_->ActiveInstanceCount();
 
                 auto ego_start = SampleActorAt(ego_entity_, inst.window_start);
-                auto ego_end_s = SampleActorAt(ego_entity_, inst.window_end);
+                auto ego_end_s = GetCachedActorState(ego_entity_, inst.window_end);
                 // When motion distortion is disabled, trace against ego_end_s.pose to match the
                 // TLAS built at inst.window_end instead of rewinding 100 ms to ego_start.pose.
                 const Transform3f& pose_start = lr.sensor->Config().enable_motion_distortion
@@ -4220,6 +4718,7 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
                 LidarScanOutput gpu_scan;
                 if (gpu_ranging_pipeline_->TraceLidarScan(
                         bindings, lr.sensor->Config(), pose_start, ego_end_s.pose,
+                        photoreal_instance_velocities_, photoreal_instance_angular_velocities_,
                         weather_system_.GlobalSurfaceState(), *hdr_opt,
                         effective_config_.run.seed, gpu_scan, &lidar_gpu_ms)) {
                     // Apply injected sensor faults (kFreeze, kBeamDrop, kDrift) on GPU LiDAR output.
@@ -4307,8 +4806,9 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
                 LidarSensor::SaveScanAsPcd(pcd_path.string(), scan, /*binary=*/false);
             }
 
+            const size_t scan_points = scan.points.size();
             std::vector<uint8_t> payload = SerializeLidarPayload(scan);
-            io_bridge_.PublishSamplePayload(sid, payload, &scan.header.lease);
+            io_bridge_.PublishSamplePayload(sid, payload.size(), &scan.header.lease);
 
             DeliveredSensorRecord rec{};
             rec.header = scan.header;
@@ -4318,13 +4818,11 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
             rec.payload = std::move(payload);
             rec.lidar = scan;
 
-            lidar_scans_.push_back(std::move(scan));
-            current_step_samples_.push_back(rec);
-            all_delivered_samples_.push_back(std::move(rec));
+            RecordLidarScan(std::move(scan));
+            RecordDeliveredSample(std::move(rec));
             current_step_lidar_completed_ = true;
             metrics_.IncrementCounter("sensors.lidar.full_scans");
-            metrics_.RecordSample("sensors.lidar.point_count",
-                                  static_cast<double>(lidar_scans_.back().points.size()));
+            metrics_.RecordSample("sensors.lidar.point_count", static_cast<double>(scan_points));
         }
     }
 }
@@ -4338,7 +4836,7 @@ void SimEngineApp::ExecuteUssSensor(const SensorConfig& scfg, uint32_t stream_id
     auto hdr_opt = stream_registry_.NextPlannedHeader(stream_id, acq);
     if (!hdr_opt.has_value()) return;
 
-    auto ego_snap = SampleActorAt(ego_entity_, t);
+    const SampledActorState ego_snap = GetCachedActorState(ego_entity_, t);
 
     // Populate actual adjacent USS sensor poses for realistic crosstalk modeling.
     std::vector<UssAdjacentProbe> adjacent;
@@ -4362,7 +4860,7 @@ void SimEngineApp::ExecuteUssSensor(const SensorConfig& scfg, uint32_t stream_id
         &material_db_, *hdr_opt, adjacent, effective_config_.run.seed, &fault_controller_);
 
     std::vector<uint8_t> payload = SerializeUssPayload(m);
-    io_bridge_.PublishSamplePayload(scfg.id, payload, &m.header.lease);
+    io_bridge_.PublishSamplePayload(scfg.id, payload.size(), &m.header.lease);
 
     DeliveredSensorRecord rec{};
     rec.header = m.header;
@@ -4371,8 +4869,7 @@ void SimEngineApp::ExecuteUssSensor(const SensorConfig& scfg, uint32_t stream_id
     rec.sensor_id = scfg.id;
     rec.payload = std::move(payload);
     rec.uss = std::move(m);
-    current_step_samples_.push_back(rec);
-    all_delivered_samples_.push_back(std::move(rec));
+    RecordDeliveredSample(std::move(rec));
     metrics_.IncrementCounter("sensors.uss.samples");
 }
 
@@ -4455,7 +4952,7 @@ void SimEngineApp::ExecuteRadarSensor(const SensorConfig& scfg, uint32_t stream_
     }
 
     std::vector<uint8_t> payload = SerializeRadarPayload(rf);
-    io_bridge_.PublishSamplePayload(scfg.id, payload, &rf.header.lease);
+    io_bridge_.PublishSamplePayload(scfg.id, payload.size(), &rf.header.lease);
 
     DeliveredSensorRecord rec{};
     rec.header = rf.header;
@@ -4464,8 +4961,7 @@ void SimEngineApp::ExecuteRadarSensor(const SensorConfig& scfg, uint32_t stream_
     rec.sensor_id = scfg.id;
     rec.payload = std::move(payload);
     rec.radar = std::move(rf);
-    current_step_samples_.push_back(rec);
-    all_delivered_samples_.push_back(std::move(rec));
+    RecordDeliveredSample(std::move(rec));
     metrics_.IncrementCounter("sensors.radar.samples");
 }
 
@@ -4478,7 +4974,7 @@ void SimEngineApp::ExecuteImuSensor(const SensorConfig& scfg, uint32_t stream_id
     auto hdr_opt = stream_registry_.NextPlannedHeader(stream_id, acq);
     if (!hdr_opt.has_value()) return;
 
-    auto ego_snap = SampleActorAt(ego_entity_, t);
+    const SampledActorState ego_snap = GetCachedActorState(ego_entity_, t);
     ImuKinematicsInput kin{};
     kin.vehicle_pose_world = ego_snap.pose;
     kin.vehicle_accel_world = ego_snap.acceleration;
@@ -4500,7 +4996,7 @@ void SimEngineApp::ExecuteImuSensor(const SensorConfig& scfg, uint32_t stream_id
         kin, *hdr_opt, effective_config_.run.seed, &fault_controller_);
 
     std::vector<uint8_t> payload = SerializeImuPayload(m);
-    io_bridge_.PublishSamplePayload(scfg.id, payload, &m.header.lease);
+    io_bridge_.PublishSamplePayload(scfg.id, payload.size(), &m.header.lease);
 
     DeliveredSensorRecord rec{};
     rec.header = m.header;
@@ -4509,8 +5005,7 @@ void SimEngineApp::ExecuteImuSensor(const SensorConfig& scfg, uint32_t stream_id
     rec.sensor_id = scfg.id;
     rec.payload = std::move(payload);
     rec.imu = std::move(m);
-    current_step_samples_.push_back(rec);
-    all_delivered_samples_.push_back(std::move(rec));
+    RecordDeliveredSample(std::move(rec));
     metrics_.IncrementCounter("sensors.imu.samples");
 }
 
@@ -4523,7 +5018,7 @@ void SimEngineApp::ExecuteGnssSensor(const SensorConfig& scfg, uint32_t stream_i
     auto hdr_opt = stream_registry_.NextPlannedHeader(stream_id, acq);
     if (!hdr_opt.has_value()) return;
 
-    auto ego_snap = SampleActorAt(ego_entity_, t);
+    const SampledActorState ego_snap = GetCachedActorState(ego_entity_, t);
     GnssInputState gs_in{};
     gs_in.origin = road_network_.Origin();
     gs_in.vehicle_enu_pos_m = {
@@ -4547,7 +5042,7 @@ void SimEngineApp::ExecuteGnssSensor(const SensorConfig& scfg, uint32_t stream_i
         gs_in, *hdr_opt, effective_config_.run.seed, &fault_controller_);
 
     std::vector<uint8_t> payload = SerializeGnssPayload(m);
-    io_bridge_.PublishSamplePayload(scfg.id, payload, &m.header.lease);
+    io_bridge_.PublishSamplePayload(scfg.id, payload.size(), &m.header.lease);
 
     DeliveredSensorRecord rec{};
     rec.header = m.header;
@@ -4556,8 +5051,7 @@ void SimEngineApp::ExecuteGnssSensor(const SensorConfig& scfg, uint32_t stream_i
     rec.sensor_id = scfg.id;
     rec.payload = std::move(payload);
     rec.gnss = std::move(m);
-    current_step_samples_.push_back(rec);
-    all_delivered_samples_.push_back(std::move(rec));
+    RecordDeliveredSample(std::move(rec));
     metrics_.IncrementCounter("sensors.gnss.samples");
 }
 
@@ -4582,8 +5076,7 @@ void SimEngineApp::ExecuteGroundTruth(RationalTime t) {
     rec.sensor_id = "ground_truth";
     rec.payload = std::move(payload);
     rec.ground_truth = std::move(gt);
-    current_step_samples_.push_back(rec);
-    all_delivered_samples_.push_back(std::move(rec));
+    RecordDeliveredSample(std::move(rec));
 }
 
 // ---------------------------------------------------------------------------
@@ -4602,7 +5095,7 @@ AppStepSummary SimEngineApp::FinalizeStepSummary(SimErrorCode code, uint64_t ste
     summary.ego_commits_in_step = current_step_ego_commits_;
     summary.total_ego_commits = total_ego_commits_;
     summary.lidar_scan_completed = current_step_lidar_completed_;
-    summary.ego_state_at_step_end = SampleActorAt(ego_entity_, t_end);
+    summary.ego_state_at_step_end = GetCachedActorState(ego_entity_, t_end);
     summary.samples = std::move(current_step_samples_);
 
     current_step_samples_.clear();
@@ -4616,6 +5109,47 @@ AppStepSummary SimEngineApp::FinalizeStepSummary(SimErrorCode code, uint64_t ste
     return summary;
 }
 
+void SimEngineApp::RecordReplayStepFrame(uint64_t step_index, RationalTime t) {
+    if (traffic_manager_.ActorCount() > 0 && ego_entity_.IsValid() && ego_dynamics_) {
+        const auto& st = ego_dynamics_->State();
+        TrafficObstacle obs{};
+        obs.entity = ego_entity_;
+        obs.pose = st.pose_enu;
+        obs.velocity = st.velocity_enu;
+        obs.speed_mps = static_cast<double>(st.speed_mps);
+        traffic_manager_.UpsertExternalObstacle(obs);
+    }
+    if (!replay_recording_enabled_) {
+        return;
+    }
+    ReplayStepFrame frame{};
+    frame.step_index = step_index;
+    frame.sim_time = t;
+    if (ego_entity_.IsValid() && ego_dynamics_) {
+        const auto& st = ego_dynamics_->State();
+        ReplayActorPose ep{};
+        ep.entity = ego_entity_;
+        ep.name = "ego";
+        ep.pose = st.pose_enu;
+        ep.velocity = st.velocity_enu;
+        ep.speed_mps = static_cast<double>(st.speed_mps);
+        frame.actor_poses.push_back(std::move(ep));
+    }
+    for (const auto& [nid, npc] : npcs_) {
+        ReplayActorPose np{};
+        np.entity = nid;
+        np.name = npc.name;
+        np.pose = npc.visual.pose;
+        np.velocity = npc.visual.velocity;
+        np.speed_mps = static_cast<double>(npc.visual.velocity.Length());
+        frame.actor_poses.push_back(std::move(np));
+    }
+    frame.signal_phases[active_traffic_signal_id_] =
+        static_cast<uint8_t>(active_traffic_signal_phase_);
+    frame.state_digest = frame.ComputeDigest();
+    replay_log_.RecordStepFrame(std::move(frame));
+}
+
 AppStepSummary SimEngineApp::Step() {
     auto wall_t0 = std::chrono::steady_clock::now();
 
@@ -4623,6 +5157,9 @@ AppStepSummary SimEngineApp::Step() {
     current_step_ego_commits_ = 0;
     current_step_lidar_completed_ = false;
     last_interval_collisions_.clear();
+
+    // Non-blocking async collision tile streaming poll (active in both gs_sim_server & gs_sim_nogpu).
+    UpdateCollisionStreamingForEgo();
 
     const RationalTime t_start = Now();
     const RationalTime step_period =
@@ -4641,6 +5178,9 @@ AppStepSummary SimEngineApp::Step() {
 
     // Advance any cross-step LiDAR acquisitions across the step interval (t_start, t_end].
     AdvanceLidarAcquisitions(sr.committed_time);
+
+    // Record bounded deterministic replay frame and keep TrafficManager Ego obstacle synced.
+    RecordReplayStepFrame(sr.step_index, sr.committed_time);
 
     // Advance HIL frame group metadata if cameras are active.
     if (!cameras_.empty()) {
@@ -4663,6 +5203,9 @@ AppStepSummary SimEngineApp::RunAutoInterval() {
     current_step_lidar_completed_ = false;
     last_interval_collisions_.clear();
 
+    // Non-blocking async collision tile streaming poll (active in both gs_sim_server & gs_sim_nogpu).
+    UpdateCollisionStreamingForEgo();
+
     const RationalTime t_start = Now();
     StepAdvanceResult ar = lifecycle_.ExecuteAutoInterval();
     const uint64_t interval_idx =
@@ -4674,6 +5217,7 @@ AppStepSummary SimEngineApp::RunAutoInterval() {
     }
 
     AdvanceLidarAcquisitions(ar.interval_end);
+    RecordReplayStepFrame(interval_idx, ar.interval_end);
 
     auto wall_t1 = std::chrono::steady_clock::now();
     double step_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
@@ -4729,6 +5273,167 @@ SimErrorCode SimEngineApp::RunUntil(RationalTime target_end) {
         }
     }
     return SimErrorCode::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Single-Pass Tick Pose Cache & Bounded Retention Buffers
+// ---------------------------------------------------------------------------
+
+void SimEngineApp::EnsureTickPoseCache(RationalTime t) const {
+    const uint64_t ver = ecs_world_.StateVersion();
+    if (tick_pose_cache_.valid &&
+        tick_pose_cache_.time == t &&
+        tick_pose_cache_.state_version == ver) {
+        return;
+    }
+
+    tick_pose_cache_.actors.clear();
+    tick_pose_cache_.time = t;
+    tick_pose_cache_.state_version = ver;
+    tick_pose_cache_.has_ego = false;
+    tick_pose_cache_.valid = true;
+
+    if (ego_entity_.IsValid()) {
+        tick_pose_cache_.ego = SampleActorAt(ego_entity_, t);
+        tick_pose_cache_.has_ego = true;
+        tick_pose_cache_.actors[PackEntityKey(ego_entity_)] = tick_pose_cache_.ego;
+    }
+    for (const auto& [nid, npc] : npcs_) {
+        (void)npc;
+        tick_pose_cache_.actors[PackEntityKey(nid)] = SampleActorAt(nid, t);
+    }
+}
+
+void SimEngineApp::InvalidateTickPoseCache() {
+    tick_pose_cache_.valid = false;
+}
+
+SampledActorState SimEngineApp::GetCachedActorState(EntityId id, RationalTime t) const {
+    EnsureTickPoseCache(t);
+    auto it = tick_pose_cache_.actors.find(PackEntityKey(id));
+    if (it != tick_pose_cache_.actors.end()) {
+        return it->second;
+    }
+    return SampleActorAt(id, t);
+}
+
+void SimEngineApp::RecordDeliveredSample(DeliveredSensorRecord&& rec) {
+    ++total_delivered_samples_count_;
+    // SharedPayloadBuffer copy is O(1) refcount increment (zero camera byte copy).
+    current_step_samples_.push_back(rec);
+
+    if (options_.max_retained_samples > 0u) {
+        while (all_delivered_samples_ring_.size() >= options_.max_retained_samples) {
+            all_delivered_samples_ring_.pop_front();
+        }
+    }
+    all_delivered_samples_ring_.push_back(std::move(rec));
+    if (!all_delivered_samples_dirty_) {
+        all_delivered_samples_cache_.clear();
+        all_delivered_samples_dirty_ = true;
+    }
+}
+
+void SimEngineApp::RecordEgoTrajectoryPoint(const ActorTrajectoryPoint& pt) {
+    if (options_.max_retained_trajectory_points > 0u) {
+        while (ego_trajectory_ring_.size() >= options_.max_retained_trajectory_points) {
+            ego_trajectory_ring_.pop_front();
+        }
+    }
+    ego_trajectory_ring_.push_back(pt);
+    if (!ego_trajectory_dirty_) {
+        ego_trajectory_cache_.clear();
+        ego_trajectory_dirty_ = true;
+    }
+}
+
+void SimEngineApp::RecordActorTrajectoryPoint(EntityId id, const ActorTrajectoryPoint& pt) {
+    auto& ring = actor_trajectories_ring_[id];
+    if (options_.max_retained_trajectory_points > 0u) {
+        while (ring.size() >= options_.max_retained_trajectory_points) {
+            ring.pop_front();
+        }
+    }
+    ring.push_back(pt);
+}
+
+void SimEngineApp::RecordChassisSample(ChassisSample&& sample) {
+    if (options_.max_retained_trajectory_points > 0u) {
+        while (chassis_samples_ring_.size() >= options_.max_retained_trajectory_points) {
+            chassis_samples_ring_.pop_front();
+        }
+    }
+    chassis_samples_ring_.push_back(std::move(sample));
+    if (!chassis_samples_dirty_) {
+        chassis_samples_cache_.clear();
+        chassis_samples_dirty_ = true;
+    }
+}
+
+void SimEngineApp::RecordLidarScan(LidarScanOutput&& scan) {
+    if (options_.max_retained_trajectory_points > 0u) {
+        while (lidar_scans_ring_.size() >= options_.max_retained_trajectory_points) {
+            lidar_scans_ring_.pop_front();
+        }
+    }
+    lidar_scans_ring_.push_back(std::move(scan));
+    if (!lidar_scans_dirty_) {
+        lidar_scans_cache_.clear();
+        lidar_scans_dirty_ = true;
+    }
+}
+
+void SimEngineApp::ClearRetainedBuffers() {
+    total_delivered_samples_count_ = 0;
+    all_delivered_samples_ring_.clear();
+    all_delivered_samples_cache_.clear();
+    all_delivered_samples_dirty_ = false;
+
+    chassis_samples_ring_.clear();
+    chassis_samples_cache_.clear();
+    chassis_samples_dirty_ = false;
+
+    lidar_scans_ring_.clear();
+    lidar_scans_cache_.clear();
+    lidar_scans_dirty_ = false;
+
+    ego_trajectory_ring_.clear();
+    ego_trajectory_cache_.clear();
+    ego_trajectory_dirty_ = false;
+    actor_trajectories_ring_.clear();
+}
+
+const std::vector<DeliveredSensorRecord>& SimEngineApp::AllDeliveredSamples() const {
+    if (all_delivered_samples_dirty_) {
+        all_delivered_samples_cache_.assign(
+            all_delivered_samples_ring_.begin(), all_delivered_samples_ring_.end());
+        all_delivered_samples_dirty_ = false;
+    }
+    return all_delivered_samples_cache_;
+}
+
+const std::vector<ActorTrajectoryPoint>& SimEngineApp::EgoTrajectory() const {
+    if (ego_trajectory_dirty_) {
+        ego_trajectory_cache_.assign(ego_trajectory_ring_.begin(), ego_trajectory_ring_.end());
+        ego_trajectory_dirty_ = false;
+    }
+    return ego_trajectory_cache_;
+}
+
+const std::vector<ChassisSample>& SimEngineApp::ChassisSamples() const {
+    if (chassis_samples_dirty_) {
+        chassis_samples_cache_.assign(chassis_samples_ring_.begin(), chassis_samples_ring_.end());
+        chassis_samples_dirty_ = false;
+    }
+    return chassis_samples_cache_;
+}
+
+const std::vector<LidarScanOutput>& SimEngineApp::LidarScans() const {
+    if (lidar_scans_dirty_) {
+        lidar_scans_cache_.assign(lidar_scans_ring_.begin(), lidar_scans_ring_.end());
+        lidar_scans_dirty_ = false;
+    }
+    return lidar_scans_cache_;
 }
 
 // ---------------------------------------------------------------------------
@@ -4839,6 +5544,10 @@ std::shared_ptr<const WorldSnapshot> SimEngineApp::BuildSnapshotAt(
         }
     }
 
+    // Share one per-timestamp sampled actor pose table across NpcLodManager, BuildSnapshotAt,
+    // and UpdatePhotorealDynamicInstances.
+    EnsureTickPoseCache(t);
+
     WorldSnapshotData data{};
     data.run_batch = RunBatch();
     data.sample_time = t;
@@ -4846,6 +5555,7 @@ std::shared_ptr<const WorldSnapshot> SimEngineApp::BuildSnapshotAt(
     data.material_version = 1;
     data.origin = road_network_.Origin();
     data.environment_state = weather_system_.GlobalSurfaceState();
+    data.actors.reserve(static_props_.size() + npcs_.size() + 1u);
 
     // Add all static props.
     for (EntityId sid : static_props_) {
@@ -4869,9 +5579,9 @@ std::shared_ptr<const WorldSnapshot> SimEngineApp::BuildSnapshotAt(
         data.actors.push_back(std::move(a));
     }
 
-    // Add Ego (sampled cleanly at t).
+    // Add Ego (reused from single-pass tick pose cache at t).
     if (ego_entity_.IsValid()) {
-        auto es = SampleActorAt(ego_entity_, t);
+        const SampledActorState es = GetCachedActorState(ego_entity_, t);
         ActorSnapshot a{};
         a.entity = ego_entity_;
         a.name = effective_config_.rig.ego.id.empty() ? "ego" : effective_config_.rig.ego.id;
@@ -4892,9 +5602,9 @@ std::shared_ptr<const WorldSnapshot> SimEngineApp::BuildSnapshotAt(
         data.actors.push_back(std::move(a));
     }
 
-    // Add NPCs (sampled cleanly at t).
+    // Add NPCs (reused from single-pass tick pose cache at t).
     for (const auto& [nid, npc] : npcs_) {
-        auto ns = SampleActorAt(nid, t);
+        const SampledActorState ns = GetCachedActorState(nid, t);
         ActorSnapshot a = npc.visual;
         a.entity = nid;
         a.pose = ns.pose;
@@ -4910,8 +5620,11 @@ std::shared_ptr<const WorldSnapshot> SimEngineApp::BuildSnapshotAt(
 }
 
 std::vector<ActorTrajectoryPoint> SimEngineApp::ActorTrajectory(EntityId id) const {
-    auto it = actor_trajectories_.find(id);
-    return it == actor_trajectories_.end() ? std::vector<ActorTrajectoryPoint>{} : it->second;
+    auto it = actor_trajectories_ring_.find(id);
+    if (it == actor_trajectories_ring_.end()) {
+        return {};
+    }
+    return std::vector<ActorTrajectoryPoint>(it->second.begin(), it->second.end());
 }
 
 const IRaycastBackend& SimEngineApp::ActiveRaycastBackend() const {
@@ -4920,15 +5633,17 @@ const IRaycastBackend& SimEngineApp::ActiveRaycastBackend() const {
         return vulkan_renderer_->RaycastBackend();
     }
 #endif
-    return cpu_raycast_;
+    return jolt_raycast_adapter_;
 }
 
 void SimEngineApp::SyncRaycastPose(EntityId entity, const Transform3f& pose) {
-    cpu_raycast_.SetPose(entity, pose);
 #ifdef GS_ENABLE_VULKAN
     if (vulkan_active_ && vulkan_renderer_) {
         vulkan_renderer_->RaycastBackend().SetInstancePose(entity, pose);
     }
+#else
+    (void)entity;
+    (void)pose;
 #endif
 }
 
