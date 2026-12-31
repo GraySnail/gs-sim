@@ -161,8 +161,8 @@ vec3 FilterSplitSpecular3x3(ivec2 px, float center_z, vec3 center_n, uvec2 cente
         return center_spec;
     }
     float c_lum = Luminance(center_spec);
-    if (c_lum <= 1e-6) {
-        // Still check immediate neighbors in case of 1-SPP specular hit drop-out.
+    if (c_lum <= 1e-4) {
+        return center_spec;
     }
     const float k3[3] = float[3](0.25, 0.5, 0.25);
     float w0 = k3[1] * k3[1];
@@ -446,15 +446,12 @@ void RunATrousDenoiseWide(ivec2 px) {
         return;
     }
 
-    // Screen-space depth gradient for grazing road plane compensation.
+    // Analytic grazing-plane depth tolerance (zero extra global img_normal_depth reads).
     int max_x = int(pc.width) - 1;
     int max_y = int(pc.height) - 1;
-    float z_l = imageLoad(img_normal_depth, ivec2(max(px.x - 1, 0), px.y)).w;
-    float z_r = imageLoad(img_normal_depth, ivec2(min(px.x + 1, max_x), px.y)).w;
-    float z_u = imageLoad(img_normal_depth, ivec2(px.x, max(px.y - 1, 0))).w;
-    float z_d = imageLoad(img_normal_depth, ivec2(px.x, min(px.y + 1, max_y))).w;
-    float dz_dx = min(abs(z_r - center_z), abs(center_z - z_l));
-    float dz_dy = min(abs(z_d - center_z), abs(center_z - z_u));
+    float grazing_slope = clamp(0.015 * center_z * (1.0 + 2.0 * abs(center_n.z)), 0.01, 0.45);
+    float dz_dx = grazing_slope * 0.35;
+    float dz_dy = grazing_slope;
 
     const float k3[3] = float[3](0.25, 0.5, 0.25);
     int step_sz = max(pc.step_size, 2);
@@ -479,6 +476,7 @@ void RunATrousDenoiseWide(ivec2 px) {
         }
     }
     float sum_var = (w0 * w0) * center_var;
+    bool need_neighbor_albedo = (!center_demod || center_mat >= 32u);
 
     for (int dy = -1; dy <= 1; ++dy) {
         int qy = clamp(px.y + dy * step_sz, 0, max_y);
@@ -496,16 +494,22 @@ void RunATrousDenoiseWide(ivec2 px) {
             vec4 q_nd = imageLoad(img_normal_depth, q);
             if (q_nd.w <= 0.0) continue;
 
-            // Enforce demodulation flag consistency strictly for BOTH demod and non-demod pixels!
-            vec4 q_alb4 = imageLoad(img_albedo, q);
-            if (IsDemodFlag(q_alb4.a) != center_demod) {
-                continue;
+            // Built-in materials (< 32) share (inst_id, mat_id) -> guaranteed identical demod flag;
+            // skip 8x RGBA16F neighbor albedo loads on built-in demodulated surfaces.
+            float w_alb = 1.0;
+            if (need_neighbor_albedo) {
+                vec4 q_alb4 = imageLoad(img_albedo, q);
+                if (IsDemodFlag(q_alb4.a) != center_demod) {
+                    continue;
+                }
+                if (!center_demod) {
+                    w_alb = exp(-length(center_alb - q_alb4.rgb) * 14.0);
+                }
             }
-            float w_alb = center_demod ? 1.0 : exp(-length(center_alb - q_alb4.rgb) * 14.0);
 
             float eff_sigma_z = max(
                 sigma_z,
-                (dz_dx * abs(float(dx * step_sz)) + dz_dy * abs(float(dy * step_sz))) * 1.5 + 0.015);
+                (dz_dx * abs(float(dx * step_sz)) + dz_dy * abs(float(dy * step_sz))) + 0.015);
             float w_z = exp(-abs(q_nd.w - center_z) / eff_sigma_z);
             vec3 q_n = normalize(q_nd.xyz + vec3(0.0, 0.0, 1e-6));
             float w_n = pow(max(dot(center_n, q_n), 0.0), 48.0);
@@ -567,13 +571,16 @@ void RunBloomHorizontal(ivec2 px, bool in_bounds) {
 
         if (!in_bounds) return;
         int center_s = lx + radius;
-        vec3 acc = LoadBloomLds(uint(ly), uint(center_s)) * gw[0];
-        for (int i = 1; i <= 5; ++i) {
-            int off = i * radius_scale;
-            acc += LoadBloomLds(uint(ly), uint(center_s - off)) * gw[i];
-            acc += LoadBloomLds(uint(ly), uint(center_s + off)) * gw[i];
+        float inv_2sig2 = 0.5 / max(float(radius) * float(radius) * 0.18, 1.0);
+        vec3 acc = LoadBloomLds(uint(ly), uint(center_s));
+        float wsum = 1.0;
+        for (int off = 1; off <= radius; ++off) {
+            float w = exp(-float(off * off) * inv_2sig2);
+            acc += (LoadBloomLds(uint(ly), uint(center_s - off)) +
+                    LoadBloomLds(uint(ly), uint(center_s + off))) * w;
+            wsum += 2.0 * w;
         }
-        imageStore(img_out_hdr, px, vec4(max(acc, vec3(0.0)), 1.0));
+        imageStore(img_out_hdr, px, vec4(max(acc / wsum, vec3(0.0)), 1.0));
         return;
     }
 
@@ -609,13 +616,16 @@ void RunBloomVertical(ivec2 px, bool in_bounds) {
 
         if (!in_bounds) return;
         int center_s = ly + radius;
-        vec3 acc = LoadBloomLds(uint(lx), uint(center_s)) * gw[0];
-        for (int i = 1; i <= 5; ++i) {
-            int off = i * radius_scale;
-            acc += LoadBloomLds(uint(lx), uint(center_s - off)) * gw[i];
-            acc += LoadBloomLds(uint(lx), uint(center_s + off)) * gw[i];
+        float inv_2sig2 = 0.5 / max(float(radius) * float(radius) * 0.18, 1.0);
+        vec3 acc = LoadBloomLds(uint(lx), uint(center_s));
+        float wsum = 1.0;
+        for (int off = 1; off <= radius; ++off) {
+            float w = exp(-float(off * off) * inv_2sig2);
+            acc += (LoadBloomLds(uint(lx), uint(center_s - off)) +
+                    LoadBloomLds(uint(lx), uint(center_s + off))) * w;
+            wsum += 2.0 * w;
         }
-        imageStore(img_out_hdr, px, vec4(max(acc, vec3(0.0)), 1.0));
+        imageStore(img_out_hdr, px, vec4(max(acc / wsum, vec3(0.0)), 1.0));
         return;
     }
 

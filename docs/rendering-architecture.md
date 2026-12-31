@@ -231,9 +231,9 @@ Tier 1 实时路径采用三级反射：基础层使用共享环境探针；中�
 |---|---|---|
 | 图形后端 | 直接无头 **Vulkan 1.3** RHI（`engine/rhi/vulkan/`），零 X11/Wayland 依赖，支持 `--gpu-index`/`--gpu-uuid` 指定设备、NVIDIA RTX 与 Mesa Lavapipe | 避免引入额外抽象层导致多视图/外部内存/光追能力受阻，保持单一生产后端 |
 | 显存管理 | **VMA 3.0.1** + `VramBudgetTracker`（8 类水位监控）+ BAR 安全主机暂存池 + 延迟回收队列 | 单一路径管理 Vulkan 分配，与 `.gstex` BC5/BC7 单路径纹理协同控峰 |
-| 直接多光源与漫反射间接光 | **ReSTIR DI**（Analytic Light SSBO + 时域/空域复用）+ 自研 3 级环形 **DDGI**（`ddgi_update.comp`，动态 `PbrMaterialBuffer` 自发光 + 隧道遮蔽 + Chebyshev 可见性） | 高密档可扩展探针分辨率或与 RTXGI-DDGI 对照验证 |
+| 直接多光源与漫反射间接光 | 低寄存器单遍 **ReSTIR DI**（Analytic Light SSBO + 紧排 `rg32ui` 懒分配时域复用，自动车灯/路灯按低照度门控，支持夜间逆反射标牌）+ 自研 3 级环形 **DDGI**（`ddgi_update.comp`，动态 `PbrMaterialBuffer` 自发光 + 隧道遮蔽 + Chebyshev 可见性） | 高密档可扩展探针分辨率或与 RTXGI-DDGI 对照验证 |
 | 多相机间接辐射 | 自研 **SHaRC** 世界空间哈希辐射缓存（`sharc_resolve.comp`，262,144 槽 + 墓碑回收） | 与 RTXGI 2.0 SHaRC/NRC 参考方案持续对照收敛速度与内存开销 |
-| 镜面反射与降噪 | Tier 1 近场 `GL_EXT_ray_query` + 探针；Tier 2 逐相机隔离 **漫反射/镜面分离 SVGF**（YCoCg 方差钳制 + 虚拟反射深度重投影 + 自适应 `sigma_z` À-Trous） | 保持逐相机历史隔离；可选接入 NVIDIA NRD 做画质与耗时对照 |
+| 镜面反射与降噪 | Tier 1 近场 `GL_EXT_ray_query` + 探针；Tier 2 物理微表面遮蔽 GGX + 逐相机隔离 **漫反射/镜面分离 SVGF**（融合非虚反射重投影、YCoCg 方差钳制、虚拟反射深度重投影、解析坡度 `sigma_z` 与连续片上 LDS 高斯 Bloom） | 保持逐相机历史隔离；可选接入 NVIDIA NRD 做画质与耗时对照 |
 | 测距传感器复用 | 统一 `GpuRangingSensorPipeline`（`lidar_rt.comp`、`radar_rt.comp`）共享同一 BLAS/TLAS | 零几何冗余，支持多径回波、微多普勒与五域材质联动 |
 | 对照与参考 | [CARLA UE5 Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)、[Falcor](https://github.com/NVIDIAGameWorks/Falcor)、[Vulkan-Samples](https://github.com/KhronosGroup/Vulkan-Samples) | 留在对照环境做画质与性能 A/B 基准评估 |
 

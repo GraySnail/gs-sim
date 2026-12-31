@@ -988,7 +988,7 @@ bool PhotorealVulkanRenderer::Initialize(VulkanContext* ctx,
                            host_mem, VramCategory::kLightingDenoise, analytic_light_buf_, error_out) ||
         !vk_->CreateBuffer(sizeof(GpuInstanceMotion) * 64u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                            host_mem, VramCategory::kRtAs, inst_motion_buf_, error_out) ||
-        !vk_->CreateImage2D(1, 1, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_USAGE_STORAGE_BIT,
+        !vk_->CreateImage2D(1, 1, VK_FORMAT_R32G32_UINT, VK_IMAGE_USAGE_STORAGE_BIT,
                             dev_mem, VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise,
                             dummy_restir_img_, error_out)) {
         Shutdown();
@@ -1794,7 +1794,6 @@ void PhotorealVulkanRenderer::RetireRenderTargetsDeferred(RenderTargets& rt) {
     push_img(rt.ids);
     push_img(rt.motion_vec);
     push_img(rt.spec_motion_vec);
-    push_img(rt.fallback_restir);
     if (rt.out_packed_buf.IsValid()) {
         item.buffers.push_back(rt.out_packed_buf);
         rt.out_packed_buf = {};
@@ -2359,6 +2358,7 @@ bool PhotorealVulkanRenderer::CreatePipelines(const std::string& spv_dir, std::s
 bool PhotorealVulkanRenderer::SetEnvironment(const PhotorealEnvConfig& env, std::string* error_out) {
     std::string prev_hdri = tex_stats_.active_hdri_path;
     env_ = env;
+    analytic_lights_dirty_ = true;
     if (env_.sun_dir.LengthSq() > 1e-8f) {
         env_.sun_dir = env_.sun_dir.Normalized();
     } else {
@@ -2455,7 +2455,11 @@ bool PhotorealVulkanRenderer::SyncAnalyticLightsBuffer(std::string* error_out) {
             gpu_lights.push_back(PackAnalyticLight(l));
         }
     }
-    if (auto_generate_lights_) {
+    const bool low_light_env =
+        (env_.preset == PhotorealEnvPreset::kNightRain ||
+         env_.preset == PhotorealEnvPreset::kSunsetGolden ||
+         env_.sun_irradiance < 1.5f);
+    if (auto_generate_lights_ && low_light_env) {
         const float boost = std::max(env_.emissive_boost, 0.25f);
         for (const auto& l : auto_analytic_lights_) {
             PhotorealAnalyticLight scaled = l;
@@ -3955,35 +3959,35 @@ bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanc
                 } else if (anchor.mat_id == 10u) {
                     al.type = AnalyticLightType::kTaillight;
                     al.color = {1.0f, 0.08f, 0.05f};
-                    al.intensity = 6.0f;
-                    al.range_m = 18.0f;
+                    al.intensity = 1.6f;
+                    al.range_m = 14.0f;
                     al.inner_cone_rad = 0.55f;
                     al.outer_cone_rad = 1.05f;
-                    al.source_radius_m = 0.12f;
+                    al.source_radius_m = 0.22f;
                 } else if (anchor.mat_id == 21u) {
                     al.type = AnalyticLightType::kStreetlight;
                     al.color = {1.0f, 0.72f, 0.36f};
-                    al.intensity = 24.0f;
+                    al.intensity = 22.0f;
                     al.range_m = 28.0f;
                     al.inner_cone_rad = 0.65f;
                     al.outer_cone_rad = 1.18f;
-                    al.source_radius_m = 0.22f;
+                    al.source_radius_m = 0.24f;
                 } else if (anchor.mat_id == 19u) {
                     al.type = AnalyticLightType::kTrafficSignal;
                     al.color = {0.15f, 1.0f, 0.30f};
-                    al.intensity = 7.0f;
-                    al.range_m = 16.0f;
+                    al.intensity = 1.2f;
+                    al.range_m = 12.0f;
                     al.inner_cone_rad = 0.55f;
                     al.outer_cone_rad = 1.05f;
-                    al.source_radius_m = 0.14f;
+                    al.source_radius_m = 0.20f;
                 } else {
                     al.type = AnalyticLightType::kTrafficSignal;
                     al.color = {1.0f, 0.10f, 0.06f};
-                    al.intensity = 7.0f;
-                    al.range_m = 16.0f;
+                    al.intensity = 1.2f;
+                    al.range_m = 12.0f;
                     al.inner_cone_rad = 0.55f;
                     al.outer_cone_rad = 1.05f;
-                    al.source_radius_m = 0.14f;
+                    al.source_radius_m = 0.20f;
                 }
                 next_auto_lights.push_back(al);
             }
@@ -4312,8 +4316,12 @@ void PhotorealVulkanRenderer::EnsurePtDescriptorSetsCached(uint32_t slot,
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
         for (uint32_t p = 0; p < 2u; ++p) {
             const uint32_t prev_i = 1u - p;
-            VkImageView prev_rv = st ? st->restir_reservoirs[prev_i].view : dummy_restir_img_.view;
-            VkImageView curr_rv = st ? st->restir_reservoirs[p].view : rt.fallback_restir.view;
+            VkImageView prev_rv = (st && st->restir_reservoirs[prev_i].IsValid())
+                                      ? st->restir_reservoirs[prev_i].view
+                                      : dummy_restir_img_.view;
+            VkImageView curr_rv = (st && st->restir_reservoirs[p].IsValid())
+                                      ? st->restir_reservoirs[p].view
+                                      : dummy_restir_img_.view;
             const PtDsCacheKey& c = pt_ds_cache_[f][slot][p];
             if (c.scene_epoch != scene_desc_epoch_) any_scene_dirty = true;
             if (c.rt != &rt || c.ray_lut_buf != lut_vk_buf ||
@@ -4354,8 +4362,12 @@ void PhotorealVulkanRenderer::EnsurePtDescriptorSetsCached(uint32_t slot,
             VkDescriptorSet dst_set = pt_ds_slots_[f][slot][p];
             PtDsCacheKey& cache = pt_ds_cache_[f][slot][p];
             const uint32_t prev_i = 1u - p;
-            VkImageView prev_rv = st ? st->restir_reservoirs[prev_i].view : dummy_restir_img_.view;
-            VkImageView curr_rv = st ? st->restir_reservoirs[p].view : rt.fallback_restir.view;
+            VkImageView prev_rv = (st && st->restir_reservoirs[prev_i].IsValid())
+                                      ? st->restir_reservoirs[prev_i].view
+                                      : dummy_restir_img_.view;
+            VkImageView curr_rv = (st && st->restir_reservoirs[p].IsValid())
+                                      ? st->restir_reservoirs[p].view
+                                      : dummy_restir_img_.view;
 
             if (cache.scene_epoch != scene_desc_epoch_) {
                 VkWriteDescriptorSetAccelerationStructureKHR as_w{};
@@ -4673,7 +4685,11 @@ bool PhotorealVulkanRenderer::DispatchSharcResolve(uint32_t mode,
 PhotorealVulkanRenderer::RenderTargets* PhotorealVulkanRenderer::AcquireRenderTargets(
     uint32_t slot, uint32_t width, uint32_t height, bool enable_external_export,
     std::string* error_out) {
-    const RenderTargetsKey want_key{slot, width, height, enable_external_export};
+    // Cameras within a single RenderCameraSuite execute sequentially on the same queue with
+    // inter-camera barriers and read back into per-slot staging buffers; share transient render
+    // targets per (width, height) unless per-camera OPAQUE_FD external buffer isolation is requested.
+    const uint32_t pool_slot = enable_external_export ? slot : 0u;
+    const RenderTargetsKey want_key{pool_slot, width, height, enable_external_export};
     auto pit = targets_pool_.find(want_key);
     if (pit != targets_pool_.end() && pit->second && pit->second->hdr_raw.IsValid()) {
         pit->second->lru_tick = ++targets_pool_lru_tick_;
@@ -4697,7 +4713,6 @@ PhotorealVulkanRenderer::RenderTargets* PhotorealVulkanRenderer::AcquireRenderTa
         vk_->DestroyImage(rt.ids);
         vk_->DestroyImage(rt.motion_vec);
         vk_->DestroyImage(rt.spec_motion_vec);
-        vk_->DestroyImage(rt.fallback_restir);
         vk_->DestroyBuffer(rt.out_packed_buf);
         VulkanExternalInterop::DestroyExportableBuffer(*vk_, rt.out_packed_export);
         rt.width = 0;
@@ -4764,8 +4779,6 @@ PhotorealVulkanRenderer::RenderTargets* PhotorealVulkanRenderer::AcquireRenderTa
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, rt->motion_vec, error_out) ||
         !vk_->CreateImage2D(width, height, VK_FORMAT_R16G16_SFLOAT, img_usage, dev_mem,
                             VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kRenderTargets, rt->spec_motion_vec, error_out) ||
-        !vk_->CreateImage2D(width, height, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_USAGE_STORAGE_BIT, dev_mem,
-                            VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, rt->fallback_restir, error_out) ||
         !vk_->CreateBuffer(packed_bytes, packed_usage, dev_mem, VramCategory::kOutputBuffers,
                            rt->out_packed_buf, error_out)) {
         destroy_immediate(*rt);
@@ -4806,7 +4819,6 @@ void PhotorealVulkanRenderer::DestroyRenderTargets() {
         vk_->DestroyImage(rt.ids);
         vk_->DestroyImage(rt.motion_vec);
         vk_->DestroyImage(rt.spec_motion_vec);
-        vk_->DestroyImage(rt.fallback_restir);
         vk_->DestroyBuffer(rt.out_packed_buf);
         VulkanExternalInterop::DestroyExportableBuffer(*vk_, rt.out_packed_export);
         rt.width = 0;
@@ -4912,21 +4924,21 @@ PhotorealVulkanRenderer::CameraTemporalState* PhotorealVulkanRenderer::EnsureCam
             !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R16G16B16A16_SFLOAT, hist_usage, dev_mem,
                                 VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.normal_depth[i], error_out) ||
             !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R32_UINT, hist_usage, dev_mem,
-                                VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.ids[i], error_out) ||
-            !vk_->CreateImage2D(key.width, key.height, VK_FORMAT_R32G32B32A32_UINT, hist_usage, dev_mem,
-                                VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.restir_reservoirs[i], error_out)) {
+                                VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise, st.ids[i], error_out)) {
             destroy_partial();
             return nullptr;
         }
     }
 
-    // Batch-transition all 12 persistent temporal history images into VK_IMAGE_LAYOUT_GENERAL in ONE barrier.
+    // Batch-transition all 10 persistent SVGF temporal history images into VK_IMAGE_LAYOUT_GENERAL in ONE barrier.
+    // ReSTIR reservoirs (rg32ui) are allocated lazily on demand via EnsureTemporalRestirBuffers() only when
+    // analytic lights are active (zero ReSTIR VRAM footprint in daytime renders).
     VkCommandBuffer cmd = vk_->BeginSingleTimeCommands();
-    std::array<VkImage, 12> init_imgs = {
+    std::array<VkImage, 10> init_imgs = {
         st.hdr[0].image, st.spec_hdr[0].image, st.moments[0].image,
-        st.normal_depth[0].image, st.ids[0].image, st.restir_reservoirs[0].image,
+        st.normal_depth[0].image, st.ids[0].image,
         st.hdr[1].image, st.spec_hdr[1].image, st.moments[1].image,
-        st.normal_depth[1].image, st.ids[1].image, st.restir_reservoirs[1].image,
+        st.normal_depth[1].image, st.ids[1].image,
     };
     BatchTransitionImages(cmd, init_imgs.data(), static_cast<uint32_t>(init_imgs.size()),
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -4934,7 +4946,7 @@ PhotorealVulkanRenderer::CameraTemporalState* PhotorealVulkanRenderer::EnsureCam
                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if (!vk_->EndSingleTimeCommands(cmd)) {
         destroy_partial();
-        if (error_out) *error_out = "Failed transitioning SVGF/ReSTIR temporal history images";
+        if (error_out) *error_out = "Failed transitioning SVGF temporal history images";
         return nullptr;
     }
 
@@ -4942,6 +4954,42 @@ PhotorealVulkanRenderer::CameraTemporalState* PhotorealVulkanRenderer::EnsureCam
     st.lru_tick = ++temporal_lru_tick_;
     auto res = camera_temporal_states_.emplace(key, std::move(st));
     return &res.first->second;
+}
+
+bool PhotorealVulkanRenderer::EnsureTemporalRestirBuffers(CameraTemporalState& st,
+                                                          uint32_t width,
+                                                          uint32_t height,
+                                                          std::string* error_out) {
+    if (st.restir_reservoirs[0].IsValid() && st.restir_reservoirs[1].IsValid()) {
+        return true;
+    }
+    const VkImageUsageFlags hist_usage = VK_IMAGE_USAGE_STORAGE_BIT;
+    const VkMemoryPropertyFlags dev_mem = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    for (int i = 0; i < 2; ++i) {
+        if (!vk_->CreateImage2D(width, height, VK_FORMAT_R32G32_UINT, hist_usage, dev_mem,
+                                VK_IMAGE_ASPECT_COLOR_BIT, VramCategory::kLightingDenoise,
+                                st.restir_reservoirs[i], error_out)) {
+            for (int j = 0; j < 2; ++j) {
+                vk_->DestroyImage(st.restir_reservoirs[j]);
+            }
+            return false;
+        }
+    }
+    VkCommandBuffer cmd = vk_->BeginSingleTimeCommands();
+    std::array<VkImage, 2> imgs = {st.restir_reservoirs[0].image, st.restir_reservoirs[1].image};
+    BatchTransitionImages(cmd, imgs.data(), static_cast<uint32_t>(imgs.size()),
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                          0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    if (!vk_->EndSingleTimeCommands(cmd)) {
+        for (int j = 0; j < 2; ++j) {
+            vk_->DestroyImage(st.restir_reservoirs[j]);
+        }
+        if (error_out) *error_out = "Failed transitioning ReSTIR temporal reservoir images";
+        return false;
+    }
+    st.has_valid_restir = false;
+    return true;
 }
 
 void PhotorealVulkanRenderer::DestroyCameraTemporalStates() {
@@ -5229,12 +5277,19 @@ bool PhotorealVulkanRenderer::PrepareBatchCamera(const PhotorealCameraView& view
         return false;
     }
 
+    SyncAnalyticLightsBuffer(nullptr);
+
     CameraTemporalState* temp_state = nullptr;
     if (view.enable_svgf) {
         CameraTemporalKey tkey{cam_id, width, height, view.projection_kind};
         temp_state = EnsureCameraTemporalState(tkey, error_out);
         if (!temp_state) {
             out.message = error_out ? *error_out : "EnsureCameraTemporalState failed";
+            return false;
+        }
+        if (active_analytic_light_count_ > 0u &&
+            !EnsureTemporalRestirBuffers(*temp_state, width, height, error_out)) {
+            out.message = error_out ? *error_out : "EnsureTemporalRestirBuffers failed";
             return false;
         }
     }
@@ -5424,9 +5479,11 @@ bool PhotorealVulkanRenderer::PrepareBatchCamera(const PhotorealCameraView& view
                                   prev_tf_end.translation.z, prev_has_rs ? 1.0f : 0.0f};
     ubo.shutter_time_params = {total_readout_s, exposure_time_s, frame_dur_s,
                                UintToFloatBits(tlas_instance_count_)};
-    const bool has_prev_restir = (temp_state != nullptr && temp_state->has_valid_restir && !effective_reset);
+    const bool has_restir_out = (temp_state != nullptr && temp_state->restir_reservoirs[0].IsValid() &&
+                                 active_analytic_light_count_ > 0u);
+    const bool has_prev_restir = (has_restir_out && temp_state->has_valid_restir && !effective_reset);
     ubo.light_motion_counts = {active_analytic_light_count_, active_moving_instance_count_,
-                               has_prev_restir ? 1u : 0u, 1u};
+                               has_prev_restir ? 1u : 0u, has_restir_out ? 1u : 0u};
 
     Vec3f sharc_ego = shared_sharc_ego
                           ? *shared_sharc_ego
@@ -5671,12 +5728,12 @@ void PhotorealVulkanRenderer::RecordBatchCamera(VkCommandBuffer cmd,
                             vk_->TimestampQueryPool(), prep.ts_base + 0u);
     }
 
-    // Batch ALL 13 per-frame storage target image layout transitions into ONE vkCmdPipelineBarrier!
-    const std::array<VkImage, 13> all_imgs = {
+    // Batch ALL 12 per-frame storage target image layout transitions into ONE vkCmdPipelineBarrier!
+    const std::array<VkImage, 12> all_imgs = {
         rt.hdr_raw.image, rt.hdr_spec_raw.image, rt.hdr_ping.image, rt.hdr_pong.image,
         rt.bloom_h.image, rt.bloom_v.image, rt.svgf_variance_hist.image,
         rt.albedo.image, rt.normal_depth.image, rt.ids.image,
-        rt.motion_vec.image, rt.spec_motion_vec.image, rt.fallback_restir.image
+        rt.motion_vec.image, rt.spec_motion_vec.image
     };
     BatchTransitionImages(cmd, all_imgs.data(), static_cast<uint32_t>(all_imgs.size()),
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -5952,7 +6009,8 @@ bool PhotorealVulkanRenderer::FinalizeBatchCamera(const PreparedBatchCamera& pre
     if (view.enable_svgf && prep.temp_state) {
         prep.temp_state->write_idx = 1u - prep.curr_idx;
         prep.temp_state->has_valid_history = true;
-        prep.temp_state->has_valid_restir = true;
+        prep.temp_state->has_valid_restir =
+            (prep.temp_state->restir_reservoirs[0].IsValid() && active_analytic_light_count_ > 0u);
         prep.temp_state->frame_count++;
         prep.temp_state->last_t_world_cam = view.t_world_cam;
         prep.temp_state->last_t_world_cam_end = prep.current_t_world_cam_end;

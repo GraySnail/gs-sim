@@ -193,15 +193,27 @@ layout(set = 0, binding = 22, std430) readonly buffer InstanceMotionBuffer {
 
 layout(set = 0, binding = 23, rgba16f) uniform writeonly image2D out_spec_hdr;
 layout(set = 0, binding = 24, rg16f) uniform writeonly image2D out_spec_mv;
-layout(set = 0, binding = 25, rgba32ui) uniform readonly uimage2D img_prev_restir;
-layout(set = 0, binding = 26, rgba32ui) uniform writeonly uimage2D img_out_restir;
+layout(set = 0, binding = 25, rg32ui) uniform readonly uimage2D img_prev_restir;
+layout(set = 0, binding = 26, rg32ui) uniform writeonly uimage2D img_out_restir;
 
 shared uint s_wg_primary;
 shared uint s_wg_hits;
 shared uint s_wg_misses;
-// Workgroup-LDS ReSTIR DI spatial reuse buffer (64 threads x 32 bytes = 2 KiB):
-shared uvec4 s_restir_res[64];     // x = light_idx, y = floatBitsToUint(W), z = floatBitsToUint(M), w = floatBitsToUint(depth)
-shared vec4 s_restir_norm_pad[64]; // xyz = primary shading normal, w = valid (1.0 or 0.0)
+
+uvec2 PackRestirRg32(uint light_idx, float W, float M, float depth) {
+    uint li_p = min(light_idx, 0xFFFEu);
+    uint m_p = min(uint(clamp(M, 0.0, 255.0) * 16.0 + 0.5), 0xFFFFu);
+    uint wd_p = packHalf2x16(vec2(clamp(W, 0.0, 65000.0), clamp(depth, 0.0, 65000.0)));
+    return uvec2((li_p & 0xFFFFu) | (m_p << 16u), wd_p);
+}
+
+void UnpackRestirRg32(uvec2 packed, out uint light_idx, out float W, out float M, out float depth) {
+    light_idx = packed.x & 0xFFFFu;
+    M = float(packed.x >> 16u) * (1.0 / 16.0);
+    vec2 wd = unpackHalf2x16(packed.y);
+    W = wd.x;
+    depth = wd.y;
+}
 
 // ============================================================================
 // PRNG, Low-Discrepancy R2 / Cranley-Patterson Sequence & Math Helpers
@@ -1932,8 +1944,6 @@ void main() {
         s_wg_hits = 0u;
         s_wg_misses = 0u;
     }
-    s_restir_res[gl_LocalInvocationIndex] = uvec4(0xFFFFFFFFu, 0u, 0u, 0u);
-    s_restir_norm_pad[gl_LocalInvocationIndex] = vec4(0.0, 0.0, 1.0, 0.0);
     barrier();
 
     uint u = gl_GlobalInvocationID.x;
@@ -1949,7 +1959,7 @@ void main() {
     float t_max = max(ubo.clip_planes.y, 10.0);
     bool sharc_enabled = (ubo.extra_flags.x != 0u);
     bool motion_blur_enabled = ((ubo.extra_flags.z & 2u) != 0u);
-    uint light_count = ubo.light_motion_counts.x;
+    uint light_count = min(ubo.light_motion_counts.x, 128u);
     bool restir_has_lights = (light_count > 0u);
 
     vec3 sun_dir = normalize(ubo.sun_dir_intensity.xyz);
@@ -1968,239 +1978,58 @@ void main() {
         ? (max(ubo.fisheye_crop_fov.z, 2.4) / max(float(width), 1.0))
         : (1.0 / max(ubo.intrinsics.x, 1.0));
 
-    // Per-pixel outputs & sample-0 state (persisted across uniform ReSTIR spatial barrier).
-    vec3 accum_diff = vec3(0.0);
-    vec3 accum_spec = vec3(0.0);
-    vec3 primary_albedo = vec3(0.0);
-    vec3 primary_normal = vec3(0.0, 0.0, 1.0);
-    float primary_depth = 0.0;
-    uvec2 primary_ids = uvec2(0u, 0u);
-    vec2 primary_mv = vec2(0.0, 0.0);
-    float primary_prev_depth = 0.0;
-    vec2 primary_spec_mv = vec2(0.0, 0.0);
-    bool primary_has_spec_mv = false;
-    bool primary_can_demod = false;
-    bool primary_is_emissive = false;
-    bool valid_pixel = false;
-    float primary_contact_ao = 1.0;
-
-    // Sample-0 primary hit state held across the uniform workgroup ReSTIR spatial barrier.
-    bool s0_hit = false;
-    vec3 s0_ro = vec3(0.0);
-    vec3 s0_rd = vec3(0.0, 0.0, 1.0);
-    float s0_t_hit = 0.0;
-    vec3 s0_hit_pos = vec3(0.0);
-    vec3 s0_geom_N = vec3(0.0, 0.0, 1.0);
-    uint s0_mat_id = 0u;
-    bool s0_entering = true;
-    SurfaceEval s0_mat;
-    RestirReservoir s0_res;
-    s0_res.light_idx = 0xFFFFFFFFu;
-    s0_res.w_sum = 0.0;
-    s0_res.M = 0.0;
-    s0_res.p_hat = 0.0;
-    float s0_res_W = 0.0;
-    float s0_res_M = 0.0;
-
-    // ---- Stage A (Sample 0 Primary Hit + Initial ReSTIR RIS + Temporal Reuse) ----
     if (is_active) {
-        float t_sub0 = motion_blur_enabled ? ((spp > 1u) ? clamp(Rand01(seed) / float(spp), 0.0, 1.0) : 0.5) : 0.0;
-        float t_ray0_s = 0.0;
-        if (GenerateCameraRay(u, v, vec2(0.5, 0.5), t_sub0, s0_ro, s0_rd, t_ray0_s)) {
-            valid_pixel = true;
-            local_primary += 1u;
-            PrimaryHitResult ph = TracePrimaryRay(s0_ro, s0_rd, t_min, t_max, mask, t_ray0_s);
-            if (!ph.hit) {
-                accum_diff += SampleHdriEnvironment(s0_rd, true);
-            } else {
-                s0_hit = true;
-                s0_t_hit = ph.t_hit;
-                s0_hit_pos = s0_ro + s0_rd * s0_t_hit;
-                GpuInstanceDesc inst0;
-                vec3 local_pos0;
-                uint sem_id0;
-                FetchHitSurface(ph.inst_idx, ph.prim_id, ph.bary, ph.motion_dq,
-                                s0_ro, s0_rd, s0_t_hit, cone_spread, 0u,
-                                inst0, local_pos0, s0_geom_N, s0_mat_id, sem_id0, s0_entering, s0_mat);
-
-                primary_albedo = s0_mat.albedo;
-                primary_normal = s0_mat.normal;
-                primary_depth = s0_t_hit;
-                primary_ids = uvec2(inst0.offsets_ids.w, (s0_mat_id & 0xFFFFu) | ((sem_id0 & 0xFFFFu) << 16u));
-                vec3 prev_world_pos = (prev_inst_buf.prev_model_mats[ph.inst_idx] * vec4(local_pos0, 1.0)).xyz;
-                primary_mv = ComputeMotionVector(u, v, prev_world_pos, s0_t_hit, primary_prev_depth);
-                float em_mag = dot(s0_mat.emissive, s0_mat.emissive);
-                primary_is_emissive = (em_mag > 0.04);
-                primary_can_demod = (s0_mat.metallic < 0.65 && s0_mat.transmission < 0.1 && !primary_is_emissive);
-
-                // ReSTIR DI candidate RIS + temporal reuse at sample 0 primary hit.
-                if (restir_has_lights) {
-                    vec3 V0 = -s0_rd;
-                    if (light_count <= 8u) {
-                        for (uint li = 0u; li < light_count; ++li) {
-                            vec3 L_l, rad_l;
-                            float dist_l, sr_l;
-                            if (EvaluateAnalyticLightSample(li, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
-                                vec3 d_l, s_l;
-                                EvaluateDirectBrdfSplit(s0_mat, V0, L_l, d_l, s_l);
-                                float p_hat = Luminance((d_l + s_l) * rad_l);
-                                RestirUpdate(s0_res, li, p_hat, p_hat, seed);
-                            }
-                        }
-                        s0_res.M = 1.0;
-                    } else {
-                        const uint kRisCands = 8u;
-                        for (uint c = 0u; c < kRisCands; ++c) {
-                            uint li = min(uint(Rand01(seed) * float(light_count)), light_count - 1u);
-                            vec3 L_l, rad_l;
-                            float dist_l, sr_l;
-                            if (EvaluateAnalyticLightSample(li, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
-                                vec3 d_l, s_l;
-                                EvaluateDirectBrdfSplit(s0_mat, V0, L_l, d_l, s_l);
-                                float p_hat = Luminance((d_l + s_l) * rad_l);
-                                RestirUpdate(s0_res, li, p_hat * float(light_count), p_hat, seed);
-                            } else {
-                                s0_res.M += 1.0;
-                            }
-                        }
-                        float W_init = RestirFinalizeWeight(s0_res);
-                        s0_res.M = 1.0;
-                        s0_res.w_sum = s0_res.p_hat * W_init;
-                    }
-
-                    // Temporal reservoir reuse from previous frame via reprojected motion vector.
-                    if (ubo.extra_flags.y != 0u && ubo.light_motion_counts.z != 0u) {
-                        vec2 prev_f = vec2(float(u), float(v)) - primary_mv;
-                        ivec2 prev_px = ivec2(round(prev_f));
-                        if (prev_px.x >= 0 && prev_px.y >= 0 &&
-                            prev_px.x < int(width) && prev_px.y < int(height)) {
-                            uvec4 prev_r = imageLoad(img_prev_restir, prev_px);
-                            uint prev_li = prev_r.x;
-                            float prev_W = uintBitsToFloat(prev_r.y);
-                            float prev_M = min(uintBitsToFloat(prev_r.z), 12.0);
-                            float prev_d = uintBitsToFloat(prev_r.w);
-                            bool depth_ok = (prev_d > 0.0) &&
-                                            (abs(prev_d - primary_prev_depth) / max(primary_prev_depth, 0.25) < 0.14);
-                            if (depth_ok && prev_li < light_count && prev_W > 0.0 && prev_M > 0.0) {
-                                vec3 L_l, rad_l;
-                                float dist_l, sr_l;
-                                if (EvaluateAnalyticLightSample(prev_li, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
-                                    vec3 d_l, s_l;
-                                    EvaluateDirectBrdfSplit(s0_mat, V0, L_l, d_l, s_l);
-                                    float p_hat = Luminance((d_l + s_l) * rad_l);
-                                    RestirCombine(s0_res, prev_li, prev_W, prev_M, p_hat, seed);
-                                }
-                            }
-                        }
-                    }
-
-                    s0_res_W = RestirFinalizeWeight(s0_res);
-                    s0_res_M = min(s0_res.M, 20.0);
-                    s_restir_res[gl_LocalInvocationIndex] = uvec4(
-                        s0_res.light_idx, floatBitsToUint(s0_res_W),
-                        floatBitsToUint(s0_res_M), floatBitsToUint(s0_t_hit));
-                    s_restir_norm_pad[gl_LocalInvocationIndex] = vec4(s0_mat.normal, 1.0);
-                }
-            }
-        }
-    }
-
-    // ---- Uniform Workgroup-LDS ReSTIR Spatial Reuse Barrier ----
-    if (restir_has_lights && ubo.light_motion_counts.w != 0u) {
-        barrier();
-    }
-
-    // ---- Stage B (Full Path Tracing for s = 0..spp-1) ----
-    if (is_active && valid_pixel) {
         ivec2 px = ivec2(u, v);
         uint strata = max(uint(ceil(sqrt(float(spp)))), 1u);
 
-        // Finalize sample-0 ReSTIR DI via 3 workgroup-LDS spatial neighbor taps & store for next frame.
-        uvec4 out_restir_packed = uvec4(0xFFFFFFFFu, 0u, 0u, 0u);
+        vec3 accum_diff = vec3(0.0);
+        vec3 accum_spec = vec3(0.0);
+        vec3 primary_albedo = vec3(0.0);
+        vec3 primary_normal = vec3(0.0, 0.0, 1.0);
+        float primary_depth = 0.0;
+        uvec2 primary_ids = uvec2(0u, 0u);
+        vec2 primary_mv = vec2(0.0, 0.0);
+        float primary_prev_depth = 0.0;
+        vec2 primary_spec_mv = vec2(0.0, 0.0);
+        bool primary_has_spec_mv = false;
+        bool primary_can_demod = false;
+        bool primary_is_emissive = false;
+        bool valid_pixel = false;
+        float primary_contact_ao = 1.0;
+
+        // Compact sample-0 geometric & ReSTIR cache (zero SurfaceEval held live across samples).
+        vec3 s0_ro = vec3(0.0);
+        vec3 s0_rd = vec3(0.0, 0.0, 1.0);
+        float s0_t_hit = 0.0;
         vec3 s0_restir_diff = vec3(0.0);
         vec3 s0_restir_spec = vec3(0.0);
-        if (s0_hit && restir_has_lights) {
-            if (ubo.light_motion_counts.w != 0u) {
-                ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-                const ivec2 kSpatialOff[4] = ivec2[4](
-                    ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-                vec3 V0 = -s0_rd;
-                for (int k = 0; k < 4; ++k) {
-                    ivec2 nid = lid + kSpatialOff[k];
-                    if (nid.x < 0 || nid.y < 0 || nid.x >= 8 || nid.y >= 8) {
-                        continue;
-                    }
-                    uint n_idx = uint(nid.y * 8 + nid.x);
-                    vec4 n_norm = s_restir_norm_pad[n_idx];
-                    if (n_norm.w < 0.5 || dot(n_norm.xyz, s0_mat.normal) < 0.85) {
-                        continue;
-                    }
-                    uvec4 n_r = s_restir_res[n_idx];
-                    float n_depth = uintBitsToFloat(n_r.w);
-                    if (abs(n_depth - s0_t_hit) / max(s0_t_hit, 0.25) > 0.12) {
-                        continue;
-                    }
-                    uint n_li = n_r.x;
-                    float n_W = uintBitsToFloat(n_r.y);
-                    float n_M = min(uintBitsToFloat(n_r.z), 8.0);
-                    if (n_li < light_count && n_W > 0.0 && n_M > 0.0) {
-                        vec3 L_l, rad_l;
-                        float dist_l, sr_l;
-                        if (EvaluateAnalyticLightSample(n_li, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
-                            vec3 d_l, s_l;
-                            EvaluateDirectBrdfSplit(s0_mat, V0, L_l, d_l, s_l);
-                            float p_hat = Luminance((d_l + s_l) * rad_l);
-                            RestirCombine(s0_res, n_li, n_W, n_M, p_hat, seed);
-                        }
-                    }
-                }
-            }
-
-            float final_W = RestirFinalizeWeight(s0_res);
-            float stored_M = min(s0_res.M, 20.0);
-            if (s0_res.light_idx < light_count && final_W > 0.0) {
-                vec3 L_l, rad_l;
-                float dist_l, sr_l;
-                if (EvaluateAnalyticLightSample(s0_res.light_idx, s0_hit_pos, L_l, dist_l, sr_l, rad_l)) {
-                    vec3 d_l, s_l;
-                    EvaluateDirectBrdfSplit(s0_mat, -s0_rd, L_l, d_l, s_l);
-                    if (dot(d_l + s_l, d_l + s_l) > 1e-9) {
-                        float vis_l = TraceAnalyticLightShadow(s0_hit_pos, s0_geom_N, L_l, dist_l, sr_l, mask, false);
-                        if (vis_l > 0.5) {
-                            s0_restir_diff = d_l * rad_l * final_W;
-                            s0_restir_spec = s_l * rad_l * final_W;
-                            out_restir_packed = uvec4(
-                                s0_res.light_idx, floatBitsToUint(final_W),
-                                floatBitsToUint(stored_M), floatBitsToUint(s0_t_hit));
-                        }
-                    }
-                }
-            }
-        }
-        imageStore(img_out_restir, px, out_restir_packed);
+        bool s0_restir_valid = false;
+        uvec2 out_restir_packed = uvec2(0xFFFFu, 0u);
 
         for (uint s = 0u; s < spp; ++s) {
             vec3 ro, rd;
             float t_ray_s = 0.0;
-            bool reuse_s0_primary = (s == 0u);
-            if (reuse_s0_primary) {
-                if (!s0_hit) {
-                    continue;  // Sky already accumulated in Stage A for s == 0.
-                }
-                ro = s0_ro;
-                rd = s0_rd;
-            } else {
+            vec2 jitter = vec2(0.5, 0.5);
+            if (s > 0u) {
                 uint sx = s % strata;
                 uint sy = (s / strata) % strata;
                 vec2 u_aa = SampleR2(r2_seq++, cp_shift);
-                vec2 jitter = (vec2(float(sx), float(sy)) + u_aa) / float(strata);
-                float t_sub = motion_blur_enabled
-                                  ? clamp((float(s) + Rand01(seed)) / float(spp), 0.0, 1.0)
-                                  : 0.0;
-                if (!GenerateCameraRay(u, v, jitter, t_sub, ro, rd, t_ray_s)) {
-                    continue;
+                jitter = (vec2(float(sx), float(sy)) + u_aa) / float(strata);
+            }
+            float t_sub = motion_blur_enabled
+                              ? ((spp > 1u) ? clamp((float(s) + Rand01(seed)) / float(spp), 0.0, 1.0) : 0.5)
+                              : 0.0;
+            if (!GenerateCameraRay(u, v, jitter, t_sub, ro, rd, t_ray_s)) {
+                if (s == 0u) {
+                    break;
                 }
-                local_primary += 1u;
+                continue;
+            }
+            valid_pixel = true;
+            local_primary += 1u;
+            if (s == 0u) {
+                s0_ro = ro;
+                s0_rd = rd;
             }
 
             vec3 throughput = vec3(1.0);
@@ -2219,87 +2048,89 @@ void main() {
             vec3 sharc_rec_rad = vec3(0.0);
 
             for (uint bounce = 0u; bounce <= max_bounces; ++bounce) {
-                float t_hit;
-                vec3 hit_pos;
+                PrimaryHitResult hr;
+                if (bounce == 0u) {
+                    hr = TracePrimaryRay(ro, rd, t_min, t_max, mask, t_ray_s);
+                } else {
+                    hr.hit = false;
+                    hr.t_hit = t_max;
+                    hr.inst_idx = 0u;
+                    hr.prim_id = 0u;
+                    hr.bary = vec2(0.0);
+                    hr.motion_dq = vec4(0.0, 0.0, 0.0, 1.0);
+                    rayQueryEXT rq;
+                    rayQueryInitializeEXT(rq, topLevelAS, 0u, mask, ro, 0.008, rd, t_max);
+                    while (rayQueryProceedEXT(rq)) {
+                        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                            if (TestCandidateAlpha(rq)) {
+                                rayQueryConfirmIntersectionEXT(rq);
+                            }
+                        }
+                    }
+                    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+                        hr.hit = true;
+                        hr.t_hit = rayQueryGetIntersectionTEXT(rq, true);
+                        hr.inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+                        hr.prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+                        hr.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+                    }
+                }
+
+                if (!hr.hit) {
+                    vec3 sky = SampleHdriEnvironment(rd, primary_specular_or_cam);
+                    vec3 sky_contrib = throughput * sky;
+                    if (bounce >= 1u) {
+                        float max_lum = last_bounce_is_mirror ? 10.0 : 6.0;
+                        sky_contrib = ClampRadianceLuminance(sky_contrib, max_lum);
+                        if (sharc_recording) {
+                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * sky, 8.0);
+                        }
+                        if (s == 0u && bounce == 1u && first_bounce_is_spec && !primary_has_spec_mv) {
+                            vec3 virt_world = s0_ro + s0_rd * (s0_t_hit + 200.0);
+                            float dummy_d;
+                            primary_spec_mv = ComputeMotionVector(u, v, virt_world, s0_t_hit + 200.0, dummy_d);
+                            primary_has_spec_mv = true;
+                        }
+                    }
+                    if (first_bounce_is_spec && bounce >= 1u) {
+                        sample_spec += sky_contrib;
+                    } else {
+                        sample_diff += sky_contrib;
+                    }
+                    break;
+                }
+
+                float t_hit = hr.t_hit;
+                vec3 hit_pos = ro + rd * t_hit;
+                if (s == 0u && bounce == 1u && first_bounce_is_spec && !primary_has_spec_mv) {
+                    vec3 virt_world = s0_ro + s0_rd * (s0_t_hit + t_hit);
+                    float dummy_d;
+                    primary_spec_mv = ComputeMotionVector(u, v, virt_world, s0_t_hit + t_hit, dummy_d);
+                    primary_has_spec_mv = true;
+                }
+
+                GpuInstanceDesc inst_h;
+                vec3 local_pos_h;
                 vec3 geom_N;
                 uint mat_id;
+                uint sem_id_h;
                 bool entering;
                 SurfaceEval mat;
+                FetchHitSurface(hr.inst_idx, hr.prim_id, hr.bary, hr.motion_dq,
+                                ro, rd, t_hit, cone_spread, bounce,
+                                inst_h, local_pos_h, geom_N, mat_id, sem_id_h, entering, mat);
 
-                if (reuse_s0_primary && bounce == 0u) {
-                    t_hit = s0_t_hit;
-                    hit_pos = s0_hit_pos;
-                    geom_N = s0_geom_N;
-                    mat_id = s0_mat_id;
-                    entering = s0_entering;
-                    mat = s0_mat;
-                } else {
-                    PrimaryHitResult hr;
-                    if (bounce == 0u) {
-                        hr = TracePrimaryRay(ro, rd, t_min, t_max, mask, t_ray_s);
-                    } else {
-                        hr.hit = false;
-                        hr.t_hit = t_max;
-                        hr.inst_idx = 0u;
-                        hr.prim_id = 0u;
-                        hr.bary = vec2(0.0);
-                        hr.motion_dq = vec4(0.0, 0.0, 0.0, 1.0);
-                        rayQueryEXT rq;
-                        rayQueryInitializeEXT(rq, topLevelAS, 0u, mask, ro, 0.008, rd, t_max);
-                        while (rayQueryProceedEXT(rq)) {
-                            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                                if (TestCandidateAlpha(rq)) {
-                                    rayQueryConfirmIntersectionEXT(rq);
-                                }
-                            }
-                        }
-                        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
-                            hr.hit = true;
-                            hr.t_hit = rayQueryGetIntersectionTEXT(rq, true);
-                            hr.inst_idx = rayQueryGetIntersectionInstanceIdEXT(rq, true);
-                            hr.prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
-                            hr.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-                        }
-                    }
-
-                    if (!hr.hit) {
-                        vec3 sky = SampleHdriEnvironment(rd, primary_specular_or_cam);
-                        vec3 sky_contrib = throughput * sky;
-                        if (bounce >= 1u) {
-                            float max_lum = last_bounce_is_mirror ? 20.0 : 12.0;
-                            sky_contrib = ClampRadianceLuminance(sky_contrib, max_lum);
-                            if (sharc_recording) {
-                                sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * sky, 10.0);
-                            }
-                            if (s == 0u && bounce == 1u && first_bounce_is_spec && !primary_has_spec_mv) {
-                                vec3 virt_world = s0_ro + s0_rd * (s0_t_hit + 200.0);
-                                float dummy_d;
-                                primary_spec_mv = ComputeMotionVector(u, v, virt_world, s0_t_hit + 200.0, dummy_d);
-                                primary_has_spec_mv = true;
-                            }
-                        }
-                        if (first_bounce_is_spec && bounce >= 1u) {
-                            sample_spec += sky_contrib;
-                        } else {
-                            sample_diff += sky_contrib;
-                        }
-                        break;
-                    }
-
-                    t_hit = hr.t_hit;
-                    hit_pos = ro + rd * t_hit;
-                    if (s == 0u && bounce == 1u && first_bounce_is_spec && !primary_has_spec_mv) {
-                        vec3 virt_world = s0_ro + s0_rd * (s0_t_hit + t_hit);
-                        float dummy_d;
-                        primary_spec_mv = ComputeMotionVector(u, v, virt_world, s0_t_hit + t_hit, dummy_d);
-                        primary_has_spec_mv = true;
-                    }
-                    GpuInstanceDesc inst_h;
-                    vec3 local_pos_h;
-                    uint sem_id_h;
-                    FetchHitSurface(hr.inst_idx, hr.prim_id, hr.bary, hr.motion_dq,
-                                    ro, rd, t_hit, cone_spread, bounce,
-                                    inst_h, local_pos_h, geom_N, mat_id, sem_id_h, entering, mat);
+                if (s == 0u && bounce == 0u) {
+                    s0_t_hit = t_hit;
+                    primary_albedo = mat.albedo;
+                    primary_normal = mat.normal;
+                    primary_depth = t_hit;
+                    primary_ids = uvec2(inst_h.offsets_ids.w, (mat_id & 0xFFFFu) | ((sem_id_h & 0xFFFFu) << 16u));
+                    vec3 prev_world_pos = (prev_inst_buf.prev_model_mats[hr.inst_idx] * vec4(local_pos_h, 1.0)).xyz;
+                    primary_mv = ComputeMotionVector(u, v, prev_world_pos, t_hit, primary_prev_depth);
+                    float em_mag = dot(mat.emissive, mat.emissive);
+                    primary_is_emissive = (em_mag > 0.04);
+                    primary_can_demod = (mat.metallic < 0.65 && mat.transmission < 0.1 && !primary_is_emissive);
                 }
 
                 vec3 V = -rd;
@@ -2337,7 +2168,7 @@ void main() {
                     contact_ao = primary_contact_ao;
                 }
 
-                // 1. Emissive + 2. Direct Sun NEE + 3. Analytic Lights (ReSTIR DI / RIS).
+                // 1. Emissive + 2. Direct Sun NEE + 3. Analytic Lights (Low-Register Temporal ReSTIR DI).
                 vec3 local_diff = vec3(0.0);
                 vec3 local_spec = fog_trans * mat.emissive;
 
@@ -2353,18 +2184,17 @@ void main() {
                     }
                 }
 
-                if (restir_has_lights) {
-                    if (reuse_s0_primary && bounce == 0u) {
-                        local_diff += fog_trans * s0_restir_diff * mix(0.82, 1.0, contact_ao);
-                        local_spec += fog_trans * s0_restir_spec;
-                    } else {
-                        // Fast RIS analytic light NEE for extra SPP samples & secondary bounces.
-                        RestirReservoir r_b;
-                        r_b.light_idx = 0xFFFFFFFFu;
-                        r_b.w_sum = 0.0;
-                        r_b.M = 0.0;
-                        r_b.p_hat = 0.0;
-                        uint n_cands = (bounce == 0u) ? min(light_count, 4u) : min(light_count, 2u);
+                // Analytic Lights (ReSTIR DI): evaluated once at primary hit (s == 0, bounce == 0) via
+                // compact 4-candidate RIS + temporal reservoir reuse, then reused across s >= 1 (zero secondary
+                // shadow-ray overhead; DDGI + SHaRC cover multi-bounce indirect emissive illumination).
+                if (restir_has_lights && bounce == 0u) {
+                    if (s == 0u) {
+                        RestirReservoir r0;
+                        r0.light_idx = 0xFFFFFFFFu;
+                        r0.w_sum = 0.0;
+                        r0.M = 0.0;
+                        r0.p_hat = 0.0;
+                        uint n_cands = min(light_count, 4u);
                         for (uint c = 0u; c < n_cands; ++c) {
                             uint li = (light_count <= n_cands)
                                           ? c
@@ -2376,29 +2206,68 @@ void main() {
                                 EvaluateDirectBrdfSplit(mat, V, L_l, d_l, s_l);
                                 float p_hat = Luminance((d_l + s_l) * rad_l);
                                 float w = (light_count <= n_cands) ? p_hat : (p_hat * float(light_count));
-                                RestirUpdate(r_b, li, w, p_hat, seed);
+                                RestirUpdate(r0, li, w, p_hat, seed);
                             } else {
-                                r_b.M += 1.0;
+                                r0.M += 1.0;
                             }
                         }
                         if (light_count <= n_cands) {
-                            r_b.M = 1.0;
+                            r0.M = 1.0;
+                        } else {
+                            float W_init = RestirFinalizeWeight(r0);
+                            r0.M = 1.0;
+                            r0.w_sum = r0.p_hat * W_init;
                         }
-                        float W_b = RestirFinalizeWeight(r_b);
-                        if (r_b.light_idx < light_count && W_b > 0.0) {
-                            vec3 L_l, rad_l;
-                            float dist_l, sr_l;
-                            if (EvaluateAnalyticLightSample(r_b.light_idx, hit_pos, L_l, dist_l, sr_l, rad_l)) {
-                                vec3 d_l, s_l;
-                                EvaluateDirectBrdfSplit(mat, V, L_l, d_l, s_l);
-                                if (dot(d_l + s_l, d_l + s_l) > 1e-9) {
-                                    float vis_l = TraceAnalyticLightShadow(
-                                        hit_pos, geom_N, L_l, dist_l, sr_l, mask, (bounce >= 1u));
-                                    local_diff += fog_trans * d_l * rad_l * vis_l * W_b * mix(0.82, 1.0, contact_ao);
-                                    local_spec += fog_trans * s_l * rad_l * vis_l * W_b;
+
+                        // Temporal reservoir reuse from previous frame (compact rg32ui).
+                        if (ubo.extra_flags.y != 0u && ubo.light_motion_counts.z != 0u) {
+                            vec2 prev_f = vec2(float(u), float(v)) - primary_mv;
+                            ivec2 prev_px = ivec2(round(prev_f));
+                            if (prev_px.x >= 0 && prev_px.y >= 0 &&
+                                prev_px.x < int(width) && prev_px.y < int(height)) {
+                                uvec2 prev_rg = imageLoad(img_prev_restir, prev_px).xy;
+                                uint prev_li;
+                                float prev_W, prev_M, prev_d;
+                                UnpackRestirRg32(prev_rg, prev_li, prev_W, prev_M, prev_d);
+                                prev_M = min(prev_M, 12.0);
+                                bool depth_ok = (prev_d > 0.0) &&
+                                                (abs(prev_d - primary_prev_depth) / max(primary_prev_depth, 0.25) < 0.14);
+                                if (depth_ok && prev_li < light_count && prev_W > 0.0 && prev_M > 0.0) {
+                                    vec3 L_l, rad_l;
+                                    float dist_l, sr_l;
+                                    if (EvaluateAnalyticLightSample(prev_li, hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                                        vec3 d_l, s_l;
+                                        EvaluateDirectBrdfSplit(mat, V, L_l, d_l, s_l);
+                                        float p_hat = Luminance((d_l + s_l) * rad_l);
+                                        RestirCombine(r0, prev_li, prev_W, prev_M, p_hat, seed);
+                                    }
                                 }
                             }
                         }
+
+                        float final_W = RestirFinalizeWeight(r0);
+                        float stored_M = min(r0.M, 16.0);
+                        if (r0.light_idx < light_count && final_W > 0.0) {
+                            vec3 L_l, rad_l;
+                            float dist_l, sr_l;
+                            if (EvaluateAnalyticLightSample(r0.light_idx, hit_pos, L_l, dist_l, sr_l, rad_l)) {
+                                vec3 d_l, s_l;
+                                EvaluateDirectBrdfSplit(mat, V, L_l, d_l, s_l);
+                                if (dot(d_l + s_l, d_l + s_l) > 1e-9) {
+                                    float vis_l = TraceAnalyticLightShadow(hit_pos, geom_N, L_l, dist_l, sr_l, mask, false);
+                                    if (vis_l > 0.5) {
+                                        s0_restir_diff = ClampRadianceLuminance(d_l * rad_l * final_W, 18.0);
+                                        s0_restir_spec = ClampRadianceLuminance(s_l * rad_l * final_W, 12.0);
+                                        s0_restir_valid = true;
+                                        out_restir_packed = PackRestirRg32(r0.light_idx, final_W, stored_M, t_hit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (s0_restir_valid) {
+                        local_diff += fog_trans * s0_restir_diff * mix(0.82, 1.0, contact_ao);
+                        local_spec += fog_trans * s0_restir_spec;
                     }
                 }
 
@@ -2406,12 +2275,12 @@ void main() {
                     sample_diff += throughput * local_diff;
                     sample_spec += throughput * (local_spec + fog_inscatter);
                 } else {
-                    float max_lum = last_bounce_is_mirror ? 20.0 : 12.0;
+                    float max_lum = last_bounce_is_mirror ? 10.0 : 6.0;
                     vec3 hit_contrib = ClampRadianceLuminance(throughput * (local_diff + local_spec), max_lum);
                     vec3 inscatter_contrib = ClampRadianceLuminance(throughput * fog_inscatter, max_lum);
                     if (sharc_recording) {
                         sharc_rec_rad += ClampRadianceLuminance(
-                            sharc_rec_tp * (local_diff + local_spec + fog_inscatter), 10.0);
+                            sharc_rec_tp * (local_diff + local_spec + fog_inscatter), 8.0);
                         sharc_rec_tp *= fog_trans;
                     }
                     if (first_bounce_is_spec) {
@@ -2433,9 +2302,9 @@ void main() {
                     vec3 local_ddgi = mat.albedo * diff_w * ddgi_irr;
                     vec3 ddgi_contrib = throughput * local_ddgi;
                     if (bounce >= 1u) {
-                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 20.0 : 12.0);
+                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 10.0 : 6.0);
                         if (sharc_recording) {
-                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * local_ddgi, 10.0);
+                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * local_ddgi, 8.0);
                         }
                     }
                     if (first_bounce_is_spec && bounce >= 1u) {
@@ -2523,8 +2392,7 @@ void main() {
                     vec3 H = SampleGGXHalfVectorU(mat.normal, mat.clearcoat_rough, u_brdf);
                     vec3 L_dir = reflect(-V, H);
                     if (dot(L_dir, geom_N) <= 0.0) {
-                        L_dir = reflect(-V, geom_N);
-                        H = normalize(V + L_dir);
+                        break;
                     }
                     float VdotH = max(dot(V, H), 1e-4);
                     float NdotL = max(dot(mat.normal, L_dir), 1e-4);
@@ -2541,12 +2409,12 @@ void main() {
                     last_bounce_is_mirror = (mat.clearcoat_rough < 0.08);
                 } else if (xi < p_cc + p_sp && p_sp > 0.005) {
                     if (bounce == 0u) first_bounce_is_spec = true;
-                    // Basecoat metallic/dielectric GGX specular ray.
+                    // Basecoat metallic/dielectric GGX specular ray: reject masked below-horizon samples
+                    // cleanly (exact physical microfacet masking; prevents grazing matte asphalt mirror ghosts).
                     vec3 H = SampleGGXHalfVectorU(mat.normal, mat.roughness, u_brdf);
                     vec3 L_dir = reflect(-V, H);
                     if (dot(L_dir, geom_N) <= 0.0) {
-                        L_dir = reflect(-V, geom_N);
-                        H = normalize(V + L_dir);
+                        break;
                     }
                     float VdotH = max(dot(V, H), 1e-4);
                     float NdotL = max(dot(mat.normal, L_dir), 1e-4);
@@ -2603,14 +2471,14 @@ void main() {
                     if (bounce >= 1u && ubo.cam_flags.z != 0u) {
                         vec3 ddgi_irr = SampleDdgiIrradiance(hit_pos + geom_N * 0.05, mat.normal);
                         vec3 ddgi_contrib = throughput * diff_step * ddgi_irr;
-                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 20.0 : 12.0);
+                        ddgi_contrib = ClampRadianceLuminance(ddgi_contrib, last_bounce_is_mirror ? 10.0 : 6.0);
                         if (first_bounce_is_spec) {
                             sample_spec += ddgi_contrib;
                         } else {
                             sample_diff += ddgi_contrib;
                         }
                         if (sharc_recording) {
-                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * ddgi_irr, 10.0);
+                            sharc_rec_rad += ClampRadianceLuminance(sharc_rec_tp * ddgi_irr, 8.0);
                         }
                         break;
                     }
@@ -2644,47 +2512,53 @@ void main() {
                 SharcDeposit(sharc_rec_pos, sharc_rec_n, sharc_rec_mat, sharc_rec_rad);
             }
 
-            // Smart firefly clamping per sample: preserves genuine bright headlights & retroreflective signs.
-            sample_diff = clamp(sample_diff, vec3(0.0), vec3(120.0));
-            sample_spec = clamp(sample_spec, vec3(0.0), vec3(160.0));
+            // Smart firefly clamping per sample: preserves direct headlights/signs while curbing wet specular fireflies.
+            sample_diff = clamp(sample_diff, vec3(0.0), vec3(64.0));
+            sample_spec = clamp(sample_spec, vec3(0.0), vec3(48.0));
             accum_diff += sample_diff;
             accum_spec += sample_spec;
         }
 
-        vec3 final_diff = max(accum_diff / float(spp), vec3(0.0));
-        vec3 final_spec = max(accum_spec / float(spp), vec3(0.0));
-        bool do_demod = ((ubo.tex_format_flags.w & (1u << 9u)) != 0u) && primary_can_demod && (primary_depth > 0.0);
-        if (do_demod) {
-            vec3 demod_alb = clamp(max(primary_albedo, vec3(0.06)), vec3(0.06), vec3(2.0));
-            vec3 diff_irr = min(final_diff / demod_alb, vec3(400.0));
-            imageStore(out_hdr_color, px, vec4(diff_irr, 1.0));
-            imageStore(out_spec_hdr, px, vec4(final_spec, 1.0));
-            imageStore(out_albedo, px, vec4(demod_alb, 1.0));
-        } else {
-            vec3 combined = final_diff + final_spec;
-            float alb_flag = primary_is_emissive ? 0.35 : 0.0;
-            imageStore(out_hdr_color, px, vec4(combined, 1.0));
-            imageStore(out_spec_hdr, px, vec4(0.0, 0.0, 0.0, 1.0));
-            imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), alb_flag));
-        }
-        imageStore(out_normal_depth, px, vec4(primary_normal, primary_depth));
-        imageStore(out_ids, px, uvec4(primary_ids, 0u, 0u));
-        imageStore(out_motion_vec, px, vec4(primary_mv, primary_prev_depth, primary_has_spec_mv ? 1.0 : 0.0));
-        imageStore(out_spec_mv, px, vec4(primary_has_spec_mv ? primary_spec_mv : primary_mv, 0.0, 0.0));
+        if (valid_pixel) {
+            vec3 final_diff = max(accum_diff / float(spp), vec3(0.0));
+            vec3 final_spec = max(accum_spec / float(spp), vec3(0.0));
+            bool do_demod = ((ubo.tex_format_flags.w & (1u << 9u)) != 0u) && primary_can_demod && (primary_depth > 0.0);
+            if (do_demod) {
+                vec3 demod_alb = clamp(max(primary_albedo, vec3(0.06)), vec3(0.06), vec3(2.0));
+                vec3 diff_irr = min(final_diff / demod_alb, vec3(400.0));
+                imageStore(out_hdr_color, px, vec4(diff_irr, 1.0));
+                imageStore(out_spec_hdr, px, vec4(final_spec, 1.0));
+                imageStore(out_albedo, px, vec4(demod_alb, 1.0));
+            } else {
+                vec3 combined = final_diff + final_spec;
+                float alb_flag = primary_is_emissive ? 0.35 : 0.0;
+                imageStore(out_hdr_color, px, vec4(combined, 1.0));
+                imageStore(out_spec_hdr, px, vec4(0.0, 0.0, 0.0, 1.0));
+                imageStore(out_albedo, px, vec4(clamp(primary_albedo, vec3(0.0), vec3(2.0)), alb_flag));
+            }
+            imageStore(out_normal_depth, px, vec4(primary_normal, primary_depth));
+            imageStore(out_ids, px, uvec4(primary_ids, 0u, 0u));
+            imageStore(out_motion_vec, px, vec4(primary_mv, primary_prev_depth, primary_has_spec_mv ? 1.0 : 0.0));
+            imageStore(out_spec_mv, px, vec4(primary_has_spec_mv ? primary_spec_mv : primary_mv, 0.0, 0.0));
+            if (restir_has_lights && ubo.light_motion_counts.w != 0u) {
+                imageStore(img_out_restir, px, uvec4(out_restir_packed, 0u, 0u));
+            }
 
-        if (local_primary > 0u) atomicAdd(s_wg_primary, local_primary);
-        if (local_sharc_hits > 0u) atomicAdd(s_wg_hits, local_sharc_hits);
-        if (local_sharc_misses > 0u) atomicAdd(s_wg_misses, local_sharc_misses);
-    } else if (is_active) {
-        ivec2 px = ivec2(u, v);
-        imageStore(out_hdr_color, px, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(out_spec_hdr, px, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(out_albedo, px, vec4(0.0, 0.0, 0.0, 0.0));
-        imageStore(out_normal_depth, px, vec4(0.0, 0.0, 1.0, 0.0));
-        imageStore(out_ids, px, uvec4(0u, 0u, 0u, 0u));
-        imageStore(out_motion_vec, px, vec4(0.0, 0.0, 0.0, 0.0));
-        imageStore(out_spec_mv, px, vec4(0.0, 0.0, 0.0, 0.0));
-        imageStore(img_out_restir, px, uvec4(0xFFFFFFFFu, 0u, 0u, 0u));
+            if (local_primary > 0u) atomicAdd(s_wg_primary, local_primary);
+            if (local_sharc_hits > 0u) atomicAdd(s_wg_hits, local_sharc_hits);
+            if (local_sharc_misses > 0u) atomicAdd(s_wg_misses, local_sharc_misses);
+        } else {
+            imageStore(out_hdr_color, px, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(out_spec_hdr, px, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(out_albedo, px, vec4(0.0, 0.0, 0.0, 0.0));
+            imageStore(out_normal_depth, px, vec4(0.0, 0.0, 1.0, 0.0));
+            imageStore(out_ids, px, uvec4(0u, 0u, 0u, 0u));
+            imageStore(out_motion_vec, px, vec4(0.0, 0.0, 0.0, 0.0));
+            imageStore(out_spec_mv, px, vec4(0.0, 0.0, 0.0, 0.0));
+            if (restir_has_lights && ubo.light_motion_counts.w != 0u) {
+                imageStore(img_out_restir, px, uvec4(0xFFFFu, 0u, 0u, 0u));
+            }
+        }
     }
 
     barrier();

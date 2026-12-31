@@ -552,7 +552,6 @@ private:
         VulkanImage ids{};                // rg32ui  (x = instance_id, y = mat | sem<<16)
         VulkanImage motion_vec{};         // rgba16f (xy = mv, z = expected_prev_depth, w = has_spec_mv)
         VulkanImage spec_motion_vec{};    // rg16f   (xy = virtual reflection motion vector)
-        VulkanImage fallback_restir{};    // rgba32ui (fallback ReSTIR out when SVGF temporal state disabled)
         VulkanBuffer out_packed_buf{};    // DEVICE_LOCAL GPU-encoded RGBA32/RGB24/NV12/YUV420 output
         ExportedExternalBuffer out_packed_export{};  // Optional OPAQUE_FD exportable packed output buffer
         uint64_t lru_tick = 0;
@@ -608,7 +607,7 @@ private:
         std::array<VulkanImage, 2> moments{};           // rg16f   (m1, m2)
         std::array<VulkanImage, 2> normal_depth{};      // rgba16f (xyz = normal, w = linear depth)
         std::array<VulkanImage, 2> ids{};               // r32ui   (packed inst16 | mat16<<16)
-        std::array<VulkanImage, 2> restir_reservoirs{}; // rgba32ui (ReSTIR DI temporal reservoirs)
+        std::array<VulkanImage, 2> restir_reservoirs{}; // rg32ui  (lazily allocated only when analytic lights > 0)
         uint32_t write_idx = 0;
         bool has_valid_history = false;
         bool has_valid_restir = false;
@@ -748,6 +747,10 @@ private:
     void DestroyRenderTargets();
     void DestroyReadbackSlots();
     CameraTemporalState* EnsureCameraTemporalState(const CameraTemporalKey& key, std::string* error_out);
+    bool EnsureTemporalRestirBuffers(CameraTemporalState& st,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     std::string* error_out);
     void DestroyCameraTemporalStates();
     void DestroyTlas();
     void UpdateDdgiDescriptorSet();

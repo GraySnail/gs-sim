@@ -232,6 +232,12 @@ void main() {
     float sum_hlen = 0.0;
     float sum_w = 0.0;
 
+    bool need_virtual_spec = (use_virtual_refl > 0.5);
+    bool has_curr_spec = (max(curr_spec.r, max(curr_spec.g, curr_spec.b)) > 1e-4);
+    vec3 sum_spec = vec3(0.0);
+    float sum_shlen = 0.0;
+    float sum_sw = 0.0;
+
     if (in_bounds) {
         ivec2 p0 = ivec2(floor(prev_pos));
         vec2 frac = clamp(prev_pos - vec2(p0), vec2(0.0), vec2(1.0));
@@ -256,6 +262,14 @@ void main() {
                 sum_moments += pm * w;
                 sum_hlen += phlen * w;
                 sum_w += w;
+
+                // Reuse the exact same validated tap for non-virtual specular (zero extra ValidatePrevTap reads).
+                if (!need_virtual_spec && has_curr_spec) {
+                    vec4 ps4 = imageLoad(img_prev_spec_hdr, q);
+                    sum_spec += max(ps4.rgb, vec3(0.0)) * w;
+                    sum_shlen += max(ps4.a, 1.0) * w;
+                    sum_sw += w;
+                }
             }
         }
     }
@@ -313,38 +327,34 @@ void main() {
     // ------------------------------------------------------------------------
     // 2. Specular / Clearcoat Virtual Reflection Reprojection + YCoCg Clamping
     // ------------------------------------------------------------------------
-    vec2 spec_mv = (use_virtual_refl > 0.5) ? imageLoad(img_curr_spec_mv, px).xy : mv;
-    vec2 prev_spec_pos = vec2(float(px.x), float(px.y)) - spec_mv;
-    bool spec_in_bounds = (prev_spec_pos.x >= -0.5 && prev_spec_pos.y >= -0.5 &&
-                           prev_spec_pos.x <= float(pc.width) - 0.5 &&
-                           prev_spec_pos.y <= float(pc.height) - 0.5);
+    vec2 spec_mv = mv;
+    if (need_virtual_spec) {
+        spec_mv = imageLoad(img_curr_spec_mv, px).xy;
+        vec2 prev_spec_pos = vec2(float(px.x), float(px.y)) - spec_mv;
+        bool spec_in_bounds = (prev_spec_pos.x >= -0.5 && prev_spec_pos.y >= -0.5 &&
+                               prev_spec_pos.x <= float(pc.width) - 0.5 &&
+                               prev_spec_pos.y <= float(pc.height) - 0.5);
+        float spec_depth_tol = pc.max_rel_depth * 3.0;
+        if (spec_in_bounds) {
+            ivec2 p0 = ivec2(floor(prev_spec_pos));
+            vec2 frac = clamp(prev_spec_pos - vec2(p0), vec2(0.0), vec2(1.0));
+            float wx[2] = float[2](1.0 - frac.x, frac.x);
+            float wy[2] = float[2](1.0 - frac.y, frac.y);
 
-    vec3 sum_spec = vec3(0.0);
-    float sum_shlen = 0.0;
-    float sum_sw = 0.0;
-    // Virtual reflection parallax shifts along the reflector plane; relax depth tolerance slightly
-    // while keeping strict instance/material/normal validation so reflections stay crisp on puddles.
-    float spec_depth_tol = (use_virtual_refl > 0.5) ? (pc.max_rel_depth * 3.0) : pc.max_rel_depth;
+            for (int dy = 0; dy <= 1; ++dy) {
+                for (int dx = 0; dx <= 1; ++dx) {
+                    ivec2 q = p0 + ivec2(dx, dy);
+                    if (!ValidatePrevTap(q, expected_prev_z, curr_n, curr_packed_id, spec_depth_tol)) {
+                        continue;
+                    }
+                    float w = wx[dx] * wy[dy];
+                    if (w <= 1e-5) continue;
 
-    if (spec_in_bounds) {
-        ivec2 p0 = ivec2(floor(prev_spec_pos));
-        vec2 frac = clamp(prev_spec_pos - vec2(p0), vec2(0.0), vec2(1.0));
-        float wx[2] = float[2](1.0 - frac.x, frac.x);
-        float wy[2] = float[2](1.0 - frac.y, frac.y);
-
-        for (int dy = 0; dy <= 1; ++dy) {
-            for (int dx = 0; dx <= 1; ++dx) {
-                ivec2 q = p0 + ivec2(dx, dy);
-                if (!ValidatePrevTap(q, expected_prev_z, curr_n, curr_packed_id, spec_depth_tol)) {
-                    continue;
+                    vec4 ps4 = imageLoad(img_prev_spec_hdr, q);
+                    sum_spec += max(ps4.rgb, vec3(0.0)) * w;
+                    sum_shlen += max(ps4.a, 1.0) * w;
+                    sum_sw += w;
                 }
-                float w = wx[dx] * wy[dy];
-                if (w <= 1e-5) continue;
-
-                vec4 ps4 = imageLoad(img_prev_spec_hdr, q);
-                sum_spec += max(ps4.rgb, vec3(0.0)) * w;
-                sum_shlen += max(ps4.a, 1.0) * w;
-                sum_sw += w;
             }
         }
     }
