@@ -419,14 +419,17 @@ int main(int argc, char** argv) {
     }
     std::cout << " render_scale=" << render_scale << "\n";
 
-    auto summaries = app.RunSteps(num_steps);
     uint64_t total_samples = 0;
-    for (const auto& s : summaries) {
+    uint32_t completed_steps = 0;
+    const bool is_sync_mode = (app.Config().run.time.mode == gs::SteppingMode::kSynchronous);
+    for (uint32_t i = 0; i < num_steps; ++i) {
+        gs::AppStepSummary s = is_sync_mode ? app.Step() : app.RunAutoInterval();
         if (s.code != gs::SimErrorCode::kOk) {
             std::cerr << "Step " << s.step_index << " failed: "
                       << gs::SimErrorCodeToString(s.code) << "\n";
             return 1;
         }
+        ++completed_steps;
         total_samples += s.delivered_samples;
         std::cout << "  Step " << s.step_index
                   << " [" << s.t_start.ToString() << " -> " << s.t_end.ToString() << "]"
@@ -439,7 +442,7 @@ int main(int argc, char** argv) {
                   << "\n";
     }
 
-    std::cout << "[gs_sim] Completed " << summaries.size() << " steps | total_samples="
+    std::cout << "[gs_sim] Completed " << completed_steps << " steps | total_samples="
               << total_samples << " | total_ego_commits=" << app.TotalEgoCommits()
               << " | dumped_frames=" << app.DumpedFramePaths().size() << "\n";
 

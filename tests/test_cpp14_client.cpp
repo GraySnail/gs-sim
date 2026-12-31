@@ -329,17 +329,24 @@ void RemoteChassisCb(const gs_sim_sample_view_t* view, void* user_data) {
 }
 
 void TestRemoteUdsEndpointCAbiHandshakeStepControlAndCheckpoint() {
-    // Locate gs_sim_nogpu relative to repo root (CTest WORKING_DIRECTORY) or build dir.
-    const char* candidates[3] = {
-        "./build/app/gs_sim_nogpu",
-        "./app/gs_sim_nogpu",
-        "../app/gs_sim_nogpu"
-    };
+    // Locate gs_sim_nogpu from the active CMake build directory first, then relative fallbacks.
     std::string server_bin;
-    for (int i = 0; i < 3; ++i) {
-        if (::access(candidates[i], X_OK) == 0) {
-            server_bin = candidates[i];
-            break;
+#ifdef GS_NOGPU_BIN_PATH
+    if (::access(GS_NOGPU_BIN_PATH, X_OK) == 0) {
+        server_bin = GS_NOGPU_BIN_PATH;
+    }
+#endif
+    if (server_bin.empty()) {
+        const char* candidates[3] = {
+            "./app/gs_sim_nogpu",
+            "../app/gs_sim_nogpu",
+            "./build/app/gs_sim_nogpu"
+        };
+        for (int i = 0; i < 3; ++i) {
+            if (::access(candidates[i], X_OK) == 0) {
+                server_bin = candidates[i];
+                break;
+            }
         }
     }
     if (server_bin.empty() || ::access("docs/examples/run.yaml", R_OK) != 0) {

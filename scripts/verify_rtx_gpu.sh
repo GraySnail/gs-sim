@@ -879,6 +879,7 @@ if [[ "${SOAK_STEPS}" -gt 0 ]]; then
     --rt-spp "${SOAK_SPP}"
     --render-scale "${EFFECTIVE_SOAK_SCALE}"
     --steps "${SOAK_STEPS}"
+    --max-retained-samples 32
     --metrics-out "${REPORT_DIR}/logs/soak_run_metrics.json"
   )
   if [[ ${#GPU_INDEX_ARGS[@]} -gt 0 ]]; then

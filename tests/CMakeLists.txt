@@ -34,6 +34,11 @@ if(TARGET gs_sim_c_api AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_cpp14_client
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
     )
+    if(TARGET gs_sim_nogpu)
+        target_compile_definitions(test_cpp14_client PRIVATE
+            GS_NOGPU_BIN_PATH="$<TARGET_FILE:gs_sim_nogpu>"
+        )
+    endif()
     add_test(NAME test_cpp14_client COMMAND test_cpp14_client WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
 

@@ -1929,8 +1929,13 @@ class TestWave2ToolchainUpgrades(unittest.TestCase):
         self.assertFalse(missing_res["ok"])
         self.assertTrue(missing_res.get("skipped"))
 
-        # Real C++ 14-DOF cross-validation when build/app/gs_sim_nogpu is compiled
-        nogpu_bin = REPO_ROOT / "build" / "app" / "gs_sim_nogpu"
+        # Real C++ 14-DOF cross-validation: prefer active build dir derived from GS_TOOLS_BIN_DIR
+        nogpu_candidates = []
+        tools_bin_env = os.environ.get("GS_TOOLS_BIN_DIR", "").strip()
+        if tools_bin_env:
+            nogpu_candidates.append(Path(tools_bin_env).resolve().parent / "app" / "gs_sim_nogpu")
+        nogpu_candidates.append(REPO_ROOT / "build" / "app" / "gs_sim_nogpu")
+        nogpu_bin = next((p for p in nogpu_candidates if p.is_file()), nogpu_candidates[-1])
         if nogpu_bin.is_file():
             res = validate_with_engine_binary(nogpu_bin, sedan_yaml, steps=20, initial_speed_mps=15.0)
             self.assertTrue(res["ok"], f"C++ 14-DOF cross-validation failed: {res}")

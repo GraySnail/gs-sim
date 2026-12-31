@@ -190,7 +190,10 @@ class TestBlenderMilestoneM3(unittest.TestCase):
         self.assertEqual(self.report["status"], "ok")
         self.assertEqual(self.report["mode"], "bpy")
         self.assertTrue(self.report["bpy_available"])
-        self.assertTrue(self.report["blender_version"].startswith("4.0"))
+        bver = str(self.report["blender_version"])
+        major_str = bver.split(".", 1)[0]
+        self.assertTrue(major_str.isdigit() and int(major_str) >= 4,
+                        f"Expected Blender >= 4.0, got '{bver}'")
 
         # Verify CC0 Asphalt020L PBR + HDRI world + BMesh verification + Auto_Generated props
         self.assertTrue(self.report["asphalt_material"]["has_cc0_pbr"])
