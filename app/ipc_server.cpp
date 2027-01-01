@@ -1077,6 +1077,48 @@ void SimIpcServer::HandleSession(std::unique_ptr<SocketWireTransport> transport,
     auto send_standard_sample = [&](const DeliveredSensorRecord& rec,
                                     RunBatchId run_batch,
                                     uint64_t request_id) -> SimErrorCode {
+        // Production zero-copy GPU OPAQUE_FD delivery over AF_UNIX SCM_RIGHTS when opted in.
+        if (config_.transport == IpcTransportKind::kUnixDomainSocket &&
+            config_.enable_external_memory_fd_for_uds &&
+            rec.exported_opaque_fd >= 0) {
+            SensorSampleHeader ext_hdr = rec.header;
+            if (rec.payload.empty()) {
+                register_tracked_lease(ext_hdr, run_batch, 0u);
+            }
+            WireExternalMemoryFdMsg ext{};
+            ext.sensor_id = rec.sensor_id;
+            ext.stream_id = ext_hdr.stream_id;
+            ext.sample_id = ext_hdr.sample_id;
+            ext.size_bytes = rec.exported_size_bytes;
+            ext.offset_bytes = 0u;
+            ext.width = rec.width;
+            ext.height = rec.height;
+            ext.stride_bytes = rec.exported_stride_bytes;
+            ext.pixel_format = rec.pixel_format;
+            ext.dedicated_allocation = true;
+            ext.is_optimal_image = false;
+            ext.has_semaphore_fd = false;
+            ext.lease = ext_hdr.lease;
+
+            WireFrame ext_wf = ipc::MakeFrame(WireMessageType::kExternalMemoryFd,
+                                              EncodeExternalMemoryFdMsg(ext),
+                                              request_id,
+                                              run_batch,
+                                              ext_hdr.sample_time_end);
+            SimErrorCode fd_rc = transport->SendFrameWithFds(ext_wf, {rec.exported_opaque_fd});
+            if (fd_rc != SimErrorCode::kOk) {
+                return fd_rc;
+            }
+            total_external_fd_frames_.fetch_add(1u, std::memory_order_relaxed);
+            if (shared_->app) {
+                shared_->app->Metrics().IncrementCounter("ipc.external_memory_fd_sent");
+            }
+            // When host readback was skipped (pure GPU OPAQUE_FD consumer), skip SHM/inline copy.
+            if (rec.payload.empty()) {
+                return SimErrorCode::kOk;
+            }
+        }
+
         ipc::SensorSampleMsg sm{};
         sm.header = rec.header;
         sm.sensor_kind = (rec.is_ground_truth ||
@@ -1088,39 +1130,67 @@ void SimIpcServer::HandleSession(std::unique_ptr<SocketWireTransport> transport,
         sm.height = rec.height;
         sm.pixel_format = rec.pixel_format;
 
-        std::vector<uint8_t> tx_buf;
-        uint32_t orig_bytes = 0;
+        uint64_t used_shm_seq = 0;
         const uint32_t cap = std::max<uint32_t>(
             sess->shm_active ? sess->shm.SlotPayloadBytes() : 0u, safe_wire_cap);
-        BuildTransportPayload(rec, cap, &tx_buf, &orig_bytes);
-        sm.payload_bytes = static_cast<uint32_t>(tx_buf.size());
-        sm.original_payload_bytes = orig_bytes;
 
-        uint64_t used_shm_seq = 0;
-        if (sess->shm_active && !tx_buf.empty() &&
-            tx_buf.size() <= sess->shm.SlotPayloadBytes()) {
-            SimErrorCode prc = push_shm_with_backpressure(
-                tx_buf.data(), static_cast<uint32_t>(tx_buf.size()), &used_shm_seq);
+        // Zero-copy SHM direct-write fast path for camera frames (avoids extra 6 MB/cam tx_buf copy!).
+        if (rec.sensor_type == SensorType::kCamera && !rec.payload.empty() &&
+            sess->shm_active && rec.payload.size() <= sess->shm.SlotPayloadBytes() &&
+            rec.payload.size() <= cap) {
+            const uint32_t cam_bytes = static_cast<uint32_t>(rec.payload.size());
+            sm.payload_bytes = cam_bytes;
+            sm.original_payload_bytes = cam_bytes;
+            SimErrorCode prc = push_shm_with_backpressure(rec.payload.data(), cam_bytes, &used_shm_seq);
             if (prc == SimErrorCode::kOk) {
                 sm.payload_in_shm = true;
                 sm.shm_seq = used_shm_seq;
-                // Optional full-frame CPU CRC32 over local trusted SHM (off by default).
-                sm.checksum = (config_.enable_shm_checksum || sess->request_shm_checksum)
-                                  ? HilEdfSender::ComputeChecksum(tx_buf)
-                                  : 0u;
+                if (config_.enable_shm_checksum || sess->request_shm_checksum) {
+                    std::vector<uint8_t> tmp_chk(rec.payload.begin(), rec.payload.end());
+                    sm.checksum = HilEdfSender::ComputeChecksum(tmp_chk);
+                } else {
+                    sm.checksum = 0u;
+                }
             } else if (prc == SimErrorCode::kBufferPoolExhausted &&
                        !config_.allow_shm_overflow_inline_fallback) {
-                // Explicit backpressure: never silently dump multi-MB frames inline over UDS.
                 return SimErrorCode::kBufferPoolExhausted;
+            } else {
+                sm.payload_in_shm = false;
+                sm.inline_payload.assign(rec.payload.begin(), rec.payload.end());
+                sm.checksum = HilEdfSender::ComputeChecksum(sm.inline_payload);
+            }
+        } else {
+            std::vector<uint8_t> tx_buf;
+            uint32_t orig_bytes = 0;
+            BuildTransportPayload(rec, cap, &tx_buf, &orig_bytes);
+            sm.payload_bytes = static_cast<uint32_t>(tx_buf.size());
+            sm.original_payload_bytes = orig_bytes;
+
+            if (sess->shm_active && !tx_buf.empty() &&
+                tx_buf.size() <= sess->shm.SlotPayloadBytes()) {
+                SimErrorCode prc = push_shm_with_backpressure(
+                    tx_buf.data(), static_cast<uint32_t>(tx_buf.size()), &used_shm_seq);
+                if (prc == SimErrorCode::kOk) {
+                    sm.payload_in_shm = true;
+                    sm.shm_seq = used_shm_seq;
+                    // Optional full-frame CPU CRC32 over local trusted SHM (off by default).
+                    sm.checksum = (config_.enable_shm_checksum || sess->request_shm_checksum)
+                                      ? HilEdfSender::ComputeChecksum(tx_buf)
+                                      : 0u;
+                } else if (prc == SimErrorCode::kBufferPoolExhausted &&
+                           !config_.allow_shm_overflow_inline_fallback) {
+                    // Explicit backpressure: never silently dump multi-MB frames inline over UDS.
+                    return SimErrorCode::kBufferPoolExhausted;
+                } else {
+                    sm.payload_in_shm = false;
+                    sm.checksum = HilEdfSender::ComputeChecksum(tx_buf);
+                    sm.inline_payload = std::move(tx_buf);
+                }
             } else {
                 sm.payload_in_shm = false;
                 sm.checksum = HilEdfSender::ComputeChecksum(tx_buf);
                 sm.inline_payload = std::move(tx_buf);
             }
-        } else {
-            sm.payload_in_shm = false;
-            sm.checksum = HilEdfSender::ComputeChecksum(tx_buf);
-            sm.inline_payload = std::move(tx_buf);
         }
 
         register_tracked_lease(sm.header, run_batch, used_shm_seq);

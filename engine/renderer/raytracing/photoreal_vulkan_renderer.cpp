@@ -6,10 +6,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <thread>
@@ -820,6 +822,168 @@ void PhotorealVulkanRenderer::FreeListArena::Free(uint32_t offset, uint32_t coun
     }
 }
 
+struct PhotorealVulkanRenderer::HostColorBufferPool
+    : public std::enable_shared_from_this<PhotorealVulkanRenderer::HostColorBufferPool> {
+    static constexpr size_t kMaxCachedBytes = 256u * 1024u * 1024u;  // 256 MiB cap (~40x 1080p RGB24)
+    static constexpr size_t kMaxCachedBuffersPerSize = 32u;
+
+    std::mutex mu;
+    std::unordered_map<size_t, std::vector<std::vector<uint8_t>*>> buckets;
+    size_t cached_bytes = 0;
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+
+    ~HostColorBufferPool() { Clear(); }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& kv : buckets) {
+            for (auto* ptr : kv.second) {
+                delete ptr;
+            }
+        }
+        buckets.clear();
+        cached_bytes = 0;
+    }
+
+    std::shared_ptr<std::vector<uint8_t>> Acquire(size_t exact_bytes) {
+        std::vector<uint8_t>* raw = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = buckets.find(exact_bytes);
+            if (it != buckets.end() && !it->second.empty()) {
+                raw = it->second.back();
+                it->second.pop_back();
+                cached_bytes -= std::min(cached_bytes, exact_bytes);
+                hits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (!raw) {
+            misses.fetch_add(1u, std::memory_order_relaxed);
+            raw = new std::vector<uint8_t>(exact_bytes);
+        }
+        std::weak_ptr<HostColorBufferPool> weak_self = shared_from_this();
+        return std::shared_ptr<std::vector<uint8_t>>(
+            raw, [weak_self, exact_bytes](std::vector<uint8_t>* p) {
+                if (!p) return;
+                if (auto pool = weak_self.lock()) {
+                    if (p->size() == exact_bytes && exact_bytes > 0u) {
+                        std::lock_guard<std::mutex> lk(pool->mu);
+                        auto& vec = pool->buckets[exact_bytes];
+                        if (vec.size() < kMaxCachedBuffersPerSize &&
+                            pool->cached_bytes + exact_bytes <= kMaxCachedBytes) {
+                            vec.push_back(p);
+                            pool->cached_bytes += exact_bytes;
+                            return;
+                        }
+                    }
+                }
+                delete p;
+            });
+    }
+};
+
+struct PhotorealVulkanRenderer::ReadbackWorkerPool {
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+    bool stop = false;
+    uint64_t generation = 0;
+    uint32_t task_count = 0;
+    std::atomic<uint32_t> next_index{0};
+    uint32_t active_workers = 0;
+    const std::function<void(uint32_t)>* current_fn = nullptr;
+
+    explicit ReadbackWorkerPool(uint32_t num_threads) {
+        const uint32_t n = std::clamp(num_threads, 1u, 4u);
+        if (n <= 1u) return;  // Single-thread caller only.
+        workers.reserve(n - 1u);
+        for (uint32_t i = 0; i < n - 1u; ++i) {
+            workers.emplace_back([this]() { WorkerLoop(); });
+        }
+    }
+
+    ~ReadbackWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            generation++;
+        }
+        cv_work.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void WorkerLoop() {
+        uint64_t seen_gen = 0;
+        for (;;) {
+            const std::function<void(uint32_t)>* fn = nullptr;
+            uint32_t count = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [&]() { return stop || generation != seen_gen; });
+                if (stop) return;
+                seen_gen = generation;
+                fn = current_fn;
+                count = task_count;
+            }
+            if (fn) {
+                for (;;) {
+                    uint32_t idx = next_index.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= count) break;
+                    (*fn)(idx);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (active_workers > 0u) {
+                    active_workers--;
+                }
+                if (active_workers == 0u) {
+                    cv_done.notify_one();
+                }
+            }
+        }
+    }
+
+    void ParallelFor(uint32_t count, const std::function<void(uint32_t)>& fn) {
+        if (count == 0u) return;
+        if (workers.empty() || count <= 1u) {
+            for (uint32_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            current_fn = &fn;
+            task_count = count;
+            next_index.store(0u, std::memory_order_relaxed);
+            active_workers = static_cast<uint32_t>(workers.size());
+            generation++;
+        }
+        cv_work.notify_all();
+        for (;;) {
+            uint32_t idx = next_index.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= count) break;
+            fn(idx);
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return active_workers == 0u; });
+        current_fn = nullptr;
+    }
+};
+
+uint64_t PhotorealVulkanRenderer::HostColorPoolHits() const {
+    return host_color_pool_ ? host_color_pool_->hits.load(std::memory_order_relaxed) : 0u;
+}
+
+uint64_t PhotorealVulkanRenderer::HostColorPoolMisses() const {
+    return host_color_pool_ ? host_color_pool_->misses.load(std::memory_order_relaxed) : 0u;
+}
+
+PhotorealVulkanRenderer::PhotorealVulkanRenderer() = default;
+
 PhotorealVulkanRenderer::~PhotorealVulkanRenderer() {
     Shutdown();
 }
@@ -889,6 +1053,10 @@ bool PhotorealVulkanRenderer::Initialize(VulkanContext* ctx,
     vk_ = ctx;
     asset_library_dir_ = asset_library_dir;
     env_ = PhotorealEnvConfig::FromPreset(PhotorealEnvPreset::kDaySunny, asset_library_dir_);
+    host_color_pool_ = std::make_shared<HostColorBufferPool>();
+    const uint32_t hw_threads = std::max(1u, std::thread::hardware_concurrency());
+    readback_pool_ = std::make_unique<ReadbackWorkerPool>(std::min(4u, hw_threads));
+    pending_tlas_build_ = {};
 
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
         render_cmds_[f] = vk_->AllocateCommandBuffer();
@@ -1262,6 +1430,12 @@ void PhotorealVulkanRenderer::Shutdown() {
             }
         }
     }
+    readback_pool_.reset();
+    if (host_color_pool_) {
+        host_color_pool_->Clear();
+        host_color_pool_.reset();
+    }
+    pending_tlas_build_ = {};
     vk_ = nullptr;
     initialized_ = false;
     combined_geom_dirty_ = true;
@@ -2990,6 +3164,7 @@ bool PhotorealVulkanRenderer::UploadCombinedSceneBuffers(std::string* error_out)
 }
 
 void PhotorealVulkanRenderer::DestroyTlas() {
+    pending_tlas_build_ = {};
     if (!vk_ || !vk_->IsInitialized()) {
         tlas_ = VK_NULL_HANDLE;
         tlas_instance_count_ = 0;
@@ -3008,6 +3183,7 @@ void PhotorealVulkanRenderer::DestroyTlas() {
 }
 
 void PhotorealVulkanRenderer::ClearInstances() {
+    pending_tlas_build_ = {};
     // Zero-stall TLAS retirement: defer destruction instead of calling vkDeviceWaitIdle.
     if (tlas_ != VK_NULL_HANDLE || tlas_buf_.IsValid() ||
         tlas_insts_buf_.IsValid() || tlas_scratch_buf_.IsValid()) {
@@ -3797,7 +3973,8 @@ void PhotorealVulkanRenderer::ResetSharcCache() {
 }
 
 bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanceInput>& instances,
-                                              std::string* error_out) {
+                                              std::string* error_out,
+                                              bool defer_gpu_build) {
     if (!initialized_) {
         if (error_out) *error_out = "PhotorealVulkanRenderer is not initialized";
         return false;
@@ -3867,13 +4044,17 @@ bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanc
         VkAccelerationStructureInstanceKHR vi{};
         vi.transform = MakeVkTransform3x4(model);
         vi.instanceCustomIndex = inst.instance_id & 0x00FFFFFFu;
-        vi.mask = inst.mask;
+        // Hardware TLAS bitmask split for zero-overhead rolling shutter without FORCE_NO_OPAQUE:
+        // Bit 6 (0x40) marks static visible instances; bit 7 (0x80) marks moving visible instances;
+        // lower bits 0..5 (Visual/Shadow/Ranging/Reflection) stay intact for LiDAR/Radar/Shadow rays.
+        const bool visible_bit = (inst.mask & 0x01u) != 0u;
+        if (is_moving) {
+            vi.mask = static_cast<uint8_t>((inst.mask & 0x3Fu) | (visible_bit ? 0x80u : 0u));
+        } else {
+            vi.mask = static_cast<uint8_t>((inst.mask & 0x7Fu) | (visible_bit ? 0x40u : 0u));
+        }
         vi.instanceShaderBindingTableRecordOffset = 0;
         vi.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-        if (is_moving) {
-            // Force candidate intersection so photoreal_pt.comp can displace moving actors at exact t_ray_s.
-            vi.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
-        }
         vi.accelerationStructureReference = blas.device_address;
         vk_insts.push_back(vi);
 
@@ -4112,7 +4293,8 @@ bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanc
     as_geom.geometry.instances = inst_data;
 
     const uint32_t inst_count = static_cast<uint32_t>(vk_insts.size());
-    const bool do_update = (tlas_ != VK_NULL_HANDLE && tlas_instance_count_ == inst_count);
+    const bool tlas_never_built = (pending_tlas_build_.pending && !pending_tlas_build_.do_update);
+    const bool do_update = (tlas_ != VK_NULL_HANDLE && tlas_instance_count_ == inst_count && !tlas_never_built);
 
     VkAccelerationStructureBuildGeometryInfoKHR build_info{};
     build_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
@@ -4183,25 +4365,63 @@ bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanc
         }
     }
 
-    if (do_update) build_info.srcAccelerationStructure = tlas_;
+    if (scene_desc_changed) {
+        scene_desc_epoch_++;
+    }
+    UpdateDdgiDescriptorSet();
+
+    pending_tlas_build_.pending = true;
+    pending_tlas_build_.do_update = do_update;
+    pending_tlas_build_.inst_count = inst_count;
+    pending_tlas_build_.insts_addr = inst_data.data.deviceAddress;
+    pending_tlas_build_.scratch_addr =
+        AlignUpAddr(vk_->GetBufferDeviceAddress(tlas_scratch_buf_.buffer), align);
+
+    if (defer_gpu_build) {
+        return true;
+    }
+    return FlushPendingTlasBuild(error_out);
+}
+
+void PhotorealVulkanRenderer::RecordPendingTlasBuild(VkCommandBuffer cmd, uint32_t ts_base) {
+    if (!pending_tlas_build_.pending || tlas_ == VK_NULL_HANDLE) return;
+    const auto& fn = vk_->ExtFunctions();
+    const bool use_ts = (ts_base != UINT32_MAX && vk_->TimestampQueryPool() != VK_NULL_HANDLE &&
+                         ts_base + 2u <= vk_->TimestampQueryCapacity());
+
+    VkAccelerationStructureGeometryInstancesDataKHR inst_data{};
+    inst_data.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    inst_data.arrayOfPointers = VK_FALSE;
+    inst_data.data.deviceAddress = pending_tlas_build_.insts_addr;
+
+    VkAccelerationStructureGeometryKHR as_geom{};
+    as_geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    as_geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    as_geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    as_geom.geometry.instances = inst_data;
+
+    VkAccelerationStructureBuildGeometryInfoKHR build_info{};
+    build_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    build_info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    build_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+                       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    build_info.mode = pending_tlas_build_.do_update
+                          ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                          : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    build_info.geometryCount = 1;
+    build_info.pGeometries = &as_geom;
+    if (pending_tlas_build_.do_update) {
+        build_info.srcAccelerationStructure = tlas_;
+    }
     build_info.dstAccelerationStructure = tlas_;
-    build_info.scratchData.deviceAddress = AlignUpAddr(vk_->GetBufferDeviceAddress(tlas_scratch_buf_.buffer), align);
+    build_info.scratchData.deviceAddress = pending_tlas_build_.scratch_addr;
 
     VkAccelerationStructureBuildRangeInfoKHR range{};
-    range.primitiveCount = inst_count;
+    range.primitiveCount = pending_tlas_build_.inst_count;
     const VkAccelerationStructureBuildRangeInfoKHR* p_range = &range;
 
-    const bool use_ts = (vk_->TimestampQueryPool() != VK_NULL_HANDLE &&
-                         vk_->TimestampQueryCapacity() >= 2);
-    const uint32_t fslot = AcquireFrameSlot();
-    VkCommandBuffer cmd = render_cmds_[fslot];
-    if (!vk_->BeginCommandBuffer(cmd)) {
-        if (error_out) *error_out = "Failed beginning TLAS build/update command buffer";
-        return false;
-    }
     if (use_ts) {
-        vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, 2);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk_->TimestampQueryPool(), 0);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk_->TimestampQueryPool(), ts_base);
     }
     fn.vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build_info, &p_range);
     VkMemoryBarrier mb{};
@@ -4213,26 +4433,58 @@ bool PhotorealVulkanRenderer::UpdateInstances(const std::vector<PhotorealInstanc
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, nullptr, 0, nullptr);
     if (use_ts) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk_->TimestampQueryPool(), 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            vk_->TimestampQueryPool(), ts_base + 1u);
     }
+}
+
+void PhotorealVulkanRenderer::CompletePendingTlasBuild(const std::vector<double>* all_ts_ns,
+                                                       uint32_t ts_base) {
+    if (!pending_tlas_build_.pending) return;
+    last_tlas_gpu_ns_ = 0;
+    if (all_ts_ns && ts_base != UINT32_MAX && ts_base + 2u <= all_ts_ns->size()) {
+        if ((*all_ts_ns)[ts_base + 1u] >= (*all_ts_ns)[ts_base]) {
+            last_tlas_gpu_ns_ =
+                static_cast<uint64_t>((*all_ts_ns)[ts_base + 1u] - (*all_ts_ns)[ts_base]);
+        }
+    }
+    if (pending_tlas_build_.do_update) {
+        tlas_update_count_++;
+    } else {
+        tlas_build_count_++;
+    }
+    pending_tlas_build_ = {};
+}
+
+bool PhotorealVulkanRenderer::FlushPendingTlasBuild(std::string* error_out) {
+    if (!pending_tlas_build_.pending) {
+        return true;
+    }
+    if (!initialized_ || tlas_ == VK_NULL_HANDLE) {
+        pending_tlas_build_ = {};
+        return true;
+    }
+    const bool use_ts = (vk_->TimestampQueryPool() != VK_NULL_HANDLE &&
+                         vk_->TimestampQueryCapacity() >= 2u);
+    const uint32_t fslot = AcquireFrameSlot();
+    VkCommandBuffer cmd = render_cmds_[fslot];
+    if (!vk_->BeginCommandBuffer(cmd)) {
+        if (error_out) *error_out = "Failed beginning TLAS build/update command buffer";
+        return false;
+    }
+    if (use_ts) {
+        vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, 2);
+    }
+    RecordPendingTlasBuild(cmd, use_ts ? 0u : UINT32_MAX);
     if (!SubmitAndWaitSlot(fslot, error_out)) {
         return false;
     }
-
-    last_tlas_gpu_ns_ = 0;
-    if (use_ts) {
-        std::vector<double> ts;
-        if (vk_->ReadTimestampsNs(0, 2, ts) && ts.size() == 2 && ts[1] >= ts[0]) {
-            last_tlas_gpu_ns_ = static_cast<uint64_t>(ts[1] - ts[0]);
-        }
+    std::vector<double> ts;
+    const std::vector<double>* ts_ptr = nullptr;
+    if (use_ts && vk_->ReadTimestampsNs(0, 2, ts) && ts.size() == 2u) {
+        ts_ptr = &ts;
     }
-    if (do_update) tlas_update_count_++;
-    else tlas_build_count_++;
-
-    if (scene_desc_changed) {
-        scene_desc_epoch_++;
-    }
-    UpdateDdgiDescriptorSet();
+    CompletePendingTlasBuild(ts_ptr, use_ts ? 0u : UINT32_MAX);
     return true;
 }
 
@@ -5008,10 +5260,11 @@ void PhotorealVulkanRenderer::DestroyCameraTemporalStates() {
     camera_temporal_states_.clear();
 }
 
-bool PhotorealVulkanRenderer::UpdateDdgiProbes(const Vec3f& ego_pos_world,
-                                               bool force_reset,
-                                               double* out_gpu_ms,
-                                               std::string* error_out) {
+bool PhotorealVulkanRenderer::PrepareDdgiUpdate(const Vec3f& ego_pos_world,
+                                                bool force_reset,
+                                                PreparedDdgiUpdate& out_prep,
+                                                std::string* error_out) {
+    out_prep = {};
     if (!initialized_ || tlas_ == VK_NULL_HANDLE) {
         if (error_out) *error_out = "DDGI update requires initialized renderer and uploaded TLAS";
         return false;
@@ -5066,19 +5319,21 @@ bool PhotorealVulkanRenderer::UpdateDdgiProbes(const Vec3f& ego_pos_world,
     std::memcpy(ddgi_ubo_buf_.mapped, &ubo, sizeof(ubo));
     UpdateDdgiDescriptorSet();
 
-    const bool use_ts = (vk_->TimestampQueryPool() != VK_NULL_HANDLE &&
-                         vk_->TimestampQueryCapacity() >= 2);
-    auto wall_t0 = std::chrono::steady_clock::now();
+    // Mark DDGI valid immediately so subsequent PrepareBatchCamera calls in the same fused
+    // command buffer emit ubo.cam_flags.z = 1 and sample the newly updated probe grid.
+    ddgi_valid_ = true;
+    out_prep.active = true;
+    out_prep.ego_pos_world = ego_pos_world;
+    out_prep.next_scroll = next_scroll;
+    return true;
+}
 
-    const uint32_t fslot = AcquireFrameSlot();
-    VkCommandBuffer cmd = render_cmds_[fslot];
-    if (!vk_->BeginCommandBuffer(cmd)) {
-        if (error_out) *error_out = "Failed beginning DDGI command buffer";
-        return false;
-    }
+void PhotorealVulkanRenderer::RecordDdgiUpdate(VkCommandBuffer cmd, uint32_t ts_base) {
+    const bool use_ts = (ts_base != UINT32_MAX && vk_->TimestampQueryPool() != VK_NULL_HANDLE &&
+                         ts_base + 2u <= vk_->TimestampQueryCapacity());
     if (use_ts) {
-        vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, 2);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk_->TimestampQueryPool(), 0);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            vk_->TimestampQueryPool(), ts_base);
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ddgi_pipe_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ddgi_pipe_layout_,
@@ -5093,29 +5348,83 @@ bool PhotorealVulkanRenderer::UpdateDdgiProbes(const Vec3f& ego_pos_world,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 1, &mb, 0, nullptr, 0, nullptr);
     if (use_ts) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk_->TimestampQueryPool(), 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            vk_->TimestampQueryPool(), ts_base + 1u);
+    }
+}
+
+void PhotorealVulkanRenderer::CompleteDdgiUpdate(const PreparedDdgiUpdate& prep) {
+    if (!prep.active) return;
+    ddgi_scroll_offset_ = prep.next_scroll;
+    ddgi_valid_ = true;
+    ddgi_last_ego_ = prep.ego_pos_world;
+    ddgi_last_updated_scene_epoch_ = scene_epoch_;
+    ddgi_update_count_++;
+    temporal_mgr_.RecordValidSharedLightingFrame();
+}
+
+bool PhotorealVulkanRenderer::UpdateDdgiProbes(const Vec3f& ego_pos_world,
+                                               bool force_reset,
+                                               double* out_gpu_ms,
+                                               std::string* error_out) {
+    const bool prev_ddgi_valid = ddgi_valid_;
+    PreparedDdgiUpdate prep{};
+    if (!PrepareDdgiUpdate(ego_pos_world, force_reset, prep, error_out)) {
+        return false;
     }
 
+    const bool do_tlas = pending_tlas_build_.pending;
+    const uint32_t ts_cap = (vk_->TimestampQueryPool() != VK_NULL_HANDLE)
+                                ? vk_->TimestampQueryCapacity()
+                                : 0u;
+    uint32_t next_ts = 0u;
+    uint32_t tlas_ts_base = UINT32_MAX;
+    uint32_t ddgi_ts_base = UINT32_MAX;
+    if (do_tlas && next_ts + 2u <= ts_cap) {
+        tlas_ts_base = next_ts;
+        next_ts += 2u;
+    }
+    if (next_ts + 2u <= ts_cap) {
+        ddgi_ts_base = next_ts;
+        next_ts += 2u;
+    }
+    auto wall_t0 = std::chrono::steady_clock::now();
+
+    const uint32_t fslot = AcquireFrameSlot();
+    VkCommandBuffer cmd = render_cmds_[fslot];
+    if (!vk_->BeginCommandBuffer(cmd)) {
+        ddgi_valid_ = prev_ddgi_valid;
+        if (error_out) *error_out = "Failed beginning DDGI command buffer";
+        return false;
+    }
+    if (next_ts > 0u) {
+        vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, next_ts);
+    }
+    if (do_tlas) {
+        RecordPendingTlasBuild(cmd, tlas_ts_base);
+    }
+    RecordDdgiUpdate(cmd, ddgi_ts_base);
+
     if (!SubmitAndWaitSlot(fslot, error_out)) {
+        ddgi_valid_ = prev_ddgi_valid;
         return false;
     }
 
     double gpu_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - wall_t0).count();
-    if (use_ts) {
-        std::vector<double> ts;
-        if (vk_->ReadTimestampsNs(0, 2, ts) && ts.size() == 2 && ts[1] >= ts[0]) {
-            gpu_ms = (ts[1] - ts[0]) * 1e-6;
+    std::vector<double> ts;
+    const std::vector<double>* ts_ptr = nullptr;
+    if (next_ts > 0u && vk_->ReadTimestampsNs(0, next_ts, ts) && ts.size() == next_ts) {
+        ts_ptr = &ts;
+        if (ddgi_ts_base != UINT32_MAX && ts[ddgi_ts_base + 1u] >= ts[ddgi_ts_base]) {
+            gpu_ms = (ts[ddgi_ts_base + 1u] - ts[ddgi_ts_base]) * 1e-6;
         }
     }
+    if (do_tlas) {
+        CompletePendingTlasBuild(ts_ptr, tlas_ts_base);
+    }
     if (out_gpu_ms) *out_gpu_ms = gpu_ms;
-
-    ddgi_scroll_offset_ = next_scroll;
-    ddgi_valid_ = true;
-    ddgi_last_ego_ = ego_pos_world;
-    ddgi_last_updated_scene_epoch_ = scene_epoch_;
-    ddgi_update_count_++;
-    temporal_mgr_.RecordValidSharedLightingFrame();
+    CompleteDdgiUpdate(prep);
     return true;
 }
 
@@ -5613,12 +5922,14 @@ bool PhotorealVulkanRenderer::PrepareBatchCamera(const PhotorealCameraView& view
     // Ensure persistent host-cached staging buffers for BOTH in-flight frames on this slot so
     // steady-state frame 1+ never triggers a fresh staging allocation when rotating frame slots.
     const size_t px_count = static_cast<size_t>(width) * height;
+    const bool skip_packed_readback =
+        (view.skip_host_readback && use_export && active_exported_fd >= 0);
     const bool need_full_hdr_readback = view.readback_hdr;
     const bool need_vh_readback = view.readback_svgf_history_len && view.enable_svgf && temp_state != nullptr;
 
     for (uint32_t f = 0; f < kMaxFramesInFlight; ++f) {
         ReadbackSlot& rs = readback_slots_[f][slot];
-        if (!EnsureHostCachedStaging(rs.stg_packed, packed_copy_bytes, error_out)) {
+        if (!skip_packed_readback && !EnsureHostCachedStaging(rs.stg_packed, packed_copy_bytes, error_out)) {
             out.message = error_out ? *error_out : "Failed ensuring packed output staging buffer";
             return false;
         }
@@ -5677,6 +5988,8 @@ bool PhotorealVulkanRenderer::PrepareBatchCamera(const PhotorealCameraView& view
     prep.color_flags = color_flags;
     prep.gpu_direct_packed = gpu_direct_packed;
     prep.need_zero_packed_buf = need_zero_packed_buf;
+    prep.skip_packed_readback = skip_packed_readback;
+    prep.use_pooled_color = view.use_pooled_color_buffer && (host_color_pool_ != nullptr);
     prep.active_packed_buf = active_packed_buf;
     prep.active_exported_fd = active_exported_fd;
     prep.packed_copy_bytes = packed_copy_bytes;
@@ -5892,17 +6205,20 @@ void PhotorealVulkanRenderer::RecordBatchCamera(VkCommandBuffer cmd,
         VkBufferMemoryBarrier bb{};
         bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
         bb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        bb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
         bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         bb.buffer = prep.active_packed_buf;
         bb.offset = 0;
         bb.size = prep.packed_copy_bytes;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0, 0, nullptr, 1, &bb, 0, nullptr);
     }
-    VkBufferCopy packed_cp{0, 0, prep.packed_copy_bytes};
-    vkCmdCopyBuffer(cmd, prep.active_packed_buf, rs.stg_packed.buffer, 1, &packed_cp);
+    if (!prep.skip_packed_readback) {
+        VkBufferCopy packed_cp{0, 0, prep.packed_copy_bytes};
+        vkCmdCopyBuffer(cmd, prep.active_packed_buf, rs.stg_packed.buffer, 1, &packed_cp);
+    }
 
     auto copy_img_to_buf = [&](VulkanImage& img, VulkanBuffer& dst, bool restore_general = false) {
         TransitionImageLayout(cmd, img.image, 1,
@@ -5972,12 +6288,20 @@ void PhotorealVulkanRenderer::RecordBatchCamera(VkCommandBuffer cmd,
     }
 }
 
-bool PhotorealVulkanRenderer::FinalizeBatchCamera(const PreparedBatchCamera& prep,
-                                                  const std::vector<double>* all_ts_ns,
-                                                  double fallback_wall_ms,
-                                                  double ddgi_ms,
-                                                  bool in_suite,
-                                                  std::string* error_out) {
+void PhotorealVulkanRenderer::InvalidateBatchCameraStaging(const PreparedBatchCamera& prep) {
+    const PhotorealCameraView& view = *prep.view;
+    ReadbackSlot& rs = readback_slots_[prep.frame_idx][prep.slot];
+    if (!prep.skip_packed_readback) vk_->InvalidateBuffer(rs.stg_packed);
+    if (prep.need_full_hdr_readback) vk_->InvalidateBuffer(rs.stg_hdr);
+    if (view.readback_raw_hdr) vk_->InvalidateBuffer(rs.stg_raw_hdr);
+    if (view.readback_depth || view.readback_normals) vk_->InvalidateBuffer(rs.stg_nd);
+    if (view.readback_ids) vk_->InvalidateBuffer(rs.stg_ids);
+    if (view.readback_motion_vectors) vk_->InvalidateBuffer(rs.stg_mv);
+    if (prep.need_vh_readback) vk_->InvalidateBuffer(rs.stg_vh);
+}
+
+bool PhotorealVulkanRenderer::CopyBatchCameraReadback(const PreparedBatchCamera& prep,
+                                                      std::string* error_out) {
     const PhotorealCameraView& view = *prep.view;
     PhotorealRenderOutput& out = *prep.out;
     ReadbackSlot& rs = readback_slots_[prep.frame_idx][prep.slot];
@@ -5985,115 +6309,48 @@ bool PhotorealVulkanRenderer::FinalizeBatchCamera(const PreparedBatchCamera& pre
     const uint32_t height = prep.height;
     const size_t px_count = static_cast<size_t>(width) * height;
 
-    if (!in_suite && prep.standalone_sharc_age) {
-        sharc_age_dispatch_count_++;
-        if (view.sim_timestamp_ns >= 0) {
-            sharc_last_aged_sim_time_ns_ = view.sim_timestamp_ns;
-        }
-        sharc_last_aged_scene_epoch_ = scene_epoch_;
-        sharc_last_aged_frame_index_ = view.frame_index;
-        sharc_last_aged_cam_id_ = prep.cam_id;
-    }
-
-    // Read back this (frame_idx, slot)'s GPU SHaRC ray statistics.
-    GpuSharcStats gpu_stats{};
-    std::memcpy(&gpu_stats,
-                static_cast<const uint8_t*>(sharc_stats_buf_[prep.frame_idx].mapped) +
-                    static_cast<size_t>(prep.slot) * sharc_stats_stride_,
-                sizeof(gpu_stats));
-    if (prep.out_primary_rays) *prep.out_primary_rays = gpu_stats.primary_rays;
-    if (prep.out_sharc_hits) *prep.out_sharc_hits = gpu_stats.sharc_hits;
-    if (prep.out_sharc_misses) *prep.out_sharc_misses = gpu_stats.sharc_misses;
-
-    // Advance per-camera temporal state (including ReSTIR & previous rolling-shutter delta).
-    if (view.enable_svgf && prep.temp_state) {
-        prep.temp_state->write_idx = 1u - prep.curr_idx;
-        prep.temp_state->has_valid_history = true;
-        prep.temp_state->has_valid_restir =
-            (prep.temp_state->restir_reservoirs[0].IsValid() && active_analytic_light_count_ > 0u);
-        prep.temp_state->frame_count++;
-        prep.temp_state->last_t_world_cam = view.t_world_cam;
-        prep.temp_state->last_t_world_cam_end = prep.current_t_world_cam_end;
-        prep.temp_state->last_rs_weight = prep.current_rs_weight;
-        prep.temp_state->last_has_rs = prep.current_has_rs;
-        prep.temp_state->has_last_pose = true;
-    }
-    if (!current_instance_ids_.empty()) {
-        auto& cam_map = camera_prev_instance_mats_[prep.cam_id];
-        cam_map.clear();
-        cam_map.reserve(current_instance_ids_.size());
-        for (size_t i = 0; i < current_instance_ids_.size(); ++i) {
-            cam_map[current_instance_ids_[i]] = current_instance_model_mats_[i];
-        }
-    }
-    temporal_mgr_.RecordValidFrame(prep.vhk, view.t_world_cam);
-
-    // Invalidate persistent host-cached staging buffers & copy out results.
-    vk_->InvalidateBuffer(rs.stg_packed);
-    if (prep.need_full_hdr_readback) vk_->InvalidateBuffer(rs.stg_hdr);
-    if (view.readback_raw_hdr) vk_->InvalidateBuffer(rs.stg_raw_hdr);
-    if (view.readback_depth || view.readback_normals) vk_->InvalidateBuffer(rs.stg_nd);
-    if (view.readback_ids) vk_->InvalidateBuffer(rs.stg_ids);
-    if (view.readback_motion_vectors) vk_->InvalidateBuffer(rs.stg_mv);
-    if (prep.need_vh_readback) vk_->InvalidateBuffer(rs.stg_vh);
-
     out.width = width;
     out.height = height;
     out.color_layout = prep.layout;
     out.adapted_exposure = prep.active_exposure;
     out.exported_packed_fd = prep.active_exported_fd;
 
-    if (prep.gpu_direct_packed) {
-        out.encoded_color.resize(static_cast<size_t>(prep.packed_copy_bytes));
-        std::memcpy(out.encoded_color.data(), rs.stg_packed.mapped,
-                    static_cast<size_t>(prep.packed_copy_bytes));
-    } else {
-        const auto* ldr_bytes = static_cast<const uint8_t*>(rs.stg_packed.mapped);
-        if (!EncodeSrgbRgba8ToPixelFormat(ldr_bytes, width, height, out.color_layout,
-                                          out.encoded_color, error_out)) {
-            out.message = error_out ? *error_out : "Failed encoding pixel output";
-            return false;
-        }
-    }
-
-    // Invoke optional Wave 2A ExternalExportHook when an OPAQUE_FD buffer was populated.
-    if (external_export_hook_ && prep.active_exported_fd >= 0 && prep.rt &&
-        prep.rt->out_packed_export.IsValid()) {
-        ExternalExportBufferInfo info{};
-        info.camera_id = prep.cam_id;
-        info.width = width;
-        info.height = height;
-        info.format = view.output_format;
-        info.buffer = prep.rt->out_packed_export.buffer;
-        info.size_bytes = prep.packed_copy_bytes;
-        info.opaque_fd = prep.active_exported_fd;
-        info.frame_index = view.frame_index;
-        external_export_hook_(info);
-    }
-
-    // GPU-computed Auto-Exposure update (reads tiny 16-byte GPU reduction instead of CPU HalfToFloat loop!).
-    if (view.shutter.enable_auto_exposure && ae_stats_buf_[prep.frame_idx].mapped) {
-        GpuAeStats ae{};
-        std::memcpy(&ae,
-                    static_cast<const uint8_t*>(ae_stats_buf_[prep.frame_idx].mapped) +
-                        static_cast<size_t>(prep.slot) * ae_stats_stride_,
-                    sizeof(ae));
-        if (ae.valid_wg_cnt > 0u) {
-            float mean_log_lum = (static_cast<float>(ae.log_lum_fixed) /
-                                  (1024.0f * static_cast<float>(ae.valid_wg_cnt))) - 8.0f;
-            float log_avg_lum = std::exp(mean_log_lum);
-            float target_luma = std::clamp(view.shutter.ae_target_luma, 0.02f, 2.0f);
-            float target_exp = std::clamp(target_luma / std::max(log_avg_lum, 1e-4f), 0.02f, 20.0f);
-            float speed = std::clamp(view.shutter.ae_adapt_speed, 0.01f, 1.0f);
-            float log_curr = std::log(std::max(prep.active_exposure, 1e-4f));
-            float log_tgt = std::log(target_exp);
-            float next_exp = std::clamp(std::exp(log_curr + speed * (log_tgt - log_curr)), 0.02f, 20.0f);
-            camera_ae_exposure_[prep.ae_key] = next_exp;
-            if (prep.temp_state) {
-                prep.temp_state->adapted_exposure = next_exp;
-                prep.temp_state->ae_initialized = true;
+    if (!prep.skip_packed_readback) {
+        if (prep.gpu_direct_packed) {
+            const size_t copy_bytes = static_cast<size_t>(prep.packed_copy_bytes);
+            if (prep.use_pooled_color && host_color_pool_) {
+                auto pooled = host_color_pool_->Acquire(copy_bytes);
+                std::memcpy(pooled->data(), rs.stg_packed.mapped, copy_bytes);
+                out.pooled_encoded_color = std::move(pooled);
+                out.encoded_color.clear();
+            } else {
+                out.encoded_color.resize(copy_bytes);
+                std::memcpy(out.encoded_color.data(), rs.stg_packed.mapped, copy_bytes);
+                out.pooled_encoded_color.reset();
+            }
+        } else {
+            const auto* ldr_bytes = static_cast<const uint8_t*>(rs.stg_packed.mapped);
+            if (prep.use_pooled_color && host_color_pool_) {
+                auto pooled = host_color_pool_->Acquire(prep.layout.total_bytes);
+                if (!EncodeSrgbRgba8ToPixelFormat(ldr_bytes, width, height, out.color_layout,
+                                                  *pooled, error_out)) {
+                    out.message = error_out ? *error_out : "Failed encoding pixel output";
+                    return false;
+                }
+                out.pooled_encoded_color = std::move(pooled);
+                out.encoded_color.clear();
+            } else {
+                if (!EncodeSrgbRgba8ToPixelFormat(ldr_bytes, width, height, out.color_layout,
+                                                  out.encoded_color, error_out)) {
+                    out.message = error_out ? *error_out : "Failed encoding pixel output";
+                    return false;
+                }
+                out.pooled_encoded_color.reset();
             }
         }
+    } else {
+        out.encoded_color.clear();
+        out.pooled_encoded_color.reset();
     }
 
     if (view.readback_hdr) {
@@ -6155,6 +6412,110 @@ bool PhotorealVulkanRenderer::FinalizeBatchCamera(const PreparedBatchCamera& pre
         out.svgf_history_len.resize(px_count);
         for (size_t i = 0; i < px_count; ++i) {
             out.svgf_history_len[i] = HalfToFloat(vh_fp16[i * 2 + 1]);
+        }
+    }
+    return true;
+}
+
+bool PhotorealVulkanRenderer::FinalizeBatchCamera(const PreparedBatchCamera& prep,
+                                                  const std::vector<double>* all_ts_ns,
+                                                  double fallback_wall_ms,
+                                                  double ddgi_ms,
+                                                  bool in_suite,
+                                                  bool already_copied,
+                                                  std::string* error_out) {
+    const PhotorealCameraView& view = *prep.view;
+    PhotorealRenderOutput& out = *prep.out;
+    const uint32_t width = prep.width;
+    const uint32_t height = prep.height;
+
+    if (!in_suite && prep.standalone_sharc_age) {
+        sharc_age_dispatch_count_++;
+        if (view.sim_timestamp_ns >= 0) {
+            sharc_last_aged_sim_time_ns_ = view.sim_timestamp_ns;
+        }
+        sharc_last_aged_scene_epoch_ = scene_epoch_;
+        sharc_last_aged_frame_index_ = view.frame_index;
+        sharc_last_aged_cam_id_ = prep.cam_id;
+    }
+
+    // Read back this (frame_idx, slot)'s GPU SHaRC ray statistics.
+    GpuSharcStats gpu_stats{};
+    std::memcpy(&gpu_stats,
+                static_cast<const uint8_t*>(sharc_stats_buf_[prep.frame_idx].mapped) +
+                    static_cast<size_t>(prep.slot) * sharc_stats_stride_,
+                sizeof(gpu_stats));
+    if (prep.out_primary_rays) *prep.out_primary_rays = gpu_stats.primary_rays;
+    if (prep.out_sharc_hits) *prep.out_sharc_hits = gpu_stats.sharc_hits;
+    if (prep.out_sharc_misses) *prep.out_sharc_misses = gpu_stats.sharc_misses;
+
+    // Advance per-camera temporal state (including ReSTIR & previous rolling-shutter delta).
+    if (view.enable_svgf && prep.temp_state) {
+        prep.temp_state->write_idx = 1u - prep.curr_idx;
+        prep.temp_state->has_valid_history = true;
+        prep.temp_state->has_valid_restir =
+            (prep.temp_state->restir_reservoirs[0].IsValid() && active_analytic_light_count_ > 0u);
+        prep.temp_state->frame_count++;
+        prep.temp_state->last_t_world_cam = view.t_world_cam;
+        prep.temp_state->last_t_world_cam_end = prep.current_t_world_cam_end;
+        prep.temp_state->last_rs_weight = prep.current_rs_weight;
+        prep.temp_state->last_has_rs = prep.current_has_rs;
+        prep.temp_state->has_last_pose = true;
+    }
+    if (!current_instance_ids_.empty()) {
+        auto& cam_map = camera_prev_instance_mats_[prep.cam_id];
+        cam_map.clear();
+        cam_map.reserve(current_instance_ids_.size());
+        for (size_t i = 0; i < current_instance_ids_.size(); ++i) {
+            cam_map[current_instance_ids_[i]] = current_instance_model_mats_[i];
+        }
+    }
+    temporal_mgr_.RecordValidFrame(prep.vhk, view.t_world_cam);
+
+    if (!already_copied) {
+        InvalidateBatchCameraStaging(prep);
+        if (!CopyBatchCameraReadback(prep, error_out)) {
+            return false;
+        }
+    }
+
+    // Invoke optional Wave 2A ExternalExportHook when an OPAQUE_FD buffer was populated.
+    if (external_export_hook_ && prep.active_exported_fd >= 0 && prep.rt &&
+        prep.rt->out_packed_export.IsValid()) {
+        ExternalExportBufferInfo info{};
+        info.camera_id = prep.cam_id;
+        info.width = width;
+        info.height = height;
+        info.format = view.output_format;
+        info.buffer = prep.rt->out_packed_export.buffer;
+        info.size_bytes = prep.packed_copy_bytes;
+        info.opaque_fd = prep.active_exported_fd;
+        info.frame_index = view.frame_index;
+        external_export_hook_(info);
+    }
+
+    // GPU-computed Auto-Exposure update (reads tiny 16-byte GPU reduction instead of CPU HalfToFloat loop!).
+    if (view.shutter.enable_auto_exposure && ae_stats_buf_[prep.frame_idx].mapped) {
+        GpuAeStats ae{};
+        std::memcpy(&ae,
+                    static_cast<const uint8_t*>(ae_stats_buf_[prep.frame_idx].mapped) +
+                        static_cast<size_t>(prep.slot) * ae_stats_stride_,
+                    sizeof(ae));
+        if (ae.valid_wg_cnt > 0u) {
+            float mean_log_lum = (static_cast<float>(ae.log_lum_fixed) /
+                                  (1024.0f * static_cast<float>(ae.valid_wg_cnt))) - 8.0f;
+            float log_avg_lum = std::exp(mean_log_lum);
+            float target_luma = std::clamp(view.shutter.ae_target_luma, 0.02f, 2.0f);
+            float target_exp = std::clamp(target_luma / std::max(log_avg_lum, 1e-4f), 0.02f, 20.0f);
+            float speed = std::clamp(view.shutter.ae_adapt_speed, 0.01f, 1.0f);
+            float log_curr = std::log(std::max(prep.active_exposure, 1e-4f));
+            float log_tgt = std::log(target_exp);
+            float next_exp = std::clamp(std::exp(log_curr + speed * (log_tgt - log_curr)), 0.02f, 20.0f);
+            camera_ae_exposure_[prep.ae_key] = next_exp;
+            if (prep.temp_state) {
+                prep.temp_state->adapted_exposure = next_exp;
+                prep.temp_state->ae_initialized = true;
+            }
         }
     }
 
@@ -6226,9 +6587,10 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
         }
     }
 
-    // Detect camera teleport BEFORE DDGI update so UpdateDdgiProbes runs first and
-    // PrepareBatchCamera immediately writes ubo.cam_flags.z = 1 with zero wasted DDGI frames.
-    double ddgi_ms = 0.0;
+    // Prepare fused DDGI update BEFORE PrepareBatchCamera so ubo.cam_flags.z = 1 and both
+    // TLAS + DDGI + SHaRC + Camera execute in ONE single VkCommandBuffer and vkQueueSubmit!
+    const bool prev_ddgi_valid = ddgi_valid_;
+    PreparedDdgiUpdate ddgi_prep{};
     if (!in_suite && env_.enable_ddgi) {
         Vec3f ddgi_anchor = view.has_ego_pos ? view.ego_pos_world : view.t_world_cam.translation;
         const std::string cam_id = view.camera_id.empty() ? "default_camera" : view.camera_id;
@@ -6254,8 +6616,8 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
                                (move_dist > move_thresh &&
                                 (ddgi_last_updated_scene_epoch_ != scene_epoch_ || view.has_ego_pos));
         if (need_ddgi) {
-            if (!UpdateDdgiProbes(ddgi_anchor, !ddgi_valid_, &ddgi_ms, error_out)) {
-                out.message = error_out ? *error_out : "DDGI probe update failed";
+            if (!PrepareDdgiUpdate(ddgi_anchor, !ddgi_valid_, ddgi_prep, error_out)) {
+                out.message = error_out ? *error_out : "DDGI probe prepare failed";
                 return false;
             }
         }
@@ -6267,22 +6629,45 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     PreparedBatchCamera prep{};
     if (!PrepareBatchCamera(view, out, frame_idx, 0u, shared_sharc_ego, in_suite, true,
                             out_primary_rays, out_sharc_hits, out_sharc_misses, prep, error_out)) {
+        if (ddgi_prep.active) ddgi_valid_ = prev_ddgi_valid;
         return false;
     }
 
-    const bool use_ts = (vk_->TimestampQueryPool() != VK_NULL_HANDLE &&
-                         vk_->TimestampQueryCapacity() >= 8u);
-    if (use_ts) {
-        prep.ts_base = 0u;
+    const bool do_tlas = pending_tlas_build_.pending;
+    const uint32_t ts_cap = (vk_->TimestampQueryPool() != VK_NULL_HANDLE)
+                                ? vk_->TimestampQueryCapacity()
+                                : 0u;
+    uint32_t next_ts = 0u;
+    uint32_t tlas_ts_base = UINT32_MAX;
+    uint32_t ddgi_ts_base = UINT32_MAX;
+    if (do_tlas && next_ts + 2u <= ts_cap) {
+        tlas_ts_base = next_ts;
+        next_ts += 2u;
     }
+    if (ddgi_prep.active && next_ts + 2u <= ts_cap) {
+        ddgi_ts_base = next_ts;
+        next_ts += 2u;
+    }
+    if (next_ts + 8u <= ts_cap) {
+        prep.ts_base = next_ts;
+        next_ts += 8u;
+    }
+    const uint32_t total_ts = next_ts;
 
     if (!vk_->BeginCommandBuffer(cmd)) {
+        if (ddgi_prep.active) ddgi_valid_ = prev_ddgi_valid;
         out.message = "Failed beginning photoreal camera command buffer";
         if (error_out) *error_out = out.message;
         return false;
     }
-    if (use_ts) {
-        vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, 8u);
+    if (total_ts > 0u) {
+        vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, total_ts);
+    }
+    if (do_tlas) {
+        RecordPendingTlasBuild(cmd, tlas_ts_base);
+    }
+    if (ddgi_prep.active) {
+        RecordDdgiUpdate(cmd, ddgi_ts_base);
     }
     if (!in_suite && sharc_dirty_reset_) {
         RecordSharcResolve(cmd, 0u);
@@ -6296,6 +6681,7 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     double wall_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - wall_t0).count();
     if (!ok) {
+        if (ddgi_prep.active) ddgi_valid_ = prev_ddgi_valid;
         out.message = error_out ? *error_out : "PhotorealVulkanRenderer command buffer submission failed";
         return false;
     }
@@ -6305,11 +6691,22 @@ bool PhotorealVulkanRenderer::RenderCameraInternal(const PhotorealCameraView& vi
     vk_->InvalidateBuffer(ae_stats_buf_[frame_idx]);
     std::vector<double> ts;
     const std::vector<double>* ts_ptr = nullptr;
-    if (use_ts && vk_->ReadTimestampsNs(0, 8u, ts) && ts.size() == 8u) {
+    if (total_ts > 0u && vk_->ReadTimestampsNs(0, total_ts, ts) && ts.size() == total_ts) {
         ts_ptr = &ts;
     }
+    if (do_tlas) {
+        CompletePendingTlasBuild(ts_ptr, tlas_ts_base);
+    }
+    double ddgi_ms = 0.0;
+    if (ddgi_prep.active) {
+        if (ts_ptr && ddgi_ts_base != UINT32_MAX &&
+            (*ts_ptr)[ddgi_ts_base + 1u] >= (*ts_ptr)[ddgi_ts_base]) {
+            ddgi_ms = ((*ts_ptr)[ddgi_ts_base + 1u] - (*ts_ptr)[ddgi_ts_base]) * 1e-6;
+        }
+        CompleteDdgiUpdate(ddgi_prep);
+    }
 
-    return FinalizeBatchCamera(prep, ts_ptr, wall_ms, ddgi_ms, in_suite, error_out);
+    return FinalizeBatchCamera(prep, ts_ptr, wall_ms, ddgi_ms, in_suite, false, error_out);
 }
 
 bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCameraView>& views,
@@ -6377,16 +6774,17 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
 
     MultiCamOverlapStats stats{};
     stats.overlap_camera_pairs = overlap_pairs;
-    // Attribute TLAS update time ONCE per frame group instead of multiplying by camera count.
-    if (last_tlas_gpu_ns_ > 0) {
+    // Attribute any previously completed standalone TLAS time once per frame group.
+    if (!pending_tlas_build_.pending && last_tlas_gpu_ns_ > 0) {
         stats.total_suite_gpu_ms += static_cast<double>(last_tlas_gpu_ns_) * 1e-6;
         last_tlas_gpu_ns_ = 0;
     }
 
-    // 3. Detect teleport discontinuity BEFORE DDGI update so UpdateDdgiProbes runs once with
-    //    reset_all = true and PrepareBatchCamera writes ubo.cam_flags.z = 1 on the same frame.
+    // 3. Detect teleport discontinuity and prepare fused DDGI update (recorded inside chunk 0's
+    //    single VkCommandBuffer alongside any pending TLAS update — zero extra vkQueueSubmit!).
+    const bool prev_ddgi_valid = ddgi_valid_;
+    PreparedDdgiUpdate ddgi_prep{};
     if (env_.enable_ddgi) {
-        double ddgi_ms = 0.0;
         float move_dist = (ego_centroid - ddgi_last_ego_).Length();
         if (move_dist > 25.0f) {
             ddgi_valid_ = false;
@@ -6411,14 +6809,13 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
             }
         }
         if (!ddgi_valid_ || move_dist > 2.5f) {
-            if (!UpdateDdgiProbes(ego_centroid, !ddgi_valid_, &ddgi_ms, error_out)) {
+            if (!PrepareDdgiUpdate(ego_centroid, !ddgi_valid_, ddgi_prep, error_out)) {
                 return false;
             }
-            stats.total_suite_gpu_ms += ddgi_ms;
         }
     }
 
-    // 4. Execute cameras in single-submission batched chunks (<= 16 cameras per vkQueueSubmit).
+    // 4. Execute [Pending TLAS] -> [Fused DDGI] -> [SHaRC] -> [<= 16 Cameras] in ONE vkQueueSubmit.
     std::vector<uint64_t> cam_primary(n, 0);
     std::vector<uint64_t> cam_hits(n, 0);
     std::vector<uint64_t> cam_misses(n, 0);
@@ -6437,19 +6834,33 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
                                     true, is_last,
                                     &cam_primary[idx], &cam_hits[idx], &cam_misses[idx],
                                     preps[s], error_out)) {
+                if (chunk_base == 0 && ddgi_prep.active) ddgi_valid_ = prev_ddgi_valid;
                 return false;
             }
         }
 
+        const bool do_tlas = (chunk_base == 0 && pending_tlas_build_.pending);
+        const bool do_ddgi = (chunk_base == 0 && ddgi_prep.active);
         const bool do_pre_reset = (chunk_base == 0 && sharc_dirty_reset_);
         const bool do_pre_age = (chunk_base == 0 && !do_pre_reset && any_sharc_enabled);
         const uint32_t ts_cap = (vk_->TimestampQueryPool() != VK_NULL_HANDLE)
                                     ? vk_->TimestampQueryCapacity()
                                     : 0u;
         uint32_t next_ts = 0u;
-        const bool pre_ts_ok = ((do_pre_reset || do_pre_age) && ts_cap >= 2u);
-        if (pre_ts_ok) {
-            next_ts = 2u;
+        uint32_t tlas_ts_base = UINT32_MAX;
+        uint32_t ddgi_ts_base = UINT32_MAX;
+        uint32_t pre_ts_base = UINT32_MAX;
+        if (do_tlas && next_ts + 2u <= ts_cap) {
+            tlas_ts_base = next_ts;
+            next_ts += 2u;
+        }
+        if (do_ddgi && next_ts + 2u <= ts_cap) {
+            ddgi_ts_base = next_ts;
+            next_ts += 2u;
+        }
+        if ((do_pre_reset || do_pre_age) && next_ts + 2u <= ts_cap) {
+            pre_ts_base = next_ts;
+            next_ts += 2u;
         }
         for (uint32_t s = 0; s < chunk_count; ++s) {
             if (next_ts + 8u <= ts_cap) {
@@ -6462,22 +6873,28 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
         const uint32_t total_ts = next_ts;
 
         if (!vk_->BeginCommandBuffer(cmd)) {
+            if (do_ddgi) ddgi_valid_ = prev_ddgi_valid;
             if (error_out) *error_out = "Failed beginning batched RenderCameraSuite command buffer";
             return false;
         }
         if (total_ts > 0u) {
             vkCmdResetQueryPool(cmd, vk_->TimestampQueryPool(), 0, total_ts);
         }
-
+        if (do_tlas) {
+            RecordPendingTlasBuild(cmd, tlas_ts_base);
+        }
+        if (do_ddgi) {
+            RecordDdgiUpdate(cmd, ddgi_ts_base);
+        }
         if (do_pre_reset || do_pre_age) {
-            if (pre_ts_ok) {
+            if (pre_ts_base != UINT32_MAX) {
                 vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                    vk_->TimestampQueryPool(), 0u);
+                                    vk_->TimestampQueryPool(), pre_ts_base);
             }
             RecordSharcResolve(cmd, do_pre_reset ? 0u : 2u);
-            if (pre_ts_ok) {
+            if (pre_ts_base != UINT32_MAX) {
                 vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                    vk_->TimestampQueryPool(), 1u);
+                                    vk_->TimestampQueryPool(), pre_ts_base + 1u);
             }
         }
 
@@ -6487,6 +6904,7 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
 
         auto wall_t0 = std::chrono::steady_clock::now();
         if (!SubmitAndWaitSlot(frame_idx, error_out)) {
+            if (do_ddgi) ddgi_valid_ = prev_ddgi_valid;
             return false;
         }
         const double batch_wall_ms = std::chrono::duration<double, std::milli>(
@@ -6506,16 +6924,82 @@ bool PhotorealVulkanRenderer::RenderCameraSuite(const std::vector<PhotorealCamer
         if (total_ts > 0u && vk_->ReadTimestampsNs(0, total_ts, all_ts_ns) &&
             all_ts_ns.size() == total_ts) {
             ts_ptr = &all_ts_ns;
-            if (pre_ts_ok && all_ts_ns[1] >= all_ts_ns[0]) {
-                stats.total_suite_gpu_ms += std::max(0.0, (all_ts_ns[1] - all_ts_ns[0]) * 1e-6);
+            if (pre_ts_base != UINT32_MAX && all_ts_ns[pre_ts_base + 1u] >= all_ts_ns[pre_ts_base]) {
+                stats.total_suite_gpu_ms +=
+                    std::max(0.0, (all_ts_ns[pre_ts_base + 1u] - all_ts_ns[pre_ts_base]) * 1e-6);
+            }
+        }
+
+        double fused_tlas_ms = 0.0;
+        if (do_tlas) {
+            CompletePendingTlasBuild(ts_ptr, tlas_ts_base);
+            if (last_tlas_gpu_ns_ > 0) {
+                fused_tlas_ms = static_cast<double>(last_tlas_gpu_ns_) * 1e-6;
+                stats.total_suite_gpu_ms += fused_tlas_ms;
+                last_tlas_gpu_ns_ = 0;
+            }
+        }
+        double fused_ddgi_ms = 0.0;
+        if (do_ddgi) {
+            if (ts_ptr && ddgi_ts_base != UINT32_MAX &&
+                (*ts_ptr)[ddgi_ts_base + 1u] >= (*ts_ptr)[ddgi_ts_base]) {
+                fused_ddgi_ms = ((*ts_ptr)[ddgi_ts_base + 1u] - (*ts_ptr)[ddgi_ts_base]) * 1e-6;
+                stats.total_suite_gpu_ms += fused_ddgi_ms;
+            }
+            CompleteDdgiUpdate(ddgi_prep);
+        }
+
+        // Main-thread Vulkan staging invalidation (strictly compliant with VMA shared VkDeviceMemory),
+        // followed by multi-threaded parallel host staging memcpy/unpack across worker pool.
+        VkDeviceSize total_copy_bytes = 0;
+        for (uint32_t s = 0; s < chunk_count; ++s) {
+            InvalidateBatchCameraStaging(preps[s]);
+            if (!preps[s].skip_packed_readback) {
+                total_copy_bytes += preps[s].packed_copy_bytes;
+            }
+        }
+
+        std::vector<uint8_t> copy_ok(chunk_count, 1u);
+        std::vector<std::string> copy_errs(chunk_count);
+        const bool use_parallel =
+            (readback_pool_ != nullptr && chunk_count >= 2u &&
+             (chunk_count >= 4u || total_copy_bytes >= 2u * 1024u * 1024u));
+        if (use_parallel) {
+            readback_pool_->ParallelFor(chunk_count, [&](uint32_t s) {
+                std::string local_err;
+                if (!CopyBatchCameraReadback(preps[s], &local_err)) {
+                    copy_ok[s] = 0u;
+                    copy_errs[s] = std::move(local_err);
+                }
+            });
+        } else {
+            for (uint32_t s = 0; s < chunk_count; ++s) {
+                std::string local_err;
+                if (!CopyBatchCameraReadback(preps[s], &local_err)) {
+                    copy_ok[s] = 0u;
+                    copy_errs[s] = std::move(local_err);
+                }
+            }
+        }
+        for (uint32_t s = 0; s < chunk_count; ++s) {
+            if (!copy_ok[s]) {
+                if (error_out) *error_out = copy_errs[s];
+                return false;
             }
         }
 
         const double per_cam_fallback_ms = batch_wall_ms / static_cast<double>(chunk_count);
         for (uint32_t s = 0; s < chunk_count; ++s) {
             const size_t idx = order[chunk_base + s];
-            if (!FinalizeBatchCamera(preps[s], ts_ptr, per_cam_fallback_ms, 0.0, true, error_out)) {
+            const double cam_ddgi_ms = (chunk_base == 0 && s == 0) ? fused_ddgi_ms : 0.0;
+            if (!FinalizeBatchCamera(preps[s], ts_ptr, per_cam_fallback_ms, cam_ddgi_ms,
+                                     true, true, error_out)) {
                 return false;
+            }
+            if (chunk_base == 0 && s == 0 && fused_tlas_ms > 0.0) {
+                outputs[idx].stage_gpu_ms[static_cast<size_t>(GpuTimingStage::k02_BlasTlas)] =
+                    fused_tlas_ms;
+                outputs[idx].total_gpu_ms += fused_tlas_ms;
             }
             stats.total_primary_rays += cam_primary[idx];
             stats.sharc_cache_hits += cam_hits[idx];

@@ -30,7 +30,7 @@ flowchart LR
 | 通道 | 当前实现 | 交互约束 |
 |---|---|---|
 | 会话和命令 | Unix 域套接字（`UnixDomainSocketServer`，支持 `SCM_RIGHTS` 文件描述符传递）或 TCP（`TcpLoopbackServer`），固定宽度长度前缀与版本化消息 | 请求 ID、运行批次、超时、错误码与幂等处理。高频车辆控制、检查点 RPC 与大块数据分队列 |
-| 传感器数据（零截断与零拷贝） | 本机 POSIX 共享内存环形缓冲（`ShmRingChannel`，支持零拷贝 `Peek`/`Release` 与每客户端有界 SHM 池及显式背压，默认每槽 **8 MiB** 且按需扩容），GPU 共享经 Vulkan `OPAQUE_FD` + UDS `SCM_RIGHTS` + 动态 `dlopen("libcuda.so.1")` 按能力启用；跨机内联载荷上限 **16 MiB**、HIL 分片 MTU **256 KiB** | **全量相机图像、高密 LiDAR 点云、Radar 帧以及完整 6-DOF IMU、GNSS 速度/定位状态与 GroundTruth 3D 包围盒均按真实二进制格式完整无截断序列化传输**。逐路独立订阅，SDK 每次回调交付一个样本；缓冲描述符携带槽位、代次、大小和布局，完成后释放 |
+| 传感器数据（零截断与零拷贝） | 本机 POSIX 共享内存环形缓冲（`ShmRingChannel`，相机帧直写 SHM 零中间拷贝、消费端零拷贝 `Peek`/`Release`、每客户端有界 SHM 池及显式背压，默认每槽 **8 MiB** 且按需扩容），GPU 零拷贝共享经 Vulkan `OPAQUE_FD` → `SimIpcServer` UDS `SCM_RIGHTS`（`WireMessageType::kExternalMemoryFd`，支持 `--enable-uds-external-fd` 与 `--skip-camera-host-readback`）+ 动态 `dlopen("libcuda.so.1")` 按能力启用；跨机内联载荷上限 **16 MiB**、HIL 分片 MTU **256 KiB** | **全量相机图像、高密 LiDAR 点云、Radar 帧以及完整 6-DOF IMU、GNSS 速度/定位状态与 GroundTruth 3D 包围盒均按真实二进制格式完整无截断序列化传输**。逐路独立订阅，SDK 每次回调交付一个样本；缓冲描述符携带槽位、代次、大小和布局，完成后释放 |
 | 事件、诊断与零 ROS 可视化 | 独立订阅流，按时间、通道和车辆过滤；可视化端由零 GPU/零 ROS 的 `sim_viz`（`gs_sim_viz_bridge`）桥接至 **Foxglove WebSocket**（Lichtblick / Foxglove Studio）、分块 **MCAP v1.0** 录制器与回环加固 Web 控制台 | 覆盖多相机/多传感器主题、纯 CPU JPEG `foxglove.CompressedImage` 编码与 BT.709 `NV12`/`YUV420`→RGB 转换、实时 3D GT 包围盒、`foxglove.CameraCalibration` 与标定 TF 四元数姿态、纯 C++ 标准 LZ4 Frame 分块压缩 MCAP，以及 HTTP API 与 `FoxgloveWsServer` 一致的 `--auth-token` 鉴权。慢消费者不能阻塞世界推进，缺口显式标记 |
 
 **公开 C ABI 向前兼容契约（`interfaces/c_api/gs_sim_c_api.h`）：**

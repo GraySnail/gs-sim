@@ -82,6 +82,8 @@ struct SimEngineAppOptions {
     bool enable_qa_pixel_stats = false;     // Opt-in full-frame CPU pixel scan (auto-enabled for --dump-frames)
     bool enable_motion_blur = false;        // Enable photoreal camera exposure motion blur
     float exposure_time_s = 0.0f;           // Optional explicit shutter exposure duration (s)
+    bool enable_external_memory_export = false;  // Export Vulkan OPAQUE_FD for camera frames (zero-copy CUDA/IPC)
+    bool skip_camera_host_readback = false;      // Skip PCIe staging copy when enable_external_memory_export is active
     size_t max_retained_samples = 512;            // Bounded retained delivered samples (0 = unbounded)
     size_t max_retained_trajectory_points = 4096; // Bounded retained trajectory/chassis/lidar points (0 = unbounded)
     IWallClock* wall_clock = nullptr;
@@ -143,6 +145,9 @@ struct DeliveredSensorRecord {
     uint32_t height = 0;
     PixelFormat pixel_format = PixelFormat::kRGB24;
     SharedPayloadBuffer payload;
+    int exported_opaque_fd = -1;       // Borrowed POSIX OPAQUE_FD (owned by renderer) when external export is active
+    uint64_t exported_size_bytes = 0;  // Packed byte size of the exported GPU buffer
+    uint32_t exported_stride_bytes = 0;
     bool rendered_by_vulkan = false;
     uint32_t non_black_pixels = 0;
     std::string dumped_ppm_path;
@@ -573,7 +578,9 @@ private:
 
     SimErrorCode InitializePhotorealRenderer(std::string* error_out);
     bool SetupPhotorealUrbanScene(std::string* error_out);
-    bool UpdatePhotorealDynamicInstances(RationalTime t, std::string* error_out = nullptr);
+    bool UpdatePhotorealDynamicInstances(RationalTime t,
+                                         std::string* error_out = nullptr,
+                                         bool defer_gpu_build = false);
     void SyncPhotorealAnalyticLights(const SampledActorState& ego_snap);
     PhotorealCameraView BuildPhotorealCameraView(const CameraRuntime& cam,
                                                  const Transform3f& t_world_cam,

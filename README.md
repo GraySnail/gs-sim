@@ -198,6 +198,7 @@ python3 tools/vehicle_calibration/calibrate_vehicle.py --self-test
 - `--env-preset`（别名 `--preset`）：`day`（晴天）、`wet`（阴天湿滑路面）、`sunset`（黄昏）、`night`（夜间），可配合 `--wetness <0..1>` 覆盖路面湿滑度；快速光栅化模式使用 `--quality fast`。
 - `--gpu-index <N>` / `--gpu-uuid <UUID>`：在多卡宿主机上显式指定 Vulkan 物理设备。
 - `--max-retained-samples <N>` / `--no-mock-camera-payloads` / `--qa-pixel-stats`：控制运行时样本历史环留存上限、在无 GPU 压力测试下禁用模拟大帧占位载荷以及按需开启像素统计。
+- `--enable-external-memory-export` / `--skip-camera-host-readback` / `--enable-uds-external-fd`：开启 Vulkan `OPAQUE_FD` 专用显存导出、跳过 PCIe 主机暂存回读，并经 UDS `SCM_RIGHTS`（`WireMessageType::kExternalMemoryFd`）零拷贝传递至本机 CUDA/感知客户端。
 - `--asset-library <dir>`：指定本地同步的外部资产库根目录。
 
 ### 2. 零 GPU 确定性仿真与 1 km × 1 km CPU 多视裁剪压力基准

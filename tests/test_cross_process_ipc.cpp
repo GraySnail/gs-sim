@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1596,6 +1597,174 @@ TEST(CrossProcessIpcTest, UdsHilReceiverPreferShmImmediateAckAndSlabReuse) {
     EXPECT_NE(receiver.Output().find("deadline_misses=0"), std::string::npos) << receiver.Output();
     EXPECT_EQ(receiver.Output().find("shm_frames=0"), std::string::npos) << receiver.Output();
     EXPECT_EQ(receiver.Output().find("pool_hits=0"), std::string::npos) << receiver.Output();
+
+    int server_rc = -1;
+    ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << server.Output();
+    EXPECT_EQ(server_rc, 0) << server.Output();
+}
+
+// ============================================================================
+// Test 8: End-to-End Real Vulkan OPAQUE_FD -> SimEngineApp -> SimIpcServer
+//         UDS SCM_RIGHTS Zero-Copy Delivery (skips gracefully in nogpu builds)
+// ============================================================================
+TEST(CrossProcessIpcTest, UdsRealVulkanOpaqueFdScmRightsZeroCopyDelivery) {
+    const std::string gpu_server_bin = BinPath("gs_sim_server");
+    if (!fs::exists(gpu_server_bin)) {
+        GTEST_SKIP() << "gs_sim_server not built (GS_BUILD_GPU=OFF)";
+    }
+
+    ScopedSocketPath sock("vulkan_opaque_fd");
+    ChildProcess server;
+    ASSERT_TRUE(server.Start({
+        gpu_server_bin,
+        "--serve-uds", sock.path,
+        "--max-sessions", "1",
+        "--backend", "vulkan",
+        "--quality", "photoreal",
+        "--rt-spp", "1",
+        "--render-scale", "0.1",
+        "--enable-uds-external-fd",
+        "--skip-camera-host-readback",
+    }));
+    ASSERT_TRUE(server.WaitForOutputContains("Listening UDS", 10000))
+        << "Server output:\n" << server.Output();
+
+    auto conn = ipc::ConnectUdsWithRetry(sock.path, 5000);
+    ASSERT_NE(conn, nullptr);
+
+    uint64_t req_id = 1;
+    WireFrame rf{};
+    ipc::ConnectReq creq{};
+    creq.client_name = "opaque_fd_client";
+    creq.requested_roles = static_cast<uint32_t>(ClientRole::kAdvancingClient);
+    creq.prefer_shm = true;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kConnect,
+                                             ipc::EncodeConnectReq(creq), req_id++)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ipc::ConnectAck cack{};
+    ASSERT_TRUE(ipc::DecodeConnectAck(rf.payload, &cack));
+    ASSERT_EQ(cack.status, SimErrorCode::kOk);
+
+    const fs::path tmp_run_yaml =
+        fs::temp_directory_path() / ("gs_sim_opaque_fd_run_" + std::to_string(::getpid()) + ".yaml");
+    {
+        std::ofstream ofs(tmp_run_yaml);
+        ASSERT_TRUE(ofs.is_open());
+        ofs << "schema_version: 1\n"
+            << "run:\n"
+            << "  engine_config: " << (fs::path(GS_SOURCE_DIR) / "docs/examples/engine.yaml").string() << "\n"
+            << "  rig_config: " << (fs::path(GS_SOURCE_DIR) / "docs/examples/rig.yaml").string() << "\n"
+            << "  use_case: sil\n"
+            << "  scene: builtin/straight_road\n"
+            << "  map_package: builtin/straight_road_v1\n"
+            << "  time:\n"
+            << "    mode: synchronous\n"
+            << "    step_period: {num: 1, den: 30}\n"
+            << "    completion: CallbackCompleted\n"
+            << "    step_timeout_ms: 120000\n"
+            << "  seed: 42\n";
+    }
+    struct ScopedFileCleanup {
+        fs::path p;
+        ~ScopedFileCleanup() {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } run_yaml_cleanup{tmp_run_yaml};
+
+    ipc::LoadConfigReq lreq{};
+    lreq.config_path = tmp_run_yaml.string();
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(
+                  ipc::ControlOp::kLoadConfigReq, ipc::EncodeLoadConfigReq(lreq), req_id++)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 30000), SimErrorCode::kOk);
+    ipc::ControlOp op = ipc::ControlOp::kInvalid;
+    std::vector<uint8_t> body;
+    ipc::LifecycleResp lresp{};
+    ASSERT_TRUE(ipc::ParseControlFrame(rf, &op, &body));
+    ASSERT_EQ(op, ipc::ControlOp::kLoadConfigResp);
+    ASSERT_TRUE(ipc::DecodeLifecycleResp(body, &lresp));
+    if (lresp.status == SimErrorCode::kHardwareCapabilityMissing) {
+        conn->SendFrame(ipc::MakeControlFrame(ipc::ControlOp::kDisconnectReq, {}, req_id++, 0));
+        conn->RecvFrame(&rf, 2000);
+        conn->Close();
+        int skip_rc = -1;
+        server.WaitForExit(&skip_rc, 5000);
+        GTEST_SKIP() << "gs_sim_server built without Vulkan support (GS_BUILD_GPU=OFF)";
+    }
+    ASSERT_EQ(lresp.status, SimErrorCode::kOk);
+    const RunBatchId run_id = lresp.run_id;
+
+    ipc::SubscribeReq sub_req{};
+    sub_req.sensor_ids = {"front"};
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kSubscribe,
+                                             ipc::EncodeSubscribeReq(sub_req), req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    ASSERT_EQ(rf.header.msg_type, WireMessageType::kSubscribeAck);
+
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(ipc::ControlOp::kStartReq, {}, req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+
+    ipc::StepReqMsg sreq{};
+    sreq.expected_step = 1;
+    sreq.step_timeout_ms = 30000;
+    ASSERT_EQ(conn->SendFrame(ipc::MakeFrame(WireMessageType::kStepRequest,
+                                             ipc::EncodeStepReq(sreq), req_id++, run_id)),
+              SimErrorCode::kOk);
+
+    bool got_ext_fd = false;
+    bool got_step_resp = false;
+    uint32_t ext_width = 0;
+    uint32_t ext_height = 0;
+    uint64_t ext_size = 0;
+    for (int i = 0; i < 32 && !got_step_resp; ++i) {
+        std::vector<int> rx_fds;
+        ASSERT_EQ(conn->RecvFrameWithFds(&rf, &rx_fds, 30000), SimErrorCode::kOk);
+        if (rf.header.msg_type == WireMessageType::kExternalMemoryFd) {
+            WireExternalMemoryFdMsg ext{};
+            ASSERT_TRUE(DecodeExternalMemoryFdMsg(rf.payload, &ext));
+            ASSERT_EQ(rx_fds.size(), 1u);
+            ASSERT_GE(rx_fds[0], 0);
+            struct stat st{};
+            EXPECT_EQ(::fstat(rx_fds[0], &st), 0) << "SCM_RIGHTS FD must be a valid kernel descriptor";
+            ::close(rx_fds[0]);
+
+            EXPECT_EQ(ext.sensor_id, "front");
+            EXPECT_GT(ext.width, 0u);
+            EXPECT_GT(ext.height, 0u);
+            EXPECT_EQ(ext.size_bytes, static_cast<uint64_t>(ext.width) * ext.height * 3u);
+            EXPECT_TRUE(ext.dedicated_allocation);
+            ext_width = ext.width;
+            ext_height = ext.height;
+            ext_size = ext.size_bytes;
+            got_ext_fd = true;
+        } else {
+            for (int fd : rx_fds) {
+                if (fd >= 0) ::close(fd);
+            }
+            if (rf.header.msg_type == WireMessageType::kStepResponse) {
+                ipc::StepRespMsg sr{};
+                ASSERT_TRUE(ipc::DecodeStepResp(rf.payload, &sr));
+                EXPECT_EQ(sr.error, SimErrorCode::kOk);
+                got_step_resp = true;
+            }
+        }
+    }
+
+    EXPECT_TRUE(got_step_resp);
+    EXPECT_TRUE(got_ext_fd) << "Expected real Vulkan OPAQUE_FD frame over UDS SCM_RIGHTS! "
+                            << "Server output:\n" << server.Output();
+    EXPECT_GT(ext_width, 0u);
+    EXPECT_GT(ext_height, 0u);
+    EXPECT_GT(ext_size, 0u);
+
+    ASSERT_EQ(conn->SendFrame(ipc::MakeControlFrame(ipc::ControlOp::kDisconnectReq, {}, req_id++, run_id)),
+              SimErrorCode::kOk);
+    ASSERT_EQ(conn->RecvFrame(&rf, 5000), SimErrorCode::kOk);
+    conn->Close();
 
     int server_rc = -1;
     ASSERT_TRUE(server.WaitForExit(&server_rc, 10000)) << server.Output();

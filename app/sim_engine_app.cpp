@@ -351,18 +351,20 @@ bool DecodePhotorealOutputToRgb24(const PhotorealRenderOutput& pout,
                                   std::vector<uint8_t>& out_rgb24) {
     const uint32_t w = pout.width;
     const uint32_t h = pout.height;
-    if (w == 0 || h == 0) return false;
+    const uint8_t* src_bytes = pout.ColorData();
+    const size_t src_size = pout.ColorSize();
+    if (w == 0 || h == 0 || !src_bytes) return false;
 
     const auto& layout = pout.color_layout;
     if (layout.format == PixelFormat::kRGB24 &&
-        pout.encoded_color.size() >= static_cast<size_t>(w) * h * 3u) {
-        out_rgb24 = pout.encoded_color;
+        src_size >= static_cast<size_t>(w) * h * 3u) {
+        out_rgb24.assign(src_bytes, src_bytes + static_cast<size_t>(w) * h * 3u);
         return true;
     }
     if (layout.format == PixelFormat::kRGBA32 &&
-        pout.encoded_color.size() >= static_cast<size_t>(w) * h * 4u) {
+        src_size >= static_cast<size_t>(w) * h * 4u) {
         out_rgb24.resize(static_cast<size_t>(w) * h * 3u);
-        const uint8_t* src_base = pout.encoded_color.data() + layout.plane_offsets[0];
+        const uint8_t* src_base = src_bytes + layout.plane_offsets[0];
         for (uint32_t y = 0; y < h; ++y) {
             const uint8_t* row = src_base + static_cast<size_t>(y) * layout.row_strides[0];
             uint8_t* dst = out_rgb24.data() + static_cast<size_t>(y) * w * 3u;
@@ -375,7 +377,7 @@ bool DecodePhotorealOutputToRgb24(const PhotorealRenderOutput& pout,
         return true;
     }
     if ((layout.format == PixelFormat::kNV12 || layout.format == PixelFormat::kYUV420) &&
-        pout.encoded_color.size() >= layout.total_bytes) {
+        src_size >= layout.total_bytes) {
         out_rgb24.resize(static_cast<size_t>(w) * h * 3u);
         const bool bt709 = (layout.color_matrix == ColorMatrix::kBT709);
         const float kr = bt709 ? 0.2126f : 0.2990f;
@@ -383,12 +385,12 @@ bool DecodePhotorealOutputToRgb24(const PhotorealRenderOutput& pout,
         const float kg = 1.0f - kr - kb;
         const bool limited = (layout.color_range == ColorRange::kLimited);
 
-        const uint8_t* y_plane = pout.encoded_color.data() + layout.plane_offsets[0];
+        const uint8_t* y_plane = src_bytes + layout.plane_offsets[0];
         const uint32_t y_stride = layout.row_strides[0];
-        const uint8_t* uv_plane = pout.encoded_color.data() + layout.plane_offsets[1];
+        const uint8_t* uv_plane = src_bytes + layout.plane_offsets[1];
         const uint32_t uv_stride = layout.row_strides[1];
         const uint8_t* v_plane = (layout.format == PixelFormat::kYUV420)
-                                     ? (pout.encoded_color.data() + layout.plane_offsets[2])
+                                     ? (src_bytes + layout.plane_offsets[2])
                                      : nullptr;
         const uint32_t v_stride = (layout.format == PixelFormat::kYUV420) ? layout.row_strides[2] : 0;
 
@@ -2614,7 +2616,9 @@ void SimEngineApp::SyncPhotorealAnalyticLights(const SampledActorState& ego_snap
     }
 }
 
-bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t, std::string* error_out) {
+bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t,
+                                                   std::string* error_out,
+                                                   bool defer_gpu_build) {
     if (!photoreal_renderer_ || !photoreal_scene_uploaded_) {
         return false;
     }
@@ -2728,7 +2732,7 @@ bool SimEngineApp::UpdatePhotorealDynamicInstances(RationalTime t, std::string* 
         photoreal_instance_angular_velocities_.push_back(ns.angular_velocity);
     }
 
-    return photoreal_renderer_->UpdateInstances(frame_instances, error_out);
+    return photoreal_renderer_->UpdateInstances(frame_instances, error_out, defer_gpu_build);
 }
 
 PhotorealCameraView SimEngineApp::BuildPhotorealCameraView(const CameraRuntime& cam,
@@ -2760,6 +2764,11 @@ PhotorealCameraView SimEngineApp::BuildPhotorealCameraView(const CameraRuntime& 
     pview.readback_depth = false;
     pview.readback_normals = false;
     pview.readback_ids = false;
+    pview.use_pooled_color_buffer = true;
+    pview.enable_external_memory_export = options_.enable_external_memory_export;
+    pview.skip_host_readback = options_.skip_camera_host_readback &&
+                               options_.enable_external_memory_export &&
+                               options_.dump_frames_dir.empty();
     pview.sim_timestamp_ns = static_cast<uint64_t>(std::max<int64_t>(0, t.ToNanosecondsFloor()));
     pview.has_ego_pos = true;
     pview.ego_pos_world = ego_snap.pose.translation;
@@ -2873,6 +2882,12 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
         rec.width = pout.width;
         rec.height = pout.height;
         rec.rendered_by_vulkan = true;
+        rec.exported_opaque_fd = pout.exported_packed_fd;
+        rec.exported_size_bytes = pout.color_layout.total_bytes;
+        rec.exported_stride_bytes = pout.color_layout.row_strides[0];
+
+        const uint8_t* color_ptr = pout.ColorData();
+        const size_t color_bytes = pout.ColorSize();
 
         // Avoid unconditional full-frame CPU pixel scans (~680M px/s @ Config C):
         // perform exact scan only when --dump-frames or enable_qa_pixel_stats is opted in;
@@ -2880,26 +2895,26 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
         const size_t total_px = static_cast<size_t>(pout.width) * pout.height;
         const bool full_qa_scan = options_.enable_qa_pixel_stats || !options_.dump_frames_dir.empty();
         uint32_t non_black = 0;
-        if (total_px > 0u) {
+        if (total_px > 0u && color_ptr != nullptr && color_bytes > 0u) {
             if (full_qa_scan) {
                 if (cam.cfg.pixel_format == PixelFormat::kRGB24 &&
-                    pout.encoded_color.size() >= total_px * 3u) {
-                    const uint8_t* p = pout.encoded_color.data();
+                    color_bytes >= total_px * 3u) {
+                    const uint8_t* p = color_ptr;
                     for (size_t i = 0; i < total_px; ++i) {
                         if (static_cast<uint32_t>(p[i * 3 + 0]) + p[i * 3 + 1] + p[i * 3 + 2] > 15u) {
                             ++non_black;
                         }
                     }
                 } else if (cam.cfg.pixel_format == PixelFormat::kRGBA32 &&
-                           pout.encoded_color.size() >= total_px * 4u) {
-                    const uint8_t* p = pout.encoded_color.data();
+                           color_bytes >= total_px * 4u) {
+                    const uint8_t* p = color_ptr;
                     for (size_t i = 0; i < total_px; ++i) {
                         if (static_cast<uint32_t>(p[i * 4 + 0]) + p[i * 4 + 1] + p[i * 4 + 2] > 15u) {
                             ++non_black;
                         }
                     }
-                } else if (pout.encoded_color.size() >= total_px) {
-                    const uint8_t* y_plane = pout.encoded_color.data();
+                } else if (color_bytes >= total_px) {
+                    const uint8_t* y_plane = color_ptr;
                     for (size_t i = 0; i < total_px; ++i) {
                         if (y_plane[i] > 16u) {
                             ++non_black;
@@ -2912,23 +2927,23 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
                 size_t sampled = 0;
                 size_t hits = 0;
                 if (cam.cfg.pixel_format == PixelFormat::kRGB24 &&
-                    pout.encoded_color.size() >= total_px * 3u) {
-                    const uint8_t* p = pout.encoded_color.data();
+                    color_bytes >= total_px * 3u) {
+                    const uint8_t* p = color_ptr;
                     for (size_t i = 0; i < total_px && sampled < kSparseSamples; i += step, ++sampled) {
                         if (static_cast<uint32_t>(p[i * 3 + 0]) + p[i * 3 + 1] + p[i * 3 + 2] > 15u) {
                             ++hits;
                         }
                     }
                 } else if (cam.cfg.pixel_format == PixelFormat::kRGBA32 &&
-                           pout.encoded_color.size() >= total_px * 4u) {
-                    const uint8_t* p = pout.encoded_color.data();
+                           color_bytes >= total_px * 4u) {
+                    const uint8_t* p = color_ptr;
                     for (size_t i = 0; i < total_px && sampled < kSparseSamples; i += step, ++sampled) {
                         if (static_cast<uint32_t>(p[i * 4 + 0]) + p[i * 4 + 1] + p[i * 4 + 2] > 15u) {
                             ++hits;
                         }
                     }
-                } else if (pout.encoded_color.size() >= total_px) {
-                    const uint8_t* y_plane = pout.encoded_color.data();
+                } else if (color_bytes >= total_px) {
+                    const uint8_t* y_plane = color_ptr;
                     for (size_t i = 0; i < total_px && sampled < kSparseSamples; i += step, ++sampled) {
                         if (y_plane[i] > 16u) {
                             ++hits;
@@ -2945,7 +2960,7 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
 
         RecordPhotorealMetrics(pout, extra_ddgi_ms);
 
-        if (!options_.dump_frames_dir.empty()) {
+        if (!options_.dump_frames_dir.empty() && color_ptr != nullptr && color_bytes > 0u) {
             std::error_code ec;
             fs::create_directories(options_.dump_frames_dir, ec);
             fs::path out_path = fs::path(options_.dump_frames_dir) /
@@ -2953,8 +2968,10 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
             std::string ppm_err;
             bool dumped = false;
             if (cam.cfg.pixel_format == PixelFormat::kRGB24) {
+                const std::vector<uint8_t>& rgb_vec =
+                    pout.pooled_encoded_color ? *pout.pooled_encoded_color : pout.encoded_color;
                 dumped = PhotorealVulkanRenderer::SaveRgb24AsPpm(
-                    out_path.string(), pout.width, pout.height, pout.encoded_color, &ppm_err);
+                    out_path.string(), pout.width, pout.height, rgb_vec, &ppm_err);
             } else {
                 std::vector<uint8_t> rgb24;
                 if (DecodePhotorealOutputToRgb24(pout, rgb24)) {
@@ -2977,7 +2994,11 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
                 dumped_frame_paths_.push_back(out_path.string());
             }
         }
-        rec.payload = std::move(pout.encoded_color);
+        if (pout.pooled_encoded_color) {
+            rec.payload = SharedPayloadBuffer(std::move(pout.pooled_encoded_color));
+        } else {
+            rec.payload = std::move(pout.encoded_color);
+        }
     } else {
         // NEVER emit a fake synthetic payload with header.valid = true when Vulkan is active!
         rec.header.valid = false;
@@ -2988,7 +3009,9 @@ void SimEngineApp::FinalizePhotorealCameraOutput(CameraRuntime& cam,
         fault_controller_.RecordRealFrameDrop(cam.cfg.id, t);
     }
 
-    io_bridge_.PublishSamplePayload(cam.cfg.id, rec.payload.size(), &rec.header.lease);
+    const size_t lease_bytes =
+        !rec.payload.empty() ? rec.payload.size() : static_cast<size_t>(rec.exported_size_bytes);
+    io_bridge_.PublishSamplePayload(cam.cfg.id, lease_bytes, &rec.header.lease);
     ++cam.frame_seq;
 
     RecordDeliveredSample(std::move(rec));
@@ -3036,20 +3059,10 @@ void SimEngineApp::FlushPhotorealCameraBatch(RationalTime t) {
 
     if (!photoreal_last_tlas_sync_time_.has_value() || *photoreal_last_tlas_sync_time_ != t) {
         std::string sync_err;
-        UpdatePhotorealDynamicInstances(t, &sync_err);
+        // Defer TLAS build so RenderCameraSuite/RenderCamera fuses [TLAS + DDGI + SHaRC + Cameras]
+        // into ONE single VkCommandBuffer and vkQueueSubmit (eliminates 2 CPU<->GPU sync bubbles/step!).
+        UpdatePhotorealDynamicInstances(t, &sync_err, /*defer_gpu_build=*/true);
         photoreal_last_tlas_sync_time_ = t;
-    }
-
-    double ddgi_gpu_ms = 0.0;
-    const float ddgi_move_dist = (ego_snap.pose.translation - photoreal_last_ddgi_ego_pos_).Length();
-    if (!photoreal_ddgi_initialized_ || ddgi_move_dist >= 2.5f) {
-        std::string ddgi_err;
-        if (photoreal_renderer_->UpdateDdgiProbes(
-                ego_snap.pose.translation, !photoreal_ddgi_initialized_, &ddgi_gpu_ms, &ddgi_err)) {
-            photoreal_ddgi_initialized_ = true;
-            photoreal_last_ddgi_ego_pos_ = ego_snap.pose.translation;
-            photoreal_last_ddgi_sync_time_ = t;
-        }
     }
 
     std::vector<const PendingPhotorealCameraTask*> matched_tasks;
@@ -3071,7 +3084,10 @@ void SimEngineApp::FlushPhotorealCameraBatch(RationalTime t) {
         views.push_back(BuildPhotorealCameraView(it->second, t_wc, ego_snap, t));
     }
 
-    if (views.empty()) return;
+    if (views.empty()) {
+        photoreal_renderer_->FlushPendingTlasBuild();
+        return;
+    }
 
     std::vector<PhotorealRenderOutput> outputs(views.size());
     bool suite_ok = false;
@@ -3087,14 +3103,18 @@ void SimEngineApp::FlushPhotorealCameraBatch(RationalTime t) {
     } else {
         suite_ok = photoreal_renderer_->RenderCamera(views[0], outputs[0], &pt_err);
     }
+    if (suite_ok) {
+        photoreal_ddgi_initialized_ = true;
+        photoreal_last_ddgi_ego_pos_ = ego_snap.pose.translation;
+        photoreal_last_ddgi_sync_time_ = t;
+    }
 
     for (size_t i = 0; i < cams.size(); ++i) {
         const bool ok_i = suite_ok && i < outputs.size() && outputs[i].ok;
         PhotorealRenderOutput dummy{};
         PhotorealRenderOutput& out_ref = (i < outputs.size()) ? outputs[i] : dummy;
         FinalizePhotorealCameraOutput(*cams[i], matched_tasks[i]->header, matched_tasks[i]->occ_seq,
-                                      t, cam_poses[i], ok_i, out_ref,
-                                      i == 0 ? ddgi_gpu_ms : 0.0);
+                                      t, cam_poses[i], ok_i, out_ref, 0.0);
     }
 }
 
@@ -3124,6 +3144,12 @@ void SimEngineApp::RecordPhotorealMetrics(const PhotorealRenderOutput& out, doub
                           static_cast<double>(photoreal_renderer_->TlasBuildCount()));
         metrics_.SetGauge("gpu.photoreal.tlas_updates",
                           static_cast<double>(photoreal_renderer_->TlasUpdateCount()));
+        metrics_.SetGauge("gpu.photoreal.queue_submits",
+                          static_cast<double>(photoreal_renderer_->TotalQueueSubmitCount()));
+        metrics_.SetGauge("gpu.photoreal.host_pool_hits",
+                          static_cast<double>(photoreal_renderer_->HostColorPoolHits()));
+        metrics_.SetGauge("gpu.photoreal.host_pool_misses",
+                          static_cast<double>(photoreal_renderer_->HostColorPoolMisses()));
     }
     if (vulkan_renderer_) {
         VramStats vram = vulkan_renderer_->Context().VramTracker().Snapshot();
@@ -4455,26 +4481,20 @@ void SimEngineApp::ExecuteCameraSensor(CameraRuntime& cam, RationalTime t, uint6
 
         if (!photoreal_last_tlas_sync_time_.has_value() || *photoreal_last_tlas_sync_time_ != t) {
             std::string sync_err;
-            UpdatePhotorealDynamicInstances(t, &sync_err);
+            UpdatePhotorealDynamicInstances(t, &sync_err, /*defer_gpu_build=*/true);
             photoreal_last_tlas_sync_time_ = t;
-        }
-        double ddgi_gpu_ms = 0.0;
-        const float ddgi_move_dist = (ego_snap.pose.translation - photoreal_last_ddgi_ego_pos_).Length();
-        if (!photoreal_ddgi_initialized_ || ddgi_move_dist >= 2.5f) {
-            std::string ddgi_err;
-            if (photoreal_renderer_->UpdateDdgiProbes(
-                    ego_snap.pose.translation, !photoreal_ddgi_initialized_, &ddgi_gpu_ms, &ddgi_err)) {
-                photoreal_ddgi_initialized_ = true;
-                photoreal_last_ddgi_ego_pos_ = ego_snap.pose.translation;
-                photoreal_last_ddgi_sync_time_ = t;
-            }
         }
 
         PhotorealCameraView pview = BuildPhotorealCameraView(cam, t_world_cam, ego_snap, t);
         PhotorealRenderOutput pout{};
         std::string pt_err;
         bool ok = photoreal_renderer_->RenderCamera(pview, pout, &pt_err) && pout.ok;
-        FinalizePhotorealCameraOutput(cam, *hdr_opt, occ_seq, t, t_world_cam, ok, pout, ddgi_gpu_ms);
+        if (ok) {
+            photoreal_ddgi_initialized_ = true;
+            photoreal_last_ddgi_ego_pos_ = ego_snap.pose.translation;
+            photoreal_last_ddgi_sync_time_ = t;
+        }
+        FinalizePhotorealCameraOutput(cam, *hdr_opt, occ_seq, t, t_world_cam, ok, pout, 0.0);
         return;
     }
 #endif
@@ -4698,6 +4718,8 @@ void SimEngineApp::AdvanceLidarAcquisitions(RationalTime t_end) {
                     *photoreal_last_tlas_sync_time_ != inst.window_end) {
                     UpdatePhotorealDynamicInstances(inst.window_end);
                     photoreal_last_tlas_sync_time_ = inst.window_end;
+                } else if (photoreal_renderer_->HasPendingTlasBuild()) {
+                    photoreal_renderer_->FlushPendingTlasBuild();
                 }
                 GpuRangingSceneBindings bindings{};
                 bindings.tlas = photoreal_renderer_->TlasHandle();
@@ -4898,6 +4920,8 @@ void SimEngineApp::ExecuteRadarSensor(const SensorConfig& scfg, uint32_t stream_
         if (!photoreal_last_tlas_sync_time_.has_value() || *photoreal_last_tlas_sync_time_ != t) {
             UpdatePhotorealDynamicInstances(t);
             photoreal_last_tlas_sync_time_ = t;
+        } else if (photoreal_renderer_->HasPendingTlasBuild()) {
+            photoreal_renderer_->FlushPendingTlasBuild();
         }
         GpuRangingSceneBindings bindings{};
         bindings.tlas = photoreal_renderer_->TlasHandle();

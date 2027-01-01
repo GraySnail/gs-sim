@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <sys/resource.h>
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1123,6 +1126,193 @@ TEST(MultiCamOverlapSvgfTest, DynamicMovingObjectRollingShutterSkewAndUnitContra
         << "Dynamic moving object under rolling shutter (per-row 160 us) must produce visible skew "
         << "without 1000x unit attenuation! top=" << rx_top << " bot=" << rx_bot;
     EXPECT_GT(rs_skew, gs_skew + 2.5);
+}
+
+// ============================================================================
+// 10. Fused Single-Submit (TLAS + DDGI + Multi-Camera Suite) & Pooled Readback
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, FusedSingleSubmitTlasDdgiSuiteAndPooledReadback) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 1;
+    env.enable_denoiser = true;
+    env.enable_ddgi = true;
+    env.ddgi_rays_per_probe = 8;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    auto make_views = [](float ego_x, uint32_t frame_idx, bool pooled) {
+        std::vector<PhotorealCameraView> views(6);
+        const std::array<float, 6> yaws = {0.0f, 0.35f, -0.35f, 1.0f, -1.0f, 3.14f};
+        for (size_t i = 0; i < views.size(); ++i) {
+            auto& v = views[i];
+            v.camera_id = "fused_cam_" + std::to_string(i);
+            v.projection_kind = CameraProjectionKind::kPerspective;
+            v.width = 160;
+            v.height = 96;
+            v.intrinsics = {160, 96, 140.0f, 140.0f, 79.5f, 47.5f, 0.0f};
+            Quatf yaw_q = Quatf::FromAxisAngle({0.0f, 0.0f, 1.0f}, yaws[i]);
+            v.t_world_cam = Transform3f{{ego_x, 0.0f, 1.6f}, yaw_q * MakeForwardCameraExtrinsics({}).rotation};
+            v.output_format = PixelFormat::kRGB24;
+            v.frame_index = frame_idx;
+            v.readback_hdr = false;
+            v.readback_depth = false;
+            v.readback_normals = false;
+            v.readback_ids = false;
+            v.enable_svgf = true;
+            v.enable_sharc = true;
+            v.has_ego_pos = true;
+            v.ego_pos_world = {ego_x, 0.0f, 0.0f};
+            v.use_pooled_color_buffer = pooled;
+        }
+        return views;
+    };
+
+    // Warmup frame 0: deferred TLAS + initial DDGI + 6 cameras must execute in ONE vkQueueSubmit!
+    {
+        instances.back().transform.translation.x += 0.5f;
+        instances.back().linear_velocity_mps = {12.0f, 0.0f, 0.0f};
+        const uint64_t submits_before = renderer.TotalQueueSubmitCount();
+        const uint64_t tlas_upd_before = renderer.TlasUpdateCount();
+        const uint64_t ddgi_before = renderer.DdgiUpdateCount();
+
+        ASSERT_TRUE(renderer.UpdateInstances(instances, &err, /*defer_gpu_build=*/true)) << err;
+        EXPECT_TRUE(renderer.HasPendingTlasBuild());
+        EXPECT_EQ(renderer.TotalQueueSubmitCount(), submits_before)
+            << "Deferred UpdateInstances must NOT submit a standalone command buffer";
+
+        auto views0 = make_views(0.0f, 0u, /*pooled=*/true);
+        std::vector<PhotorealRenderOutput> outs0;
+        MultiCamOverlapStats stats0{};
+        ASSERT_TRUE(renderer.RenderCameraSuite(views0, outs0, &stats0, &err)) << err;
+
+        EXPECT_FALSE(renderer.HasPendingTlasBuild());
+        EXPECT_EQ(renderer.TotalQueueSubmitCount(), submits_before + 1u)
+            << "Fused [TLAS + DDGI + SHaRC + 6-Camera Suite] must execute in EXACTLY ONE vkQueueSubmit!";
+        EXPECT_EQ(renderer.TlasUpdateCount(), tlas_upd_before + 1u);
+        EXPECT_EQ(renderer.DdgiUpdateCount(), ddgi_before + 1u);
+        ASSERT_EQ(outs0.size(), 6u);
+        for (const auto& o : outs0) {
+            EXPECT_TRUE(o.ok);
+            EXPECT_NE(o.pooled_encoded_color, nullptr);
+            EXPECT_EQ(o.ColorSize(), 160u * 96u * 3u);
+            EXPECT_TRUE(o.encoded_color.empty());
+        }
+        // outs0 goes out of scope here -> returns all 6 pre-faulted buffers back to HostColorBufferPool!
+    }
+
+    // Steady-state frame 1: move ego by 3.5 m (triggers BOTH TLAS update AND DDGI scroll update!)
+    // and verify 100% pool reuse (6 pool hits, 0 new misses) + 1 single vkQueueSubmit!
+    {
+        instances.back().transform.translation.x += 0.5f;
+        const uint64_t submits_before = renderer.TotalQueueSubmitCount();
+        const uint64_t tlas_upd_before = renderer.TlasUpdateCount();
+        const uint64_t ddgi_before = renderer.DdgiUpdateCount();
+        const uint64_t pool_hits_before = renderer.HostColorPoolHits();
+        const uint64_t pool_misses_before = renderer.HostColorPoolMisses();
+
+        ASSERT_TRUE(renderer.UpdateInstances(instances, &err, /*defer_gpu_build=*/true)) << err;
+        auto views1 = make_views(3.5f, 1u, /*pooled=*/true);
+        std::vector<PhotorealRenderOutput> outs1;
+        MultiCamOverlapStats stats1{};
+        ASSERT_TRUE(renderer.RenderCameraSuite(views1, outs1, &stats1, &err)) << err;
+
+        EXPECT_EQ(renderer.TotalQueueSubmitCount(), submits_before + 1u)
+            << "Steady-state fused [TLAS update + DDGI update + 6-cam suite] must be 1 submit!";
+        EXPECT_EQ(renderer.TlasUpdateCount(), tlas_upd_before + 1u);
+        EXPECT_EQ(renderer.DdgiUpdateCount(), ddgi_before + 1u);
+        EXPECT_EQ(renderer.HostColorPoolHits() - pool_hits_before, 6u)
+            << "All 6 cameras in steady state must hit HostColorBufferPool (0 fresh page faults)";
+        EXPECT_EQ(renderer.HostColorPoolMisses(), pool_misses_before);
+        for (const auto& o : outs1) {
+            EXPECT_TRUE(o.ok);
+            EXPECT_EQ(o.ColorSize(), 160u * 96u * 3u);
+        }
+    }
+}
+
+// ============================================================================
+// 11. Zero-Readback OPAQUE_FD Export & Shared RenderTargets VRAM Boundedness
+// ============================================================================
+
+TEST(MultiCamOverlapSvgfTest, SkipHostReadbackOpaqueFdExportAndSharedRenderTargetsVram) {
+    VulkanContext ctx;
+    PhotorealVulkanRenderer renderer;
+    std::vector<PhotorealMeshInput> meshes;
+    std::vector<PhotorealInstanceInput> instances;
+    std::string err;
+    ASSERT_TRUE(InitRendererWithScene(ctx, renderer, meshes, instances, &err)) << err;
+
+    PhotorealEnvConfig env = renderer.Environment();
+    env.spp = 1;
+    env.max_bounces = 1;
+    env.enable_denoiser = false;
+    env.enable_ddgi = false;
+    ASSERT_TRUE(renderer.SetEnvironment(env, &err)) << err;
+
+    // 11A. 11-camera Config C topology shares transient RenderTargets by (width, height),
+    // keeping kRenderTargets strictly bounded instead of multiplying 11x.
+    std::vector<PhotorealCameraView> cfgc_views(11);
+    for (size_t i = 0; i < 11u; ++i) {
+        auto& v = cfgc_views[i];
+        v.camera_id = "cfgc_cam_" + std::to_string(i);
+        v.projection_kind = CameraProjectionKind::kPerspective;
+        v.width = 160;
+        v.height = 96;
+        v.intrinsics = {160, 96, 140.0f, 140.0f, 79.5f, 47.5f, 0.0f};
+        v.t_world_cam = MakeForwardCameraExtrinsics({0.0f, 0.0f, 1.6f});
+        v.output_format = PixelFormat::kNV12;
+        v.readback_hdr = false;
+        v.readback_depth = false;
+        v.readback_normals = false;
+        v.readback_ids = false;
+        v.enable_svgf = true;
+        v.enable_sharc = true;
+        v.use_pooled_color_buffer = true;
+    }
+    std::vector<PhotorealRenderOutput> cfgc_outs;
+    ASSERT_TRUE(renderer.RenderCameraSuite(cfgc_views, cfgc_outs, nullptr, &err)) << err;
+    const VramStats vram = ctx.VramTracker().Snapshot();
+    const uint64_t rt_bytes = vram.categories[static_cast<size_t>(VramCategory::kRenderTargets)].current_bytes;
+    // Single 160x96 RenderTargets slot is < 4 MiB; 11 unshared slots would be > 15 MiB.
+    EXPECT_LT(rt_bytes, 6u * 1024u * 1024u)
+        << "11 same-resolution cameras must share transient RenderTargets (got " << rt_bytes << " B)";
+
+    // 11B. Pure-GPU OPAQUE_FD export with skip_host_readback == true skips PCIe staging copy.
+    if (ctx.IsExternalMemoryFdEnabled()) {
+        int hook_fd = -1;
+        VkDeviceSize hook_bytes = 0;
+        renderer.SetExternalExportHook([&](const ExternalExportBufferInfo& info) {
+            hook_fd = info.opaque_fd;
+            hook_bytes = info.size_bytes;
+        });
+
+        PhotorealCameraView exp_v = cfgc_views[0];
+        exp_v.camera_id = "zero_readback_cam";
+        exp_v.output_format = PixelFormat::kRGB24;
+        exp_v.enable_external_memory_export = true;
+        exp_v.skip_host_readback = true;
+
+        PhotorealRenderOutput exp_out{};
+        ASSERT_TRUE(renderer.RenderCamera(exp_v, exp_out, &err)) << err;
+        EXPECT_TRUE(exp_out.ok);
+        EXPECT_GE(exp_out.exported_packed_fd, 0);
+        EXPECT_EQ(hook_fd, exp_out.exported_packed_fd);
+        EXPECT_EQ(hook_bytes, 160u * 96u * 3u);
+        EXPECT_EQ(exp_out.ColorSize(), 0u)
+            << "skip_host_readback=true with active OPAQUE_FD export must skip host color readback";
+
+        struct stat st{};
+        EXPECT_EQ(::fstat(exp_out.exported_packed_fd, &st), 0);
+        renderer.SetExternalExportHook({});
+    }
 }
 
 }  // namespace

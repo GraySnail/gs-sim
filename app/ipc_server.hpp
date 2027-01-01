@@ -24,6 +24,7 @@ struct IpcServerConfig {
     uint16_t tcp_port = 0;      // 0 = bind ephemeral port on tcp_host
     uint32_t max_sessions = 0;  // 0 = unlimited until RequestStop()
     bool enable_shm_for_uds = true;
+    bool enable_external_memory_fd_for_uds = false;  // Emit WireMessageType::kExternalMemoryFd via SCM_RIGHTS when available
     uint32_t shm_slot_count = 24;  // Fits 11+ cameras + LiDAR/Radar/IMU/GNSS/Chassis per step
     uint32_t shm_slot_payload_bytes = 8u * 1024u * 1024u;      // Pre-config fallback cap (tightened when config loaded)
     uint64_t max_shm_bytes_per_client = 192u * 1024u * 1024u;  // Upper bound per-client SHM reservation
@@ -73,6 +74,7 @@ public:
     uint64_t TotalReclaimedLeases() const { return total_reclaimed_leases_.load(); }
     uint64_t TotalShmOverflows() const { return total_shm_overflows_.load(); }
     uint64_t TotalShmBackpressureEvents() const { return total_shm_backpressure_.load(); }
+    uint64_t TotalExternalFdFramesSent() const { return total_external_fd_frames_.load(); }
     uint64_t ActiveLeaseCount() const;
     uint64_t PendingBarrierCount() const;
     uint32_t CurrentHilPacingVersion() const;
@@ -95,6 +97,7 @@ private:
     std::atomic<uint64_t> total_reclaimed_leases_{0};
     std::atomic<uint64_t> total_shm_overflows_{0};
     std::atomic<uint64_t> total_shm_backpressure_{0};
+    std::atomic<uint64_t> total_external_fd_frames_{0};
     std::unique_ptr<SharedState> shared_;
 };
 

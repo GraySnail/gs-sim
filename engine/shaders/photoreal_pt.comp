@@ -281,6 +281,14 @@ float Fbm2D(vec2 p) {
     return v;
 }
 
+float Fbm2D2(vec2 p) {
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    float v = 0.5 * ValueNoise2D(p);
+    p = rot * p * 2.07 + vec2(13.7, 7.3);
+    v += 0.25 * ValueNoise2D(p);
+    return v / 0.75;
+}
+
 float Hash31(vec3 p) {
     p = fract(p * vec3(123.34, 456.21, 789.17));
     p += dot(p, p.yzx + 33.33);
@@ -315,6 +323,13 @@ float Fbm3D(vec3 p) {
         a *= 0.5;
     }
     return v;
+}
+
+float Fbm3D2(vec3 p) {
+    float v = 0.5 * ValueNoise3D(p);
+    p = p * 2.09 + vec3(11.3, 5.7, 17.1);
+    v += 0.25 * ValueNoise3D(p);
+    return v / 0.75;
 }
 
 float Luminance(vec3 c) {
@@ -750,9 +765,12 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         vec2 macro_uv = world_pos.xy / 13.8;
         vec3 base0 = SampleBaseTex(0, road_uv, mip_lod);
         vec3 base1 = SampleBaseTex(1, macro_uv, mip_lod);
+        float blend_noise = (ray_dist < 30.0)
+            ? Fbm2D(world_pos.xy * 0.12)
+            : Fbm2D2(world_pos.xy * 0.12);
         float blend_f = has_vcol
-            ? clamp(mix(Fbm2D(world_pos.xy * 0.12), v_color.r, 0.72), 0.0, 1.0)
-            : Fbm2D(world_pos.xy * 0.12);
+            ? clamp(mix(blend_noise, v_color.r, 0.72), 0.0, 1.0)
+            : blend_noise;
         float ao0 = SampleOrmAo(0, road_uv, mip_lod);
         vec3 asphalt_col = mix(base0, base1, 0.42 * blend_f) * (mix(0.60, 0.76, blend_f) * ao0);
 
@@ -789,16 +807,17 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         }
 
         // Subtle longitudinal tar crack micro-veins driven by high-frequency noise + grime channel.
-        float crack_n = abs(Fbm2D(world_pos.xy * vec2(0.35, 1.15) + vec2(7.3, -4.1)) - 0.5);
-        float micro_crack = (1.0 - smoothstep(0.004, 0.015, crack_n)) * (0.28 + 0.55 * grime_w);
-        asphalt_col *= (1.0 - micro_crack * 0.48);
-        rough = mix(rough, 0.36, micro_crack * 0.65);
+        if (ray_dist < 35.0) {
+            float crack_n = abs(Fbm2D(world_pos.xy * vec2(0.35, 1.15) + vec2(7.3, -4.1)) - 0.5);
+            float crack_fade = smoothstep(35.0, 22.0, ray_dist);
+            float micro_crack = (1.0 - smoothstep(0.004, 0.015, crack_n)) * (0.28 + 0.55 * grime_w) * crack_fade;
+            asphalt_col *= (1.0 - micro_crack * 0.48);
+            rough = mix(rough, 0.36, micro_crack * 0.65);
+        }
 
         if (proc_road_markings) {
             // World-space crisp road markings with real asphalt grain micro-wear bleeding through.
             float ay = abs(world_pos.y);
-            float paint_wear = 1.0 - clamp(grime_w * 0.30 + tire_rut * 0.16, 0.0, 0.45);
-            float paint_grain = clamp((0.68 + 0.45 * (base0.r + base0.g + base0.b) - 0.25 * Fbm2D(world_pos.xy * 2.8)) * paint_wear, 0.30, 1.0);
 
             // 1) Double-yellow centerline (|y| < 0.22 m).
             float dy_mask = (ay < 0.22) ? (1.0 - smoothstep(0.038, 0.048, abs(ay - 0.105))) : 0.0;
@@ -813,14 +832,21 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
             float cw_y = (ay < 6.4) ? (1.0 - smoothstep(0.41, 0.46, mod(world_pos.y + 90.0, 0.90))) : 0.0;
             float crosswalk = cw_x * cw_y;
 
-            float white_mask = clamp(max(max(dashed_white, edge_white), crosswalk) * paint_grain, 0.0, 0.92);
-            float yellow_mask = clamp(dy_mask * paint_grain * (1.0 - crosswalk), 0.0, 0.92);
+            float raw_white = max(max(dashed_white, edge_white), crosswalk);
+            float raw_yellow = dy_mask * (1.0 - crosswalk);
+            if (raw_white > 0.001 || raw_yellow > 0.001) {
+                float paint_wear = 1.0 - clamp(grime_w * 0.30 + tire_rut * 0.16, 0.0, 0.45);
+                float paint_grain = clamp((0.68 + 0.45 * (base0.r + base0.g + base0.b) - 0.25 * Fbm2D(world_pos.xy * 2.8)) * paint_wear, 0.30, 1.0);
 
-            vec3 yellow_paint = vec3(0.76, 0.50, 0.04);
-            vec3 white_paint = vec3(0.76, 0.77, 0.75);
-            asphalt_col = mix(asphalt_col, white_paint, white_mask);
-            asphalt_col = mix(asphalt_col, yellow_paint, yellow_mask);
-            rough = mix(rough, 0.44, max(white_mask, yellow_mask) * 0.65);
+                float white_mask = clamp(raw_white * paint_grain, 0.0, 0.92);
+                float yellow_mask = clamp(raw_yellow * paint_grain, 0.0, 0.92);
+
+                vec3 yellow_paint = vec3(0.76, 0.50, 0.04);
+                vec3 white_paint = vec3(0.76, 0.77, 0.75);
+                asphalt_col = mix(asphalt_col, white_paint, white_mask);
+                asphalt_col = mix(asphalt_col, yellow_paint, yellow_mask);
+                rough = mix(rough, 0.44, max(white_mask, yellow_mask) * 0.65);
+            }
         }
 
         // World-space planar tangent frame for flat road normal mapping.
@@ -830,8 +856,14 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
 
         // Wetness & multi-octave fBm water puddles with silky mirror core + COLOR_0 depression bias.
         if (wetness > 0.005) {
-            float puddle_fbm = Fbm2D(world_pos.xy * 0.22 + vec2(3.1, -1.7)) * 0.74 +
-                               Fbm2D(world_pos.xy * 0.78 + vec2(-1.4, 2.3)) * 0.26;
+            float puddle_base = (ray_dist < 36.0)
+                ? Fbm2D(world_pos.xy * 0.22 + vec2(3.1, -1.7))
+                : Fbm2D2(world_pos.xy * 0.22 + vec2(3.1, -1.7));
+            float puddle_fbm = puddle_base;
+            if (ray_dist < 42.0) {
+                float ripple_w = 0.26 * smoothstep(42.0, 28.0, ray_dist);
+                puddle_fbm = mix(puddle_base, Fbm2D2(world_pos.xy * 0.78 + vec2(-1.4, 2.3)), ripple_w);
+            }
             float vcol_puddle_bias = has_vcol ? ((v_color.b - 0.5) * 0.18) : 0.0;
             float puddle_thresh = mix(0.76, 0.40, wetness) - tire_rut * 0.09 - vcol_puddle_bias;
             float puddle_core = smoothstep(puddle_thresh, puddle_thresh + 0.11, puddle_fbm) * wetness;
@@ -1052,20 +1084,43 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         // micro-normal perturbation, and backlit translucent sun glow!
         // ====================================================================
         vec3 tree_seed = vec3(float(inst_id_custom) * 2.71, float(inst_id_custom) * 1.37, 0.0);
-        float crown_mottle = Fbm3D(world_pos * 0.72 + tree_seed);
-        float leaf_cluster = Fbm3D(world_pos * 3.5 + tree_seed * 0.5);
-        float fine_leaf = ValueNoise3D(world_pos * 13.5);
-        float vein_wave = abs(sin((world_pos.x * 16.0 + world_pos.y * 11.5 + world_pos.z * 9.5) + leaf_cluster * 6.5));
-        float leaf_vein = smoothstep(0.08, 0.36, vein_wave);
-
         float tree_hue = Hash21(vec2(float(inst_id_custom), 4.7));
         vec3 deep_forest = vec3(0.030, 0.098, 0.024);
         vec3 olive_leaf = mix(vec3(0.088, 0.175, 0.040), vec3(0.132, 0.192, 0.038), tree_hue);
         vec3 sunlit_lime = vec3(0.205, 0.315, 0.065);
+        float canopy_top = clamp(smooth_N.z * 0.5 + 0.5, 0.0, 1.0);
+
+        // Distant primary foliage LOD (>45m): 2 ValueNoise3D evals (16 hashes vs 120).
+        if (ray_dist > 45.0) {
+            float crown_lod = ValueNoise3D(world_pos * 0.85 + tree_seed);
+            float cluster_lod = ValueNoise3D(world_pos * 2.6 + tree_seed * 0.5);
+            float mottle_t = smoothstep(0.20, 0.74, crown_lod * 0.62 + cluster_lod * 0.38);
+            vec3 leaf_col = mix(deep_forest, olive_leaf, mottle_t);
+            float sunlit_mask = smoothstep(0.48, 0.84, crown_lod * 0.52 + cluster_lod * 0.28 + canopy_top * 0.26);
+            leaf_col = mix(leaf_col, sunlit_lime, sunlit_mask * 0.78);
+            float crevice = smoothstep(0.16, 0.64, cluster_lod);
+            leaf_col *= mix(0.60, 1.06, crevice) * 0.98;
+
+            m.albedo = leaf_col;
+            m.normal = smooth_N;
+            m.roughness = mix(0.42, 0.66, cluster_lod) * mix(1.0, 0.68, wetness);
+            m.translucency = mix(0.36, 0.60, sunlit_mask);
+            if (wetness > 0.05) {
+                m.clearcoat = wetness * 0.28;
+                m.clearcoat_rough = 0.14;
+                m.clearcoat_ior = 1.333;
+            }
+            return m;
+        }
+
+        float crown_mottle = Fbm3D2(world_pos * 0.72 + tree_seed);
+        float leaf_cluster = Fbm3D2(world_pos * 3.5 + tree_seed * 0.5);
+        float fine_leaf = ValueNoise3D(world_pos * 13.5);
+        float vein_wave = abs(sin((world_pos.x * 16.0 + world_pos.y * 11.5 + world_pos.z * 9.5) + leaf_cluster * 6.5));
+        float leaf_vein = smoothstep(0.08, 0.36, vein_wave);
 
         float mottle_t = smoothstep(0.20, 0.74, crown_mottle * 0.62 + leaf_cluster * 0.38);
         vec3 leaf_col = mix(deep_forest, olive_leaf, mottle_t);
-        float canopy_top = clamp(smooth_N.z * 0.5 + 0.5, 0.0, 1.0);
         float sunlit_mask = smoothstep(0.48, 0.84, crown_mottle * 0.52 + fine_leaf * 0.28 + canopy_top * 0.26);
         leaf_col = mix(leaf_col, sunlit_lime, sunlit_mask * 0.78);
 
@@ -1073,25 +1128,40 @@ SurfaceEval EvaluateMaterial(uint mat_id, uint inst_id_custom, uint part_id,
         float crevice = smoothstep(0.16, 0.64, leaf_cluster * 0.62 + fine_leaf * 0.38);
         leaf_col *= mix(0.60, 1.06, crevice) * mix(0.88, 1.04, leaf_vein);
 
-        // High-frequency 3D leaf micro-normal perturbation (distance-faded to prevent far aliasing).
-        float dist_fade = clamp(1.0 - ray_dist * 0.011, 0.25, 1.0);
-        float eps = 0.045;
-        float n0 = ValueNoise3D(world_pos * 8.5) * 0.65 + ValueNoise3D(world_pos * 19.0) * 0.35;
-        float nx = ValueNoise3D((world_pos + vec3(eps, 0.0, 0.0)) * 8.5) * 0.65 +
-                   ValueNoise3D((world_pos + vec3(eps, 0.0, 0.0)) * 19.0) * 0.35;
-        float ny = ValueNoise3D((world_pos + vec3(0.0, eps, 0.0)) * 8.5) * 0.65 +
-                   ValueNoise3D((world_pos + vec3(0.0, eps, 0.0)) * 19.0) * 0.35;
-        float nz = ValueNoise3D((world_pos + vec3(0.0, 0.0, eps)) * 8.5) * 0.65 +
-                   ValueNoise3D((world_pos + vec3(0.0, 0.0, eps)) * 19.0) * 0.35;
-        vec3 grad = vec3(nx - n0, ny - n0, nz - n0) / eps;
-        vec3 tang_grad = grad - smooth_N * dot(grad, smooth_N);
-        float tg_len = length(tang_grad);
-        if (tg_len > 4.5) {
-            tang_grad *= (4.5 / tg_len);
+        // High-frequency 3D leaf micro-normal perturbation (distance-tiered and faded to smooth_N at 32m).
+        vec3 leaf_N = smooth_N;
+        if (ray_dist < 32.0) {
+            float dist_fade = clamp(1.0 - ray_dist * 0.011, 0.25, 1.0) * smoothstep(32.0, 20.0, ray_dist);
+            float eps = 0.045;
+            float n0;
+            float nx;
+            float ny;
+            float nz;
+            if (ray_dist < 14.0) {
+                n0 = ValueNoise3D(world_pos * 8.5) * 0.65 + ValueNoise3D(world_pos * 19.0) * 0.35;
+                nx = ValueNoise3D((world_pos + vec3(eps, 0.0, 0.0)) * 8.5) * 0.65 +
+                     ValueNoise3D((world_pos + vec3(eps, 0.0, 0.0)) * 19.0) * 0.35;
+                ny = ValueNoise3D((world_pos + vec3(0.0, eps, 0.0)) * 8.5) * 0.65 +
+                     ValueNoise3D((world_pos + vec3(0.0, eps, 0.0)) * 19.0) * 0.35;
+                nz = ValueNoise3D((world_pos + vec3(0.0, 0.0, eps)) * 8.5) * 0.65 +
+                     ValueNoise3D((world_pos + vec3(0.0, 0.0, eps)) * 19.0) * 0.35;
+            } else {
+                n0 = ValueNoise3D(world_pos * 8.5);
+                nx = ValueNoise3D((world_pos + vec3(eps, 0.0, 0.0)) * 8.5);
+                ny = ValueNoise3D((world_pos + vec3(0.0, eps, 0.0)) * 8.5);
+                nz = ValueNoise3D((world_pos + vec3(0.0, 0.0, eps)) * 8.5);
+            }
+            vec3 grad = vec3(nx - n0, ny - n0, nz - n0) / eps;
+            vec3 tang_grad = grad - smooth_N * dot(grad, smooth_N);
+            float tg_len = length(tang_grad);
+            if (tg_len > 4.5) {
+                tang_grad *= (4.5 / tg_len);
+            }
+            leaf_N = normalize(smooth_N - tang_grad * (0.12 * dist_fade));
         }
 
         m.albedo = leaf_col;
-        m.normal = normalize(smooth_N - tang_grad * (0.12 * dist_fade));
+        m.normal = leaf_N;
         m.roughness = mix(0.42, 0.66, fine_leaf) * mix(1.0, 0.68, wetness);
         m.translucency = mix(0.36, 0.60, sunlit_mask);
         if (wetness > 0.05) {
@@ -1790,17 +1860,12 @@ PrimaryHitResult TracePrimaryRay(vec3 ro, vec3 rd, float t_min, float t_max,
     uint total_insts = floatBitsToUint(ubo.shutter_time_params.w);
     bool dynamic_shutter = (moving_count > 0u) && (abs(t_ray_s) > 1e-5) && (total_insts > 0u);
 
-    // 1. Trace static scene (skipping moving instances when intra-frame motion skew is active).
+    // 1. Trace static scene (hardware TLAS instance bitmask skips moving instances when intra-frame motion skew is active).
+    uint static_mask = dynamic_shutter ? (mask & 0x40u) : mask;
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, topLevelAS, 0u, mask, ro, t_min, rd, t_max);
+    rayQueryInitializeEXT(rq, topLevelAS, 0u, static_mask, ro, t_min, rd, t_max);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-            if (dynamic_shutter) {
-                uint cand_inst = rayQueryGetIntersectionInstanceIdEXT(rq, false);
-                if (cand_inst < total_insts && inst_motion_buf.motions[cand_inst].lin_vel_has.w > 0.5) {
-                    continue;  // Handled below at exact displaced time t_ray_s.
-                }
-            }
             if (TestCandidateAlpha(rq)) {
                 rayQueryConfirmIntersectionEXT(rq);
             }
@@ -1816,6 +1881,8 @@ PrimaryHitResult TracePrimaryRay(vec3 ro, vec3 rd, float t_min, float t_max,
 
     // 2. Test compact moving instances by inverse-transforming the ray back to t = 0.
     if (dynamic_shutter) {
+        uint mov_flags = (moving_count > 1u) ? gl_RayFlagsNoOpaqueEXT : 0u;
+        uint mov_mask = (mask & 0x80u);
         for (uint k = 0u; k < moving_count; ++k) {
             GpuInstanceMotion m = inst_motion_buf.motions[total_insts + k];
             uint target_inst = floatBitsToUint(m.ang_vel_inst.w);
@@ -1833,7 +1900,7 @@ PrimaryHitResult TracePrimaryRay(vec3 ro, vec3 rd, float t_min, float t_max,
             }
 
             rayQueryEXT rq_m;
-            rayQueryInitializeEXT(rq_m, topLevelAS, 0u, mask, ro_inv, t_min, rd_inv, res.t_hit);
+            rayQueryInitializeEXT(rq_m, topLevelAS, mov_flags, mov_mask, ro_inv, t_min, rd_inv, res.t_hit);
             while (rayQueryProceedEXT(rq_m)) {
                 if (rayQueryGetIntersectionTypeEXT(rq_m, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                     if (rayQueryGetIntersectionInstanceIdEXT(rq_m, false) != target_inst) {

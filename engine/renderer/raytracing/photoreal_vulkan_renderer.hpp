@@ -212,6 +212,8 @@ struct PhotorealCameraView {
 
     IspSim2RealConfig isp_sim2real{};      // Optional physical Sim2Real ISP noise/WB/CCM/CA/starburst/droplets
     bool enable_external_memory_export = false;  // Allocate OPAQUE_FD exportable packed output buffer
+    bool skip_host_readback = false;             // When external export is active, skip PCIe staging copy & CPU memcpy
+    bool use_pooled_color_buffer = false;        // Populate pooled_encoded_color from pre-faulted host pool (0 page faults)
 };
 
 struct PhotorealRenderOutput {
@@ -222,6 +224,7 @@ struct PhotorealRenderOutput {
 
     PixelLayoutDescriptor color_layout{};
     std::vector<uint8_t> encoded_color;    // RGB24 / RGBA32 / NV12 / YUV420 from ACES ISP
+    std::shared_ptr<std::vector<uint8_t>> pooled_encoded_color;  // Pre-faulted pooled color buffer (when requested)
     std::vector<Vec4f> hdr_color;          // Post-denoise (or raw) linear HDR RGBA
     std::vector<Vec4f> raw_hdr_color;      // Pre-denoiser linear HDR RGBA (when requested)
     std::vector<float> depth_m;            // Linear hit distance (m); 0.0 for sky / invalid
@@ -236,6 +239,19 @@ struct PhotorealRenderOutput {
 
     std::array<double, static_cast<size_t>(GpuTimingStage::kCount)> stage_gpu_ms{};
     double total_gpu_ms = 0.0;
+
+    const uint8_t* ColorData() const noexcept {
+        if (pooled_encoded_color && !pooled_encoded_color->empty()) {
+            return pooled_encoded_color->data();
+        }
+        return encoded_color.empty() ? nullptr : encoded_color.data();
+    }
+    size_t ColorSize() const noexcept {
+        if (pooled_encoded_color && !pooled_encoded_color->empty()) {
+            return pooled_encoded_color->size();
+        }
+        return encoded_color.size();
+    }
 };
 
 struct DdgiProbeData {
@@ -277,7 +293,7 @@ public:
     static constexpr uint32_t kSharcCapacity = 262144u;
     static constexpr uint32_t kMaxFramesInFlight = 2u;
 
-    PhotorealVulkanRenderer() = default;
+    PhotorealVulkanRenderer();
     ~PhotorealVulkanRenderer();
 
     PhotorealVulkanRenderer(const PhotorealVulkanRenderer&) = delete;
@@ -313,9 +329,15 @@ public:
                                        std::string* error_out = nullptr);
 
     // Updates dynamic instance transforms / velocities / paint tints / masks via TLAS rebuild/update
-    // without touching static BLASes.
+    // without touching static BLASes. When defer_gpu_build == true, the TLAS build/update is recorded
+    // into the next RenderCamera / RenderCameraSuite command buffer to eliminate an extra vkQueueSubmit.
     bool UpdateInstances(const std::vector<PhotorealInstanceInput>& instances,
-                         std::string* error_out = nullptr);
+                         std::string* error_out = nullptr,
+                         bool defer_gpu_build = false);
+
+    // Explicitly executes any deferred TLAS build/update (e.g. before standalone GPU LiDAR/Radar).
+    bool FlushPendingTlasBuild(std::string* error_out = nullptr);
+    bool HasPendingTlasBuild() const { return pending_tlas_build_.pending; }
 
     // Explicitly clears/destroys the active TLAS via deferred zero-stall retirement.
     void ClearInstances();
@@ -400,6 +422,9 @@ public:
     uint64_t DdgiUpdateCount() const { return ddgi_update_count_; }
     uint64_t SharcAgeDispatchCount() const { return sharc_age_dispatch_count_; }
     uint64_t BatchSubmitCount() const { return batch_submit_count_; }
+    uint64_t TotalQueueSubmitCount() const { return submit_serial_; }
+    uint64_t HostColorPoolHits() const;
+    uint64_t HostColorPoolMisses() const;
     uint64_t StagingAllocCount() const { return staging_alloc_count_; }
     uint64_t SceneDescUpdateCount() const { return scene_desc_update_count_; }
     uint64_t DescriptorUpdateCount() const { return descriptor_update_count_; }
@@ -664,6 +689,8 @@ private:
         uint32_t color_flags = 3;
         bool gpu_direct_packed = false;
         bool need_zero_packed_buf = false;
+        bool skip_packed_readback = false;
+        bool use_pooled_color = false;
         VkBuffer active_packed_buf = VK_NULL_HANDLE;
         int active_exported_fd = -1;
         VkDeviceSize packed_copy_bytes = 0;
@@ -685,6 +712,24 @@ private:
         uint64_t* out_sharc_hits = nullptr;
         uint64_t* out_sharc_misses = nullptr;
     };
+
+    struct PendingTlasBuild {
+        bool pending = false;
+        bool do_update = false;
+        uint32_t inst_count = 0;
+        VkDeviceAddress insts_addr = 0;
+        VkDeviceAddress scratch_addr = 0;
+    };
+
+    struct PreparedDdgiUpdate {
+        bool active = false;
+        Vec3f ego_pos_world{};
+        std::array<std::array<int32_t, 3>, 3> next_scroll{};
+        uint32_t ts_base = UINT32_MAX;
+    };
+
+    struct HostColorBufferPool;
+    struct ReadbackWorkerPool;
 
     // Frame-in-flight synchronization helpers (2-frame pipelining).
     uint32_t AcquireFrameSlot();
@@ -753,6 +798,14 @@ private:
                                      std::string* error_out);
     void DestroyCameraTemporalStates();
     void DestroyTlas();
+    void RecordPendingTlasBuild(VkCommandBuffer cmd, uint32_t ts_base);
+    void CompletePendingTlasBuild(const std::vector<double>* all_ts_ns, uint32_t ts_base);
+    bool PrepareDdgiUpdate(const Vec3f& ego_pos_world,
+                           bool force_reset,
+                           PreparedDdgiUpdate& out_prep,
+                           std::string* error_out);
+    void RecordDdgiUpdate(VkCommandBuffer cmd, uint32_t ts_base);
+    void CompleteDdgiUpdate(const PreparedDdgiUpdate& prep);
     void UpdateDdgiDescriptorSet();
     void EnsurePtDescriptorSetsCached(uint32_t slot,
                                       const RenderTargets& rt,
@@ -783,11 +836,14 @@ private:
                             PreparedBatchCamera& prep,
                             std::string* error_out);
     void RecordBatchCamera(VkCommandBuffer cmd, const PreparedBatchCamera& prep);
+    void InvalidateBatchCameraStaging(const PreparedBatchCamera& prep);
+    bool CopyBatchCameraReadback(const PreparedBatchCamera& prep, std::string* error_out);
     bool FinalizeBatchCamera(const PreparedBatchCamera& prep,
                              const std::vector<double>* all_ts_ns,
                              double fallback_wall_ms,
                              double ddgi_ms,
                              bool in_suite,
+                             bool already_copied,
                              std::string* error_out);
     bool RenderCameraInternal(const PhotorealCameraView& view,
                               PhotorealRenderOutput& out,
@@ -807,6 +863,9 @@ private:
     uint32_t normal_bc5_mask_ = 0;
     uint32_t rough_orm_mask_ = 0;
     ExternalExportHook external_export_hook_{};
+    std::shared_ptr<HostColorBufferPool> host_color_pool_;
+    std::unique_ptr<ReadbackWorkerPool> readback_pool_;
+    PendingTlasBuild pending_tlas_build_{};
 
     // 2-frame in-flight pipelined command buffers, fences & completion serials.
     std::array<VkCommandBuffer, kMaxFramesInFlight> render_cmds_{};

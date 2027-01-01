@@ -43,6 +43,10 @@ void PrintUsage(const char* prog_name) {
               << "  --max-retained-samples <N>   Max retained delivered samples in RAM (default: 512, 0 = unbounded)\n"
               << "  --no-mock-camera-payloads    Skip allocating synthetic camera byte buffers in mock/nogpu mode\n"
               << "  --qa-pixel-stats             Enable full-frame CPU non-black pixel QA scan on camera frames\n"
+              << "  --enable-external-memory-export\n"
+              << "                               Export Vulkan OPAQUE_FD packed camera buffers for zero-copy CUDA/IPC\n"
+              << "  --skip-camera-host-readback  Skip PCIe staging readback when external memory export is active\n"
+              << "  --enable-uds-external-fd     Send exported Vulkan OPAQUE_FD frames over UDS via SCM_RIGHTS\n"
               << "  --metrics-out <path>         Export MetricsRegistry JSON summary to file\n"
               << "  --benchmark-stress           Run built-in 1 km x 1 km stress benchmark\n"
               << "  --serve-uds <socket_path>    Run cross-process IPC server on Linux AF_UNIX socket\n"
@@ -87,6 +91,9 @@ int main(int argc, char** argv) {
     size_t max_retained_samples = 512;
     bool store_mock_camera_payloads = true;
     bool enable_qa_pixel_stats = false;
+    bool enable_external_memory_export = false;
+    bool skip_camera_host_readback = false;
+    bool enable_uds_external_fd = false;
     std::string metrics_out_path;
     bool run_stress = false;
     std::string serve_uds_path;
@@ -213,6 +220,13 @@ int main(int argc, char** argv) {
             store_mock_camera_payloads = false;
         } else if (arg == "--qa-pixel-stats") {
             enable_qa_pixel_stats = true;
+        } else if (arg == "--enable-external-memory-export") {
+            enable_external_memory_export = true;
+        } else if (arg == "--skip-camera-host-readback") {
+            skip_camera_host_readback = true;
+        } else if (arg == "--enable-uds-external-fd") {
+            enable_uds_external_fd = true;
+            enable_external_memory_export = true;
         } else if (arg == "--metrics-out") {
             const char* v = require_val(arg);
             if (!v) return 2;
@@ -266,6 +280,7 @@ int main(int argc, char** argv) {
             scfg.tcp_port = serve_tcp_port;
         }
         scfg.max_sessions = max_sessions;
+        scfg.enable_external_memory_fd_for_uds = enable_uds_external_fd;
         scfg.initial_config_path = config_path;
         scfg.app_options.backend_override = backend_override;
         scfg.app_options.gpu_index = gpu_index;
@@ -281,6 +296,8 @@ int main(int argc, char** argv) {
         scfg.app_options.max_retained_samples = max_retained_samples;
         scfg.app_options.store_mock_camera_payloads = store_mock_camera_payloads;
         scfg.app_options.enable_qa_pixel_stats = enable_qa_pixel_stats;
+        scfg.app_options.enable_external_memory_export = enable_external_memory_export;
+        scfg.app_options.skip_camera_host_readback = skip_camera_host_readback;
         if (!mode_str.empty()) {
             gs::SteppingMode mode{};
             if (!ParseSteppingMode(mode_str, mode)) {
@@ -379,6 +396,8 @@ int main(int argc, char** argv) {
     opts.max_retained_samples = max_retained_samples;
     opts.store_mock_camera_payloads = store_mock_camera_payloads;
     opts.enable_qa_pixel_stats = enable_qa_pixel_stats;
+    opts.enable_external_memory_export = enable_external_memory_export;
+    opts.skip_camera_host_readback = skip_camera_host_readback;
     if (!mode_str.empty()) {
         gs::SteppingMode mode{};
         if (!ParseSteppingMode(mode_str, mode)) {
